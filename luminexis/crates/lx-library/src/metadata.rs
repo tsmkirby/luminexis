@@ -95,7 +95,7 @@ impl Exiv2 {
         orientation: u8,
         store: &Path,
     ) -> Result<Option<image::DynamicImage>> {
-        if jpeg_without_exif(path)?.is_some() {
+        if crate::import::is_jpeg(path) && jpeg_without_exif(path)?.is_some() {
             return Ok(None);
         }
         if let Some(image) = native_preview_image(path, edge, true)? {
@@ -212,13 +212,15 @@ impl Exiv2 {
     }
 
     fn read_executable(&self, path: &Path) -> Result<PhotoMetadata> {
-        if let Some((width, height)) = jpeg_without_exif(path)? {
-            return Ok(PhotoMetadata {
-                width,
-                height,
-                orientation: 1,
-                ..Default::default()
-            });
+        if crate::import::is_jpeg(path) {
+            if let Some((width, height)) = jpeg_without_exif(path)? {
+                return Ok(PhotoMetadata {
+                    width,
+                    height,
+                    orientation: 1,
+                    ..Default::default()
+                });
+            }
         }
         let out = self.run(&["-PEkv"], path)?;
         finish_metadata(
@@ -324,13 +326,15 @@ impl MetadataReader for Exiv2 {
     }
 
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
-        if let Some((width, height)) = jpeg_without_exif(path)? {
-            return Ok(PhotoMetadata {
-                width,
-                height,
-                orientation: 1,
-                ..Default::default()
-            });
+        if crate::import::is_jpeg(path) {
+            if let Some((width, height)) = jpeg_without_exif(path)? {
+                return Ok(PhotoMetadata {
+                    width,
+                    height,
+                    orientation: 1,
+                    ..Default::default()
+                });
+            }
         }
         match lx_exiv2::read::scan_tags(path) {
             Ok(Some(tags)) => finish_metadata(

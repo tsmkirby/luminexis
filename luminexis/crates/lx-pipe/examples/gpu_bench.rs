@@ -15,13 +15,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const CORPUS: &[(&str, &str)] = &[
-    ("d750", r"C:\Dev\LUMINEXIS\bench\work\corpus\d750.nef"),
-    ("z6_2", r"C:\Dev\LUMINEXIS\bench\work\corpus\z62.nef"),
-    ("leica_m10", r"C:\Dev\LUMINEXIS\bench\work\corpus\leica.dng"),
-    ("canon_r6", r"C:\Dev\LUMINEXIS\bench\work\corpus\canon.cr3"),
-    ("sony_a7r5", r"C:\Dev\LUMINEXIS_data\corpus\sony\Sony_-_ILCE-7RM5_-_14bit_14bit_compressed_(3_2).ARW"),
-];
+fn corpus_file(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus")
+        .join(name)
+}
 
 mod highlights_timing;
 mod lab_timing;
@@ -97,8 +95,20 @@ fn main() {
     engage_defaults(&mut pipe);
     println!("adapter {}", pipe.adapter_line());
 
-    for (name, path) in CORPUS {
-        let id = engine.load(path).unwrap();
+    let corpus = [
+        ("d750", corpus_file("d750.nef")),
+        ("z6_2", corpus_file("z62.nef")),
+        ("leica_m10", corpus_file("leica.dng")),
+        ("canon_r6", corpus_file("canon.cr3")),
+        (
+            "sony_a7r5",
+            PathBuf::from(
+                r"C:\Dev\LUMINEXIS_data\corpus\sony\Sony_-_ILCE-7RM5_-_14bit_14bit_compressed_(3_2).ARW",
+            ),
+        ),
+    ];
+    for (name, path) in &corpus {
+        let id = engine.load(path.as_path()).unwrap();
         if *name == "d750" {
             println!("history:\n{}", engine.history(id).unwrap());
         }

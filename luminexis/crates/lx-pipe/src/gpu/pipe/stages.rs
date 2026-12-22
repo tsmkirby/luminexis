@@ -19,7 +19,50 @@ use lx_op_sharpen::{Params as SharpParamsIn, MAXR};
 const SHARP_WGSL: &str = include_str!("../sharpen.wgsl");
 const CBR_WGSL: &str = include_str!("../colorbalance.wgsl");
 const RGB_WGSL: &str = include_str!("../rgbcurve.wgsl");
-const BASE_WGSL: &str = include_str!("../basecurve.wgsl");
+fn precise_base(device: &wgpu::Device) -> bool {
+    device.features().contains(wgpu::Features::SHADER_F64)
+        && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+}
+fn sqrt_cpu_wgsl(precise: bool) -> &'static str {
+    if precise {
+        "fn sqrt_cpu(x: f32) -> f32 { if (x <= 0.0) { return x; } return f32(sqrt(f64(x))); }\n"
+    } else {
+        "fn sqrt_cpu(x: f32) -> f32 { if (x <= 0.0) { return x; } return sf64_to_f32(sf64_sqrt(sf64_from_f32(x))); }\n"
+    }
+}
+pub(super) fn fusion_wgsl(device: &wgpu::Device) -> String {
+    let precise = precise_base(device);
+    if precise {
+        format!("{}{}", sqrt_cpu_wgsl(true), include_str!("../basecurve_fusion.wgsl"))
+    } else {
+        format!(
+            "{}\n{}{}",
+            include_str!("../sf64.wgsl"),
+            sqrt_cpu_wgsl(false),
+            include_str!("../basecurve_fusion.wgsl")
+        )
+    }
+}
+fn base_wgsl(device: &wgpu::Device) -> String {
+    let precise = precise_base(device);
+    let pow = if precise {
+        format!(
+            "{}\n{}\n{}",
+            sqrt_cpu_wgsl(true),
+            include_str!("../ucrt_pow_tables_f64.wgsl"),
+            include_str!("../ucrt_pow_f64.wgsl"),
+        )
+    } else {
+        format!(
+            "{}\n{}\n{}\n{}",
+            include_str!("../sf64.wgsl"),
+            sqrt_cpu_wgsl(false),
+            include_str!("../ucrt_pow_tables_sf64.wgsl"),
+            include_str!("../ucrt_pow_sf64.wgsl"),
+        )
+    };
+    format!("{}\n{}", pow, include_str!("../basecurve.wgsl"))
+}
 const AGX_WGSL: &str = include_str!("../agx.wgsl");
 const AGX_FAST_WGSL: &str = include_str!("../agx_fast.wgsl");
 const GAUSS_WGSL: &str = include_str!("../gauss.wgsl");
@@ -298,7 +341,8 @@ impl Twins {
         let sharp_v = build_stage_with_rounding(device, "sharpen-v", SHARP_WGSL, "vertical", &rw(&[0, 1, 3, 4], &[1]), true);
         let sharp_h = build_stage_with_rounding(device, "sharpen-h", SHARP_WGSL, "horizontal", &rw(&[0, 1, 2, 3, 4], &[1, 2]), true);
         let rgb = build_stage(device, "rgbcurve", RGB_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
-        let base = build_stage(device, "basecurve", BASE_WGSL, "cs", &rw(&[0, 1, 2, 3], &[1]));
+        let base_source = base_wgsl(device);
+        let base = build_stage_with_rounding(device, "basecurve", &base_source, "cs", &rw(&[0, 1, 2, 3], &[1]), true);
         let agx = build_stage(device, "agx", AGX_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
         let agx_fast = build_stage(device, "agx-fast", AGX_FAST_WGSL, "cs", &rw(&[0, 1, 2], &[1]));
         let (gauss_v, gauss_h) = if backend == wgpu::Backend::Dx12 {
@@ -306,36 +350,38 @@ impl Twins {
         } else {
             ("gauss_v", "gauss_h")
         };
-        let ucs_rounding = backend == wgpu::Backend::Vulkan
+        let precise_ucs = device.features().contains(wgpu::Features::SHADER_F64)
             && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
-        let ucs_math = if ucs_rounding && device.features().contains(wgpu::Features::SHADER_F64) {
-            include_str!("../ucs_math.wgsl")
+        let ucs_math = if precise_ucs {
+            include_str!("../ucs_math.wgsl").to_string()
         } else {
-            r#"
-fn ucs_pow(x: f32, y: f32) -> f32 { return pow(x, y); }
-fn ucs_atan2(y: f32, x: f32) -> f32 { return atan2(y, x); }
-fn ucs_direction(h: f32) -> vec2<f32> { return vec2<f32>(cos(h), sin(h)); }
-fn ucs_hypot(x: f32, y: f32) -> f32 { return sqrt(x * x + y * y); }
-fn ucs_sqrt(x: f32) -> f32 { return sqrt(x); }
-fn ucs_exp(x: f32) -> f32 { return exp(x); }
-"#
+            format!("{}\n{}", include_str!("../sf64.wgsl"), include_str!("../ucs_math_sf64.wgsl"))
+        };
+        let ucrt_pow = if precise_ucs {
+            format!("{}\n{}", include_str!("../ucrt_pow_tables_f64.wgsl"), include_str!("../ucrt_pow_f64.wgsl"))
+        } else {
+            format!(
+                "{}\n{}",
+                include_str!("../ucrt_pow_tables_sf64.wgsl"),
+                include_str!("../ucrt_pow_sf64.wgsl"),
+            )
         };
         let division = include_str!("../ucs_div.wgsl");
-        let cbr_source = format!("{CBR_WGSL}\n{ucs_math}\n{division}");
+        let cbr_source = format!("{CBR_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
         let cbr_stage = |label, entry| {
-            super::build_stage_cached(
+            super::build_stage_cached_keep_pin(
                 device, label, &cbr_source, entry, &rw(&[0, 1, 2, 3], &[1]),
-                ucs_rounding, core.pipeline_cache.clone(),
+                core.pipeline_cache.clone(),
             )
         };
         let cbr = cbr_stage("colorbalance-ucs", "cs_ucs");
         let cbr_jz = cbr_stage("colorbalance-jzazbz", "cs_jz");
-        let ce_source = format!("{CE_WGSL}\n{ucs_math}\n{division}");
+        let ce_source = format!("{CE_WGSL}\n{ucs_math}\n{division}\n{ucrt_pow}");
         let ce_stage = |label, entry, bindings: &[(u32, bool)]| {
-            super::build_stage_cached(device, label, &ce_source, entry, bindings, ucs_rounding, core.pipeline_cache.clone())
+            super::build_stage_cached_keep_pin(device, label, &ce_source, entry, bindings, core.pipeline_cache.clone())
         };
         let ce_gauss = |label, entry, bindings: &[(u32, bool)]| {
-            super::build_stage_cached(device, label, GAUSS_WGSL, entry, bindings, ucs_rounding, core.pipeline_cache.clone())
+            super::build_stage_cached(device, label, GAUSS_WGSL, entry, bindings, true, core.pipeline_cache.clone())
         };
         let ce = CePipes {
             front: ce_stage("ce-front", "front", &rw(&[0, 1, 2, 11], &[1, 2])),
@@ -343,7 +389,7 @@ fn ucs_exp(x: f32) -> f32 { return exp(x); }
             finish: ce_stage("ce-finish", "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
             cov_init: super::build_stage_cached(
                 device, "ce-cov-init", &ce_source, "cov_init",
-                &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5]), false, core.pipeline_cache.clone(),
+                &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5]), true, core.pipeline_cache.clone(),
             ),
             solve: ce_stage("ce-solve", "solve", &rw(&[1, 3, 4, 5, 12], &[1, 3, 4, 5])),
             pre_apply: ce_stage("ce-pre", "pre_apply", &rw(&[1, 2, 6, 7, 10, 11], &[1, 2, 6, 7])),

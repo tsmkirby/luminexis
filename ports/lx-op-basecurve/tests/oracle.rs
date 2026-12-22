@@ -7,7 +7,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FIXTURES: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\basecurve";
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/basecurve")
+}
 
 /// Fixtures the capture contract itself classes as undefined output: the LUT is
 /// left unwritten by a failed `CurveDataSample`, so `commit_params` reads a heap
@@ -64,7 +66,7 @@ fn ordered(x: f32) -> u32 {
 }
 
 fn fixtures() -> Vec<(String, PathBuf)> {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let mut out = dir
         .read_dir()
         .unwrap()
@@ -83,7 +85,7 @@ fn fixtures() -> Vec<(String, PathBuf)> {
 /// 65536-entry LUT.
 #[test]
 fn commit_data_is_bit_exact() {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let mut checked = 0usize;
     let mut mismatches = Vec::new();
     for (stem, meta) in fixtures() {
@@ -164,7 +166,7 @@ fn commit_data_is_bit_exact() {
 /// its alpha and the defined commit fields are still checked at tolerance zero.
 #[test]
 fn pixel_oracle_is_bit_exact() {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let profile = lx_op_basecurve::rec2020_profile();
     let mut failures = Vec::new();
     for (stem, meta) in fixtures() {
@@ -237,7 +239,7 @@ fn pixel_oracle_is_bit_exact() {
 /// residual reported by `pixel_oracle_is_bit_exact`.
 #[test]
 fn alpha_lane_is_bit_exact() {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let profile = lx_op_basecurve::rec2020_profile();
     let mut failures = Vec::new();
     for (stem, meta) in fixtures() {
@@ -273,7 +275,7 @@ fn alpha_lane_is_bit_exact() {
 /// gate 2's failure is based on, kept separate so the strict gate stays strict.
 #[test]
 fn fusion_residual_table() {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let profile = lx_op_basecurve::rec2020_profile();
     let (mut total_cases, mut exact_cases) = (0usize, 0usize);
     for (stem, meta) in fixtures() {
@@ -324,7 +326,7 @@ fn fusion_residual_table() {
 /// the module keeps going (commit returns, no panic) and that alpha is copied.
 #[test]
 fn undefined_lut_case_still_copies_alpha() {
-    let dir = PathBuf::from(FIXTURES);
+    let dir = fixtures_dir();
     let stem = "synthetic__duplicate-node-diagnostic";
     let v: Value = serde_json::from_slice(&fs::read(dir.join(format!("{stem}.json"))).unwrap()).unwrap();
     // The type is monotone Hermite and two nodes share x = 0.5, so

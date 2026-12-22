@@ -285,7 +285,7 @@ impl GpuPipe {
         Ok(elapsed)
     }
 
-    pub(crate) fn supports_fdc_hybrid_gpu(&self) -> bool {
+    pub fn supports_fdc_hybrid_gpu(&self) -> bool {
         self.core
             .device
             .features()
@@ -327,7 +327,7 @@ impl GpuPipe {
         )
     }
 
-    pub(crate) fn eval_xtrans_into_configured(
+    pub fn eval_xtrans_into_configured(
         &mut self,
         input: &[f32],
         width: u32,

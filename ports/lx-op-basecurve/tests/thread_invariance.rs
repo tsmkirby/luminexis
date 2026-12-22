@@ -4,7 +4,9 @@ use lx_op_basecurve::{commit_params, process, rec2020_profile, Node, Params, MAX
 use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
-const FIXTURES: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\basecurve";
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/basecurve")
+}
 
 fn fnum(v: &Value) -> f32 {
     if let Some(bits) = v.get("bits").and_then(Value::as_str) {
@@ -38,7 +40,7 @@ fn read_f32(p: &Path) -> Vec<f32> {
 }
 
 fn fixtures() -> Vec<(String, PathBuf)> {
-    let mut out = fs::read_dir(FIXTURES).unwrap().map(|entry| entry.unwrap().path())
+    let mut out = fs::read_dir(fixtures_dir()).unwrap().map(|entry| entry.unwrap().path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
         .map(|p| (p.file_stem().unwrap().to_string_lossy().to_string(), p)).collect::<Vec<_>>();
     out.sort_by(|a, b| a.0.cmp(&b.0));

@@ -1,16 +1,14 @@
-use lx_app::{headless::GpuHeadless, worker::RenderPath};
+use lx_app::headless::GpuHeadless;
 use lx_library::hash_file;
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(60);
 
 #[test]
 fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
-    let review =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/masks-panel-review");
+    let review = std::env::var_os("LX_TEST_ARTIFACTS")
+        .map_or_else(lx_app::data_dir, std::path::PathBuf::from)
+        .join("masks-panel-review");
     std::fs::create_dir_all(&review).unwrap();
     let inputs = tempfile::tempdir_in(&review).unwrap();
     let photo = inputs.path().join("GPU mask fixture.png");
@@ -47,7 +45,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
     exposure(0.7, true);
     settle();
     assert_eq!(h.ctrl.state().mask_layers.len(), 2);
-    assert_eq!(h.ctrl.last_frame_info().path, RenderPath::Gpu);
+    assert!(h.ctrl.last_frame_info().gpu);
     assert_eq!(h.ctrl.last_frame_info().mask_layers_rendered, 1);
 
     let mut sliders = Vec::new();
@@ -57,7 +55,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
         settle();
         sliders.push(start.elapsed());
         let frame = h.ctrl.last_frame_info();
-        assert_eq!(frame.path, RenderPath::Gpu);
+        assert!(frame.gpu);
         assert_eq!(frame.readback_bytes, 0);
         assert_eq!(frame.mask_upload_bytes, 0);
         assert_eq!(frame.mask_layers_rendered, 1);
@@ -73,7 +71,7 @@ fn fit_drag_keeps_mask_and_unchanged_exposure_resident() {
         settle();
         brushes.push(start.elapsed());
         let frame = h.ctrl.last_frame_info();
-        assert_eq!(frame.path, RenderPath::Gpu);
+        assert!(frame.gpu);
         assert_eq!(frame.readback_bytes, 0);
         assert_eq!(frame.mask_upload_bytes, 0);
         assert_eq!(frame.mask_layers_rendered, 1);

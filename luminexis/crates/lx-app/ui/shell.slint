@@ -7,11 +7,12 @@ export struct RiverNode {
     depth: int, cross: float, parent-depth: int, parent-cross: float,
     has-parent: bool, active: bool, branch: bool, current: bool, pinned: bool, label: string,
 }
-export struct RollPhoto { title: string, image: image, current: bool }
+export struct RollPhoto { title: string, image: image, current: bool, selected: bool }
 
 export component Pill inherits Rectangle {
     in property <string> label;
     in property <string> key-label;
+    in property <string> tooltip;
     in property <bool> selected;
     in property <bool> enabled: true;
     in property <bool> rounded: true;
@@ -37,6 +38,12 @@ export component Pill inherits Rectangle {
         }
     }
     hit := TouchArea { enabled: root.enabled; clicked => { button-focus.focus(); root.activated(); } }
+    if root.tooltip != "" && (hit.has-hover || button-focus.has-focus): Rectangle {
+        height: 22px; y: -24px; width: tip.preferred-width + 12px; x: root.width - self.width;
+        border-radius: Tokens.radius; border-width: 1px; border-color: Tokens.border-strong;
+        background: Tokens.bg-raised;
+        tip := Text { x: 6px; text: root.tooltip; color: Tokens.text; font-size: 11px; vertical-alignment: center; }
+    }
 }
 
 export component StagePills inherits HorizontalLayout {
@@ -45,6 +52,7 @@ export component StagePills inherits HorizontalLayout {
     in property <bool> inspect;
     in property <bool> compare;
     in property <bool> range;
+    in property <bool> crop;
     in property <int> surround;
     in property <bool> compact;
     callback action(int);
@@ -52,8 +60,9 @@ export component StagePills inherits HorizontalLayout {
     Pill { label: "Before / after"; key-label: root.compact ? "" : "Y"; selected: root.split; activated => { root.action(0); } }
     Pill { label: "△ Clipping"; key-label: root.compact ? "" : "J"; selected: root.clipping; activated => { root.action(1); } }
     Pill { label: "Inspect"; key-label: root.compact ? "" : "I"; selected: root.inspect; activated => { root.action(2); } }
-    Pill { label: "Characters"; key-label: root.compact ? "" : "R"; selected: root.compare; activated => { root.action(3); } }
+    Pill { label: "Characters"; key-label: root.compact ? "" : "Shift+R"; selected: root.compare; activated => { root.action(3); } }
     Pill { label: "Range"; key-label: root.compact ? "" : "Q"; selected: root.range; activated => { root.action(4); } }
+    Pill { label: "Crop"; key-label: root.compact ? "" : "R"; selected: root.crop; activated => { root.action(6); } }
     Rectangle { horizontal-stretch: 1; min-width: 0px; }
     Pill { label: (root.compact ? "" : "Surround · ") + (root.surround == 0 ? "Black" : root.surround == 2 ? "White" : "18% grey"); activated => { root.action(5); } }
 }
@@ -754,7 +763,7 @@ export component River inherits Rectangle {
     callback hover(int);
     callback nearest(float, float, float, float) -> int;
     callback restore(int);
-    callback select-photo(int);
+    callback select-photo(int, bool, bool);
     callback visible-photos(int, int);
 
     Text { x: 14px; y: root.vertical ? 10px : 19px; text: "Edit river"; color: Tokens.text; font-weight: 600; }
@@ -776,18 +785,25 @@ export component River inherits Rectangle {
                 width: parent.content-width; height: parent.height; spacing: 5px;
                 for item[n] in root.photos: Rectangle {
                 width: 48px; height: 32px; clip: true;
-                border-radius: Tokens.radius; border-width: 1px;
-                border-color: item.current || photo-focus.has-focus ? Tokens.text-dim : Tokens.border-strong;
+                border-radius: Tokens.radius;
+                border-color: item.current ? Tokens.text : item.selected || photo-focus.has-focus ? Tokens.text-dim : Tokens.border-strong;
+                border-width: item.current || item.selected ? 2px : 1px;
                 background: Tokens.bg-panel;
                 accessible-role: button; accessible-label: item.title;
-                Image { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; source: item.image; image-fit: cover; }
+                Image { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; source: item.image; image-fit: cover; }
                 photo-focus := FocusScope {
                     key-pressed(e) => {
-                        if (e.text == Key.Return || e.text == " ") { root.select-photo(n); return accept; }
+                        if (e.text == Key.Return || e.text == " ") { root.select-photo(n, e.modifiers.shift, e.modifiers.control); return accept; }
                         reject
                     }
                 }
-                    TouchArea { clicked => { photo-focus.focus(); root.select-photo(n); } }
+                    TouchArea {
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && self.has-hover {
+                                photo-focus.focus(); root.select-photo(n, e.modifiers.shift, e.modifiers.control);
+                            }
+                        }
+                    }
                 }
             }
         }

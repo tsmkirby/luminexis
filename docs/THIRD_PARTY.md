@@ -19,6 +19,8 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 | Geist Mono, regular variable font | `luminexis/crates/lx-app/ui/fonts/GeistMono.ttf` and `GeistMono-OFL.txt` | SIL Open Font License 1.1 | Unmodified [Google Fonts distribution](https://github.com/google/fonts/tree/main/ofl/geistmono), font SHA-256 `d00e590b8eb3a59acc329b2d044fd143ae935090b7da33199ebee27cc7de8196`. |
 | GreyCard mask geometry, brush schema, and composition maths | `luminexis/crates/lx-mask/` | GPL-3.0-or-later | Lifted from `spikes/s5_greycard/src/crates/greycard-edit/src/mask.rs` and `brush.rs`; CPU reference implementation. GreyCard Edit/Look types, AI inference, UI, GPU code, and sidecars are excluded. |
 | GreyCard capture sharpening, v0.14.1 (`4fe2c50b310b6c896c76380f814ad97fb576f827`) | `ports/lx-op-sharpen/src/capture.rs`, `luminexis/crates/lx-pipe/src/gpu/capture_sharpen.wgsl` | GPL-3.0-or-later | From [GreyCard](https://github.com/jessolmstead/greycard) `greycard-core/src/develop/{sharpen,dual,sum}.rs`. GreyCard credits RawTherapee's capture sharpening and detail blend, copyright 2019 Ingo Weyrich. The WGSL kernel follows the ported tiled CPU reference. |
+| GreyCard defringe, v0.14.1 | `ports/lx-gc-defringe` | GPL-3.0-or-later | From [GreyCard](https://github.com/jessolmstead/greycard), `greycard-core/src/develop/{defringe,dual,sum}.rs` and `greycard-core/src/color.rs`. GreyCard credits RawTherapee's `PF_correct_RT`, copyright 2008–2010 Emil Martinec, with optimizations by Ingo Weyrich in 2013 and 2018. |
+| `winresource` 0.1.34 | `luminexis/crates/lx-app/build.rs` (Windows build only) | MIT | Embeds the Windows `.exe` icon and version resource. Not used on macOS, which supplies the bundle icon from the approved artwork. |
 
 ChromaScope's FiveK-derived Retoucher looks are research-only and are not shipped.
 
@@ -133,3 +135,12 @@ awspeed\<family>\manifest.json`.
 
 - P7-01 `lx-history` derives settings, ordering, XMP import and parameter migrations from darktable 5.6.2 (GPL-3.0-or-later). Its text data includes operation order tables from `common/iop_order.c`, settings ABI and presets captured from the shipped Windows build, Base Curve patterns from `iop/basecurve.c`, and fallback white balance values from `data/wb_presets.json`. Profiled denoise reuses the native port's pinned `noiseprofiles.json`. The isolated oracle executable and photo captures are local verification artifacts.
 - **Made with Natural Earth.** The offline Map uses public-domain Natural Earth 1:110m, 1:50m and 1:10m land, coastlines, administrative boundaries and populated places. [Natural Earth](https://www.naturalearthdata.com/)
+
+### Presence operator sources
+
+The Rust crates `ports/lx-op-atrous` and `ports/lx-op-hazeremoval` translate
+darktable 5.6.2's contrast equalizer and haze removal (GPL-3.0-or-later).
+The corresponding WGSL in `luminexis/crates/lx-pipe/src/gpu` follows the
+installed OpenCL modules. Source files and numerical differences between the
+CPU and OpenCL algorithms are listed in [the Atrous dossier](ports/atrous.md)
+and [the haze removal dossier](ports/hazeremoval.md).

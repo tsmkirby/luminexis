@@ -31,6 +31,8 @@ pub(super) struct Shell {
     pub river_preview: Option<RiverPreview>,
     roll: Vec<(PathBuf, Image)>,
     roll_visible: Option<Vec<usize>>,
+    roll_burst: bool,
+    roll_selection: std::collections::HashSet<PathBuf>,
     active_photo: Option<usize>,
     pending_photo: Option<usize>,
     session_pins: HashMap<usize, Vec<i64>>,
@@ -43,6 +45,11 @@ impl Shell {
 
     pub(super) fn active_path(&self) -> Option<&Path> {
         self.active_photo.map(|index| self.roll[index].0.as_path())
+    }
+
+    pub(super) fn selected_roll_paths(&self) -> Vec<PathBuf> {
+        self.roll.iter().filter(|(path, _)| self.roll_selection.contains(path))
+            .map(|(path, _)| path.clone()).collect()
     }
 
 }
@@ -186,10 +193,35 @@ pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) 
 }
 
 pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
+    if before.geometry() != after.geometry() {
+        return "Crop and geometry".into();
+    }
     if before.mask_layers != after.mask_layers {
-        return if after.mask_layers.len() > before.mask_layers.len() { "New mask" }
-        else if after.mask_layers.len() < before.mask_layers.len() { "Delete mask" }
-        else { "Edit mask" }.into();
+        if after.mask_layers.len() > before.mask_layers.len() {
+            if let Some(layer) = after.mask_layers.last() {
+                return if layer.group { "New group" }
+                else if layer.parent.is_some() { "Add mask to group" }
+                else { "New mask" }.into();
+            }
+        }
+        if after.mask_layers.len() < before.mask_layers.len() {
+            let ungrouped = before.mask_layers.iter().any(|layer| {
+                layer.group && !after.mask_layers.iter().any(|remaining| remaining.id == layer.id)
+            });
+            return if ungrouped { "Ungroup" } else { "Delete mask" }.into();
+        }
+        if before.mask_layers.iter().zip(&after.mask_layers)
+            .any(|(old, new)| old.id == new.id && old.parent != new.parent)
+        {
+            return "Move mask or group".into();
+        }
+        return "Edit mask".into();
+    }
+    let defringe = after.defringe();
+    if let Some(id) = lx_semantic::defringe::Control::ALL.into_iter()
+        .find(|&id| before.defringe().get(id) != defringe.get(id))
+    {
+        return format!("Defringe {} {:.0}", id.label(), defringe.get(id));
     }
     let sharpening = after.sharpening();
     if let Some(id) = lx_semantic::sharpening::Control::ALL.into_iter()
@@ -404,6 +436,8 @@ impl Controller {
         });
         let c = self.clone();
         ui.on_roll_selected(move |n| c.select_photo(n as usize));
+        let c = self.clone();
+        ui.on_roll_select_modified(move |n, shift, control| c.select_roll_modified(n as usize, shift, control));
     }
 
     pub(super) fn show_shell_state(&self, st: &SemanticState, ui: &MainWindow) {
@@ -417,6 +451,7 @@ impl Controller {
                 .collect::<Vec<_>>()
         };
         let mut light = describe(0..8);
+        light.extend(describe(10..ALL.len()));
         if st.wb_preset != lx_semantic::WbPreset::AsShot {
             light.insert(0, st.wb_preset.label().into());
         }
@@ -506,7 +541,7 @@ impl Controller {
             return;
         };
         let mut i = self.inner.borrow_mut();
-        if self.mask_interacting() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
+        if self.mask_interacting() || ui.get_defringe_dragging() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
             return;
         }
         let (frame, pixels) = if i.before_held {
@@ -1050,7 +1085,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn add_library_roll(&self, deck: Vec<(PathBuf, Image)>) {
+    pub(super) fn add_library_roll(&self, deck: Vec<(PathBuf, Image)>, burst: bool) {
         let mut inner = self.inner.borrow_mut();
         let mut visible = Vec::new();
         for (path, image) in deck {
@@ -1063,6 +1098,7 @@ impl Controller {
             }
         }
         inner.shell.roll_visible = Some(visible);
+        inner.shell.roll_burst = burst;
         drop(inner);
         self.show_roll();
     }
@@ -1080,7 +1116,9 @@ impl Controller {
     }
 
     pub fn set_photo_roll(&self, paths: Vec<PathBuf>) {
+        self.inner.borrow_mut().shell.roll_selection.clear();
         self.inner.borrow_mut().shell.roll_visible = None;
+        self.inner.borrow_mut().shell.roll_burst = false;
         self.inner.borrow_mut().shell.roll =
             paths.into_iter().map(|p| (p, Image::default())).collect();
         self.show_roll();
@@ -1093,21 +1131,44 @@ impl Controller {
                 Some(visible) => match visible.get(n) { Some(n) => *n, None => return },
                 None => n,
             };
-            if i.shell.active_photo == Some(n) {
-                return;
-            }
             i.shell.roll.get(n).map(|(path, _)| path.clone())
         };
         if let Some(path) = path {
+            self.set_roll_selection(Default::default());
             self.load(&path);
         }
+    }
+
+    pub(super) fn set_roll_selection(&self, selection: std::collections::HashSet<PathBuf>) {
+        self.inner.borrow_mut().shell.roll_selection = selection;
+        self.show_roll();
+    }
+
+    fn select_roll_modified(&self, index: usize, shift: bool, control: bool) {
+        if !shift && !control { self.select_photo(index); return; }
+        let mut inner = self.inner.borrow_mut();
+        let shell = &mut inner.shell;
+        let visible = shell.roll_visible.clone().unwrap_or_else(|| (0..shell.roll.len()).collect());
+        let Some(&target) = visible.get(index) else { return; };
+        if shift {
+            let anchor = visible.iter().position(|&n| Some(n) == shell.active_photo).unwrap_or(index);
+            if !control { shell.roll_selection.clear(); }
+            for &n in &visible[index.min(anchor)..=index.max(anchor)] {
+                shell.roll_selection.insert(shell.roll[n].0.clone());
+            }
+        } else {
+            let path = shell.roll[target].0.clone();
+            if !shell.roll_selection.remove(&path) { shell.roll_selection.insert(path); }
+        }
+        drop(inner);
+        self.show_roll();
     }
 
     pub(super) fn show_roll(&self) {
         let i = self.inner.borrow();
         if let Some(ui) = self.ui.upgrade() {
             let visible = i.shell.roll_visible.clone().unwrap_or_else(|| (0..i.shell.roll.len()).collect());
-            ui.set_roll_burst(i.shell.roll_visible.is_some() && visible.len() > 1);
+            ui.set_roll_burst(i.shell.roll_burst && visible.len() > 1);
             ui.set_roll_photos(model(
                 visible.into_iter()
                     .map(|n| {
@@ -1119,7 +1180,8 @@ impl Controller {
                             .unwrap_or("Photo")
                             .into(),
                         image: img.clone(),
-                        current: i.shell.active_photo == Some(n),
+                            current: i.shell.active_photo == Some(n),
+                            selected: i.shell.roll_selection.contains(p),
                     }})
                     .collect(),
             ));
@@ -1149,6 +1211,9 @@ impl Controller {
     pub(super) fn finish_photo_load(&self, previous: Option<History<SemanticState>>) {
         let mut i = self.inner.borrow_mut();
         let Some(n) = i.shell.pending_photo.take() else { return; };
+        if let Some(old) = i.shell.active_photo.filter(|&old| old != n) {
+            self.edit_sync.borrow_mut().previous_develop = Some(i.shell.roll[old].0.clone());
+        }
         if let (Some(old), Some(history)) = (i.shell.active_photo, i.history.take()) {
             let pins = history.pinned_ids();
             if !pins.is_empty() { i.shell.session_pins.insert(old, pins); }

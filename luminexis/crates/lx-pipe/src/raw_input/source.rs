@@ -10,16 +10,45 @@ use lx_rawspeed::io::{self, Buffer};
 use lx_rawspeed::tiff::{MakerNote, TiffEntry, TiffIfd, TiffRoot, TiffTag};
 use lx_rawspeed::{Error, ErrorKind, Result};
 
-use super::{RawInput, RawPixels, decode_cr3, decode_rawspeed};
+use super::{RawInput, RawPixels, decode_cr3, decode_foveon, decode_rawspeed};
 
 pub struct RawSource {
     pub input: RawInput,
     pub metadata: ImageMetadata,
     export_highlight_override: Option<f32>,
     pub(crate) lens_data: Option<(Arc<lens::Database>, Option<lens::EmbeddedCorrection>)>,
+    pub(crate) raster_profile: Option<Vec<u8>>,
 }
 
 impl RawSource {
+    /// Pack an LDR RGB decoder's normalized samples and import profile. Color
+    /// Input applies the transfer curve after the source-side operations.
+    pub fn from_ldr_raster(
+        image: lx_core::ImageF32, exif_orientation: u8, icc: Option<Vec<u8>>,
+    ) -> Result<Self> {
+        use lx_op_colorin::ProfileKind;
+        if image.channels != 4 || image.w == 0 || image.h == 0 {
+            return Err(Error::new(ErrorKind::RawDecoder, "expected a packed RGBA raster"));
+        }
+        let input_profile_type = Some(if icc.is_some() { ProfileKind::EmbeddedIcc } else { ProfileKind::Srgb } as i32);
+        Ok(Self {
+            input: RawInput {
+                pixels: RawPixels::LinearRgba(image.data),
+                width: image.w, height: image.h, crop: [0; 4], black: 0,
+                black_separate: [0; 4], white: 1, filters: 0, xtrans: None,
+                white_balance: [1.0; 4], fuji_rotation_pos: 0, pixel_aspect_ratio: 1.0,
+            },
+            metadata: ImageMetadata {
+                ldr: true, input_profile_type,
+                orientation: lx_op_flip::exif_to_flip_bits(i32::from(exif_orientation)),
+                ..Default::default()
+            },
+            export_highlight_override: None,
+            lens_data: None,
+            raster_profile: icc,
+        })
+    }
+
     /// Load the calibration data before constructing the image's history.
     pub fn load_lens(
         &mut self,
@@ -69,24 +98,53 @@ impl RawSource {
     pub fn export_highlight_bias(&self, native_bias: f32) -> f32 {
         self.export_highlight_override.unwrap_or(native_bias)
     }
+
+    fn without_stock_buffer(input: RawInput) -> Self {
+        // Develop starts from dt_image_init's RAW descriptor when mipmap
+        // loading fails. Do not feed decoded sensor values to those defaults.
+        Self {
+            input,
+            metadata: ImageMetadata {
+                raw: true,
+                raw_prepare: true,
+                matrix_correction: true,
+                sensor_white_point: 16384,
+                exif_crop_factor: 1.0,
+                orientation: -1,
+                input_profile_type: Some(lx_op_colorin::ProfileKind::StandardMatrix as i32),
+                ..Default::default()
+            },
+            export_highlight_override: None,
+            lens_data: None,
+            raster_profile: None,
+        }
+    }
 }
 
-/// Import a full RAW buffer and its initial history inputs in one decoder pass.
-/// A decoder rejection is returned to the caller; no history or sidecar is read.
+/// Import RAW sensor data and the initial history inputs in one decoder pass.
 pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
     let format = path.extension().and_then(|ext| ext.to_str());
-    if format.is_some_and(|ext| ext.eq_ignore_ascii_case("x3f")) {
-        return Err(Error::new(
-            ErrorKind::RawDecoder,
-            "Sigma X3F has no Bayer RAW input",
-        ));
-    }
     let bytes = io::read_file(path)?;
+    if bytes.starts_with(b"FOVb") {
+        return Ok(RawSource::without_stock_buffer(decode_foveon(&bytes)?));
+    }
     let (input, (mut metadata, export_highlight_override)) =
         if format.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
             decode_cr3(&bytes, workers, |cr3| (cr3_metadata(cr3), None))?
         } else {
-            decode_rawspeed(&bytes, rawspeed_metadata)?
+            match decode_rawspeed(&bytes, rawspeed_metadata) {
+                Ok(decoded) => decoded,
+                Err(error) if phase_one_without_stock_buffer(&bytes, &error) => {
+                    return Ok(RawSource::without_stock_buffer(RawInput {
+                        pixels: RawPixels::Unavailable(error),
+                        width: 0, height: 0, crop: [0; 4],
+                        black: 0, black_separate: [0; 4], white: 0,
+                        filters: 0, xtrans: None, white_balance: [1.0; 4],
+                        fuji_rotation_pos: 0, pixel_aspect_ratio: 1.0,
+                    }));
+                }
+                Err(error) => return Err(error),
+            }
         };
 
     let mosaic = !matches!(input.pixels, RawPixels::LinearRgba(_));
@@ -124,7 +182,21 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         metadata,
         export_highlight_override,
         lens_data: None,
+        raster_profile: None,
     })
+}
+
+fn phase_one_without_stock_buffer(bytes: &[u8], error: &Error) -> bool {
+    if bytes.get(8..12) != Some(b"IIII")
+        || error.kind != ErrorKind::RawDecoder
+        || !matches!(error.message.as_str(), "Unsupported RawFormat: 5" | "Camera not supported (explicit). Sorry.")
+    {
+        return false;
+    }
+    let Ok(root) = Buffer::new(bytes).and_then(TiffRoot::parse) else { return false };
+    let Ok((make, model)) = root.camera_id() else { return false };
+    matches!(make.as_ref(), "Phase One" | "Phase One A/S")
+        && (error.message == "Unsupported RawFormat: 5" || model == "H 25")
 }
 
 fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f32>) {

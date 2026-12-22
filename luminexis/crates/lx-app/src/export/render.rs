@@ -1,14 +1,16 @@
-use super::{Intent, Medium, OutputProfile, Result, Settings, Size, Strength, check_cancelled};
+use super::{Intent, Medium, OutputProfile, Result, Settings, Strength, check_cancelled};
+#[cfg(test)]
+use super::Size;
 use lx_cms::{Flags, Format, Profile, RgbCurve, Transform};
 use lx_core::ImageF32;
+#[cfg(test)]
 use lx_dtbridge::{Engine, ExportSize, ImageId, ProcessOutcome};
 use lx_op_colorout::{CurveSpec, ProfileType, builtin_curve, builtin_spec};
 use lx_op_finalscale::{Interpolator, Roi, Sampling};
 use lx_pipe::gpu::GpuPipe;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::{Arc, atomic::Ordering};
 
 fn profile_type(output: &OutputProfile) -> ProfileType {
     match output {
@@ -51,15 +53,27 @@ pub fn render_native_export(
     grade: lx_grade::GradeV1,
     settings: &Settings,
 ) -> Result<(ImageF32, Vec<u8>)> {
+    render_native_export_stages(source, history, grade, settings, |_, _| {})
+}
+
+/// Observe packed stages from the same render used by Native Export.
+pub fn render_native_export_stages(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    grade: lx_grade::GradeV1,
+    settings: &Settings,
+    mut observe: impl FnMut(&str, &[f32]),
+) -> Result<(ImageF32, Vec<u8>)> {
     let (kind, custom_profile, icc) = export_profile(settings)?;
     let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
-    let lab = lx_pipe::raw_prefix::render_export_lab(source, history, |width, height| {
+    let float_tiff = matches!(settings.format, super::Format::Tiff { depth: super::TiffDepth::Float, .. });
+    let lab = lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(source, history, |width, height| {
         let (w, h, scale) = settings
             .size
             .dimensions(width, height, settings.dont_enlarge)
             .map_err(|error| error.to_string())?;
         Ok(Roi::new(0, 0, w as i32, h as i32, scale))
-    })?;
+    }, float_tiff, &mut observe)?;
     let mut data = vec![0.0; lab.data.len()];
     process_export_colorout(
         &piece,
@@ -70,6 +84,7 @@ pub fn render_native_export(
         lab.h as usize,
         &mut data,
     )?;
+    observe("colorout", &data);
     Ok((ImageF32 { data, ..lab }, icc))
 }
 
@@ -88,6 +103,7 @@ fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, 
 
 /// Run the saved edit at full resolution and let the export pipe negotiate
 /// finalscale's ROI before it converts to Lab for colorout.
+#[cfg(test)]
 pub fn render_export(
     engine: &Engine,
     id: ImageId,

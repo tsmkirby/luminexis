@@ -1,0 +1,88 @@
+import { Button, ScrollView } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+export component AboutDialog inherits Rectangle {
+    in property <image> splash;
+    in property <string> version;
+    in property <string> license;
+    in property <string> notices;
+    in-out property <bool> notices-open;
+    callback close();
+    public function focus-dialog() { close-button.focus(); }
+
+    background: #0009;
+    accessible-role: groupbox;
+    accessible-label: "About LUMINEXIS";
+    TouchArea {}
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            reject
+        }
+        Rectangle {
+            width: 672px;
+            height: contents.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.bg-panel;
+            border-color: Tokens.border-strong;
+            border-width: 1px;
+            border-radius: Tokens.overlay-radius;
+            contents := VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                if !root.notices-open: Image {
+                    height: 360px;
+                    source: root.splash;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: "LUMINEXIS Counterform splash card";
+                }
+                if root.notices-open: ScrollView {
+                    height: 360px;
+                    content-width: self.visible-width;
+                    content-height: notice-text.preferred-height;
+                    notice-text := Text {
+                        width: parent.width;
+                        text: root.notices;
+                        wrap: word-wrap;
+                        color: Tokens.text;
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Version " + root.version + " · " + root.license;
+                        color: Tokens.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    if !root.notices-open: FocusScope {
+                        preferred-width: notices-link.preferred-width;
+                        accessible-role: button;
+                        accessible-label: "Third-party notices";
+                        accessible-action-default => { root.notices-open = true; }
+                        key-pressed(event) => {
+                            if event.text == Key.Return || event.text == " " {
+                                root.notices-open = true;
+                                return accept;
+                            }
+                            reject
+                        }
+                        notices-link := StyledText {
+                            text: @markdown("[Third-party notices](docs/THIRD_PARTY.md)");
+                            vertical-alignment: center;
+                            link-color: Tokens.focus;
+                        }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.notices-open = true; } }
+                    }
+                    if root.notices-open: Button {
+                        text: "Back to About";
+                        clicked => { root.notices-open = false; }
+                    }
+                    close-button := Button { text: "Close"; clicked => { root.close(); } }
+                }
+            }
+        }
+    }
+}

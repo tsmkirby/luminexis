@@ -1,6 +1,6 @@
 use lx_semantic::{ControlId, GradeRange, mixer, spec_by_key};
 
-pub(super) const GROUPS: [&str; 8] = [
+pub(super) const GROUPS: [&str; 9] = [
     "Basic",
     "White balance",
     "Mixer",
@@ -9,6 +9,7 @@ pub(super) const GROUPS: [&str; 8] = [
     "Denoise",
     "Local contrast",
     "Sharpening",
+    "Presence",
 ];
 
 pub(crate) struct Control {
@@ -50,9 +51,14 @@ pub(crate) fn controls(group: usize) -> Vec<Control> {
         step,
     };
     match GROUPS.get(group).copied() {
-        Some("Basic" | "White balance") => lx_semantic::SPECS
+        Some("Basic" | "White balance" | "Presence") => lx_semantic::SPECS
             .iter()
-            .filter(|spec| matches!(spec.id, ControlId::Temp | ControlId::Tint) == (group == 1))
+            .filter(|spec| match group {
+                1 => matches!(spec.id, ControlId::Temp | ControlId::Tint),
+                8 => lx_semantic::presence::IDS.contains(&spec.id),
+                _ => !matches!(spec.id, ControlId::Temp | ControlId::Tint)
+                    && !lx_semantic::presence::IDS.contains(&spec.id),
+            })
             .map(|spec| {
                 row(
                     spec.key,

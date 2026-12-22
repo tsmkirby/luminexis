@@ -3,6 +3,9 @@ use std::{fs, io, path::{Path, PathBuf}};
 
 pub(super) fn user_path(config: &Path) -> PathBuf {
     if std::env::var_os("LX_DATA").is_none() {
+        if let Some(root) = crate::portable_root() {
+            return root.join("data").join("touch-sample");
+        }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             return PathBuf::from(local).join("LUMINEXIS").join("touch-sample");
         }
@@ -145,6 +148,10 @@ pub(super) const NAVIGATOR_SIZES: [u32; 4] = [152, 188, 224, 260];
 
 pub(super) fn load_navigator(path: &Path) -> u32 {
     load_size(path, &NAVIGATOR_SIZES, 188)
+}
+
+pub(super) fn load_navigator_mode(path: &Path) -> u32 {
+    load_size(path, &[0, 1, 2], 0)
 }
 
 fn load_size(path: &Path, choices: &[u32], default: u32) -> u32 {

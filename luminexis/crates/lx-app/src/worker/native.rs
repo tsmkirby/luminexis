@@ -1,0 +1,518 @@
+use super::*;
+use lx_history::History;
+use lx_pipe::{raw_input::{self, RawSource}, raw_prefix};
+use std::borrow::Cow;
+use std::path::Path;
+
+pub(super) struct Document {
+    pub source: Arc<RawSource>,
+    history: History,
+    applier: Applier,
+    pub baseline: SemanticState,
+    mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
+    gpu_cache: raw_prefix::NativeGpuSourceCache,
+    stock_cache: raw_prefix::StockCache,
+    presence_preview: raw_prefix::PresencePreview,
+}
+
+impl Document {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let source = Arc::new(open_source(path)?);
+        let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
+        let (applier, baseline) = Applier::prepare_history(&mut history)?;
+        Ok(Self {
+            source, history, applier, baseline, mask_base: None,
+            gpu_cache: Default::default(), stock_cache: Default::default(),
+            presence_preview: Default::default(),
+        })
+    }
+
+    pub fn cache_counts(&self) -> (u64, u64, u64) {
+        (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
+    }
+
+    fn stamp_cache(&self, mut frame: Frame) -> Frame {
+        if frame.info.gpu {
+            let uploads = self.gpu_cache.mosaic_uploads();
+            frame.info.raw_renders = uploads;
+            frame.info.demosaic_renders = uploads;
+            frame.info.prefix_renders = 0;
+            frame.info.prefix_uploads = 0;
+        } else {
+            let (raw, demosaic, prefix) = self.cache_counts();
+            frame.info.raw_renders = raw;
+            frame.info.demosaic_renders = demosaic;
+            frame.info.prefix_renders = prefix;
+        }
+        frame
+    }
+
+    fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        raw_prefix::render_stock_cached(
+            &mut self.stock_cache, &self.source, history, fit.map(|(w, h)| [w, h]),
+        )
+    }
+
+    pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
+        self.render_cached_stock(&history, fit)
+    }
+
+    fn extent(&self) -> FitBounds {
+        let [left, top, right, bottom] = self.source.input.crop;
+        (self.source.input.width - left - right, self.source.input.height - top - bottom)
+    }
+
+    fn scale(&self, image: &ImageF32) -> f32 {
+        let (w, h) = self.extent();
+        (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0)
+    }
+
+    fn render(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
+    ) -> Result<PhotoFrame, String> {
+        let mut sharpen = sharpen::Edit::new(state);
+        if export {
+            sharpen.output = lx_pipe::sharpening::Output::Image;
+        }
+        let grade = sharpen.grade(state);
+        let defringe = crate::masks::has_defringe(state);
+        if self.uses_mask_history(state)? {
+            self.applier.apply_history(&mut self.history, state)?;
+            let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
+            let mut image = self.render_cached_stock(&history, fit)?;
+            if sharpen.active() {
+                image = sharpen.develop(&image, self.scale(&image), grade);
+            } else if !grade.is_identity() {
+                let mut data = vec![0.0; image.data.len()];
+                lx_grade::process(&image.data, &mut data, &grade);
+                image.data = data;
+            }
+            if defringe {
+                let corrected = crate::masks::apply_defringe(
+                    &image, state, self.scale(&image), &mut Default::default(),
+                )?;
+                return Ok(PhotoFrame::native(corrected, Some(Arc::new(image))));
+            }
+            return Ok(PhotoFrame::native(image, None));
+        }
+        let image = if sharpen.active() {
+            let image = self.ungraded(state, fit)?;
+            sharpen.develop(&image, self.scale(&image), grade)
+        } else if grade.is_identity() {
+            self.ungraded(state, fit)?
+        } else {
+            self.applier.apply_history(&mut self.history, state)?;
+            let history = Self::render_history(&self.source, &self.history, state, false)?;
+            raw_prefix::render_with_colorout_input(
+                &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| Self::grade_lab(lab, &grade),
+            )?
+        };
+        self.finish_photo(image, state)
+    }
+
+    fn grade_lab(lab: &mut Vec<f32>, grade: &lx_grade::GradeV1) {
+        if !grade.is_identity() {
+            let mut graded = vec![0.0; lab.len()];
+            lx_grade::process_colorout_lab(lab, &mut graded, grade);
+            *lab = graded;
+        }
+    }
+
+    fn finish_photo(&self, mut image: ImageF32, state: &SemanticState) -> Result<PhotoFrame, String> {
+        let defringe = crate::masks::has_defringe(state);
+        let scale = self.scale(&image);
+        let mut guide = if defringe {
+            let corrected = crate::masks::apply_defringe(&image, state, scale, &mut Default::default())?;
+            Some(Arc::new(std::mem::replace(&mut image, corrected)))
+        } else {
+            None
+        };
+        let mut coverage = crate::masks::CoverageCache::default();
+        if crate::masks::active(&state.mask_layers) {
+            let composed = if defringe {
+                crate::masks::apply_cached(&image, &state.mask_layers, scale, &mut Default::default())?
+            } else {
+                crate::masks::apply_cached(&image, &state.mask_layers, 1.0, &mut coverage)?
+            };
+            let base = std::mem::replace(&mut image, composed);
+            if guide.is_none() {
+                guide = Some(Arc::new(base));
+            }
+        }
+        let mut frame = PhotoFrame::native(image, guide);
+        frame.mask_coverage = (!defringe && crate::masks::active(&state.mask_layers)).then_some(coverage);
+        Ok(frame)
+    }
+
+    pub fn frame(
+        &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        let start = Instant::now();
+        let photo = Arc::new(self.render(state, Some(fit), false)?);
+        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
+    }
+
+    pub fn fit_readback(
+        &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        let start = Instant::now();
+        if lx_semantic::presence::active(state) {
+            if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
+                return Ok(self.stamp_cache(frame));
+            }
+            log_cpu_fallback("Fit readback Presence", "Presence GPU path unavailable");
+        }
+        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+            let frame = Self::encode_vulkan(photo, q, lut, start);
+            return Ok(self.stamp_cache(frame));
+        }
+        // Preview and committed pixels must agree when capture sharpening is active.
+        if sharpen::Edit::new(state).active()
+            && !crate::masks::has_defringe(state)
+            && !crate::masks::native::needed(&state.mask_layers)
+            && !crate::masks::active(&state.mask_layers)
+            && !crate::masks::has_brush(&state.mask_layers)
+        {
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
+                self.ungraded(state, Some(fit))
+            }) {
+                Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) => log_cpu_fallback("Fit readback", &error),
+            }
+        }
+        self.frame(state, q, lut, fit)
+    }
+
+    pub fn canvas(
+        &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        if lx_semantic::presence::active(state) {
+            if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
+                return Ok(self.stamp_cache(frame));
+            }
+            log_cpu_fallback("Fit Presence", "Presence GPU path unavailable");
+        }
+        let overlay = !crate::masks::native::needed(&state.mask_layers)
+            && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
+        if overlay {
+            let start = Instant::now();
+            let mut global = state.clone();
+            global.mask_layers.clear();
+            let source = match &self.mask_base {
+                Some((bounds, previous, source)) if *bounds == fit
+                    && crate::controller::same_edit(previous, &global)
+                    && previous.sharpening_preview() == global.sharpening_preview() => source.clone(),
+                _ => {
+                    let source = match self.vulkan(gpu, &global, Some(fit))? {
+                        Some(photo) => photo.linear(),
+                        None => self.render(&global, Some(fit), false)?.linear(),
+                    };
+                    self.mask_base = Some((fit, global, source.clone()));
+                    source
+                }
+            };
+            match hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
+                Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
+                Ok(None) => {}
+                Err(error) => log_cpu_fallback("Fit masks", &error),
+            }
+            let mut coverage = crate::masks::CoverageCache::default();
+            let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+            let mut photo = PhotoFrame::native(image, Some(source));
+            photo.mask_coverage = Some(coverage);
+            let photo = Arc::new(photo);
+            return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
+        }
+        let start = Instant::now();
+        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+            let frame = self.present_vulkan(hybrid, photo, q, lut, start);
+            return Ok(self.stamp_cache(frame));
+        }
+        if sharpen::Edit::new(state).active()
+            && !crate::masks::has_defringe(state)
+            && !crate::masks::native::needed(&state.mask_layers)
+        {
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
+                self.ungraded(state, Some(fit))
+            }) {
+                Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) => log_cpu_fallback("Fit sharpening", &error),
+            }
+        }
+        self.frame(state, q, lut, fit)
+    }
+
+    fn present_vulkan(
+        &self, hybrid: &mut Hybrid, photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant,
+    ) -> Frame {
+        if crate::library_viewport::has_shared_device() {
+            match hybrid.present_native_photo(photo.clone(), q, lut, start) {
+                Ok(frame) => return frame,
+                Err(error) => log_cpu_fallback("Fit presentation", &error),
+            }
+        }
+        Self::encode_vulkan(photo, q, lut, start)
+    }
+
+    fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
+        let encoded = encode_frame(&photo.linear(), lut);
+        let render_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Frame {
+            rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
+            texture: None, render_ms, hash: encoded.hash, photo,
+            info: FrameInfo { path: RenderPath::Native, render_ms, ..FrameInfo::default() },
+        }
+    }
+
+    fn encode_vulkan(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
+        let mut frame = Self::encode(photo, q, lut, start);
+        frame.info.gpu = true;
+        frame.info.readback_bytes = u64::from(frame.px.0) * u64::from(frame.px.1) * 16;
+        frame
+    }
+
+    pub fn full(&mut self, state: &SemanticState) -> Result<Arc<PhotoFrame>, String> {
+        self.render(state, None, false).map(Arc::new)
+    }
+
+    pub fn develop_full(
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        if lx_semantic::presence::active(state) {
+            return self.presence_full(gpu.map(|gpu| &mut gpu.pipe), state);
+        }
+        match self.vulkan(gpu, state, None)? {
+            Some(photo) => Ok(photo),
+            None => self.full(state),
+        }
+    }
+
+    pub(super) fn presence_frame(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        let start = Instant::now();
+        let Some((photo, readback)) = self.presence_photo(pipe, state, Some(fit))? else {
+            return self.frame(state, q, lut, fit);
+        };
+        let mut frame = Self::encode(photo, q, lut, start);
+        frame.info.gpu = readback != 0;
+        frame.info.readback_bytes = readback;
+        Ok(self.stamp_cache(frame))
+    }
+
+    fn presence_gpu_frame(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Option<Frame>, String> {
+        let start = Instant::now();
+        let Some((photo, readback)) = self.presence_photo(pipe, state, Some(fit))? else {
+            return Ok(None);
+        };
+        let mut frame = Self::encode(photo, q, lut, start);
+        frame.info.gpu = readback != 0;
+        frame.info.readback_bytes = readback;
+        Ok(Some(frame))
+    }
+
+    pub(super) fn presence_full(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        match self.presence_photo(pipe, state, None)? {
+            Some((photo, _)) => Ok(photo),
+            None => self.full(state),
+        }
+    }
+
+    fn presence_photo(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        let Some(pipe) = pipe.filter(|_| lx_semantic::presence::active(state)) else {
+            return Ok(None);
+        };
+        if crate::masks::native::needed(&state.mask_layers) {
+            return Ok(None);
+        }
+        // Native Vulkan Fit leaves sharpening, Grade and live twins on the pipe.
+        pipe.reset_native_history_controls();
+        self.applier.apply_history(&mut self.history, state)?;
+        let mut history = self.history.clone();
+        crate::masks::native::append_global_presence(&mut history, state)?;
+        let sharpen = sharpen::Edit::new(state);
+        let grade = sharpen.grade(state);
+        let (mut image, readback) = native_gpu::render_presence(
+            pipe, &mut self.presence_preview, &self.source, &self.history, &history, fit, |lab| {
+                if !sharpen.active() {
+                    Self::grade_lab(lab, &grade);
+                }
+            },
+        )?;
+        if sharpen.active() {
+            image = sharpen.develop(&image, self.scale(&image), grade);
+        }
+        Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
+    }
+
+    fn display_controls(&self, state: &SemanticState, fit: Option<FitBounds>) -> raw_prefix::NativeGpuDisplay {
+        let sharpen = sharpen::Edit::new(state);
+        let (width, height) = self.extent();
+        let scale = fit.map_or(1.0, |(w, h)| {
+            (w.max(h) as f32 / width.max(height) as f32).min(1.0)
+        });
+        raw_prefix::NativeGpuDisplay {
+            sharpening: sharpen.active().then_some((sharpen.controls, sharpen.output)),
+            grade: sharpen.grade(state),
+            scale,
+        }
+    }
+
+    fn vulkan(
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+        let Some(gpu) = gpu else { return Ok(None) };
+        if lx_semantic::presence::active(state) {
+            return Ok(None);
+        }
+        let masked = self.uses_mask_history(state)?;
+        self.applier.apply_history(&mut self.history, state)?;
+        let bounds = fit.map(|(w, h)| [w, h]);
+        let history = Self::render_history(&self.source, &self.history, state, masked)?;
+        let eligibility = raw_prefix::gpu_history_eligibility(&history);
+        if !eligibility.eligible {
+            log_cpu_fallback(
+                "Vulkan Develop",
+                eligibility.reason.as_deref().unwrap_or("history is not GPU-plan eligible"),
+            );
+            return Ok(None);
+        }
+        let display = self.display_controls(state, fit);
+        let rendered = if masked {
+            self.gpu_cache.render_shared_drawn_display(
+                &mut gpu.pipe, &self.source, &history, bounds, display,
+            )
+        } else {
+            self.gpu_cache.render_shared_display(
+                &mut gpu.pipe, &self.source, &history, bounds, display,
+            )
+        };
+        match rendered {
+            Ok(image) => {
+                let photo = PhotoFrame::native_shared(image, None);
+                if crate::masks::has_defringe(state) {
+                    let linear = photo.linear();
+                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(linear), state)?)))
+                } else {
+                    Ok(Some(Arc::new(photo)))
+                }
+            }
+            Err(error) => {
+                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
+    }
+
+    fn render_history<'a>(
+        source: &RawSource, base: &'a History, state: &SemanticState, masked: bool,
+    ) -> Result<Cow<'a, History>, String> {
+        let geometry = state.geometry();
+        if !masked && !lx_semantic::presence::active(state) && !geometry.changes_pixels() {
+            return Ok(Cow::Borrowed(base));
+        }
+        // Render-only instances must disappear when an adjustment returns to zero.
+        let mut history = base.clone();
+        super::geometry::apply(source, &mut history, geometry)?;
+        if masked {
+            crate::masks::native::append(source, &mut history, &state.mask_layers)?;
+        }
+        crate::masks::native::append_global_presence(&mut history, state)?;
+        Ok(Cow::Owned(history))
+    }
+
+    fn uses_mask_history(&mut self, state: &SemanticState) -> Result<bool, String> {
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            return Ok(true);
+        }
+        if !crate::masks::native::needed(&state.mask_layers) {
+            return Ok(false);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        Ok(crate::masks::native::can_register(&self.source, &self.history))
+    }
+
+    pub fn export(
+        path: &Path, state: Option<&SemanticState>, settings: &crate::export::Settings,
+    ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        let mut doc = Self::open(path)?;
+        let baseline = doc.baseline.clone();
+        let state = state.unwrap_or(&baseline);
+        let masked = doc.uses_mask_history(state)?;
+        let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
+        if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
+            let photo = doc.render(state, None, true)?;
+            return crate::export::finish_linear_rec2020(
+                Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+            );
+        }
+        doc.applier.apply_history(&mut doc.history, state)?;
+        let history = Self::render_history(&doc.source, &doc.history, state, masked)?;
+        crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings)
+    }
+}
+
+pub(super) fn log_cpu_fallback(route: &str, reason: &str) {
+    eprintln!("Native {route}: backend=cpu fallback={reason}");
+}
+
+pub(super) fn open_source(path: &Path) -> Result<RawSource, String> {
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    if matches!(extension.as_deref(), Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp")) {
+        return open_ldr(path).map_err(|error| crate::errors::unreadable_file(path, error));
+    }
+    raw_input::open(path, lx_par::threads()).map_err(|error| crate::errors::unreadable_file(path, error))
+}
+
+fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
+    use image::ImageDecoder;
+    let reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let format = reader.format();
+    let mut decoder = reader.into_decoder()?;
+    let profile = decoder.icc_profile()?;
+    let orientation = decoder.orientation()?.to_exif();
+    let image = if format == Some(image::ImageFormat::Jpeg) {
+        let decoded = lx_jpeg::decode(&std::fs::read(path)?, lx_jpeg::DecodeOptions {
+            color_space: lx_jpeg::ColorSpace::Rgb,
+            ..Default::default()
+        })?;
+        let normalizer = 1.0 / ((1u32 << decoded.precision) - 1) as f32;
+        let pixels = decoded.samples.chunks_exact(3).flat_map(|pixel| {
+            [pixel[0], pixel[1], pixel[2], 0].map(|sample| f32::from(sample) * normalizer)
+        }).collect();
+        ImageF32::new(decoded.width, decoded.height, 4, pixels)?
+    } else {
+        let decoded = image::DynamicImage::from_decoder(decoder)?;
+        let (width, height) = (decoded.width(), decoded.height());
+        let rgba = |[r, g, b]: [f32; 3]| [r, g, b, 0.0];
+        let pixels = match decoded.color() {
+            image::ColorType::Rgb32F | image::ColorType::Rgba32F => {
+                decoded.into_rgb32f().pixels().flat_map(|p| rgba(p.0)).collect()
+            }
+            image::ColorType::L16 | image::ColorType::La16 | image::ColorType::Rgb16 | image::ColorType::Rgba16 => {
+                decoded.into_rgb16().pixels().flat_map(|p| {
+                    rgba(p.0.map(|sample| f32::from(sample) * (1.0 / 65535.0)))
+                }).collect()
+            }
+            _ => decoded.into_rgb8().pixels().flat_map(|p| {
+                rgba(p.0.map(|sample| f32::from(sample) * (1.0 / 255.0)))
+            }).collect(),
+        };
+        ImageF32::new(width, height, 4, pixels)?
+    };
+    Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
+}

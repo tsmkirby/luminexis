@@ -3,7 +3,7 @@
 use crate::ffi::{self, Bridge, CRoi, FfiError};
 use lx_core::ImageF32;
 use std::collections::HashMap;
-use std::ffi::{c_void, OsString};
+use std::ffi::c_void;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -224,7 +224,7 @@ pub struct PreviewStats {
 struct State {
     bridge: Bridge,
     cache: PathBuf,
-    imports: u64,
+    imports: Vec<tempfile::TempDir>,
     /// Scratch for the cached preview pipe, which is copied into the frame it
     /// returns. [`render_image`] does not use it: a full render owns its buffer.
     buf: Vec<f32>,
@@ -269,6 +269,15 @@ pub struct PreparedRuntime {
     datadir: String,
 }
 
+// Run the app coverage gate in a separate process with this set. Exit even
+// when a caller would catch a render error or ignore a worker thread panic.
+fn assert_bridge_allowed() {
+    if std::env::var_os("LX_TEST_FORBID_DTBRIDGE").is_some() {
+        eprintln!("Native coverage failure: attempted to use lx-dtbridge::Engine");
+        std::process::exit(86);
+    }
+}
+
 impl Engine {
     /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
     /// Imports are copied under `cache_dir` before darktable sees them.
@@ -286,6 +295,7 @@ impl Engine {
     /// Configure the process loader before concurrent subsystem initialization.
     /// No darktable DLL is loaded and no engine thread is started here.
     pub fn prepare_runtime(runtime_dir: impl AsRef<Path>) -> Result<PreparedRuntime, Error> {
+        assert_bridge_allowed();
         let runtime = abs_path(runtime_dir.as_ref());
         let bin = runtime.join("bin");
         let dll = bin.join("dtbridge.dll");
@@ -326,6 +336,7 @@ impl Engine {
         config_dir: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<Self, Error> {
+        assert_bridge_allowed();
         let config = abs_path(config_dir.as_ref());
         let cache = abs_path(cache_dir.as_ref());
         fs::create_dir_all(&config)?;
@@ -512,6 +523,7 @@ impl Engine {
     /// Enqueue an export in the same FIFO as parameter changes. The
     /// caller can continue independent GPU work while the singleton renders.
     pub fn enqueue_full(&self, id: ImageId) -> Result<Receiver<Result<ImageF32, Error>>, Error> {
+        assert_bridge_allowed();
         let (reply, result) = mpsc::channel();
         self.inner.tx.send(Req::Render {
             id, size: RenderSize::Full, filter: None, reply,
@@ -532,6 +544,7 @@ impl Engine {
     }
 
     fn call<T>(&self, make: impl FnOnce(Sender<Result<T, Error>>) -> Req) -> Result<T, Error> {
+        assert_bridge_allowed();
         let (tx, rx) = mpsc::channel();
         self.inner.tx.send(make(tx)).map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?
@@ -580,7 +593,7 @@ fn engine_main(
     let mut state = State {
         bridge,
         cache,
-        imports: 0,
+        imports: Vec::new(),
         buf: Vec::new(),
         preview: None,
         revision: 0,
@@ -937,10 +950,11 @@ fn flatten<T>(result: thread::Result<Result<T, Error>>) -> Result<T, Error> {
 
 fn import_and_load(state: &mut State, src: &Path) -> Result<ImageId, Error> {
     let start = std::time::Instant::now();
-    let dst = copy_into_cache(state, src)?;
+    let (dir, dst) = copy_into_cache(&state.cache.join("lx-imports"), src)?;
     let copied = std::time::Instant::now();
     let text = path_str(&dst)?;
     let id = state.bridge.load_image(&text)?;
+    state.imports.push(dir);
     if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
         eprintln!("P522 bridge copy={:?} import={:?}", copied.duration_since(start), copied.elapsed());
     }
@@ -948,36 +962,37 @@ fn import_and_load(state: &mut State, src: &Path) -> Result<ImageId, Error> {
 }
 
 /// Copy `src` under the cache. Darktable only ever opens this copy.
-fn copy_into_cache(state: &mut State, src: &Path) -> Result<PathBuf, Error> {
+fn copy_into_cache(root: &Path, src: &Path) -> Result<(tempfile::TempDir, PathBuf), Error> {
     let name = src.file_name().ok_or_else(|| {
         Error::Message(format!("path has no file name: {}", src.display()))
     })?;
-    state.imports += 1;
-    let dir = state.cache.join("lx-imports").join(state.imports.to_string());
-    fs::create_dir_all(&dir)?;
-    let dst = dir.join(name);
-    let n = fs::copy(src, &dst)?;
+    // Keep imports private to this load, including across engine restarts.
+    // Copy bytes so the source's read-only attribute stays off the cache file.
+    let dir = tempfile::tempdir_in(root)?;
+    let dst = dir.path().join(name);
+    let mut source = fs::File::open(src).map_err(|error| {
+        Error::Message(format!("open original for reading {}: {error}", src.display()))
+    })?;
+    let mut staged = fs::File::create_new(&dst).map_err(|error| {
+        Error::Message(format!("create staged import {}: {error}", dst.display()))
+    })?;
+    let n = io::copy(&mut source, &mut staged).map_err(|error| {
+        Error::Message(format!("copy {} to {}: {error}", src.display(), dst.display()))
+    })?;
     if n == 0 {
         return Err(Error::Message(format!(
             "refusing to import an empty file: {}",
             src.display()
         )));
     }
-    let src_len = fs::metadata(src)?.len();
+    let src_len = source.metadata()?.len();
     if n != src_len {
         return Err(Error::Message(format!(
             "copy of {} was {n} bytes, source is {src_len}",
             src.display()
         )));
     }
-    remove_sidecar(&dst);
-    Ok(dst)
-}
-
-fn remove_sidecar(raw: &Path) {
-    let mut xmp = OsString::from(raw.as_os_str());
-    xmp.push(".xmp");
-    let _ = fs::remove_file(PathBuf::from(xmp));
+    Ok((dir, dst))
 }
 
 fn render_image(

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<title>icon-32</title>
+<rect x="0" y="0" width="32" height="32" rx="6" fill="#222222"/>
+<g transform="translate(0 0) scale(2)">
+<path fill="#ededed" d="M2 3H13V5Q10 4 7 7Q4 10 2 9Z" />
+<path fill="#6aa8ff" d="M3 11Q6 12 9 9Q12 6 14 7V13H3Z" />
+</g>
+</svg>

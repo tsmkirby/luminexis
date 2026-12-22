@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Masked exposure instances at the native graph's exposure stage.
 
+mod grouped;
+pub(super) use grouped::GroupedCoverage;
+
 use super::GpuPipe;
 use crate::gpu::{ColorMaskKernels, ColorMaskRegion, GpuError, Stage};
 use crate::masks::{
@@ -49,10 +52,11 @@ struct ExposureLayer {
     roi: Roi,
     coverage: wgpu::Buffer,
     exposures: Vec<MaskedExposure>,
+    invert: bool,
 }
 
 pub(super) struct ExposureLayers {
-    kernels: ColorMaskKernels,
+    kernels: std::sync::Arc<ColorMaskKernels>,
     layers: Vec<ExposureLayer>,
 }
 
@@ -120,7 +124,7 @@ impl GpuPipe {
         }
         let new_kernels = current
             .is_none()
-            .then(|| ColorMaskKernels::new(&self.core.device));
+            .then(|| std::sync::Arc::new(ColorMaskKernels::new(&self.core.device)));
         let kernels = current
             .map(|current| &current.kernels)
             .or(new_kernels.as_ref())
@@ -195,6 +199,7 @@ impl GpuPipe {
                 roi,
                 coverage,
                 exposures: layer.exposures.to_vec(),
+                invert: false,
             });
         }
         self.core.queue.submit([encoder.finish()]);
@@ -462,6 +467,7 @@ impl ExposureLayers {
                     &layer.coverage,
                     instance.exposure,
                     instance.opacity_percent,
+                    layer.invert,
                 );
             }
         }

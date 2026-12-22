@@ -9,6 +9,10 @@ use std::sync::Arc;
 pub struct Layer {
     pub id: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub group: bool,
     pub components: Vec<Component>,
     pub enabled: bool,
     pub invert: bool,
@@ -22,6 +26,8 @@ impl Layer {
         Self {
             id,
             name: format!("Mask {id}"),
+            parent: None,
+            group: false,
             components: Vec::new(),
             enabled: true,
             invert: false,
@@ -30,6 +36,38 @@ impl Layer {
             adjustments: Adjustments::default(),
         }
     }
+
+    pub fn group(id: u64) -> Self {
+        Self { name: format!("Group {id}"), group: true, ..Self::new(id) }
+    }
+
+    pub fn has_coverage(&self) -> bool {
+        self.group || !self.components.is_empty()
+    }
+}
+
+fn is_false(value: &bool) -> bool { !value }
+
+/// Stable tree order. The catalogue order stays independent so moving a node
+/// never moves a raster consumer ahead of its source.
+pub fn tree_order(layers: &[Layer]) -> Vec<(usize, usize, bool)> {
+    let mut children = std::collections::HashMap::<Option<u64>, Vec<usize>>::new();
+    for (index, layer) in layers.iter().enumerate() {
+        children.entry(layer.parent).or_default().push(index);
+    }
+    let mut ordered = Vec::with_capacity(layers.len());
+    let mut pending: Vec<_> = children.remove(&None).unwrap_or_default().into_iter()
+        .rev().map(|index| (index, 0, true)).collect();
+    while let Some((index, depth, ancestors_enabled)) = pending.pop() {
+        let layer = &layers[index];
+        let enabled = ancestors_enabled && layer.enabled;
+        ordered.push((index, depth, enabled));
+        if layer.group {
+            pending.extend(children.remove(&Some(layer.id)).unwrap_or_default().into_iter()
+                .rev().map(|index| (index, depth + 1, enabled)));
+        }
+    }
+    ordered
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -117,6 +117,35 @@ impl GpuPipe {
         input_scale: f32,
         roi_scale: f32,
     ) -> Result<wgpu::Buffer, GpuError> {
+        self.local_contrast_input(
+            src,
+            [width, height, stride],
+            params,
+            input_scale,
+            roi_scale,
+            false,
+        )
+    }
+
+    pub(super) fn local_contrast_preview(
+        &mut self,
+        src: &wgpu::Buffer,
+        extent: [u32; 3],
+        params: &Params,
+        roi_scale: f32,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        self.local_contrast_input(src, extent, params, 1.0, roi_scale, true)
+    }
+
+    fn local_contrast_input(
+        &mut self,
+        src: &wgpu::Buffer,
+        [width, height, stride]: [u32; 3],
+        params: &Params,
+        input_scale: f32,
+        roi_scale: f32,
+        batch: bool,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let bytes = plane_bytes(stride, height, 4);
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if width == 0
@@ -139,7 +168,7 @@ impl GpuPipe {
                 roi_scale,
             );
         }
-        self.local_laplacian_buffer(src, [width, height, stride], params, bytes, limit)
+        self.local_laplacian_buffer(src, [width, height, stride], params, bytes, limit, batch)
     }
 
     fn local_laplacian_buffer(
@@ -149,6 +178,7 @@ impl GpuPipe {
         params: &Params,
         bytes: u64,
         limit: u64,
+        batch: bool,
     ) -> Result<wgpu::Buffer, GpuError> {
         self.last_twin_time = Duration::ZERO;
         if width.min(height) < 4 {
@@ -217,6 +247,13 @@ impl GpuPipe {
             plane_bytes(width, height, LAYERS),
         );
         let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
+        let mut encoder = batch.then(|| {
+            self.core
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Develop Clarity"),
+                })
+        });
         let mut gpu = GpuParams {
             image: [width, height, stride, pad],
             shape: [0; 4],
@@ -239,6 +276,7 @@ impl GpuPipe {
             &[(0, src), (4, &seed)],
             &param_buf,
             &mut gpu,
+            encoder.as_mut(),
             [width, height, LAYERS, 0],
         );
         let mut pyramid = vec![seed];
@@ -258,6 +296,7 @@ impl GpuPipe {
                 &[(1, pyramid.last().unwrap()), (4, &vertical)],
                 &param_buf,
                 &mut gpu,
+                encoder.as_mut(),
                 [fw + 1, oh, LAYERS, halo],
             );
             self.laplacian_dispatch(
@@ -265,6 +304,7 @@ impl GpuPipe {
                 &[(1, &vertical), (4, &reduced)],
                 &param_buf,
                 &mut gpu,
+                encoder.as_mut(),
                 [ow, oh, LAYERS, halo],
             );
             self.pool.recycle(vertical, temporary_size, IMAGE);
@@ -292,6 +332,7 @@ impl GpuPipe {
                 ],
                 &param_buf,
                 &mut gpu,
+                encoder.as_mut(),
                 [fw, fh, 1, 0],
             );
             if let Some(previous) = reconstruction.replace(out) {
@@ -313,8 +354,12 @@ impl GpuPipe {
             ],
             &param_buf,
             &mut gpu,
+            encoder.as_mut(),
             [width, height, 1, pad],
         );
+        if let Some(encoder) = encoder {
+            self.core.queue.submit([encoder.finish()]);
+        }
         for buffer in pyramid.into_iter().chain(reconstruction) {
             let size = buffer.size();
             self.pool.recycle(buffer, size, IMAGE);
@@ -328,6 +373,7 @@ impl GpuPipe {
         buffers: &[(u32, &wgpu::Buffer)],
         param_buf: &wgpu::Buffer,
         params: &mut GpuParams,
+        mut encoder: Option<&mut wgpu::CommandEncoder>,
         [w, h, layers, pad]: [u32; 4],
     ) {
         let mut bindings = buffers.to_vec();
@@ -337,22 +383,47 @@ impl GpuPipe {
         let row_step = (BAND_POINTS / (w * layers) / 16).max(1) * 16;
         for start in (0..h).step_by(row_step as usize) {
             let count = row_step.min(h - start);
+            let groups = [columns * layers, count.div_ceil(16)];
             params.band = [start, count, columns * 16, pad];
-            self.core
-                .queue
-                .write_buffer(param_buf, 0, bytemuck::bytes_of(params));
-            let elapsed = self.time_encoder(|this, encoder| {
-                this.record(
+            if let Some(encoder) = encoder.as_deref_mut() {
+                // Each pending dispatch needs its own parameters until submit.
+                let uniform = param_buffer(
+                    &self.core.device,
+                    "Clarity band",
+                    size_of::<GpuParams>() as u64,
+                );
+                self.core
+                    .queue
+                    .write_buffer(&uniform, 0, bytemuck::bytes_of(params));
+                let mut bindings = buffers.to_vec();
+                bindings.push((6, &uniform));
+                let band = bind_at(&self.core.device, &stage.layout, &bindings);
+                self.record(
                     encoder,
                     &stage.pipeline,
-                    &group,
-                    columns * layers,
-                    count.div_ceil(16),
-                    Some(0),
-                    Some(1),
+                    &band,
+                    groups[0],
+                    groups[1],
+                    None,
+                    None,
                 );
-            });
-            self.last_twin_time += elapsed;
+            } else {
+                self.core
+                    .queue
+                    .write_buffer(param_buf, 0, bytemuck::bytes_of(params));
+                let elapsed = self.time_encoder(|this, encoder| {
+                    this.record(
+                        encoder,
+                        &stage.pipeline,
+                        &group,
+                        groups[0],
+                        groups[1],
+                        Some(0),
+                        Some(1),
+                    );
+                });
+                self.last_twin_time += elapsed;
+            }
         }
     }
 }

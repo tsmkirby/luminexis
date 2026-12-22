@@ -3,7 +3,25 @@ use super::{GpuError, GpuPipe, IMAGE, build_stage_with_rounding, rcd::standard_b
 const TILE: u32 = 160;
 const HALO: u32 = 16;
 const STEP: u32 = TILE - 2 * HALO;
-const SCRATCH_BYTES: u64 = (23 * TILE as u64 * TILE as u64 + 5 + TILE as u64 * TILE as u64 / 2) * 4;
+const WORKERS: u32 = 32;
+const SCRATCH_WORDS: u64 = 23 * TILE as u64 * TILE as u64 + 5 + TILE as u64 * TILE as u64 / 2;
+const SCRATCH_BYTES: u64 = SCRATCH_WORDS * 4 * WORKERS as u64;
+
+fn static_range(n: usize, tid: usize) -> std::ops::Range<usize> {
+    let threads = WORKERS as usize;
+    if n == 0 || tid >= threads {
+        return 0..0;
+    }
+    let q = n / threads;
+    let r = n % threads;
+    if tid < r {
+        let start = tid * (q + 1);
+        start..start + q + 1
+    } else {
+        let start = r * (q + 1) + (tid - r) * q;
+        start..start + q
+    }
+}
 
 impl GpuPipe {
     pub(super) fn amaze_buffer(
@@ -39,26 +57,40 @@ impl GpuPipe {
             .clone();
         let output = self.pooled("AMaZE RGBA", bytes);
         let work = self.pooled("AMaZE scratch", SCRATCH_BYTES);
-        let positions = (0..height + HALO).step_by(STEP as usize).flat_map(|row| {
-            (0..width + HALO)
-                .step_by(STEP as usize)
-                .map(move |col| [col, row])
-        });
+        let positions: Vec<_> = (0..height + HALO)
+            .step_by(STEP as usize)
+            .flat_map(|row| {
+                (0..width + HALO)
+                    .step_by(STEP as usize)
+                    .map(move |col| [col, row])
+            })
+            .collect();
         const PHASES: u32 = 17;
-        let passes: Vec<_> = positions
-            .flat_map(|[col, row]| {
-                let sizes = [
-                    (width + 2 * HALO - col).min(TILE),
-                    (height + 2 * HALO - row).min(TILE),
-                ];
-                let grid = [sizes[0].div_ceil(16), sizes[1].div_ceil(10)];
-                (0..PHASES).map(move |phase| {
+        let max_tiles = (0..WORKERS as usize)
+            .map(|tid| static_range(positions.len(), tid).len())
+            .max()
+            .unwrap_or(0);
+        let mut rounds = Vec::new();
+        for step in 0..max_tiles {
+            for phase in 0..PHASES {
+                let mut round = Vec::new();
+                for worker in 0..WORKERS as usize {
+                    let range = static_range(positions.len(), worker);
+                    if step >= range.len() {
+                        continue;
+                    }
+                    let [col, row] = positions[range.start + step];
+                    let sizes = [
+                        (width + 2 * HALO - col).min(TILE),
+                        (height + 2 * HALO - row).min(TILE),
+                    ];
+                    let grid = [sizes[0].div_ceil(16), sizes[1].div_ceil(10)];
                     let groups = match phase {
                         0 | 6 | 8 | 11 => [1, 1],
                         3 => [2, 1],
                         _ => grid,
                     };
-                    (
+                    round.push((
                         groups,
                         [
                             width,
@@ -68,18 +100,22 @@ impl GpuPipe {
                             col.wrapping_sub(HALO),
                             row.wrapping_sub(HALO),
                             phase,
+                            worker as u32,
                         ],
-                    )
-                })
-            })
-            .collect();
-        self.last_twin_time = self.record_ordered_bayer_passes(
+                    ));
+                }
+                if !round.is_empty() {
+                    rounds.push(round);
+                }
+            }
+        }
+        self.last_twin_time = self.record_worker_bayer_rounds(
             &stage,
             src,
             &output,
             &work,
             None,
-            &passes,
+            &rounds,
             32 * PHASES as usize,
         );
         self.pool.recycle(work, SCRATCH_BYTES, IMAGE);

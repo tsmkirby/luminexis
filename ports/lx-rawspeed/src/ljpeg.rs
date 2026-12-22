@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::adt::{Point, Rectangle};
 use crate::bitstreams::{BitOrder, BitPump};
-use crate::codes::{CodeKind, DecodeMode, PrefixCode, PrefixDecoder};
+use crate::codes::{CodeKind, DecodeMode, HuffmanLut, PrefixCode, PrefixDecoder};
 use crate::common::{RawImage, RawImageType};
 use crate::decoders::decoder_error;
 use crate::io::{Buffer, ByteStream, Endianness};
@@ -458,6 +458,39 @@ pub(crate) fn decode_tile_rows(
     )
 }
 
+#[allow(dead_code)]
+pub(crate) fn decode_tile_band(
+    input: ByteStream<'_>,
+    layout: JpegLayout,
+    size: Point,
+    maximum: Point,
+    dng_bug_16: bool,
+    dest: &mut [u16],
+    stride: usize,
+    first: usize,
+    end: usize,
+) -> Result<()> {
+    decode_scan_with(
+        input,
+        layout,
+        maximum,
+        dng_bug_16,
+        |frame, mcu, recipes, restart, bytes| {
+            let width = check_scan(size, layout.cpp, frame, mcu, recipes, restart)?;
+            decompress_rows(
+                dest.chunks_exact_mut(stride).map(|row| &mut row[first..end]),
+                size.y as usize,
+                width,
+                frame,
+                mcu,
+                recipes,
+                restart as usize,
+                bytes,
+            )
+        },
+    )
+}
+
 fn decode_scan_with(
     input: ByteStream<'_>,
     layout: JpegLayout,
@@ -709,7 +742,7 @@ fn decompress_mcus<'a, const WIDTH: usize, const COMPONENTS: usize>(
     let mut input = ByteStream::new(Buffer::new(bytes)?, Endianness::Little);
     let tile_rows = height / (COMPONENTS / WIDTH);
     let produced_mcus = width.div_ceil(WIDTH);
-    let tables = recipes.map(|(table, _)| table);
+    let tables = recipes.map(|(table, _)| table.huffman_lut());
     let initial = recipes.map(|(_, predictor)| predictor);
     for (interval, first_row) in (0..tile_rows).step_by(restart_rows).enumerate() {
         if interval != 0 {
@@ -788,7 +821,7 @@ fn decompress_mcus<'a, const WIDTH: usize, const COMPONENTS: usize>(
             }
             for _ in produced_mcus..frame.x as usize {
                 for table in tables {
-                    table.decode_msb(&mut pump)?;
+                    table.decode::<true>(&mut pump)?;
                 }
             }
         }
@@ -800,25 +833,27 @@ fn decompress_mcus<'a, const WIDTH: usize, const COMPONENTS: usize>(
 #[inline(always)]
 fn decode_group<const WIDTH: usize>(
     samples: &mut [u16; WIDTH],
-    tables: &[&PrefixDecoder],
+    tables: &[HuffmanLut<'_>],
     predictors: &mut [u16],
     pump: &mut BitPump<'_>,
 ) -> Result<()> {
     for ((sample, predictor), table) in samples.iter_mut().zip(predictors).zip(tables) {
-        *predictor = predictor.wrapping_add(table.decode_msb(pump)? as u16);
+        pump.fill_huffman::<true>()?;
+        *predictor = predictor.wrapping_add(table.decode_cached(pump)? as u16);
         *sample = *predictor;
     }
     Ok(())
 }
 
+#[inline(always)]
 fn decode_partial_group(
     samples: &mut [u16],
-    tables: &[&PrefixDecoder],
+    tables: &[HuffmanLut<'_>],
     predictors: &mut [u16],
     pump: &mut BitPump<'_>,
 ) -> Result<()> {
     for (index, (predictor, table)) in predictors.iter_mut().zip(tables).enumerate() {
-        *predictor = predictor.wrapping_add(table.decode_msb(pump)? as u16);
+        *predictor = predictor.wrapping_add(table.decode::<true>(pump)? as u16);
         if let Some(sample) = samples.get_mut(index) {
             *sample = *predictor;
         }

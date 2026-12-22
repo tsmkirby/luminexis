@@ -372,7 +372,28 @@ pub(in crate::gpu) fn precise_shader(
     entry: &str,
     bindings: &[(u32, bool)],
 ) -> wgpu::ShaderModule {
-    let words = precise_spirv_mapped(source, entry, bindings);
+    precise_shader_rounding(device, label, source, entry, bindings, true)
+}
+
+pub(in crate::gpu) fn precise_shader_keep_pin(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entry: &str,
+    bindings: &[(u32, bool)],
+) -> wgpu::ShaderModule {
+    precise_shader_rounding(device, label, source, entry, bindings, false)
+}
+
+fn precise_shader_rounding(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entry: &str,
+    bindings: &[(u32, bool)],
+    native_rounding: bool,
+) -> wgpu::ShaderModule {
+    let words = precise_spirv_mapped_rounding(source, entry, bindings, native_rounding);
     // SAFETY: Naga validated the WGSL and emits bounds-checked SPIR-V. The
     // added decorations only constrain floating-point contraction.
     unsafe {
@@ -390,11 +411,19 @@ pub(in crate::gpu) fn precise_shader(
 
 #[inline(never)]
 fn precise_spirv_mapped(source: &str, entry: &str, bindings: &[(u32, bool)]) -> Vec<u32> {
-    let source = source.replacen(
-        "const native_rounding = false;",
-        "const native_rounding = true;",
-        1,
-    );
+    precise_spirv_mapped_rounding(source, entry, bindings, true)
+}
+
+fn precise_spirv_mapped_rounding(source: &str, entry: &str, bindings: &[(u32, bool)], native_rounding: bool) -> Vec<u32> {
+    let source = if native_rounding {
+        source.replacen(
+            "const native_rounding = false;",
+            "const native_rounding = true;",
+            1,
+        )
+    } else {
+        source.to_owned()
+    };
     let module = naga::front::wgsl::parse_str(&source).unwrap();
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),

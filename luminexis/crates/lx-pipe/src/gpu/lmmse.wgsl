@@ -1,4 +1,4 @@
-// Darktable LMMSE, using the CPU port's single-worker scratch order.
+// Darktable LMMSE, using the CPU port's 32-worker scratch order.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Derived from darktable lmmse.c, Copyright (C) 2021-2026 darktable developers.
 
@@ -13,11 +13,13 @@ struct Params {
     tile_cols: i32,
     tile_rows: i32,
     phase: i32,
+    worker: i32,
 }
 @group(0) @binding(0) var<storage, read> raw: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> scratch: array<f32>;
-@group(0) @binding(3) var<storage, read> p: Params;
+@group(0) @binding(3) var<storage, read> param_table: array<Params>;
+var<private> p: Params;
 @group(0) @binding(4) var<storage, read> tables: array<u32>;
 
 const stride = 136;
@@ -35,12 +37,16 @@ fn pin(value: f32) -> f32 {
 
 fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
 
+fn scratch_index(plane: i32, i: i32) -> i32 {
+    return p.worker * 6 * plane_size + plane * plane_size + i;
+}
+
 fn at(plane: i32, i: i32) -> f32 {
-    return scratch[plane * plane_size + i];
+    return scratch[scratch_index(plane, i)];
 }
 
 fn put(plane: i32, i: i32, value: f32) {
-    scratch[plane * plane_size + i] = value;
+    scratch[scratch_index(plane, i)] = value;
 }
 
 fn color(row: i32, col: i32) -> i32 {
@@ -221,7 +227,9 @@ fn correction(i: i32, center: i32, across: i32, c: i32, lowering: i32) -> f32 {
 
 // One compute dispatch per phase, with all workgroups writing disjoint sites.
 @compute @workgroup_size(16, 8)
-fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32,
+        @builtin(workgroup_id) group: vec3<u32>) {
+    p = param_table[group.z];
     lane = lid;
     let rows = min(p.height - p.row_start, 128) + 8;
     let cols = min(p.width - p.col_start, 128) + 8;

@@ -1,5 +1,5 @@
-//! Versioned catalogue representation. Sparse named controls use V1's
-//! zero neutral. A null native baseline refers to the immutable root step.
+//! Versioned catalogue representation. Sparse named controls use zero neutral.
+//! A null native baseline refers to the immutable root step.
 use super::*;
 use serde::{Deserialize, Serialize};
 
@@ -9,16 +9,34 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 enum EditFormat {
     #[serde(rename = "luminexis.semantic-edit.v1")]
     V1,
+    #[serde(rename = "luminexis.semantic-edit.v2")]
+    V2,
 }
 
+// These values are part of the file formats and must survive future UI defaults.
+const V1_SHARPENING: sharpening::Values = sharpening::Values {
+    amount: 0.0,
+    radius: 1.0,
+    detail: 25.0,
+    masking: 55.0,
+};
+const V2_SHARPENING: sharpening::Values = sharpening::Values {
+    amount: 40.0,
+    ..V1_SHARPENING
+};
+
 #[derive(Serialize, Deserialize)]
-struct EditV1<'a> {
+struct StoredEdit<'a> {
     format: EditFormat,
     mapping_version: u32,
     state_version: u64,
     controls: BTreeMap<ControlId, f64>,
-    #[serde(default, skip_serializing_if = "sharpening::Values::is_default")]
-    sharpening: sharpening::Values,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sharpening: Option<sharpening::Values>,
+    #[serde(default, skip_serializing_if = "defringe::Values::is_default")]
+    defringe: defringe::Values,
+    #[serde(default, skip_serializing_if = "geometry::Edit::is_default")]
+    geometry: geometry::Edit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mask_layers: Vec<masks::Layer>,
     #[serde(borrow)]
@@ -33,6 +51,10 @@ struct EditV1<'a> {
     wb_preset: WbPreset,
     as_shot_xy: (f64, f64),
     auto_xy: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_exposure_base: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copied_wb_base: Option<(f64, f64)>,
     #[serde(borrow)]
     native_baseline: Option<StoredBaseline<'a>>,
 }
@@ -81,11 +103,13 @@ impl SemanticState {
                 crossover_half_width,
             }
         });
-        let edit = EditV1 {
-            format: EditFormat::V1,
+        let edit = StoredEdit {
+            format: EditFormat::V2,
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
-            sharpening: self.sharpening,
+            sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
+            defringe: self.defringe,
+            geometry: self.geometry,
             mask_layers: self.mask_layers.clone(),
             controls: ALL
                 .into_iter()
@@ -108,6 +132,8 @@ impl SemanticState {
             wb_preset: self.wb_preset,
             as_shot_xy: self.as_shot_xy,
             auto_xy: self.auto_xy,
+            copied_exposure_base: self.copied_exposure_base,
+            copied_wb_base: self.copied_wb_base,
             native_baseline: (!root.is_some_and(|root| root.baseline == self.baseline)).then(
                 || StoredBaseline {
                     exposure: self.baseline.exposure,
@@ -121,7 +147,7 @@ impl SemanticState {
     pub fn decode_edit(bytes: &[u8], root: Option<&Self>) -> Result<Self> {
         // Validate once so the JSON reader can borrow its many short field
         // names and string values without revalidating each one.
-        let edit: EditV1<'_> = serde_json::from_str(std::str::from_utf8(bytes)?)?;
+        let edit: StoredEdit<'_> = serde_json::from_str(std::str::from_utf8(bytes)?)?;
         if edit.mapping_version != MAPPING_VERSION {
             return Err(format!(
                 "Unsupported semantic mapping version {}",
@@ -150,10 +176,25 @@ impl SemanticState {
             }
             None => root.ok_or("Missing root edit baseline")?.baseline.clone(),
         };
+        let sharpening = match edit.sharpening {
+            Some(values) => {
+                let mut clamped = values;
+                for id in sharpening::Control::ALL {
+                    clamped.set(id, values.get(id));
+                }
+                clamped
+            }
+            None => match edit.format {
+                EditFormat::V1 => V1_SHARPENING,
+                EditFormat::V2 => V2_SHARPENING,
+            },
+        };
         let mut state = Self {
             baseline,
             mask_layers: edit.mask_layers,
-            sharpening: sharpening::Values::default(),
+            sharpening,
+            defringe: defringe::Values::default(),
+            geometry: edit.geometry.normalized(),
             sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,
             wheel: edit.legacy_wheel,
@@ -162,7 +203,9 @@ impl SemanticState {
             wb_preset: edit.wb_preset,
             as_shot_xy: edit.as_shot_xy,
             auto_xy: edit.auto_xy,
-            values: [0.0; 10],
+            copied_exposure_base: edit.copied_exposure_base,
+            copied_wb_base: edit.copied_wb_base,
+            values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
             rendering: BTreeMap::new(),
@@ -171,8 +214,8 @@ impl SemanticState {
         for (id, value) in edit.controls {
             state.values[idx(id)] = value;
         }
-        for id in sharpening::Control::ALL {
-            state.sharpening.set(id, edit.sharpening.get(id));
+        for id in defringe::Control::ALL {
+            state.defringe.set(id, edit.defringe.get(id));
         }
         for (key, value) in edit.mixer {
             let id = mixer::IDS
@@ -211,5 +254,61 @@ impl SemanticState {
             }));
         }
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sharpening::{Control, Values};
+
+    #[test]
+    fn v1_edits_preserve_implicit_and_explicit_sharpening() {
+        let root = SemanticState::default();
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&root.encode_edit(Some(&root)).unwrap()).unwrap();
+        saved["format"] = "luminexis.semantic-edit.v1".into();
+        saved.as_object_mut().unwrap().remove("sharpening");
+
+        let decode = |saved: &serde_json::Value| {
+            SemanticState::decode_edit(&serde_json::to_vec(saved).unwrap(), Some(&root)).unwrap()
+        };
+        let implicit = decode(&saved);
+        assert_eq!(
+            implicit.sharpening(),
+            Values { amount: 0.0, radius: 1.0, detail: 25.0, masking: 55.0 }
+        );
+        let rewritten = implicit.encode_edit(Some(&root)).unwrap();
+        assert_eq!(
+            SemanticState::decode_edit(&rewritten, Some(&root)).unwrap().sharpening(),
+            implicit.sharpening()
+        );
+
+        saved["sharpening"] = serde_json::json!({
+            "amount": 65.0, "radius": 1.25, "detail": 15.0, "masking": 30.0
+        });
+        assert_eq!(
+            decode(&saved).sharpening(),
+            Values { amount: 65.0, radius: 1.25, detail: 15.0, masking: 30.0 }
+        );
+    }
+
+    #[test]
+    fn new_edits_save_the_default_and_reset_all_restores_it() {
+        let mut state = SemanticState::default();
+        // Owner decision, 2026-12-21 (P6-16).
+        let expected = Values { amount: 40.0, radius: 1.0, detail: 25.0, masking: 55.0 };
+        assert_eq!(state.sharpening(), expected);
+        let bytes = state.encode_edit(None).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["format"], "luminexis.semantic-edit.v2");
+        assert!(saved.get("sharpening").is_none());
+        assert_eq!(SemanticState::decode_edit(&bytes, None).unwrap().sharpening(), expected);
+
+        for (id, value) in Control::ALL.into_iter().zip([0.0, 2.0, 75.0, 80.0]) {
+            state.set_sharpening(id, value);
+        }
+        state.reset_all();
+        assert_eq!(state.sharpening(), expected);
     }
 }

@@ -8,6 +8,52 @@ use crate::tables::{ADOBE, CANON_MODEL_IDS, ILLUMINANTS};
 pub type Matrix3 = [f32; 9];
 pub type Matrix4 = [f32; 12];
 
+const RGB_TO_XYZ: [[f64; 3]; 3] = [
+    [0.412453, 0.357580, 0.180423],
+    [0.212671, 0.715160, 0.072169],
+    [0.019334, 0.119193, 0.950227],
+];
+
+/// The four-plane form of `dt_colorspaces_conversion_matrices_rgb`.
+pub fn four_color_camera_to_rgb(matrix: Matrix4) -> Option<[[f64; 4]; 3]> {
+    let rgb_to_camera: [[f64; 3]; 4] = std::array::from_fn(|row| {
+        let [x, y, z] = std::array::from_fn(|j| f64::from(matrix[row * 3 + j]));
+        let columns = std::array::from_fn(|j| {
+            x * RGB_TO_XYZ[0][j] + y * RGB_TO_XYZ[1][j] + z * RGB_TO_XYZ[2][j]
+        });
+        let [r, g, b] = columns;
+        columns.map(|value| value / (r + (g + b)))
+    });
+    // colorspaces.c:2317. Form the normal matrix, then eliminate it in place
+    // with the identity on the right-hand side.
+    let mut work: [[f64; 6]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            if j < 3 {
+                rgb_to_camera.iter().map(|row| row[i] * row[j]).sum()
+            } else {
+                f64::from(j == i + 3)
+            }
+        })
+    });
+    for i in 0..3 {
+        let pivot = work[i][i];
+        let normalized = work[i].map(|value| value / pivot);
+        work[i] = normalized;
+        for (k, row) in work.iter_mut().enumerate() {
+            if k != i {
+                let factor = row[i];
+                for (value, base) in row.iter_mut().zip(normalized) {
+                    *value -= base * factor;
+                }
+            }
+        }
+    }
+    let result = std::array::from_fn(|i| std::array::from_fn(|j| {
+        work[i][3..].iter().zip(rgb_to_camera[j]).map(|(&a, b)| a * b).sum::<f64>()
+    }));
+    result.iter().flatten().all(|n| n.is_finite()).then_some(result)
+}
+
 /// Camera multipliers from `colorspaces.c:dt_colorspaces_conversion_matrices_rgb`.
 /// An embedded matrix supplies three channels. The C code leaves its fourth row
 /// uninitialized, so use a zero row when there is no fourth-channel calibration.
@@ -17,11 +63,6 @@ pub fn daylight_multipliers(standard: Option<Matrix4>, embedded: Option<Matrix3>
     } else {
         standard.filter(|matrix| matrix[0].is_finite())?
     };
-    const RGB_TO_XYZ: [[f64; 3]; 3] = [
-        [0.412453, 0.357580, 0.180423],
-        [0.212671, 0.715160, 0.072169],
-        [0.019334, 0.119193, 0.950227],
-    ];
     Some(std::array::from_fn(|i| {
         let [x, y, z] = std::array::from_fn(|j| f64::from(matrix[i * 3 + j]));
         let column = |j: usize| {

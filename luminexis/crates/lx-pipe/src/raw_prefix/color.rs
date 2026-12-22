@@ -38,16 +38,6 @@ pub(super) fn commit_colorin(
     let standard = image
         .standard_camera_matrix
         .map(|m| std::array::from_fn(|i| m[i]));
-    let matrix = match word(bytes, 0) {
-        kind if kind == ProfileKind::EmbeddedMatrix as u32 => image
-            .embedded_camera_matrix
-            .filter(|matrix| matrix[0].is_finite())
-            .or(standard),
-        kind if kind == ProfileKind::StandardMatrix as u32 => standard,
-        kind => return Err(format!("unsupported Bayer colorin profile type {kind}")),
-    }
-    .filter(|matrix| matrix[0].is_finite() && matrix.iter().any(|&v| v != 0.0))
-    .ok_or("missing camera input profile matrix")?;
     let normalize = match word(bytes, 520) {
         0 => Normalize::Off,
         1 => Normalize::Srgb,
@@ -63,8 +53,40 @@ pub(super) fn commit_colorin(
         4 => ProfileKind::LinRec2020,
         kind => return Err(format!("unsupported colorin working profile type {kind}")),
     };
+    let kind = word(bytes, 0);
+    if image.ldr && !image.raw_prepare && kind == ProfileKind::EmbeddedIcc as u32 {
+        let data = source.raster_profile.as_ref().ok_or("missing embedded raster profile")?;
+        let profile = lx_cms::Profile::from_bytes(data).map_err(|error| error.to_string())?;
+        let norm = match normalize {
+            Normalize::Off => None,
+            _ => return Err("native ICC input normalization is unsupported".into()),
+        };
+        let piece = colorin::commit_icc(
+            &profile, lx_cms::Format::Rgba, norm, lx_cms::Intent::RelativeColorimetric,
+            false, false,
+        ).map_err(|error| error.to_string())?;
+        return Ok((piece, [1.0; 4]));
+    }
+    let matrix_source = if image.ldr && !image.raw_prepare && kind == ProfileKind::Srgb as u32 {
+        MatrixSource::Builtin(ProfileKind::Srgb)
+    } else if image.four_bayer && kind == ProfileKind::LinRec2020 as u32 {
+        // The four-plane demosaic already applies the CYGM camera matrix.
+        MatrixSource::Builtin(ProfileKind::LinRec2020)
+    } else {
+        let matrix = match kind {
+            kind if kind == ProfileKind::EmbeddedMatrix as u32 => image
+                .embedded_camera_matrix
+                .filter(|matrix| matrix[0].is_finite())
+                .or(standard),
+            kind if kind == ProfileKind::StandardMatrix as u32 => standard,
+            kind => return Err(format!("unsupported native colorin profile type {kind}")),
+        }
+        .filter(|matrix| matrix[0].is_finite() && matrix.iter().any(|&v| v != 0.0))
+        .ok_or("missing camera input profile matrix")?;
+        MatrixSource::XyzToCam(matrix)
+    };
     let piece = colorin::commit(&CommitRequest {
-        source: MatrixSource::XyzToCam(matrix),
+        source: matrix_source,
         work,
         normalize,
         blue_mapping: word(bytes, 524) != 0,
@@ -134,7 +156,12 @@ pub(super) fn commit_channel_context(
     }
     let params = cat::Params::from_bytes(&state.params).map_err(|error| error.to_string())?;
     let metadata = &source.metadata;
-    let (d65, as_shot) = late_white_balance(source)?;
+    let raster = metadata.ldr && !metadata.raw_prepare;
+    let (d65, as_shot) = if raster {
+        ([1.0; 4], [1.0; 4])
+    } else {
+        late_white_balance(source)?
+    };
     let temperature = history
         .effective(&Instance::base("temperature"))
         .map_err(|error| error.to_string())?;
@@ -151,10 +178,8 @@ pub(super) fn commit_channel_context(
             late_correction: temperature.enabled
                 && word(&temperature.params, 16) as i32 == lx_op_temperature::TEMP_PRESET_D65_LATE,
         },
-        image: Some(cat::CameraImage {
-            wb_coeffs: metadata
-                .camera_white_balance
-                .ok_or("missing camera white balance")?,
+        image: if raster { None } else { Some(cat::CameraImage {
+            wb_coeffs: metadata.camera_white_balance.ok_or("missing camera white balance")?,
             adobe_xyz_to_cam: std::array::from_fn(|r| {
                 std::array::from_fn(|c| {
                     metadata.standard_camera_matrix.unwrap_or([f32::NAN; 12])[3 * r + c]
@@ -163,7 +188,7 @@ pub(super) fn commit_channel_context(
             d65_color_matrix: metadata.embedded_camera_matrix.unwrap_or([f32::NAN; 9]),
             four_bayer: metadata.four_bayer,
             matrix_correction_supported: metadata.matrix_correction,
-        }),
+        }) },
     };
     let profiles = cat::Profiles {
         rgb_to_xyz: LIN_REC2020.matrix_in,

@@ -14,42 +14,59 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> params: Params;
 
+// Vulkan passthrough keeps separate rounding with NoContraction. DX12 FXC
+// otherwise contracts the pyramid mul/add trees and misses the 1e-5 gate.
+const native_rounding = false;
+var<workgroup> rounded: array<atomic<u32>, 256>;
+var<private> rounding_lane: u32;
+fn pin(v: f32) -> f32 {
+    if (native_rounding) { return v; }
+    atomicStore(&rounded[rounding_lane], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&rounded[rounding_lane]));
+}
+fn add(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn sub(a: f32, b: f32) -> f32 { return pin(a - b); }
+fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
+fn div(a: f32, b: f32) -> f32 { return pin(a / b); }
+
 fn gamma(i: u32) -> f32 {
-    return (f32(i) + 0.5) * (1.0 / 6.0);
+    return mul(f32(i) + 0.5, 1.0 / 6.0);
 }
 
 fn remap(x: f32, center: f32, vector_lane: bool) -> f32 {
     let sigma = params.curve.w;
-    let c = x - center;
-    let neg_c = center - x;
+    let c = sub(x, center);
+    let neg_c = sub(center, x);
     var v: f32;
-    if c > 2.0 * sigma {
-        v = (center + sigma) + params.curve.y * (c - sigma);
-    } else if c < -2.0 * sigma {
-        v = (center - sigma) + params.curve.x * (sigma + c);
+    if c > mul(2.0, sigma) {
+        v = add(add(center, sigma), mul(params.curve.y, sub(c, sigma)));
+    } else if c < mul(-2.0, sigma) {
+        v = add(sub(center, sigma), mul(params.curve.x, add(sigma, c)));
     } else if c > 0.0 {
-        let t = clamp(c * params.gains.x, 0.0, 1.0);
-        v = center + (sigma * t) * (t * (params.curve.y + 1.0) + 2.0 * (1.0 - t));
+        let t = clamp(mul(c, params.gains.x), 0.0, 1.0);
+        v = add(center, mul(mul(sigma, t), add(mul(t, add(params.curve.y, 1.0)), mul(2.0, sub(1.0, t)))));
     } else {
-        let t = clamp(neg_c * params.gains.x, 0.0, 1.0);
-        let adjustment = select((2.0 * sigma) * (t * (1.0 - t)),
-                                ((2.0 * sigma) * t) * (1.0 - t), vector_lane);
-        v = (center + (-(params.curve.x + 1.0) * sigma) * (t * t)) - adjustment;
+        let t = clamp(mul(neg_c, params.gains.x), 0.0, 1.0);
+        let adjustment = select(mul(mul(2.0, sigma), mul(t, sub(1.0, t))),
+                                mul(mul(mul(2.0, sigma), t), sub(1.0, t)), vector_lane);
+        v = sub(add(center, mul(mul(-(params.curve.x + 1.0), sigma), mul(t, t))), adjustment);
     }
-    let bits = i32(params.gains.y * (c * neg_c) + 1065353216.0);
+    let bits = i32(add(mul(params.gains.y, mul(c, neg_c)), 1065353216.0));
     let e = bitcast<f32>(max(0, bits));
-    return (params.curve.z * c) * e + v;
+    return add(mul(mul(params.curve.z, c), e), v);
 }
 
 @compute @workgroup_size(16, 16)
-fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
+fn prepare(@builtin(global_invocation_id) id: vec3<u32>,
+           @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     let layer = id.x / params.band.z;
     let x = id.x % params.band.z;
     let y = params.band.x + id.y;
     let w = params.image.x;
     let h = params.image.y;
     if x >= w || id.y >= params.band.y || y >= h || layer >= 7u { return; }
-    var l = source[y * params.image.z + x].x * 0.01;
+    var l = mul(source[y * params.image.z + x].x, 0.01);
     if layer != 0u { l = remap(l, gamma(layer - 1u), x < (w & ~3u)); }
     plane[(layer * h + y) * w + x] = l;
 }
@@ -61,7 +78,9 @@ fn unpad(i: u32, pad: u32, n: u32) -> u32 {
 // The intermediate has one extra column for the odd-width final output tap,
 // whose vertical arithmetic is grouped differently by the CPU kernel.
 @compute @workgroup_size(16, 16)
-fn vertical(@builtin(global_invocation_id) id: vec3<u32>) {
+fn vertical(@builtin(global_invocation_id) id: vec3<u32>,
+            @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     let layer = id.x / params.band.z;
     let x = id.x % params.band.z;
     let y = params.band.x + id.y;
@@ -80,13 +99,15 @@ fn vertical(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = fine[slab + unpad(first + 2u, pad, fh) * fw];
     let d = fine[slab + unpad(first + 3u, pad, fh) * fw];
     let e = fine[slab + unpad(first + 4u, pad, fh) * fw];
-    let value = select(((a + e) + 2.0 * c) + ((b + c) + d) * 4.0,
-                       (a + e) + (4.0 * (b + d) + 6.0 * c), x == fw);
+    let value = select(add(add(add(a, e), mul(2.0, c)), mul(add(add(b, c), d), 4.0)),
+                       add(add(a, e), add(mul(4.0, add(b, d)), mul(6.0, c))), x == fw);
     plane[(layer * oh + y) * (fw + 1u) + x] = value;
 }
 
 @compute @workgroup_size(16, 16)
-fn horizontal(@builtin(global_invocation_id) id: vec3<u32>) {
+fn horizontal(@builtin(global_invocation_id) id: vec3<u32>,
+              @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     let layer = id.x / params.band.z;
     let x = id.x % params.band.z;
     let y = params.band.x + id.y;
@@ -105,13 +126,13 @@ fn horizontal(@builtin(global_invocation_id) id: vec3<u32>) {
     let e = fine[row + unpad(start + 4u, pad, fw)];
     var value: f32;
     if column == ow - 2u && (ow & 1u) != 0u {
-        value = ((a + 4.0 * b) + (6.0 * c + 4.0 * d)) + fine[row + fw];
+        value = add(add(add(a, mul(4.0, b)), add(mul(6.0, c), mul(4.0, d))), fine[row + fw]);
     } else if (column & 1u) != 0u {
-        value = (4.0 * d + 6.0 * c) + ((a + 4.0 * b) + e);
+        value = add(add(mul(4.0, d), mul(6.0, c)), add(add(a, mul(4.0, b)), e));
     } else {
-        value = (a + e) + (4.0 * (b + d) + 6.0 * c);
+        value = add(add(a, e), add(mul(4.0, add(b, d)), mul(6.0, c)));
     }
-    plane[(layer * oh + y) * ow + x] = value * (1.0 / 256.0);
+    plane[(layer * oh + y) * ow + x] = mul(value, 1.0 / 256.0);
 }
 
 fn coarse_load(i: u32, layer: u32) -> f32 {
@@ -128,21 +149,21 @@ fn expand(x: u32, y: u32, layer: u32) -> f32 {
     let br = coarse_load(at + w + 1u, layer);
     let odd_x = (x & 1u) != 0u;
     let odd_y = (y & 1u) != 0u;
-    if odd_x && odd_y { return 0.25 * ((b + r) + (c + br)); }
+    if odd_x && odd_y { return mul(0.25, add(add(b, r), add(c, br))); }
     if odd_x {
-        let sum = (coarse_load(at - w, layer) + b) + (coarse_load(at - w + 1u, layer) + br);
-        return fma(6.0, c + r, sum) * (1.0 / 16.0);
+        let sum = add(add(coarse_load(at - w, layer), b), add(coarse_load(at - w + 1u, layer), br));
+        return mul(pin(fma(6.0, add(c, r), sum)), 1.0 / 16.0);
     }
     if odd_y {
-        let sum = (coarse_load(at - 1u, layer) + r) + (coarse_load(at + w - 1u, layer) + br);
-        return fma(6.0, c + b, sum) * (1.0 / 16.0);
+        let sum = add(add(coarse_load(at - 1u, layer), r), add(coarse_load(at + w - 1u, layer), br));
+        return mul(pin(fma(6.0, add(c, b), sum)), 1.0 / 16.0);
     }
     let t = coarse_load(at - w, layer);
     let l = coarse_load(at - 1u, layer);
-    let center = 6.0 * ((t + l) + (6.0 * c + (b + r)));
-    let corners1 = coarse_load(at - w - 1u, layer) + br;
-    let corners2 = coarse_load(at - w + 1u, layer) + coarse_load(at + w - 1u, layer);
-    return (corners2 + (corners1 + center)) * (4.0 / 256.0);
+    let center = mul(6.0, add(add(t, l), add(mul(6.0, c), add(b, r))));
+    let corners1 = add(coarse_load(at - w - 1u, layer), br);
+    let corners2 = add(coarse_load(at - w + 1u, layer), coarse_load(at + w - 1u, layer));
+    return mul(add(corners2, add(corners1, center)), 4.0 / 256.0);
 }
 
 fn collapse(x: u32, y: u32, pad: u32) -> f32 {
@@ -160,26 +181,30 @@ fn collapse(x: u32, y: u32, pad: u32) -> f32 {
     let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
     let f0 = fine[(lo + 1u) * fw * fh + idx];
     let f1 = fine[(hi + 1u) * fw * fh + idx];
-    let l0 = f0 - expand(wx, wy, lo + 1u);
-    let l1 = f1 - expand(wx, wy, hi + 1u);
-    let delta = v - gamma(lo);
-    let gap = gamma(hi) - gamma(lo);
-    let q = delta / gap;
-    let a = clamp(fma(1.0 / gap, fma(-gap, q, delta), q), 0.0, 1.0);
-    return (expand(wx, wy, 0u) + l0 * (1.0 - a)) + l1 * a;
+    let l0 = sub(f0, expand(wx, wy, lo + 1u));
+    let l1 = sub(f1, expand(wx, wy, hi + 1u));
+    let delta = sub(v, gamma(lo));
+    let gap = sub(gamma(hi), gamma(lo));
+    let q = div(delta, gap);
+    let a = clamp(pin(fma(div(1.0, gap), pin(fma(-gap, q, delta)), q)), 0.0, 1.0);
+    return add(add(expand(wx, wy, 0u), mul(l0, sub(1.0, a))), mul(l1, a));
 }
 
 @compute @workgroup_size(16, 16)
-fn collapse_plane(@builtin(global_invocation_id) id: vec3<u32>) {
+fn collapse_plane(@builtin(global_invocation_id) id: vec3<u32>,
+                  @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     let y = params.band.x + id.y;
     if id.x >= params.shape.x || id.y >= params.band.y || y >= params.shape.y { return; }
     plane[y * params.shape.x + id.x] = collapse(id.x, y, 0u);
 }
 
 @compute @workgroup_size(16, 16)
-fn collapse_lab(@builtin(global_invocation_id) id: vec3<u32>) {
+fn collapse_lab(@builtin(global_invocation_id) id: vec3<u32>,
+                @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     let y = params.band.x + id.y;
     if id.x >= params.image.x || id.y >= params.band.y || y >= params.image.y { return; }
     let i = y * params.image.z + id.x;
-    output[i] = vec4<f32>(100.0 * collapse(id.x, y, params.image.w), source[i].yzw);
+    output[i] = vec4<f32>(mul(100.0, collapse(id.x, y, params.image.w)), source[i].yzw);
 }

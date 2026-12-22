@@ -1,9 +1,12 @@
 //! Render one explicit darktable-compatible fixture and export its comparison images.
 use lx_app::export::{
     Format, Intent, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings, Size,
-    TiffCompression, TiffDepth, publish, render_export, render_native_export,
+    TiffCompression, TiffDepth, publish, render_native_export, render_native_export_stages,
 };
-use lx_dtbridge::Engine;
+use lx_dtbridge::{Engine, ExportSize};
+#[path = "../../lx-pipe/src/bridge_swap.rs"]
+mod bridge_swap;
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs,
@@ -22,13 +25,14 @@ fn main() -> Result<()> {
                     || flag == "--metadata-matrix"
                     || flag == "--tiff-only"
                     || flag == "--native"
+                    || flag == "--stock-oracle"
             }) =>
         {
             (source, xmp, name, flags)
         }
         _ => {
             return Err(
-                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--native] [--jpeg-only | --tiff-only] [--metadata-all | --metadata-matrix]".into(),
+                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--native | --stock-oracle] [--jpeg-only | --tiff-only] [--metadata-all | --metadata-matrix]".into(),
             );
         }
     };
@@ -63,6 +67,11 @@ fn main() -> Result<()> {
         MetadataMode::None
     };
     let matrix = flags.iter().any(|flag| flag == "--metadata-matrix");
+    let native = flags.iter().any(|flag| flag == "--native");
+    let stock_oracle = flags.iter().any(|flag| flag == "--stock-oracle");
+    if native && stock_oracle {
+        return Err("Choose one renderer".into());
+    }
     let modes: &[_] = if matrix {
         &[
             ("all", MetadataMode::All),
@@ -80,7 +89,7 @@ fn main() -> Result<()> {
         jpeg_only,
         tiff_only,
         modes,
-        flags.iter().any(|flag| flag == "--native"),
+        if native { Renderer::Native } else { Renderer::Bridge { stock_oracle } },
     );
     assert_eq!(original, lx_library::hash_file(source)?);
     assert_eq!(original_xmp, lx_library::hash_file(xmp)?);
@@ -94,6 +103,11 @@ fn main() -> Result<()> {
     result
 }
 
+enum Renderer {
+    Native,
+    Bridge { stock_oracle: bool },
+}
+
 fn render(
     source: &Path,
     xmp: &Path,
@@ -102,12 +116,12 @@ fn render(
     jpeg_only: bool,
     tiff_only: bool,
     modes: &[(&str, MetadataMode)],
-    native: bool,
+    renderer: Renderer,
 ) -> Result<()> {
     let render: Box<dyn Fn(&Settings) -> Result<_>>;
     let started = Instant::now();
     let mut export_metadata = Metadata::default();
-    if native {
+    if matches!(renderer, Renderer::Native) {
         let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
         let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
         let history =
@@ -116,8 +130,17 @@ fn render(
             return Err(format!("invalid export history {:?}", history.import_issues()).into());
         }
         export_metadata.history_xmp = Some(lx_history::write_export_xmp(&history));
+        let trace = std::env::var_os("LX_EXPORT_TRACE_STAGES").is_some();
         render = Box::new(move |settings| {
-            render_native_export(&raw, &history, lx_grade::GradeV1::default(), settings)
+            let grade = lx_grade::GradeV1::default();
+            if trace {
+                render_native_export_stages(&raw, &history, grade, settings, |name, pixels| {
+                    let hash = Sha256::digest(bytemuck::cast_slice(pixels));
+                    eprintln!("native-export-stage\t{:?}\t{name}\t{}\t{hash:x}", settings.size, pixels.len());
+                })
+            } else {
+                render_native_export(&raw, &history, grade, settings)
+            }
         });
     } else {
         let paths = lx_app::default_paths();
@@ -127,13 +150,15 @@ fn render(
             scratch.path().join("config"),
             scratch.path().join("cache"),
         )?;
-        lx_pipe::apply_swap(&engine)?;
+        if matches!(renderer, Renderer::Bridge { stock_oracle: false }) {
+            bridge_swap::apply_swap(&engine)?;
+        }
         let id = engine.load(source)?;
         engine.apply_xmp(id, xmp)?;
-        let session = (engine, scratch);
+        let session = (engine, scratch, source.to_owned(), xmp.to_owned());
         render = Box::new(move |settings| {
-            let (engine, _scratch) = &session;
-            render_export(engine, id, lx_grade::GradeV1::default(), settings)
+            let (engine, _scratch, source, xmp) = &session;
+            bridge_export(engine, id, source, xmp, settings)
         });
     }
     let cancelled = AtomicBool::new(false);
@@ -242,4 +267,36 @@ fn render(
         output.display()
     );
     Ok(())
+}
+
+fn bridge_export(
+    engine: &Engine,
+    id: lx_dtbridge::ImageId,
+    source: &Path,
+    xmp: &Path,
+    settings: &Settings,
+) -> Result<(lx_core::ImageF32, Vec<u8>)> {
+    let upscale = !settings.dont_enlarge;
+    let size = match settings.size {
+        Size::Original => ExportSize::Original,
+        Size::LongEdge(edge) => ExportSize::Fit(edge, edge),
+        Size::Fit(w, h) => ExportSize::Fit(w, h),
+        Size::Percent(percent) => ExportSize::Scale(percent / 100.0),
+        Size::ShortEdge(_) | Size::Megapixels(_) => {
+            let full = engine.render_export(id, ExportSize::Original, false)?;
+            let (w, h) = (f64::from(full.w), f64::from(full.h));
+            let scale = match settings.size {
+                Size::ShortEdge(edge) => f64::from(edge) / w.min(h),
+                Size::Megapixels(mp) => (mp * 1_000_000.0 / (w * h)).sqrt(),
+                _ => unreachable!(),
+            };
+            ExportSize::Scale(scale)
+        }
+    };
+    let frame = engine.render_export(id, size, upscale)?;
+    let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
+    let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
+    let history = lx_history::History::load_import(raw.metadata.clone(), Default::default(), imported)?;
+    let (_, icc) = render_native_export(&raw, &history, lx_grade::GradeV1::default(), settings)?;
+    Ok((frame, icc))
 }

@@ -40,6 +40,7 @@ pub struct BayerPreview {
 
 pub(super) struct NativeInput {
     pub(super) mosaic: wgpu::Buffer,
+    pub(super) resident_mosaic: bool,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) filters: u32,
@@ -63,6 +64,17 @@ pub(super) struct NativeInput {
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
+    grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
+}
+
+pub(super) struct GroupedCamera {
+    mosaic: wgpu::Buffer,
+    stages: [lx_history::ModuleDefaults; 4],
+    roi: Option<Roi>,
+    pixels: wgpu::Buffer,
+    width: u32,
+    height: u32,
+    scale: f32,
 }
 
 impl NativeInput {
@@ -287,6 +299,7 @@ impl GpuPipe {
         self.clear_native();
         self.native = Some(NativeInput {
             mosaic,
+            resident_mosaic: false,
             width,
             height,
             filters,
@@ -310,8 +323,13 @@ impl GpuPipe {
             ai_denoised: None,
             rotatepixels: None,
             exposure_history: None,
+            grouped_camera_key: None,
         });
         self.plan.touch(Stage::Demosaic);
+    }
+
+    pub(crate) fn retain_grouped_camera(&mut self, stages: [lx_history::ModuleDefaults; 4]) {
+        self.native.as_mut().expect("native mosaic installed").grouped_camera_key = Some(stages);
     }
     /// Request the export-type Bayer Fit path, which resamples full RCD.
     pub(crate) fn set_native_bayer_export_fit(&mut self, roi: Roi) -> Result<(), GpuError> {
@@ -322,7 +340,7 @@ impl GpuPipe {
     }
 
     /// Clear optional controls before replacing the graph state from history.
-    pub(crate) fn reset_native_history_controls(&mut self) {
+    pub fn reset_native_history_controls(&mut self) {
         self.twins.live.fill(false);
         self.sharpening = None;
         self.set_grade(Default::default());
@@ -562,8 +580,10 @@ impl GpuPipe {
         self.native_history_uses_sigmoid = true;
         self.native_exposure_layers = None;
         if let Some(input) = self.native.take() {
-            let size = input.mosaic.size();
-            self.pool.recycle(input.mosaic, size, IMAGE);
+            if !input.resident_mosaic {
+                let size = input.mosaic.size();
+                self.pool.recycle(input.mosaic, size, IMAGE);
+            }
             if let Some(ai) = input.ai_denoised {
                 let size = ai.size();
                 self.pool.recycle(ai, size, IMAGE);
@@ -674,7 +694,7 @@ impl GpuPipe {
                 lens.input_roi(native.pre_lens_dimensions(), output)
             })
         });
-        let (rgba, w, h, scale) = self.native_camera_input(native, demosaic_roi, &mut times)?;
+        let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, &mut times)?;
         self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
@@ -788,7 +808,10 @@ impl GpuPipe {
         self.plan.take();
         self.plan.touch(Stage::ColorIn);
         let sharpening = self.sharpening.filter(|settings| settings.active());
-        let use_lab = native.shadhi.is_some() || native.local_contrast.is_some() || sharpening.is_some();
+        let use_lab = native.shadhi.is_some()
+            || native.local_contrast.is_some()
+            || sharpening.is_some()
+            || !self.grade.is_identity();
         let mut pre_mixer = None;
         let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
         if let Some(checkpoint) = checkpoint {
@@ -861,6 +884,43 @@ impl GpuPipe {
         Ok(self.native_report(stages, started, times))
     }
 
+    fn native_camera_replay(
+        &mut self,
+        native: &NativeInput,
+        roi: Option<Roi>,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let Some(stages) = &native.grouped_camera_key else {
+            return self.native_camera_input(native, roi, times);
+        };
+        if let Some(cache) = &self.grouped_camera {
+            if cache.mosaic == native.mosaic && cache.stages == *stages && cache.roi == roi {
+                let (pixels, w, h, scale) = (cache.pixels.clone(), cache.width, cache.height, cache.scale);
+                let work = self.copy_grouped_camera(&pixels);
+                return Ok((work, w, h, scale));
+            }
+        }
+        if let Some(stale) = self.grouped_camera.take() {
+            let bytes = stale.pixels.size();
+            self.pool.recycle(stale.pixels, bytes, IMAGE);
+        }
+        let (image, width, height, scale) = self.native_camera_input(native, roi, times)?;
+        let pixels = self.copy_grouped_camera(&image);
+        self.grouped_camera = Some(GroupedCamera {
+            mosaic: native.mosaic.clone(), stages: stages.clone(), roi, pixels, width, height, scale,
+        });
+        Ok((image, width, height, scale))
+    }
+
+    fn copy_grouped_camera(&mut self, source: &wgpu::Buffer) -> wgpu::Buffer {
+        let size = source.size();
+        let dest = self.pooled("resident grouped Fit camera RGB", size);
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(source, 0, &dest, 0, size);
+        self.core.queue.submit([encoder.finish()]);
+        dest
+    }
+
     fn native_camera_input(
         &mut self,
         native: &NativeInput,
@@ -893,8 +953,21 @@ impl GpuPipe {
         };
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
         let rgba = match (&native.xtrans, native.bayer_preview) {
-            (Some((cfa, mode)), _) => self.xtrans_buffer(input, iw, ih, cfa, *mode)
-                .map(|buf| (buf, iw, ih, 1.0)),
+            (Some((cfa, mode)), _) => {
+                let demosaiced = self.xtrans_buffer(input, iw, ih, cfa, *mode)?;
+                if let Some(output_roi) = demosaic_roi {
+                    let resample_input = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
+                    let resample_output = Roi::new(0, 0, output_roi.width, output_roi.height, output_roi.scale);
+                    let scaled = self.finalscale_buffer(
+                        &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, iw,
+                    )?;
+                    let bytes = demosaiced.size();
+                    self.pool.recycle(demosaiced, bytes, IMAGE);
+                    Ok((scaled, output_roi.width as u32, output_roi.height as u32, output_roi.scale))
+                } else {
+                    Ok((demosaiced, iw, ih, 1.0))
+                }
+            }
             (None, _) if demosaic_roi.is_some() => {
                 self.native_bayer_export_buffer(input, native, demosaic_roi.unwrap())
             }
@@ -932,7 +1005,16 @@ impl GpuPipe {
             )?)
         };
         let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
-        let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, native.filters, native.scaler);
+        let filters = if native.raw.is_some() {
+            lx_op_rawprepare::shifted_filters(
+                native.filters,
+                input_roi.x.max(0) as usize,
+                input_roi.y.max(0) as usize,
+            )
+        } else {
+            native.filters
+        };
+        let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, filters, native.scaler);
         if let Some(crop) = crop {
             let bytes = crop.size();
             self.pool.recycle(crop, bytes, IMAGE);

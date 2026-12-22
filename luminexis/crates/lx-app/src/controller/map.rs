@@ -40,6 +40,7 @@ impl Controller {
 
     pub(super) fn wire_map(self: &Rc<Self>, ui: &MainWindow) {
         let state = ui.global::<MapState>();
+        state.set_available(true);
         let c = self.clone();
         state.on_open(move || c.open_map());
         let c = self.clone();
@@ -234,7 +235,7 @@ impl Controller {
         if let Err(error) = self.ensure_library() {
             state.set_message(error.to_string().into());
         }
-        ui.set_map_mode(true);
+        state.set_active(true);
         ui.set_settings_open(false);
         state.set_street_opt_in(TileSettings::load(&self.map_settings()).opted_in);
         let mut map = self.map.borrow_mut();
@@ -271,7 +272,7 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
-        ui.set_map_mode(false);
+        ui.global::<MapState>().set_active(false);
         ui.set_color_mode(false);
         if ui.get_library_mode() != library {
             self.toggle_library();

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="229" height="34" viewBox="0 0 229 34">
+<title>wordmark</title>
+<g transform="translate(6.75 2) scale(1)">
+<g transform="translate(0 0) scale(1)">
+<path fill="#141414" d="M1 0H6V23H19V28H1Z" />
+</g>
+<g transform="translate(23.5 0) scale(1)">
+<path fill="#141414" d="M1 0H6V17Q6 24 12 24Q18 24 18 17V0H23V17Q23 29 12 29Q1 29 1 17Z" />
+</g>
+<g transform="translate(52 0) scale(.96 1)">
+<path fill="#141414" d="M1 28V0H6L14 15L22 0H27V28H22V9L14 23L6 9V28Z" />
+</g>
+<g transform="translate(83.5 0) scale(1)">
+<path fill="#141414" d="M1 0H6V28H1Z" />
+</g>
+<g transform="translate(94 0) scale(1)">
+<path fill="#141414" d="M1 28V0H6L20 19V0H25V28H20L6 9V28Z" />
+</g>
+<g transform="translate(124.5 0) scale(1)">
+<path fill="#141414" d="M1 0H21V5H6V11H18V16H6V23H21V28H1Z" />
+</g>
+<g transform="translate(151 0) scale(1)">
+<path fill="#141414" d="M0 0H6L13 10L20 0H26L16 14L26 28H20L13 18L6 28H0L10 14Z" />
+</g>
+<g transform="translate(181 0) scale(1)">
+<path fill="#141414" d="M1 0H6V28H1Z" />
+</g>
+<g transform="translate(191.5 0) scale(1)">
+<path fill="#141414" d="M22 2V7Q17 4 11 4Q6 4 6 7Q6 10 14 12Q24 15 24 21Q24 29 12 29Q5 29 1 26V21Q7 25 12 24Q19 24 19 21Q19 18 12 16Q1 13 1 7Q1 -1 12 -1Q17 -1 22 2Z" />
+</g>
+</g>
+</svg>

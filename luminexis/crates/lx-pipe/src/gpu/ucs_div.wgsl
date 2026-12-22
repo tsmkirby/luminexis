@@ -1,14 +1,11 @@
-const native_rounding = false;
-
 fn ucs_div(a: f32, b: f32) -> f32 {
-    let q = a / b;
-    if (!native_rounding) { return q; }
-    // Recover the quotient error with a fused residual. Plain Vulkan division
+    let q = pin(a / b);
+    // Recover the quotient error with a fused residual. Plain division
     // loses low bits before the cancellations in the UCS matrix.
-    let inv = 1.0 / b;
+    let inv = pin(1.0 / b);
     if (abs(b) >= 1.17549435e-38 && abs(b) <= 3.40282347e38
         && abs(inv) >= 1.17549435e-38 && abs(q) <= 3.40282347e38) {
-        return fma(fma(-q, b, a), inv, q);
+        return pin(fma(pin(fma(-q, b, a)), inv, q));
     }
     return q;
 }

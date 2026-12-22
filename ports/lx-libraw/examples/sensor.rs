@@ -245,6 +245,26 @@ fn main() -> Result<(), Box<dyn Error>> {
                 start.elapsed().as_secs_f64(),
                 pixels,
             )
+        } else if data.get(4..12) == Some(b"ftypcrx ") {
+            let media = lx_libraw::open_crx_media(&data, shot)?;
+            let open_seconds = start.elapsed().as_secs_f64();
+            if shot >= media.raw_count {
+                let mut out = BufWriter::new(File::create(&args[3])?);
+                writeln!(out, "Sensor unpack status -3")?;
+                out.flush()?;
+                println!("{open_seconds:.9} 0");
+                return Ok(());
+            }
+            let start = Instant::now();
+            let mosaic = media.unpack(workers)?;
+            (
+                "crxLoadRaw()",
+                mosaic.width,
+                mosaic.height,
+                open_seconds,
+                start.elapsed().as_secs_f64(),
+                Sensor::Mosaic(mosaic.pixels),
+            )
         } else if let Ok(canon) = Canon::open(&data) {
             let open_seconds = start.elapsed().as_secs_f64();
             let start = Instant::now();
