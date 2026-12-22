@@ -446,6 +446,14 @@ export component MainWindow inherits Window {
     out property <length> tone-plot-height: tone.raster-height;
     out property <length> hue-plot-width: colour.raster-width;
     out property <length> hue-plot-height: colour.raster-height;
+    out property <length> tone-plot-x: tone.plot-x;
+    out property <length> tone-plot-y: tone.plot-y;
+    out property <length> tone-plot-w: tone.plot-w;
+    out property <length> tone-plot-h: tone.plot-h;
+    out property <length> hue-plot-x: colour.plot-x;
+    out property <length> hue-plot-y: colour.plot-y;
+    out property <length> hue-plot-w: colour.plot-w;
+    out property <length> hue-plot-h: colour.plot-h;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     // Stable card IDs are independent of the semantic control and pipeline order.
     in property <[int]> panel-ranks: [0, 1, 2, 3, 4];

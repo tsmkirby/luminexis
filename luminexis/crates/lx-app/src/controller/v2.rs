@@ -255,6 +255,8 @@ impl Controller {
         ui.set_tone_edges(model(tone_edges().to_vec()));
         ui.set_tone_labels(model(TONE_CONTROLS.map(|id| spec(id).label.into()).to_vec()));
         ui.set_short_tone_labels(model(SHORT_ZONES.map(Into::into).to_vec()));
+        ui.set_tone_values(model(vec![0.0; TONE_CONTROLS.len()]));
+        ui.set_tone_readouts(model(vec![slint::SharedString::default(); TONE_CONTROLS.len()]));
         let c = self.clone();
         ui.on_ribbon_hover(move |strip, i| c.hover_range(strip, i));
         let c = self.clone();
