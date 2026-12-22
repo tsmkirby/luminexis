@@ -1,5 +1,31 @@
 # P6-26 Mask groups, thumbnails and shortcuts
 
+## Part 3
+
+### Texture and Dehaze replay
+
+- The first Texture difference occurred in the unblended Lab output. Both implementations received identical four-channel input at the first atrous instance on the 480 × 270 Fit ROI. The inherited-only instance differed in 22,616 lightness samples before the blend. The group and leaf had the same parameter bytes as their respective ungrouped Presence edits, including the Texture curve and mix. The test now asserts this for each Presence control and instance.
+- The shipped `get_scales.isra.0` in `introspection_atrous.c.obj` computes the reciprocal of `logf` with `divss` and then multiplies by ln(2) with `mulss`. The port divided ln(2) directly by `logf`. The intermediate rounding changes four of the twelve lightness gains for the two curves at this scale. Restoring the shipped order matches every gain and all 2,592,000 unblended lanes across five captured atrous invocations.
+- Darktable renders the drawn group on the module output ROI. The circle feather uses its scale-dependent raster grid in `circle.c`. The separate module feather radius is zero in these histories. The second Texture instance received bit-identical blend alpha from the first in the failing capture. In `pixelpipe_hb.c`, optional module tiling runs before the full-ROI blend. Atrous supplies the overlap in `tiling_callback`, and the wavelet kernel clamps image edges. The captured Fit replay used the whole ROI and matched before blend with the original padding and mask code.
+- Darktable's Dehaze dark channel uses local minima, and the two candidate passes write to fixed halves of the statistics buffer. Its `_ambient_light` uses an OpenMP float sum for the selected RGB pixels. With eight darktable workers, the isolated Dehaze case differed from native in 31,585 lanes. At one worker it matched. The native port already uses a fixed scan order for quantile selection and the RGB sum. The strict test now starts the shipped CPU oracle in an isolated process with OpenMP limited to one worker while retaining the requested `LX_THREADS` for the native render.
+
+### Verification
+
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app --lib grouped_presence_inherited_and_own_replays_in_darktable -- --test-threads=1 --nocapture` passed at each of `LX_THREADS=1` and `LX_THREADS=8`. Each run compared five 518,400-lane frames and found zero differing bit patterns. The inherited-only digest was `3de96985624cfadc90983a4ca1e01a013c77c0b7199900c6a9e18f3a971c58c0`. The inherited-plus-own digest was `6bcc132a48cb4b609ba387b9d7690e3e237f88f99f5d2788ee09dd95e181e5af`. Both digests matched across worker counts. The Texture, Clarity and Dehaze comparisons each had zero mismatches.
+- `cargo test --offline --locked --manifest-path ports/lx-blend/Cargo.toml --no-fail-fast -- --test-threads=1 --nocapture` passed two tests. The same command with the Atrous and Haze Removal manifests passed one and two tests respectively, using the P5-34 shipped CPU captures.
+- The Vulkan Presence twin compared 135,896 lanes with the shipped OpenCL captures. All 20,732 Atrous lanes matched exactly. The largest Haze Removal error was `5.9604645e-8` against the existing `1e-5` bound.
+- `cargo test --offline --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe --no-fail-fast -- --test-threads=1 --nocapture` exited successfully with three build jobs, six render workers and offscreen presentation. `lx-app` passed 105 tests with 17 existing ignores across 40 targets. `lx-pipe` passed 117 tests with 22 existing ignores across 25 targets. This run included the ungrouped Presence UI and export tests. The test logs are under `D:/Dev-temp/luminexis/P6-26/`.
+- Before and after SHA-256 manifests agreed for all 191 corpus and runtime files, including the shared bridge and both copies of the shipped darktable core. The manifest SHA-256 was `7A5A9CA9A9637778C4C836872DBF86D6D644461EFA86374F3A0A83281EB0CEB0`. The installed and staged Atrous plugin SHA-256 values also matched.
+- Removed private oracle builds, stage captures, review artifacts and stale test scratch. The redirected target finished at 15,175,601,346 bytes (14.13 GiB). The pre-existing worktree target was 671,818,431 bytes (0.63 GiB).
+
+### Speed and remaining work
+
+The grouped exposure speed table in Part 2 records the shipped CPU and OpenCL baselines and the native Vulkan timings. Grouped Presence uses the native CPU history path. A grouped Presence comparison against OpenCL needs per-instance GPU scheduling at the Presence module checkpoints. The existing OpenCL twin covers individual modules.
+
+The six-worker RTX 4090 regression run measured 27.42 ms for the first grouped 1600 × 900 frame with a warm Bayer checkpoint and 49.55 ms median across five exposure edits through readback. Across seven frames and 40,320,000 lanes, the maximum CPU/GPU difference was `3.1590462e-6`.
+
+Windows qualification uses the shipped darktable DLL. The Rust fix uses the existing portable path and adds no platform API or dependency. macOS and Metal qualification need a Mac build and device run. Grouped clipboard verification remains with the P6-19 integration.
+
 ## Part 2
 
 ### Implementation
@@ -37,7 +63,7 @@ The benchmark used the private adapter under `D:/Dev-temp/luminexis/P6-26/target
 
 ### Remaining and blockers
 
-- **Bit-exact grouped Presence.** The combined histories fail the strict comparison. The largest observed residuals at one worker were `7.748604e-7` for inherited and `1.072884e-6` for stacked. At eight workers they were `2.689660e-6` and `3.837049e-6`. The shipped Haze Removal ambient-light reduction uses OpenMP floating-point sums. The native port uses a fixed reduction order. The Texture residual needs a stage-by-stage comparison on this RAW fixture, and the Dehaze gate needs an agreed canonical reference to retain native worker invariance.
+- **Bit-exact grouped Presence, resolved in Part 3.** The largest residuals in Part 2 at one worker were `7.748604e-7` for inherited and `1.072884e-6` for stacked. At eight workers they were `2.689660e-6` and `3.837049e-6`.
 - **GPU coverage scope.** The integrated graph qualifies drawn exposure on supported Bayer histories. Grouped Presence, local sharpening and other extended adjustments still need per-instance GPU scheduling at their module checkpoints. Capture sharpening, live grading, lens/rotation/crop registration and raster or refined groups still need integrated graph support. The current route retains the native CPU renderer for those cases.
 - **Metal.** The new coverage and cache use wgpu and add no Windows-only dependency or API. The shipped oracle and Vulkan measurements used Windows. The macOS build and Metal device qualification remain pending.
 - **Scratch cleanup.** The command policy rejected recursive PowerShell `Remove-Item`, including the literal path `D:/Dev-temp/luminexis/P6-26/target/grouped-speed`. The private benchmark runtime and stale `opencl-oracle`, `test-tmp` and `artifacts` directories remain. The final redirected target contains 15,570,024,356 bytes (14.50 GiB). The existing worktree target contains 671,818,431 bytes (0.63 GiB).
@@ -96,7 +122,7 @@ The 280 × 176 software UI fixture took **60.50 ms** from a settled frame throug
 
 ## Proposed STATUS row
 
-P6-26 · Mask groups, thumbnails and shortcuts · Partial. Develop supports nested groups, inherited and own adjustments including Presence, move and ungroup, history and export, live thumbnails, and Shift+W. Native Vulkan renders grouped drawn exposure on supported Bayer histories. Bit-exact Texture and Dehaze replay, broader GPU coverage, and grouped clipboard verification remain open.
+P6-26 · Mask groups, thumbnails and shortcuts · Partial. Develop supports nested groups, inherited and own adjustments including Presence, move and ungroup, history and export, live thumbnails, and Shift+W. Grouped Texture, Clarity and Dehaze match the shipped single-worker darktable reference bit for bit at one and eight native workers. Native Vulkan renders grouped drawn exposure on supported Bayer histories. Broader GPU coverage and grouped clipboard verification remain open.
 
 ## Proposed README text
 

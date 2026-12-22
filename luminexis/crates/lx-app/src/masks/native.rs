@@ -671,7 +671,15 @@ mod tests {
 
     #[test]
     fn grouped_presence_inherited_and_own_replays_in_darktable() {
-        if crate::test_support::run_isolated() { return; }
+        if crate::test_support::run_isolated_with(|command| {
+            // Haze Removal sums ambient light with an OpenMP float reduction.
+            // Use its one-worker result as the oracle for every LX_THREADS value.
+            command.env("OMP_NUM_THREADS", "1")
+                .env("OMP_THREAD_LIMIT", "1")
+                .env("OMP_DYNAMIC", "FALSE");
+        }) {
+            return;
+        }
         let directory = crate::test_support::scratch("grouped-presence-");
         let original = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
@@ -711,13 +719,21 @@ mod tests {
             }
             assert!(needed(&layers));
             append(&source, &mut history, &layers).unwrap();
-            for operation in ["atrous", "bilat", "hazeremoval"] {
+            for control in presence::IDS {
+                let inherited = presence::edit(control, 35.0).unwrap();
+                let own_edit = presence::edit(control, 60.0).unwrap();
+                let operation = inherited.operation;
                 let rows: Vec<_> = history.order().entries().iter()
                     .filter(|id| id.operation == operation && id.priority > 0)
                     .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap())
                     .collect();
                 let names: Vec<_> = rows.iter().map(|row| row.instance_name.as_str()).collect();
                 assert_eq!(names, if own { &["Group 1", "Mask 3"][..] } else { &["Group 1"][..] });
+                // Group and leaf instances use the same parameter bytes as global Presence.
+                assert_eq!(rows[0].params, inherited.params);
+                if own {
+                    assert_eq!(rows[1].params, own_edit.params);
+                }
                 assert!(rows.iter().all(|row| {
                     history.blend_params(&row.instance).unwrap().mask_mode
                         == BlendParams::UNIFORM | BlendParams::DRAWN
