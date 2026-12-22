@@ -38,6 +38,10 @@ export component Pill inherits Rectangle {
         }
     }
     hit := TouchArea { enabled: root.enabled; clicked => { button-focus.focus(); root.activated(); } }
+    out property <bool> hovered: hit.has-hover;
+    out property <bool> focused: button-focus.has-focus;
+    out property <length> center-x: self.absolute-position.x + self.width / 2;
+    out property <length> center-y: self.absolute-position.y + self.height / 2;
     if root.tooltip != "" && (hit.has-hover || button-focus.has-focus): Rectangle {
         height: 22px; y: -24px; width: tip.preferred-width + 12px; x: root.width - self.width;
         border-radius: Tokens.radius; border-width: 1px; border-color: Tokens.border-strong;
@@ -322,6 +326,9 @@ export component LiveWheel inherits Rectangle {
     out property <length> amount-marker-y: amount-slider.marker-y;
     out property <length> advice-x: harmony-card.absolute-position.x + harmony-card.width / 2;
     out property <length> advice-y: harmony-card.absolute-position.y + harmony-card.height / 2;
+    in property <int> chip-probe: 0;
+    out property <length> chip-x: chip-probe == 0 ? auto-chip.center-x : chip-probe == 1 ? complementary-chip.center-x : chip-probe == 2 ? analogous-chip.center-x : chip-probe == 3 ? split-chip.center-x : chip-probe == 4 ? triadic-chip.center-x : chip-probe == 5 ? tetradic-chip.center-x : square-chip.center-x;
+    out property <length> chip-y: chip-probe == 0 ? auto-chip.center-y : chip-probe == 1 ? complementary-chip.center-y : chip-probe == 2 ? analogous-chip.center-y : chip-probe == 3 ? split-chip.center-y : chip-probe == 4 ? triadic-chip.center-y : chip-probe == 5 ? tetradic-chip.center-y : square-chip.center-y;
     in property <int> amount: 100;
     in property <bool> amount-ready;
     in property <int> best-amount: -1;
@@ -331,7 +338,18 @@ export component LiveWheel inherits Rectangle {
     callback zones-change(int, int);
     callback harmony-select(int);
     callback harmony-hover(bool);
+    callback harmony-chip-hover(int);
     callback harmony-apply();
+    property <bool> chips-ready: !root.local && root.enabled && root.harmony-scores.length == 7;
+    property <int> preview-chip:
+        chips-ready && (auto-chip.hovered || auto-chip.focused) ? 0 :
+        chips-ready && (complementary-chip.hovered || complementary-chip.focused) ? 1 :
+        chips-ready && (analogous-chip.hovered || analogous-chip.focused) ? 2 :
+        chips-ready && (split-chip.hovered || split-chip.focused) ? 3 :
+        chips-ready && (triadic-chip.hovered || triadic-chip.focused) ? 4 :
+        chips-ready && (tetradic-chip.hovered || tetradic-chip.focused) ? 5 :
+        chips-ready && (square-chip.hovered || square-chip.focused) ? 6 : -1;
+    changed preview-chip => { root.harmony-chip-hover(self.preview-chip); }
     in property <bool> enabled;
     out property <length> dial-x: dial.absolute-position.x;
     out property <length> dial-y: dial.absolute-position.y;
@@ -439,17 +457,59 @@ export component LiveWheel inherits Rectangle {
         if root.handles.length == 3 && (root.handles[0].clamped || root.handles[1].clamped || root.handles[2].clamped): Text {
             text: "! Clamped to available grading range"; color: Tokens.advice; font-size: 11px;
         }
-        for row in (root.local ? 0 : 2): HorizontalLayout {
-            spacing: 4px;
-            for label[n] in (row == 0 ? ["Auto", "Complementary", "Analogous"] : ["Split-comp.", "Triadic", "Tetradic", "Square"]): Pill {
-                property <int> index: row == 0 ? n : n + 3;
-                label: label; height: 24px; compact: true;
-                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[self.index] : "";
-                enabled: root.enabled && root.harmony-scores.length == 7;
-                selected: root.harmony-selected == self.index;
-                accessible-role: button;
-                accessible-label: label + " " + self.key-label;
-                activated => { root.harmony-select(self.index); }
+        HorizontalLayout {
+            visible: !root.local; height: root.local ? 0px : 24px; spacing: 4px;
+            auto-chip := Pill {
+                label: "Auto"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[0] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 0;
+                accessible-role: button; accessible-label: "Auto " + self.key-label;
+                activated => { root.harmony-select(0); }
+            }
+            complementary-chip := Pill {
+                label: "Complementary"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[1] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 1;
+                accessible-role: button; accessible-label: "Complementary " + self.key-label;
+                activated => { root.harmony-select(1); }
+            }
+            analogous-chip := Pill {
+                label: "Analogous"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[2] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 2;
+                accessible-role: button; accessible-label: "Analogous " + self.key-label;
+                activated => { root.harmony-select(2); }
+            }
+        }
+        HorizontalLayout {
+            visible: !root.local; height: root.local ? 0px : 24px; spacing: 4px;
+            split-chip := Pill {
+                label: "Split-comp."; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[3] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 3;
+                accessible-role: button; accessible-label: "Split-complementary " + self.key-label;
+                activated => { root.harmony-select(3); }
+            }
+            triadic-chip := Pill {
+                label: "Triadic"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[4] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 4;
+                accessible-role: button; accessible-label: "Triadic " + self.key-label;
+                activated => { root.harmony-select(4); }
+            }
+            tetradic-chip := Pill {
+                label: "Tetradic"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[5] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 5;
+                accessible-role: button; accessible-label: "Tetradic " + self.key-label;
+                activated => { root.harmony-select(5); }
+            }
+            square-chip := Pill {
+                label: "Square"; height: 24px; compact: true;
+                key-label: root.harmony-scores.length == 7 ? root.harmony-scores[6] : "";
+                enabled: chips-ready; selected: root.harmony-selected == 6;
+                accessible-role: button; accessible-label: "Square " + self.key-label;
+                activated => { root.harmony-select(6); }
             }
         }
         harmony-card := Rectangle {

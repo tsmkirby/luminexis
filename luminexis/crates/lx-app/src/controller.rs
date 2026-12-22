@@ -1154,11 +1154,12 @@ impl Controller {
         let harmony_preview = i.shell.harmony.image();
         let wheel = i.shell.harmony.wheel();
         let harmony_visible = !i.before_held && harmony_preview.is_some();
-        let preview = harmony_preview.or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
+        let preview = harmony_preview.clone().or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
         let img = if i.before_held { i.before_img.clone().or_else(|| i.live_img.clone()) }
             else { preview.or_else(|| i.live_img.clone()) };
         let before = i.before_img.clone();
         let held = i.before_held;
+        let live = i.live_img.clone();
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(img) = img {
@@ -1166,6 +1167,19 @@ impl Controller {
             }
             ui.set_before_view(held);
             ui.set_harmony_previewing(harmony_visible);
+            if ui.get_color_mode() {
+                let photo = if harmony_visible {
+                    harmony_preview.clone().unwrap_or_default()
+                } else {
+                    live.clone().unwrap_or_default()
+                };
+                let view = ui.global::<crate::ColorState>();
+                let mut current = view.get_current();
+                if current.photo != photo {
+                    current.photo = photo;
+                    view.set_current(current);
+                }
+            }
             if let Some(wheel) = wheel {
                 ui.set_wheel_image(wheel);
             }
