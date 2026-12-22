@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::TransactionBehavior;
+use rusqlite::{Transaction, TransactionBehavior};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
@@ -9,6 +9,14 @@ pub struct EditStep<T> {
     pub label: String,
     pub timestamp_us: i64,
     pub state: T,
+}
+
+pub struct EditWrite<'a> {
+    pub photo: Option<(PhotoId, &'a Path)>,
+    pub source: Option<&'a FileRecord>,
+    pub revision: i64,
+    pub cursor: i64,
+    pub steps: &'a [EditStep<&'a [u8]>],
 }
 
 pub struct SavedHistory<T> {
@@ -91,10 +99,24 @@ impl Catalogue {
         cursor: i64,
         steps: &[EditStep<&[u8]>],
     ) -> Result<PhotoId> {
+        Ok(self.save_edits(&[EditWrite { photo, source, revision, cursor, steps }])?[0])
+    }
+
+    /// Commit every photo's history update or roll back the entire selection.
+    pub fn save_edits(&mut self, writes: &[EditWrite<'_>]) -> Result<Vec<PhotoId>> {
         self.require_writable()?;
+        let store = &self.store;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = writes.iter().map(|write| Self::write_edit(&tx, store, write))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    fn write_edit(tx: &Transaction<'_>, store: &Path, write: &EditWrite<'_>) -> Result<PhotoId> {
+        let EditWrite { photo, source, revision, cursor, steps } = *write;
         let id = match (photo, source) {
             (Some((id, path)), _) => {
                 if !tx.query_row(
@@ -108,7 +130,7 @@ impl Catalogue {
             }
             (None, Some(file)) => {
                 let parent = file.path.parent().ok_or("Source has no parent folder")?;
-                if parent.starts_with(&self.store) {
+                if parent.starts_with(store) {
                     return Err(
                         "Photos inside the catalogue store cannot be registered as sources".into(),
                     );
@@ -127,7 +149,7 @@ impl Catalogue {
                             "Catalogue source changed before the edit could be saved".into()
                         );
                     }
-                    None => upsert(&tx, root_id(&tx, parent)?, file)?,
+                    None => upsert(tx, root_id(tx, parent)?, file)?,
                 }
             }
             _ => return Err("Missing photo identity for edit history".into()),
@@ -149,7 +171,7 @@ impl Catalogue {
                 return Err("Invalid edit tree root".into());
             }
             if let Some(parent) = step.parent {
-                if !step_exists(&tx, id, parent)? {
+                if !step_exists(tx, id, parent)? {
                     return Err("Edit step is missing its parent".into());
                 }
             }
@@ -158,7 +180,7 @@ impl Catalogue {
                 params![id, step.id, step.parent, step.label, step.timestamp_us, step.state, checksum(step).as_bytes().as_slice()],
             )?;
         }
-        if !step_exists(&tx, id, cursor)? {
+        if !step_exists(tx, id, cursor)? {
             return Err("Edit cursor points to a missing step".into());
         }
         if steps.is_empty() {
@@ -190,7 +212,6 @@ impl Catalogue {
                 head_checksum(id, cursor, revision).as_bytes().as_slice()
             ],
         )?;
-        tx.commit()?;
         Ok(id)
     }
 

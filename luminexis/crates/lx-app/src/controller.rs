@@ -18,6 +18,7 @@ mod settings;
 mod sharpening;
 mod defringe;
 mod v2;
+mod edit_sync;
 
 use crate::edit::History;
 use crate::edit_storage::{EditStorage, Event as EditEvent};
@@ -88,6 +89,7 @@ pub struct Controller {
     library: RefCell<Option<library::LibraryController>>,
     library_store: RefCell<Option<PathBuf>>,
     edit_storage: RefCell<EditStorage>,
+    edit_sync: RefCell<edit_sync::EditSync>,
     edit_key: Cell<u64>,
     active_edit_key: Cell<Option<u64>>,
     edit_save_error: RefCell<Option<String>>,
@@ -116,6 +118,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
+        && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
         && a.mask_layers == b.mask_layers
@@ -297,6 +300,7 @@ impl Controller {
                 .or_else(|| (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")))
                 .or_else(|| lx_library::Catalogue::default_store().ok())),
             edit_storage: RefCell::new(EditStorage::new()),
+            edit_sync: RefCell::new(edit_sync::EditSync::default()),
             edit_key: Cell::new(0),
             active_edit_key: Cell::new(None),
             edit_save_error: RefCell::new(None),
@@ -429,11 +433,13 @@ impl Controller {
         self.wire_library(ui);
         self.wire_map(ui);
         self.wire_menu(ui);
+        self.wire_edit_sync(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
     }
 
     pub fn load(&self, raw: &Path) {
+        if self.settings_busy() { return; }
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -489,7 +495,7 @@ impl Controller {
 
     pub fn is_loaded(&self) -> bool {
         let i = self.inner.borrow();
-        i.history.is_some() && !i.shell.loading()
+        i.history.is_some() && !i.shell.loading() && !self.settings_busy()
     }
     /// A snapshot of the current semantic state.
     pub fn state(&self) -> SemanticState {
@@ -639,11 +645,9 @@ impl Controller {
     }
 
     pub fn control_reset(&self, idx: usize) {
-        if idx >= ALL.len() {
-            return;
+        if let Some(&id) = ALL.get(idx) {
+            self.edit(|state| state.reset(id));
         }
-        let n = spec(ALL[idx]).neutral;
-        self.control_commit(idx, n);
     }
 
     pub fn control_typed(&self, idx: usize, text: &str) {
@@ -764,6 +768,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        if self.batch_history(true, false) { return; }
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
         if let Some(s) = s {
@@ -773,6 +778,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        if self.batch_history(false, false) { return; }
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
         if let Some(s) = s {
@@ -862,6 +868,12 @@ impl Controller {
 
     /// Record one edit, then reuse the displayed or in-flight full-fit render if it matches.
     fn commit_current(&self) {
+        if self.settings_busy() { return; }
+        let states = self.auto_sync_enabled().then(|| {
+            let inner = self.inner.borrow();
+            inner.history.as_ref().map(|history| (history.current(), inner.state.clone()))
+        }).flatten();
+        if states.is_some_and(|(before, next)| self.commit_auto_sync(&before, &next)) { return; }
         let mut i = self.inner.borrow_mut();
         let st = i.state.clone();
         if let Some(h) = i.history.as_mut() {
@@ -1189,10 +1201,14 @@ impl Controller {
 
     fn pump_edit_storage(&self) -> bool {
         let mut changed = false;
-        let mut storage = self.edit_storage.borrow_mut();
-        while let Ok(event) = storage.events.try_recv() {
+        loop {
+            let event = {
+                let mut storage = self.edit_storage.borrow_mut();
+                let Ok(event) = storage.events.try_recv() else { break; };
+                storage.finished();
+                event
+            };
             changed = true;
-            storage.finished();
             match event {
                 EditEvent::Saved { store, id, edited } => self.library_edit_saved(&store, id, edited),
                 EditEvent::Failed { key, error } => {
@@ -1211,6 +1227,7 @@ impl Controller {
                     }
                 }
                 EditEvent::Skipped => {}
+                EditEvent::Batch(result) => self.finish_settings(*result),
             }
         }
         changed

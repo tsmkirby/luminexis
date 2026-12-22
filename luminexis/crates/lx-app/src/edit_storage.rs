@@ -8,6 +8,9 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod transfer;
+pub(crate) use transfer::{BatchAction, BatchRequest, BatchResult, CursorMove, SettingsSource};
+
 type Step = EditStep<Arc<SemanticState>>;
 
 fn load_history(catalogue: &Catalogue, id: PhotoId) -> lx_library::Result<lx_library::SavedHistory<SemanticState>> {
@@ -37,6 +40,7 @@ enum Request {
         cursor: i64,
     },
     Release(u64),
+    Batch(Box<BatchRequest>),
     Flush(mpsc::Sender<()>),
     Quit,
 }
@@ -59,6 +63,7 @@ pub(crate) enum Event {
         error: String,
     },
     Skipped,
+    Batch(Box<Result<BatchResult, String>>),
 }
 
 struct Binding {
@@ -112,6 +117,10 @@ impl EditStorage {
 
     pub fn select(&mut self, key: u64, cursor: i64) {
         self.enqueue(Request::Select { key, cursor });
+    }
+
+    pub fn batch(&mut self, request: BatchRequest) {
+        self.enqueue(Request::Batch(Box::new(request)));
     }
 
     fn enqueue(&mut self, request: Request) {
@@ -197,6 +206,11 @@ fn run(rx: mpsc::Receiver<Request>, events: mpsc::Sender<Event>) {
             }
             Request::Release(key) => {
                 bindings.remove(&key);
+            }
+            Request::Batch(request) => {
+                let result = transfer::run(&mut catalogues, &mut bindings, *request)
+                    .map_err(|error| error.to_string());
+                let _ = events.send(Event::Batch(Box::new(result)));
             }
             Request::Flush(reply) => {
                 let _ = reply.send(());
@@ -429,6 +443,7 @@ mod tests {
                 Event::Saved { id: actual, .. } => assert_eq!(actual, id),
                 Event::Failed { error, .. } => panic!("{error}"),
                 Event::Skipped => panic!("Queued edit was skipped"),
+                Event::Batch(_) => panic!("Unexpected batch result"),
             }
         }
         let mut load = Vec::new();

@@ -967,6 +967,18 @@ fn tint(photo: &lx_library::Photo) -> Color {
 }
 
 impl Controller {
+    pub(super) fn library_settings_selection(&self) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let library = self.library.borrow();
+        let Some(lib) = library.as_ref() else { return (None, Vec::new()); };
+        let current = lib.model.selected().map(|photo| photo.file.path.clone());
+        let mut targets: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id))
+            .filter_map(|id| lib.model.photos.get(id).map(|photo| photo.file.path.clone())).collect();
+        if let Some(path) = &current {
+            if targets.is_empty() { targets.push(path.clone()); }
+        }
+        (current, targets)
+    }
+
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
         self.map.borrow_mut().index_revision = None;
         let store = catalogue.store().to_owned();
@@ -1034,7 +1046,7 @@ impl Controller {
                 lib.attempted.remove(&id);
                 lib.images.remove(&id);
                 lib.thumbnail_paths.remove(&id);
-                lib.request_pending |= lib.model.active;
+                lib.request_pending |= lib.model.active || lib.filmstrip_visible.contains(&id);
             } else {
                 lib.catalogue_changed = true;
             }
@@ -1372,6 +1384,9 @@ impl Controller {
                 let photo = lib.model.selected()?;
                 let path = photo.file.path.clone();
                 let mut ids = lib.model.deck();
+                let selected: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id)).copied().collect();
+                let burst = selected.len() <= 1 && ids.len() > 1;
+                if selected.len() > 1 { ids = selected.clone(); }
                 if ids.is_empty() {
                     ids.push(photo.id);
                 }
@@ -1387,10 +1402,13 @@ impl Controller {
                     .collect::<Vec<_>>();
                 lib.filmstrip = ids;
                 lib.filmstrip_visible = lib.filmstrip.iter().take(4).copied().collect();
-                Some((path, deck))
+                let selected_paths = selected.iter().filter_map(|id| lib.model.photos.get(id))
+                    .map(|photo| photo.file.path.clone()).collect();
+                Some((path, deck, selected_paths, burst))
             });
-            if let Some((path, deck)) = data {
-                c.add_library_roll(deck);
+            if let Some((path, deck, selected, burst)) = data {
+                c.add_library_roll(deck, burst);
+                c.set_roll_selection(selected);
                 c.toggle_library();
                 c.load(&path);
             }
@@ -1419,9 +1437,13 @@ impl Controller {
                 return;
             }
             lib.motion_pending = Some(std::time::Instant::now());
+            let previous = lib.model.selected().map(|photo| photo.file.path.clone());
             if let Err(error) = action(lib) {
                 ui.global::<LibraryState>()
                     .set_message(error.to_string().into());
+            }
+            if previous.as_deref() != lib.model.selected().map(|photo| photo.file.path.as_path()) {
+                self.edit_sync.borrow_mut().previous_library = previous;
             }
             lib.show(&ui, true);
             ui.invoke_focus_keys();

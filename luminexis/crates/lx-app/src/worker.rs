@@ -72,6 +72,19 @@ fn open_native_masks(path: &Path) -> Result<lx_pipe::raw_input::RawSource, Strin
         .map_err(|error| format!("Native adjustment masks require a supported RAW photo: {error}"))
 }
 
+/// Prepare the same owned parameter defaults without opening a bridge image.
+pub(crate) fn native_edit_root(path: &Path) -> Result<SemanticState, String> {
+    let raster = path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+        matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp")
+    });
+    let mut history = if raster {
+        lx_history::History::load(Default::default(), Default::default())
+    } else {
+        open_native_masks(path)?.history(Default::default())
+    }.map_err(|error| error.to_string())?;
+    Applier::prepare_history(&mut history).map(|(_, root)| root)
+}
+
 fn native_mask_history(
     source: &lx_pipe::raw_input::RawSource,
     state: &SemanticState,
@@ -362,7 +375,9 @@ struct Applier {
     loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 4] = ["toneequal", "colorbalancergb", "colorequal", "shadhi"];
+const ADDED_MODULES: [&str; 6] = [
+    "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
+];
 
 trait EditHistory {
     fn module_rows(&self) -> Result<Vec<(String, bool)>, String>;

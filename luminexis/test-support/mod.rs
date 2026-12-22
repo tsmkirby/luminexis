@@ -12,11 +12,15 @@ pub const COMPLETION: Duration = Duration::from_secs(480);
 pub fn scratch(prefix: &str) -> tempfile::TempDir {
     // Build the path without `..` components: the Windows shell's file
     // operations (Recycle Bin) reject such paths with E_INVALIDARG.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .expect("crate lives two levels below the workspace")
-        .join("target")
+    let root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("crate lives two levels below the workspace")
+                .join("target")
+        })
         .join("test-tmp");
     std::fs::create_dir_all(&root).expect("create test scratch root");
     tempfile::Builder::new()

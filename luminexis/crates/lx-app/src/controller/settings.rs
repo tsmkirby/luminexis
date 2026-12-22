@@ -147,6 +147,10 @@ pub(super) fn load_navigator(path: &Path) -> u32 {
     load_size(path, &NAVIGATOR_SIZES, 188)
 }
 
+pub(super) fn load_navigator_mode(path: &Path) -> u32 {
+    load_size(path, &[0, 1, 2], 0)
+}
+
 fn load_size(path: &Path, choices: &[u32], default: u32) -> u32 {
     fs::read_to_string(path).ok().and_then(|v| v.trim().parse().ok())
         .filter(|v| choices.contains(v)).unwrap_or(default)
