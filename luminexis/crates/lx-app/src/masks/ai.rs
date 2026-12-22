@@ -135,10 +135,7 @@ pub(crate) fn run(
         }
         AiKind::People => {
             let presets = sam3::Presets::of(&store).map_err(super::error)?;
-            // Half-precision image encoding on WebGPU can move presence past
-            // GreyCard's comparison bound. The decoder meets it with CPU features.
-            let mut sam = Sam3::load_with_providers(&store, &[Provider::Cpu], providers)
-                .map_err(super::error)?;
+            let mut sam = Sam3::load(&store, providers).map_err(super::error)?;
             let luma = picture.luma();
             let mut crop = |rect: sam3::Rect| {
                 let mut pixels = Vec::with_capacity((rect.x1 - rect.x0) * (rect.y1 - rect.y0) * 3);

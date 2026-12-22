@@ -28,7 +28,7 @@ lx-core = { path = "../lx-core" }
 lx-op-exposure = { path = "../../../ports/lx-op-exposure" }
 lx-op-sigmoid = { path = "../../../ports/lx-op-sigmoid" }
 lx-semantic = { path = "../lx-semantic" }
-lx-pipe = { path = "../lx-pipe" }
+lx-pipe = { path = "../lx-pipe", features = ["ai-denoise"] }
 lx-history = { path = "../lx-history" }
 lx-mask = { path = "../lx-mask" }
 lx-ai = { path = "../lx-ai", default-features = false }
