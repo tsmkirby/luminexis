@@ -143,7 +143,10 @@ pub(super) const MODEL_IDS: &[(u32, &str)] = &[
     (0x80000487, "EOS R8"),
     (0x80000495, "EOS R1"),
     (0x80000496, "EOS R5 Mark II"),
+    (0x80000497, "PowerShot V1"),
     (0x80000498, "EOS R100"),
+    (0x80000516, "EOS R50 V"),
+    (0x80000518, "EOS R6 Mark III"),
 ];
 
 pub(super) struct Calibration {
@@ -552,6 +555,14 @@ pub(super) const CALIBRATIONS: &[Calibration] = &[
         maximum: 0,
         matrix: [
             9766, -2953, -1254, -4276, 12116, 2433, -437, 1336, 5131, 0, 0, 0,
+        ],
+    },
+    Calibration {
+        prefix: "EOS R6 Mark III",
+        black: 0,
+        maximum: 0,
+        matrix: [
+            8309, -1786, -1095, -4851, 12736, 2353, -956, 1911, 5534, 0, 0, 0,
         ],
     },
     Calibration {
@@ -1290,6 +1301,14 @@ pub(super) const CALIBRATIONS: &[Calibration] = &[
         maximum: 0,
         matrix: [
             13161, -5451, -1344, -1989, 10654, 1531, -47, 1271, 4955, 0, 0, 0,
+        ],
+    },
+    Calibration {
+        prefix: "PowerShot V1",
+        black: 0,
+        maximum: 0,
+        matrix: [
+            12600, -4747, -2027, -6110, 15868, -29, 110, 479, 6011, 0, 0, 0,
         ],
     },
     Calibration {
