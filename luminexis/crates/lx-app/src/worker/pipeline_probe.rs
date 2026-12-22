@@ -1,8 +1,7 @@
 //! Offscreen probe for the staged native history route.
 
-use super::{Applier, BridgeHistory, EditHistory};
+use super::{Applier, EditHistory};
 use super::native_gpu::PreparedGpu;
-use lx_dtbridge::{Engine, RenderSize};
 use lx_semantic::{ControlId, RenderingCharacter, mixer};
 use std::borrow::Borrow;
 use std::path::Path;
@@ -17,17 +16,10 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
     }
     let started = Instant::now();
     let timing = std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some();
-    let engine = match backend.unwrap_or(super::Worker::DEFAULT_ENGINE) {
-        "bridge" => {
-            let paths = crate::default_paths();
-            Some(
-                Engine::start(&paths.runtime, &paths.config, &paths.cache)
-                    .map_err(|error| error.to_string())?,
-            )
-        }
-        "native" | "native-gpu" => None,
+    match backend.unwrap_or(super::Worker::DEFAULT_ENGINE) {
+        "native" | "native-gpu" | "native-vulkan" => {}
         backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
-    };
+    }
     let native_gpu = backend == Some("native-gpu")
         && std::env::var("LX_GPU").as_deref() != Ok("off");
     let prewarm = native_gpu && std::env::var_os("LX_PIPELINE_PROBE_PREWARM").is_some();
@@ -66,176 +58,127 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     for (index, path) in paths.iter().enumerate() {
         let first_start = (timing && index == 0).then_some(started);
-        let result = match &engine {
-            Some(engine) => engine.load(path).map_err(|e| e.to_string()).and_then(|id| {
-                if let Some(sidecar) = &sidecar {
-                    engine.apply_xmp(id, sidecar).map_err(|e| e.to_string())?;
-                    let history = BridgeHistory(engine, id);
-                    let case = if history.module_rows()?.iter().any(|(name, enabled)| name == "lens" && *enabled) {
-                        "lens"
-                    } else {
-                        "masked"
-                    };
-                    snapshot(path, case, &history, &[])?;
-                    frame(path, &format!("{case}-fit"), || {
-                        engine.preview_render(id, RenderSize::Fit(1600, 1600))
-                    });
-                    frame(path, &format!("{case}-full"), || engine.render(id, RenderSize::Full));
-                    return Ok(());
-                }
-                if frame_mode.as_deref() == Some("full-first") {
-                    bridge_frame_with_start(path, "full", first_start, || engine.render(id, RenderSize::Full));
-                    return Ok(());
-                }
-                let mut history = BridgeHistory(engine, id);
-                if frame_mode.is_some() {
-                    // Record stock reference frames even if settings replay fails.
-                    bridge_frame_with_start(path, "fit", first_start, || {
-                        engine.preview_render(id, RenderSize::Fit(1600, 1600))
-                    });
-                    if frame_mode.as_deref() == Some("warm") {
-                        frame(path, "warm-fit", || {
-                            engine.preview_render(id, RenderSize::Fit(1600, 1600))
-                        });
-                    }
-                    frame(path, "full", || engine.render(id, RenderSize::Full));
-                    if frame_mode.as_deref() == Some("warm") {
-                        frame(path, "warm-full", || engine.render(id, RenderSize::Full));
-                    }
-                }
-                replay(path, &mut history, |case, _| {
-                    if frame_mode.as_deref() == Some("all") {
-                        frame(path, &format!("{case}-fit"), || {
-                            engine.preview_render(id, RenderSize::Fit(1600, 1600))
-                        });
-                        frame(path, &format!("{case}-full"), || {
-                            engine.render(id, RenderSize::Full)
-                        });
-                    }
-                })
-            }),
-            None => {
-                let decode_started = Instant::now();
-                let decoded = super::native::open_source(Path::new(path));
-                if timing {
-                    eprintln!("native first decode {path} {:?}", decode_started.elapsed());
-                }
-                decoded.and_then(|mut source| {
-                    if let Some(database) = &lens_database {
-                        source.load_lens(Path::new(path), database.clone())?;
-                    }
-                    let mut history = if let Some(sidecar) = &sidecar {
-                        let xml = std::fs::read_to_string(sidecar).map_err(|e| e.to_string())?;
-                        let xmp = lx_history::read_xmp(&xml).map_err(|e| e.to_string())?;
-                        let history = lx_history::History::load_import(
-                            source.metadata.clone(),
-                            Default::default(),
-                            xmp,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        if !history.import_issues().is_empty() {
-                            return Err(format!(
-                                "invalid masked history {:?}",
-                                history.import_issues()
-                            ));
-                        }
-                        history
-                    } else {
-                        source
-                            .history(Default::default())
-                            .map_err(|e| e.to_string())?
-                    };
-                    if let Some(start) = gpu_start.take() {
-                        match start.join() {
-                            Ok(Ok(prepared)) => gpu = Some(prepared),
-                            Ok(Err(error)) => fallback = Some(error),
-                            Err(_) => fallback = Some("native Bayer prewarm panicked".to_owned()),
-                        }
-                    }
-                    let mut native = gpu.as_mut()
-                        .map(|gpu| lx_pipe::raw_prefix::NativeGpuSession::new(&mut gpu.pipe, &source));
-                    let mut first = first_start;
-                    let mut render = |history: &lx_history::History, case: &str, bounds| {
-                        frame_with_start(path, case, first.take(), || {
-                            let name = Path::new(path).file_name().unwrap().to_string_lossy();
-                            let prefix = stage_output.as_ref()
-                                .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
-                                .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
-                            let reason = if let Some(session) = &mut native {
-                                match session.render_shared(history, bounds, prefix.clone()) {
-                                    Ok(image) => {
-                                        println!("backend\t{path}\t{case}\tnative-gpu\t");
-                                        return Ok(image);
-                                    }
-                                    Err(error) => Some(error),
-                                }
-                            } else {
-                                fallback.clone()
-                            };
-                            println!("backend\t{path}\t{case}\tnative-cpu\t{}", reason.as_deref().unwrap_or_default());
-                            let mut write_error = None;
-                            let image = lx_pipe::raw_prefix::render_stages(
-                                &source,
-                                history,
-                                bounds,
-                                |stage, pixels| {
-                                    if let Some(prefix) = &prefix {
-                                        let stem = prefix.file_name().unwrap().to_string_lossy();
-                                        let destination = prefix.with_file_name(format!("{stem}-{stage}.f32"));
-                                        if let Err(error) = std::fs::write(destination, bytemuck::cast_slice(pixels)) {
-                                            write_error = Some(format!("write {stage} stage trace: {error}"));
-                                        }
-                                    }
-                                    if trace {
-                                        use sha2::{Digest, Sha256};
-                                        let packed = Sha256::digest(bytemuck::cast_slice(pixels));
-                                        println!(
-                                            "native-stage\t{path}\t{case}\t{stage}\t{packed:x}"
-                                        );
-                                    }
-                                },
-                            )?;
-                            match write_error {
-                                Some(error) => Err(error),
-                                None => Ok(Arc::new(image)),
-                            }
-                        });
-                    };
-                    if sidecar.is_some() {
-                        let case = if history.effective(&lx_history::Instance::base("lens"))
-                            .is_ok_and(|state| state.enabled)
-                        {
-                            "lens"
-                        } else {
-                            "masked"
-                        };
-                        snapshot(path, case, &history, &[])?;
-                        render(&history, &format!("{case}-fit"), Some([1600, 1600]));
-                        render(&history, &format!("{case}-full"), None);
-                        return Ok(());
-                    }
-                    if frame_mode.as_deref() == Some("full-first") {
-                        render(&history, "full", None);
-                        return Ok(());
-                    }
-                    if frame_mode.is_some() {
-                        render(&history, "fit", Some([1600, 1600]));
-                        if frame_mode.as_deref() == Some("warm") {
-                            render(&history, "warm-fit", Some([1600, 1600]));
-                        }
-                        render(&history, "full", None);
-                        if frame_mode.as_deref() == Some("warm") {
-                            render(&history, "warm-full", None);
-                        }
-                    }
-                    replay(path, &mut history, |case, history| {
-                        if frame_mode.as_deref() == Some("all") {
-                            render(history, &format!("{case}-fit"), Some([1600, 1600]));
-                            render(history, &format!("{case}-full"), None);
-                        }
-                    })
-                })
+        let result = {
+        let decode_started = Instant::now();
+        let decoded = super::native::open_source(Path::new(path));
+        if timing {
+            eprintln!("native first decode {path} {:?}", decode_started.elapsed());
+        }
+        decoded.and_then(|mut source| {
+            if let Some(database) = &lens_database {
+                source.load_lens(Path::new(path), database.clone())?;
             }
+            let mut history = if let Some(sidecar) = &sidecar {
+                let xml = std::fs::read_to_string(sidecar).map_err(|e| e.to_string())?;
+                let xmp = lx_history::read_xmp(&xml).map_err(|e| e.to_string())?;
+                let history = lx_history::History::load_import(
+                    source.metadata.clone(),
+                    Default::default(),
+                    xmp,
+                )
+                .map_err(|e| e.to_string())?;
+                if !history.import_issues().is_empty() {
+                    return Err(format!(
+                        "invalid masked history {:?}",
+                        history.import_issues()
+                    ));
+                }
+                history
+            } else {
+                source
+                    .history(Default::default())
+                    .map_err(|e| e.to_string())?
+            };
+            if let Some(start) = gpu_start.take() {
+                match start.join() {
+                    Ok(Ok(prepared)) => gpu = Some(prepared),
+                    Ok(Err(error)) => fallback = Some(error),
+                    Err(_) => fallback = Some("native Bayer prewarm panicked".to_owned()),
+                }
+            }
+            let mut native = gpu.as_mut()
+                .map(|gpu| lx_pipe::raw_prefix::NativeGpuSession::new(&mut gpu.pipe, &source));
+            let mut first = first_start;
+            let mut render = |history: &lx_history::History, case: &str, bounds| {
+                frame_with_start(path, case, first.take(), || {
+                    let name = Path::new(path).file_name().unwrap().to_string_lossy();
+                    let prefix = stage_output.as_ref()
+                        .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
+                        .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
+                    let reason = if let Some(session) = &mut native {
+                        match session.render_shared(history, bounds, prefix.clone()) {
+                            Ok(image) => {
+                                println!("backend\t{path}\t{case}\tnative-gpu\t");
+                                return Ok(image);
+                            }
+                            Err(error) => Some(error),
+                        }
+                    } else {
+                        fallback.clone()
+                    };
+                    println!("backend\t{path}\t{case}\tnative-cpu\t{}", reason.as_deref().unwrap_or_default());
+                    let mut write_error = None;
+                    let image = lx_pipe::raw_prefix::render_stages(
+                        &source,
+                        history,
+                        bounds,
+                        |stage, pixels| {
+                            if let Some(prefix) = &prefix {
+                                let stem = prefix.file_name().unwrap().to_string_lossy();
+                                let destination = prefix.with_file_name(format!("{stem}-{stage}.f32"));
+                                if let Err(error) = std::fs::write(destination, bytemuck::cast_slice(pixels)) {
+                                    write_error = Some(format!("write {stage} stage trace: {error}"));
+                                }
+                            }
+                            if trace {
+                                use sha2::{Digest, Sha256};
+                                let packed = Sha256::digest(bytemuck::cast_slice(pixels));
+                                println!(
+                                    "native-stage\t{path}\t{case}\t{stage}\t{packed:x}"
+                                );
+                            }
+                        },
+                    )?;
+                    match write_error {
+                        Some(error) => Err(error),
+                        None => Ok(Arc::new(image)),
+                    }
+                });
+            };
+            if sidecar.is_some() {
+                let case = if history.effective(&lx_history::Instance::base("lens"))
+                    .is_ok_and(|state| state.enabled)
+                {
+                    "lens"
+                } else {
+                    "masked"
+                };
+                snapshot(path, case, &history, &[])?;
+                render(&history, &format!("{case}-fit"), Some([1600, 1600]));
+                render(&history, &format!("{case}-full"), None);
+                return Ok(());
+            }
+            if frame_mode.as_deref() == Some("full-first") {
+                render(&history, "full", None);
+                return Ok(());
+            }
+            if frame_mode.is_some() {
+                render(&history, "fit", Some([1600, 1600]));
+                if frame_mode.as_deref() == Some("warm") {
+                    render(&history, "warm-fit", Some([1600, 1600]));
+                }
+                render(&history, "full", None);
+                if frame_mode.as_deref() == Some("warm") {
+                    render(&history, "warm-full", None);
+                }
+            }
+            replay(path, &mut history, |case, history| {
+                if frame_mode.as_deref() == Some("all") {
+                    render(history, &format!("{case}-fit"), Some([1600, 1600]));
+                    render(history, &format!("{case}-full"), None);
+                }
+            })
+        })
         };
         if let Err(error) = result {
             println!("error\t{path}\t{error}");
@@ -315,25 +258,6 @@ fn snapshot(
         .join(",");
     println!("history\t{path}\t{case}\t{sequence}\t{}", values.join(","));
     Ok(())
-}
-
-fn frame<E: std::fmt::Display>(
-    path: &str,
-    size: &str,
-    render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
-) {
-    bridge_frame_with_start(path, size, None, render);
-}
-
-fn bridge_frame_with_start<E: std::fmt::Display>(
-    path: &str,
-    size: &str,
-    startup: Option<Instant>,
-    render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
-) {
-    frame_with_start(path, size, startup, || {
-        render().inspect(|_| println!("backend\t{path}\t{size}\tbridge\t"))
-    });
 }
 
 fn frame_with_start<E: std::fmt::Display, I: Borrow<lx_core::ImageF32>>(

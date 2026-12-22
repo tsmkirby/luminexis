@@ -3086,6 +3086,7 @@ dependencies = [
  "lx-mask",
  "lx-op-colorequal",
  "lx-op-colorout",
+ "lx-op-demosaic-xtrans",
  "lx-op-exposure",
  "lx-op-finalscale",
  "lx-op-sharpen",

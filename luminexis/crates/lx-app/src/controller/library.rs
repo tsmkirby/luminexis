@@ -22,16 +22,9 @@ enum Event {
 
 struct Renderer {
     worker: mpsc::Sender<Req>,
-    native: bool,
 }
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
-        if !self.native && matches!(
-            source.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(),
-            Some("jpg" | "jpeg" | "tif" | "tiff"),
-        ) {
-            return Ok(image::open(source)?.thumbnail(edge, edge));
-        }
         let (reply, result) = mpsc::channel();
         self.worker.send(Req::LibraryThumbnail {
             path: source.to_owned(),
@@ -77,14 +70,23 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
     let source = temp.path().join("broken.jpg");
     crate::test_support::io_retry(|| std::fs::write(&source, b"not a JPEG")).unwrap();
     let (worker, requests) = mpsc::channel();
+    let expected = source.clone();
     std::thread::scope(|scope| {
         scope.spawn(move || {
-            let renderer = Renderer { worker, native: false };
+            let renderer = Renderer { worker };
             assert!(renderer.render(&source, 256).is_err());
         });
-        // Observe either a fallback request or the renderer exiting and
-        // disconnecting. A fixed sleep can miss a late fallback.
-        assert!(requests.recv().is_err(), "corrupt raster entered the bridge");
+        // Native thumbnails always go through the worker. A missing reply
+        // means the worker channel closed without a Bridge fallback.
+        match requests.recv() {
+            Ok(Req::LibraryThumbnail { path, edge, reply }) => {
+                assert_eq!(path, expected);
+                assert_eq!(edge, 256);
+                let _ = reply.send(Err("corrupt raster".into()));
+            }
+            Ok(_) => panic!("corrupt raster thumbnail request was not LibraryThumbnail"),
+            Err(_) => panic!("worker channel closed before LibraryThumbnail"),
+        }
     });
 }
 
@@ -99,7 +101,7 @@ fn native_raster_thumbnails_use_the_worker() {
         std::thread::scope(|scope| {
             let path = &source;
             scope.spawn(move || {
-                let renderer = Renderer { worker, native: true };
+                let renderer = Renderer { worker };
                 assert_eq!(renderer.render(path, 256).unwrap().width(), 7);
             });
             let Req::LibraryThumbnail { path, edge, reply } = requests.recv().unwrap() else {
@@ -156,8 +158,8 @@ impl LibraryController {
         self.images.get(&id).cloned()
     }
 
-    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>, native: bool) -> lx_library::Result<Self> {
-        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone(), native }));
+    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
+        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone() }));
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             model: LibraryModel::new(catalogue)?,
@@ -990,7 +992,7 @@ impl Controller {
         self.map.borrow_mut().index_revision = None;
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
-            Some(LibraryController::new(catalogue, self.worker.tx.clone(), self.worker.is_native())?);
+            Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
         *self.library_store.borrow_mut() = Some(store);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(lib) = self.library.borrow().as_ref() {
@@ -1578,7 +1580,7 @@ fn old_edited_thumbnail_is_rejected_after_reimport() {
     };
     let id = catalogue.import_records(&source, std::slice::from_ref(&record)).unwrap()[0];
     let (worker, _requests) = mpsc::channel();
-    let mut library = LibraryController::new(catalogue, worker, false).unwrap();
+    let mut library = LibraryController::new(catalogue, worker).unwrap();
     let original_hash = record.hash;
     assert!(library.thumbnail_is_current(id, 0, original_hash));
 
