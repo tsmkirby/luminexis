@@ -458,6 +458,7 @@ pub(crate) fn decode_tile_rows(
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn decode_tile_band(
     input: ByteStream<'_>,
     layout: JpegLayout,
@@ -837,7 +838,8 @@ fn decode_group<const WIDTH: usize>(
     pump: &mut BitPump<'_>,
 ) -> Result<()> {
     for ((sample, predictor), table) in samples.iter_mut().zip(predictors).zip(tables) {
-        *predictor = predictor.wrapping_add(table.decode::<true>(pump)? as u16);
+        pump.fill_huffman::<true>()?;
+        *predictor = predictor.wrapping_add(table.decode_cached(pump)? as u16);
         *sample = *predictor;
     }
     Ok(())

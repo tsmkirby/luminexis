@@ -209,6 +209,33 @@ impl<'a> BitPump<'a> {
         Ok(())
     }
 
+    /// Keep up to 64 bits so a two-sample group can decode after one fill.
+    #[inline(always)]
+    pub(crate) fn fill_huffman_wide<const JPEG: bool>(&mut self) -> Result<()> {
+        debug_assert!(!JPEG);
+        while self.cache.fill <= 32 {
+            let before = self.cache.fill;
+            self.fill_huffman::<JPEG>()?;
+            if self.cache.fill <= before {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep up to 64 Msb32 bits so a Hasselblad pair can decode after one fill.
+    #[inline(always)]
+    pub(crate) fn fill_huffman_msb32_wide(&mut self) -> Result<()> {
+        while self.cache.fill <= 32 {
+            let before = self.cache.fill;
+            self.fill_huffman_msb32()?;
+            if self.cache.fill <= before {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn refill(&mut self) -> Result<()> {
         if let Some(tail) = self.input.get(self.position..) {

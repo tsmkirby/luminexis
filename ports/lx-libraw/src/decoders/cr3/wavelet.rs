@@ -105,13 +105,8 @@ struct Quantizer<'a> {
 }
 
 impl Quantizer<'_> {
-    fn scales(
-        &self,
-        band: &Subband<'_>,
-        row: usize,
-    ) -> Result<impl Iterator<Item = i32> + '_, Error> {
+    fn fill_scales(&self, band: &Subband<'_>, row: usize, output: &mut [i32]) -> Result<(), Error> {
         let step = &self.steps[self.level];
-        // LibRaw's interior row index subtracts the trailing extension.
         let y = if row < self.y.before {
             0
         } else if row < self.y.size - self.y.after {
@@ -119,7 +114,6 @@ impl Quantizer<'_> {
         } else {
             (self.y.size - self.y.after - self.y.before - 1) as isize
         };
-        // Each level's QP rows are contiguous in the upstream allocation.
         let (table, index) = if y < 0 {
             let prior = self.level.checked_sub(1).ok_or(InvalidCrxMedia)?;
             let table = &self.steps[prior];
@@ -135,14 +129,16 @@ impl Quantizer<'_> {
         let last = self.x.size - self.x.after - self.x.before - 1;
         let base = band.q_step_base;
         let multiplier = u32::from(band.q_step_multiplier);
-        if (last >> self.shift) >= values.len() {
+        if (last >> self.shift) >= values.len() || output.len() != self.x.size {
             return Err(InvalidCrxMedia);
         }
-        Ok((0..self.x.size).map(move |x| {
+        for (x, slot) in output.iter_mut().enumerate() {
             let index = x.saturating_sub(self.x.before).min(last) >> self.shift;
-            base.wrapping_add((values[index].wrapping_mul(multiplier) >> 3) as i32)
-                .clamp(1, 0x168000)
-        }))
+            *slot = base
+                .wrapping_add((values[index].wrapping_mul(multiplier) >> 3) as i32)
+                .clamp(1, 0x168000);
+        }
+        Ok(())
     }
 }
 
@@ -171,18 +167,20 @@ fn decode_band(
         let mut decoder = BandDecoder::new(band.data, x.size, predicted, rounding);
         let mut q = i32::from(band.q_param);
         let mut k = 0;
+        let mut scale_row = vec![0i32; x.size];
         for row in 0..y.size {
             if wavelet && quantizer.is_none() && band.supports_partial {
                 decoder.update_quantizer(&mut q, &mut k)?;
             }
             let line = decoder.next_line()?;
+            let start = values.len();
             if let Some(table) = &quantizer {
-                let scales = table.scales(band, row)?;
-                values.extend(
-                    line.iter()
-                        .zip(scales)
-                        .map(|(value, scale)| value.wrapping_mul(scale)),
-                );
+                table.fill_scales(band, row, &mut scale_row)?;
+                values.resize(start + line.len(), 0);
+                for ((slot, &value), &scale) in values[start..].iter_mut().zip(line).zip(&scale_row)
+                {
+                    *slot = value.wrapping_mul(scale);
+                }
             } else if wavelet {
                 let base = *Q_BASES.get((q % 6) as usize).ok_or(InvalidCrxMedia)?;
                 let exponent = q / 6 - 6;
@@ -191,7 +189,10 @@ fn decode_band(
                 } else {
                     base.wrapping_shr((-exponent) as u32)
                 };
-                values.extend(line.iter().map(|value| value.wrapping_mul(scale)));
+                values.resize(start + line.len(), 0);
+                for (slot, &value) in values[start..].iter_mut().zip(line) {
+                    *slot = value.wrapping_mul(scale);
+                }
             } else {
                 values.extend_from_slice(line);
             }

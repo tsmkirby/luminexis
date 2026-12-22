@@ -201,6 +201,7 @@ fn decode_nikon_row<const LAS: bool, const DITHER: bool>(
 ) -> Result<()> {
     let entries = DITHER.then(|| <&[u32; 65536]>::try_from(entries).expect("dither table"));
     let (first, rest) = pairs.split_first_mut().expect("validated row width");
+    pump.fill_huffman_wide::<false>()?;
     first[0].write(decode_nikon_sample::<LAS>(
         &mut above[0],
         lut,
@@ -208,6 +209,9 @@ fn decode_nikon_row<const LAS: bool, const DITHER: bool>(
         entries,
         random,
     )?);
+    if pump.fill_level() < 32 {
+        pump.fill_huffman::<false>()?;
+    }
     first[1].write(decode_nikon_sample::<LAS>(
         &mut above[1],
         lut,
@@ -217,6 +221,7 @@ fn decode_nikon_row<const LAS: bool, const DITHER: bool>(
     )?);
     let mut predictors = *above;
     for pair in rest {
+        pump.fill_huffman_wide::<false>()?;
         pair[0].write(decode_nikon_sample::<LAS>(
             &mut predictors[0],
             lut,
@@ -224,6 +229,9 @@ fn decode_nikon_row<const LAS: bool, const DITHER: bool>(
             entries,
             random,
         )?);
+        if pump.fill_level() < 32 {
+            pump.fill_huffman::<false>()?;
+        }
         pair[1].write(decode_nikon_sample::<LAS>(
             &mut predictors[1],
             lut,
@@ -243,7 +251,7 @@ fn decode_nikon_sample<const LAS: bool>(
     entries: Option<&[u32; 65536]>,
     random: &mut u32,
 ) -> Result<u16> {
-    let value = lut.decode::<false>(pump)?;
+    let value = lut.decode_cached(pump)?;
     let diff = if LAS {
         decode_las_difference(value as u8, pump)?
     } else {

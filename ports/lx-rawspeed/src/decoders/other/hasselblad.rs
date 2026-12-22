@@ -41,7 +41,7 @@ pub(super) fn decode(data: Buffer<'_>, image: &mut RawImage) -> Result<()> {
                 let mut second = initial;
                 let row = &mut pixels[y * stride..y * stride + width];
                 for pair in row.as_chunks_mut::<2>().0 {
-                    pump.fill_huffman_msb32()?;
+                    pump.fill_huffman_msb32_wide()?;
                     let first_len = table.decode_cached(&mut pump)? as u8;
                     if pump.fill_level() < 32 {
                         pump.fill_huffman_msb32()?;

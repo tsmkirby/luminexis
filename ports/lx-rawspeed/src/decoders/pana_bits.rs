@@ -80,6 +80,18 @@ fn packet_at(data: &[u8], index: usize) -> &[u8] {
 }
 
 pub(super) fn v4(image: &mut RawImage, data: &[u8], split: usize, zero_is_bad: bool) -> Result<()> {
+    if zero_is_bad {
+        v4_decode::<true>(image, data, split)
+    } else {
+        v4_decode::<false>(image, data, split)
+    }
+}
+
+fn v4_decode<const ZERO_IS_BAD: bool>(
+    image: &mut RawImage,
+    data: &[u8],
+    split: usize,
+) -> Result<()> {
     const PIXELS: usize = 14;
     let (width, height) = dimensions(image, PIXELS)?;
     let bytes = width * height / PIXELS * PACKET_BYTES;
@@ -103,7 +115,7 @@ pub(super) fn v4(image: &mut RawImage, data: &[u8], split: usize, zero_is_bad: b
             let y = start + row;
             for (column, out) in samples[..width].chunks_exact_mut(PIXELS).enumerate() {
                 v4_packet(load_packet(input, y * packets_per_row + column, split), out);
-                if zero_is_bad {
+                if ZERO_IS_BAD {
                     for (pixel, &sample) in out.iter().enumerate() {
                         if sample == 0 {
                             zeros.push(((y as u32) << 16) | (column * PIXELS + pixel) as u32);
@@ -130,6 +142,7 @@ pub(super) fn v4(image: &mut RawImage, data: &[u8], split: usize, zero_is_bad: b
     Ok(())
 }
 
+#[inline(always)]
 fn load_packet(data: &[u8], index: usize, split: usize) -> u128 {
     let start = index * PACKET_BYTES;
     if split == 0 {
@@ -155,6 +168,7 @@ fn load_u128(data: &[u8], start: usize) -> u128 {
     }
 }
 
+#[inline(always)]
 fn v4_packet(mut bits: u128, output: &mut [u16]) {
     // The upstream byte index XOR walks each 16-byte packet in reverse,
     // starting with the high bits in byte 15.

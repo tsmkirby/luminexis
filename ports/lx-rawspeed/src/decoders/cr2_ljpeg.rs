@@ -298,7 +298,8 @@ fn decode_sample(
     predictor: &mut u16,
     pump: &mut BitPump<'_>,
 ) -> Result<u16> {
-    let diff = recipe.decode::<true>(pump)? as u16;
+    pump.fill_huffman::<true>()?;
+    let diff = recipe.decode_cached(pump)? as u16;
     *predictor = predictor.wrapping_add(diff);
     output.write(*predictor);
     Ok(*predictor)
