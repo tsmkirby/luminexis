@@ -117,7 +117,7 @@ impl Document {
         // Preview and committed pixels must agree when capture sharpening is active.
         if sharpen::Edit::new(state).active()
             && !crate::masks::has_defringe(state)
-            && !crate::masks::native::needed(&state.mask_layers)
+            && !native_adjustments(state)
             && !crate::masks::active(&state.mask_layers)
             && !crate::masks::has_brush(&state.mask_layers)
             && let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
@@ -133,7 +133,7 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
-        if crate::masks::native::needed(&state.mask_layers) || crate::masks::has_defringe(state) {
+        if native_adjustments(state) || crate::masks::has_defringe(state) {
             return self.frame(state, q, lut, fit);
         }
         if !crate::masks::active(&state.mask_layers) && !crate::masks::has_brush(&state.mask_layers) {

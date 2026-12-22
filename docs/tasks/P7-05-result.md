@@ -307,3 +307,145 @@ Evidence is under `D:/Dev-temp/luminexis/P7-05/target/part13`. `cargo clean --of
 ### Proposed README text
 
 The Native renderer supports Develop Fit and full-resolution Loupe for supported Bayer and X-Trans RAWs, JPEG, TIFF, PNG and WebP. Bridge is the default renderer while the remaining corpus comparisons are validated.
+
+## Part 14 — Promotion blockers
+
+The Canon EOS 50D mRAW Develop Fit (1600 × 1065) and full-resolution (3272 × 2178) frames match the shipped darktable 5.6.2 probe bit for bit with one and eight Native workers. The packed Highlights output matches directly at full size and after the early resampler for Fit. Exposure, Color Input, the working-space transforms, Channel Mixer, Sigmoid and Color Output match in the paired stage traces. Native uses the Windows UCRT cube root and the accumulation order of the shipped linear Opposed kernel. Export partitions the linear reduction into eight fixed reference bands independently of the number of Native workers. On non-Windows builds the CPU path uses the portable cube root in the highlights port. Its macOS parity remains unverified.
+
+The replay can regenerate missing TIFFs with the private stock S4 oracle and the application's P6-07 Export policy. That policy selects an eight-worker OpenMP team and the compatibility interpretation of Fujifilm and Pentax exposure metadata. The Part 13 CLI used one worker and Exiv2 0.28's default interpretation. The new mode confirms the oracle's effective team and applies the same explicit sharpen XMP. The shipped stock modules supply independent pixels, and both sides use the app's TIFF writer. The archived files still provide independent encoding references at the unchanged ceilings.
+
+The Sinarback eVolution 75 trace requested a 4992 × 6665 input for its scaled 1533 × 2047 output and back-propagated an odd sensor-row origin through Flip. Native now phases the demosaic CFA at the requested input origin, after full-mosaic Highlights recovery. The GPU-capable pipeline probe reports the selected backend per frame and carries GPU setup or render errors into the CPU fallback record.
+
+All seven Sinarback Export comparisons are RGB-exact after the CFA correction. The D750 probe selected Vulkan for Fit and full resolution. The Canon mRAW probe reported that the GPU graph requires a Bayer mosaic and returned the exact CPU frames. A second Canon run with `LX_GPU=off` returned the same two hashes and reported the disabled-GPU reason.
+
+The Fujifilm X100T records automatic dynamic range 200. Darktable's current Exiv2 code applies +1 EV to that tag, and the P6-07 compatibility helper returned 0 EV. The Pentax K-5 II s records an Undefined maker-note value with bytes `1 0 0 0`. The compatibility helper returned +1 EV by reading the first formatted byte. The regenerated TIFF8 and both float TIFFs match exactly on both cameras under the app settings. This closes six failures attributable to the reference's exposure interpretation.
+
+### Verification commands
+
+```powershell
+$out = 'D:/Dev-temp/luminexis/P7-05/target/part14'
+$py = 'C:/msys64/ucrt64/bin/python.exe'
+$env:CARGO_BUILD_JOBS = '4'
+$env:CARGO_INCREMENTAL = '0'
+$env:CARGO_TARGET_DIR = 'D:/Dev-temp/luminexis/P7-05/target'
+$env:CARGO_BUILD_BUILD_DIR = $env:CARGO_TARGET_DIR
+$env:QT_QPA_PLATFORM = 'offscreen'
+# From luminexis/, with TMP, TEMP and TMPDIR set to part14/gcc-tmp for the builds.
+cargo build --offline --locked --release -p lx-app --bin lx-app --example export_fixture --example export_compare
+cargo test --offline --locked --release -p lx-app -p lx-library -p lx-pipe -p lx-semantic --no-run --message-format=json
+# From the checkout root.
+& $py -B tools/p705_source_audit.py
+& $py -B "$out/probe.py" mraw sinar gpu bias tripwire
+& $py -B bench/p705_export_replay.py `
+  --bridge-runtime C:/Dev/LUMINEXIS-bf5/target/p705/oracle/runtime-part4 `
+  --examples "$env:CARGO_TARGET_DIR/release/examples" `
+  --archive C:/Dev/LUMINEXIS_data/export-oracle-p607 `
+  --corpus C:/Dev/LUMINEXIS_data/corpus --output "$out/export-audit" `
+  --case 003 --case 008 --case 010 --case 014 --case 016 --case 019 --case 021 `
+  --case 026 --case 028 --case 029 --case 040 --case 041 --case 047 --case 050 `
+  --case 052 --case 053 --case 060 --case 062 --case 063 --case 064 --case 067 `
+  --case 070 --case 071 --case 076 --case 077 --case 079 --case 086 --case 099
+```
+
+The cold build took 7m 01s and the four-package release test build took 4m 17s. The source audit passed across 12 files. The test build produced 71 test executables. The tripwire negative control deliberately selected Bridge and exited 86. The protected source, sidecar and DLL hashes matched before and after the focused probes. The private oracle's `libdarktable.dll` matched the shipped S4 SHA-256 `ca14aa1fb650c9123f463485d9f0f7a482bab2e81efe39a68dcf13c2861ea456`.
+
+### Export comparison counts
+
+The audit replayed the 27 sources with Part 13 failures plus the Canon 50D mRAW control. Of 196 comparisons, 195 passed and 189 were RGB-exact. All 114 available historical comparisons passed, with 113 exact. Of the 82 regenerated comparisons, 81 passed and 76 were exact.
+
+- Cases 040 and 076 accounted for six failed TIFFs from the exposure metadata mismatch. The app-policy regeneration made all six exact.
+- Case 062 accounted for one failed resized TIFF from the missing CFA phase adjustment. It is exact with the Native fix.
+- The other 40 failed comparisons were on cases 003, 008, 010, 016, 019, 021, 026, 028, 029, 041, 047, 050, 052, 053, 060, 063, 064, 067, 070, 071, 077, 079, 086 and 099. With the app's eight-worker oracle, 37 were exact and two more passed at the existing ceilings. The Canon A640 resized TIFF peak was `5.96046447753906e-7`. The Olympus E-10 full-size float TIFF peak was `2.08616256713867e-6`.
+- Nikon Z fc case 050 remained over the literal resized float ceiling. Its 542 differing samples had a peak of `7.748603820800781e-7` against `7.7486e-7`. The Olympus E-10 resized float TIFF was exact in the audit and had a peak of `1.549720764160156e-6` in the pilot at the same settings. Both observations are retained in the evidence.
+
+The per-pair records and the complete old-to-new mapping are in `export-audit/comparison.jsonl` and `export-audit/part13-failures.tsv`. The audit did not replay the other 72 P6-07 cases.
+
+Two additional stock-oracle repeats each on the E-10 and Z fc matched one another at both sizes in that run. Forcing just Highlights to one worker in the private diagnostic shim also produced exact repeats in both cases. A separate paired control disabled Highlights in the explicit test history and made both E-10 sizes and the full-size Z fc TIFF exact. The resized Z fc control hit Native's existing restriction on cropping a mosaic when Highlights is disabled. These controls were diagnostic and did not replace any reference. Results are in `e10-repeat.log`, `zfc-repeat.log` and `isolated-stages.log`.
+
+### Remaining non-test Bridge dependencies for WP6
+
+- `lx-app` links `lx-dtbridge`. Its worker and hybrid modules retain Bridge runtime preparation, source and history operations, preview and Loupe dispatch, thumbnail and slideshow rendering, and prefix taps and swaps. The explicit Bridge diagnostic in `worker/pipeline_probe.rs` should move with the oracle tools.
+- Bridge Export remains callable from `lx-app/src/export/render.rs`. It uses Engine export, ExportSize and the Color Output swap. The bridge modes in `export_fixture` and `xtrans_develop` belong with reference tooling.
+- `lx-library` links the Bridge `ThumbnailRenderer` implementation. `lx-pipe` links the process swap adapters, also used by its Bridge and GPU benchmark examples.
+- `lx-dtbridge` is still a workspace member and its manifests are used by the Bridge benchmark tools. `lx-semantic` and `lx-chroma` link it as a development dependency. The calibration and advice audit worker modules compile only for tests.
+- No new Windows-only dependency was added. The Windows UCRT cube-root import already existed and remains behind `cfg(windows)`. The portable CPU cube-root branch is available for macOS. The current Bridge crate's Windows compile restriction still blocks a macOS build before Metal validation.
+
+### Speed
+
+These are individual offscreen measurements on the shared host. Develop timings are render entry in milliseconds, and full followed Fit in each process. The mRAW stage traces include hashing inside the measured region. The Sinar resized measurement includes TIFF encoding for both renderers.
+
+| Workload | Workers | Backend | Fit or full render | Full after Fit or resized TIFF |
+| --- | ---: | --- | ---: | ---: |
+| Canon EOS 50D mRAW Develop with traced stages | 1 | Shipped S4 CPU | 2,749.5 ms | 6,340.8 ms |
+| Canon EOS 50D mRAW Develop with traced stages | 1 | Native CPU | 1,334.1 ms | 1,970.2 ms |
+| Canon EOS 50D mRAW Develop with traced stages | 8 | Native CPU | 546.0 ms | 939.7 ms |
+| Canon EOS 50D mRAW Develop after GPU admission failure | 8 | Native CPU | 287.3 ms | 326.8 ms |
+| Nikon D750 Develop, cold app cache | 8 | Native Vulkan | 1,033.9 ms | 341.6 ms |
+| Sinarback eVolution 75 Export | 8 | Shipped S4 CPU | 3,077 ms | 1,413 ms |
+| Sinarback eVolution 75 Export | 8 | Native CPU | 1,678 ms | 2,204 ms |
+
+The Sinar resized Export was slower than the corresponding S4 CPU run. Part 11 records the earlier seeded OpenCL comparison. Part 14 did not rerun that benchmark.
+
+The D750 Vulkan twin matched the Native CPU frame within the existing `1e-5` ceiling. Its worst lane errors were `1.0728836e-6` in Fit and `1.1920929e-6` at full resolution, with zero samples outside the ceiling. Both packed dumps were removed after comparison.
+
+### Worker route coverage
+
+The release worker test ran with `LX_TEST_RENDER_ENGINE=native`, `LX_TEST_FORBID_DTBRIDGE=1`, an unavailable Bridge runtime, offscreen Vulkan presentation, and one test thread. It exercises Load, Library and edited thumbnails, edited Fit, Before, all four rendering comparison tiles, Loupe, and Export. `routes.py` feeds shards from the 159-path corpus inventory into `LX_NATIVE_ROUTE_MANIFEST` and hashes each source and sidecar before and after the subprocess. The worker test also hashes its inputs.
+
+At eight render workers, the GFX100S and X-T5 completed in the first shard. The 570-second timeout terminated that subprocess during the Hasselblad X2D render, leaving the Hasselblad and Canon 250D incomplete. The same shard at one worker completed the smoke sources and reached the GFX100S before its own 570-second timeout. The four Canon CR3 inputs from the EOS R6, R6 Mark II, RP and EOS-1D X Mark III completed at both worker counts. Their shard, including the six smoke sources, took 182 seconds at eight workers and 460 seconds at one.
+
+The bridge-forbidden import and history probe attempted all 159 corpus files at each worker count. At both counts it produced 134 stock histories and 25 decoder rejections. The rejections comprise the 10 historical P6-07 files, 10 Sigma X3F files, four Phase One IIQ RawFormat 5 files, and one unsupported Phase One H 25. The shipped Bridge probe produced stock histories for all 25 and reported a buffer or render error for each Fit and full request, for 50 route errors. This establishes the import/history mismatch even where neither renderer produced pixels. The import inventory does not certify the other render routes.
+
+```powershell
+$appTest = '<lx_app unit-test executable from part14/final-build.jsonl>'
+& $py -B "$out/routes.py" $appTest --workers 8 --chunk 4 --batch 1 --batch 6
+& $py -B "$out/routes.py" $appTest --workers 1 --chunk 4 --batch 1 --batch 6
+& $py -B "$out/probe.py" disable-highlights gpu-parity inventory x3f-oracle reject-oracle
+```
+
+### Native-selected release verification
+
+The initial Native-selected release run caught a Presence routing regression. Global Presence processing entered the GPU sharpening path even though the committed render required CPU processing. Fit, preview readback and Loupe now use the existing Native CPU route when Presence or a Native-only mask adjustment is active. The integration assertion that reported the error remains unchanged.
+
+The initial run used `cargo test --offline --locked --release --no-run` for the four packages, then `suite.py native` to run the 71 resulting executables with `--test-threads=1`. It verified 7,844 protected hashes before and after the run. All four release doctest commands succeeded.
+
+| Package | Passed | Failed | Existing ignores |
+| --- | ---: | ---: | ---: |
+| lx-app | 99 | 1 | 17 |
+| lx-library | 31 | 0 | 0 |
+| lx-pipe | 115 | 1 | 22 |
+| lx-semantic | 37 | 0 | 0 |
+
+The pipeline Presence twin had stopped before rendering because `P534_ORACLE_DIR` was unset. The original test passed on rerun with the existing P5-34 shipped OpenCL captures. All 18 fixture hashes were stable, and all six comparisons passed at the existing `1e-5` ceiling, with maximum error `5.9604645e-8`. The initial suite and this rerun selected Native explicitly where relevant. The Bridge default remains in effect.
+
+The rebuild with the Presence routing fix passed all six focused app tests across `presence`, `rendering`, `loupe` and `masks_native_controls`. It again verified 7,844 protected hashes. The four-package run preceded this last app change. The focused rebuild and suites are recorded in `focused-build.jsonl` and `focused-native.log`.
+
+```powershell
+# From luminexis/, with CARGO_BUILD_JOBS=4 and the same redirected target and GCC scratch.
+cargo test --offline --locked --release -p lx-app --test presence --test rendering --test loupe `
+  --test masks_native_controls --no-run --message-format=json > "$out/focused-build.jsonl"
+$env:LX_SUITE_BUILD_FILE = "$out/focused-build.jsonl"
+$env:LX_SUITE_RUN_SUFFIX = '-presence-routing'
+& $py -B "$out/suite.py" native presence rendering loupe masks_native_controls
+& "$out/presence-twin.ps1"
+```
+
+### Evidence and cleanup
+
+Evidence is in `D:/Dev-temp/luminexis/P7-05/target/part14`. `cargo clean --offline --release --target-dir D:/Dev-temp/luminexis/P7-05/target` removed 7,869 files totaling 7.7 GiB. The intermediate frame dumps, comparison exports and retained test scratch were removed. PowerShell `Remove-Item` reported access denied on `D:/Dev-temp/luminexis/P7-05/target/part14/gcc-tmp/Intel` during cleanup. The release builds completed using the redirected scratch path.
+
+The redirected `target/` finished at **3,582,449,647 bytes (3.34 GiB)**, including the retained Part 13 references. The checkout's pre-existing root `target/` measured **5,914,802,331 bytes**, and its `luminexis/target/` measured **456,633,284 bytes**. The shared `dtbridge.dll` retained SHA-256 `64027131a7195c32577fbd98e676fa54f66a4c0ed915a15a40016f47354c5b4d`.
+
+### Remaining promotion items
+
+- The Z fc resized float TIFF exceeds the unchanged ceiling. Localize the first mismatch with paired packed stages from the eight-worker Export pipe. The E-10 pilot also exceeded that ceiling and requires a reproducible reference policy before promotion.
+- The full per-route corpus gate remains open. The high-resolution shard exceeded the 570-second cap at both worker counts. The 25 Native import failures also need route-specific outcomes against the shipped loader. The X3F fixtures first need a Native metadata-only import/history path or a full Foveon decode path to match the shipped app import behavior.
+- Bridge remains the default. The promotion requires the corpus and Export gates, a GPU execution-error control in the real worker, and the four complete release suites under the new default. The macOS build follows the Bridge dependency split.
+
+### Proposed STATUS row
+
+| P7-05 | Native pipeline, preview and full render | Partial | Canon EOS 50D mRAW Fit and full frames match the shipped reference at one and eight workers. The targeted Export replay passed 46 of 47 previous failures at the existing ceilings. The corpus gate and Native default are pending. |
+
+### Proposed README text
+
+Native rendering matches the Canon EOS 50D mRAW reference at Fit and full resolution. Bridge remains the default renderer while Export and full-corpus route validation are completed.

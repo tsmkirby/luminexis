@@ -22,13 +22,14 @@ fn main() -> Result<()> {
                     || flag == "--metadata-matrix"
                     || flag == "--tiff-only"
                     || flag == "--native"
+                    || flag == "--stock-oracle"
             }) =>
         {
             (source, xmp, name, flags)
         }
         _ => {
             return Err(
-                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--native] [--jpeg-only | --tiff-only] [--metadata-all | --metadata-matrix]".into(),
+                "Usage: export_fixture <source> <explicit XMP> <fixture name> [--native | --stock-oracle] [--jpeg-only | --tiff-only] [--metadata-all | --metadata-matrix]".into(),
             );
         }
     };
@@ -63,6 +64,11 @@ fn main() -> Result<()> {
         MetadataMode::None
     };
     let matrix = flags.iter().any(|flag| flag == "--metadata-matrix");
+    let native = flags.iter().any(|flag| flag == "--native");
+    let stock_oracle = flags.iter().any(|flag| flag == "--stock-oracle");
+    if native && stock_oracle {
+        return Err("Choose one renderer".into());
+    }
     let modes: &[_] = if matrix {
         &[
             ("all", MetadataMode::All),
@@ -80,7 +86,7 @@ fn main() -> Result<()> {
         jpeg_only,
         tiff_only,
         modes,
-        flags.iter().any(|flag| flag == "--native"),
+        if native { Renderer::Native } else { Renderer::Bridge { stock_oracle } },
     );
     assert_eq!(original, lx_library::hash_file(source)?);
     assert_eq!(original_xmp, lx_library::hash_file(xmp)?);
@@ -94,6 +100,11 @@ fn main() -> Result<()> {
     result
 }
 
+enum Renderer {
+    Native,
+    Bridge { stock_oracle: bool },
+}
+
 fn render(
     source: &Path,
     xmp: &Path,
@@ -102,11 +113,11 @@ fn render(
     jpeg_only: bool,
     tiff_only: bool,
     modes: &[(&str, MetadataMode)],
-    native: bool,
+    renderer: Renderer,
 ) -> Result<()> {
     let render: Box<dyn Fn(&Settings) -> Result<_>>;
     let started = Instant::now();
-    if native {
+    if matches!(renderer, Renderer::Native) {
         let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
         let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
         let history =
@@ -125,7 +136,9 @@ fn render(
             scratch.path().join("config"),
             scratch.path().join("cache"),
         )?;
-        lx_pipe::apply_swap(&engine)?;
+        if matches!(renderer, Renderer::Bridge { stock_oracle: false }) {
+            lx_pipe::apply_swap(&engine)?;
+        }
         let id = engine.load(source)?;
         engine.apply_xmp(id, xmp)?;
         let session = (engine, scratch);

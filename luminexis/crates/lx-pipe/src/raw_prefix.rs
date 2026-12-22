@@ -28,6 +28,16 @@ unsafe extern "C" {
     fn ucrt_cbrtf(x: f32) -> f32;
 }
 
+fn highlight_cube_root(x: f32) -> f32 {
+    // The shipped Windows libhighlights imports cbrtf from the UCRT.
+    #[cfg(windows)]
+    unsafe {
+        ucrt_cbrtf(x)
+    }
+    #[cfg(not(windows))]
+    highlights::cbrtf(x)
+}
+
 #[derive(Clone)]
 pub struct RawPrefix {
     pub width: u32,
@@ -50,9 +60,6 @@ impl RawPrefix {
         roi: &lx_op_demosaic_rcd::Roi,
         reference_workers: usize,
     ) -> Result<bool, String> {
-        if !cfg!(windows) {
-            return Err("inpaint-opposed reference requires Windows UCRT cbrtf".into());
-        }
         let state = history
             .effective(&Instance::base("highlights"))
             .map_err(|error| error.to_string())?;
@@ -100,15 +107,7 @@ impl RawPrefix {
             &mut output,
             params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
             reference_workers,
-            |x| {
-                // libhighlights.dll imports cbrtf from the UCRT math API.
-                #[cfg(windows)]
-                unsafe {
-                    ucrt_cbrtf(x)
-                }
-                #[cfg(not(windows))]
-                highlights::cbrtf(x)
-            },
+            highlight_cube_root,
         )
         .map_err(|error| error.to_string())?;
         self.width = width;

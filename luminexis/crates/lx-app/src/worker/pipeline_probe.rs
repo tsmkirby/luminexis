@@ -28,13 +28,24 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         "native" | "native-gpu" => None,
         backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
     };
-    let native_gpu = backend == Some("native-gpu");
+    let native_gpu = backend == Some("native-gpu")
+        && std::env::var("LX_GPU").as_deref() != Ok("off");
     let prewarm = native_gpu && std::env::var_os("LX_PIPELINE_PROBE_PREWARM").is_some();
     let use_cache = std::env::var_os("LX_PIPELINE_PROBE_NO_CACHE").is_none();
     let cache = crate::default_paths().cache;
-    let mut gpu = (native_gpu && !prewarm)
-        .then(|| PreparedGpu::open(cache.clone(), false, use_cache))
-        .transpose()?;
+    let mut fallback = (backend == Some("native-gpu") && !native_gpu)
+        .then(|| "GPU disabled by LX_GPU".to_owned());
+    let mut gpu = if native_gpu && !prewarm {
+        match PreparedGpu::open(cache.clone(), false, use_cache) {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                fallback = Some(error);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut gpu_start = prewarm.then(|| PreparedGpu::start(cache, use_cache));
     let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
     let trace = std::env::var_os("LX_PIPELINE_PROBE_STAGES").is_some();
@@ -73,13 +84,13 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                     return Ok(());
                 }
                 if frame_mode.as_deref() == Some("full-first") {
-                    frame_with_start(path, "full", first_start, || engine.render(id, RenderSize::Full));
+                    bridge_frame_with_start(path, "full", first_start, || engine.render(id, RenderSize::Full));
                     return Ok(());
                 }
                 let mut history = BridgeHistory(engine, id);
                 if frame_mode.is_some() {
                     // Record stock reference frames even if settings replay fails.
-                    frame_with_start(path, "fit", first_start, || {
+                    bridge_frame_with_start(path, "fit", first_start, || {
                         engine.preview_render(id, RenderSize::Fit(1600, 1600))
                     });
                     if frame_mode.as_deref() == Some("warm") {
@@ -135,7 +146,11 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             .map_err(|e| e.to_string())?
                     };
                     if let Some(start) = gpu_start.take() {
-                        gpu = Some(start.join().map_err(|_| "native Bayer prewarm panicked")??);
+                        match start.join() {
+                            Ok(Ok(prepared)) => gpu = Some(prepared),
+                            Ok(Err(error)) => fallback = Some(error),
+                            Err(_) => fallback = Some("native Bayer prewarm panicked".to_owned()),
+                        }
                     }
                     let mut native = gpu.as_mut()
                         .map(|gpu| lx_pipe::raw_prefix::NativeGpuSession::new(&mut gpu.pipe, &source));
@@ -146,9 +161,18 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             let prefix = stage_output.as_ref()
                                 .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
                                 .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
-                            if let Some(session) = &mut native {
-                                return session.render_shared(history, bounds, prefix);
-                            }
+                            let reason = if let Some(session) = &mut native {
+                                match session.render_shared(history, bounds, prefix.clone()) {
+                                    Ok(image) => {
+                                        println!("backend\t{path}\t{case}\tnative-gpu\t");
+                                        return Ok(image);
+                                    }
+                                    Err(error) => Some(error),
+                                }
+                            } else {
+                                fallback.clone()
+                            };
+                            println!("backend\t{path}\t{case}\tnative-cpu\t{}", reason.as_deref().unwrap_or_default());
                             let mut write_error = None;
                             let image = lx_pipe::raw_prefix::render_stages(
                                 &source,
@@ -298,7 +322,18 @@ fn frame<E: std::fmt::Display>(
     size: &str,
     render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
 ) {
-    frame_with_start(path, size, None, render);
+    bridge_frame_with_start(path, size, None, render);
+}
+
+fn bridge_frame_with_start<E: std::fmt::Display>(
+    path: &str,
+    size: &str,
+    startup: Option<Instant>,
+    render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
+) {
+    frame_with_start(path, size, startup, || {
+        render().inspect(|_| println!("backend\t{path}\t{size}\tbridge\t"))
+    });
 }
 
 fn frame_with_start<E: std::fmt::Display, I: Borrow<lx_core::ImageF32>>(

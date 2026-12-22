@@ -1216,7 +1216,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             if std::env::var("LX_GPU").as_deref() != Ok("off")
                                 && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                                 && !crate::masks::has_defringe(&state)
-                                && !crate::masks::native::needed(&state.mask_layers)
+                                && !native_adjustments(&state)
                                 && let Ok(frame) = hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None))
                             {
                                 return Ok(frame);

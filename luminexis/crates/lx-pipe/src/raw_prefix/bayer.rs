@@ -102,7 +102,7 @@ pub(super) fn camera_rgb_roi(
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
             return Ok(CameraRgb { roi: roi_out, pixels });
         }
-        return linear_camera_rgb(source, history, input, roi_out, interpolation, observe_highlights);
+        return linear_camera_rgb(source, history, input, roi_out, reference_workers, interpolation, observe_highlights);
     }
     if input.channels != 1 || input.filters == 0 || source.metadata.four_bayer {
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
@@ -138,12 +138,15 @@ pub(super) fn camera_rgb_roi(
         .map_err(|error| error.to_string())?;
     let params =
         demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
-    let (data, enabled) =
-        demosaic::commit_params(&params, &demosaic::CommitCtx::bayer(input.filters));
+    // pixelpipe_hb.c phases each RAW piece's CFA at its negotiated input origin.
+    // Highlights uses the full mosaic's phase before supplying this ROI.
+    let (left, top) = (roi_in.x as usize, roi_in.y as usize);
+    let filters = lx_op_rawprepare::shifted_filters(input.filters, left, top);
+    let (data, enabled) = demosaic::commit_params(&params, &demosaic::CommitCtx::bayer(filters));
     if !enabled || !state.enabled {
         return Err("camera RGB checkpoint requires an enabled demosaic stage".into());
     }
-    let mut context = demosaic::Ctx::full(input.filters);
+    let mut context = demosaic::Ctx::full(filters);
     context.full_pipe = false;
     context.processed_maximum = input.processed_maximum;
     context.exif_iso = source.metadata.iso as i32;
@@ -155,7 +158,7 @@ pub(super) fn camera_rgb_roi(
     // the resulting camera RGB, including for X-Trans Fit frames.
     if input.filters == 9 {
         use lx_op_demosaic_xtrans::{self as xtrans, DemosaicMode};
-        if roi_in.x != 0 || roi_in.y != 0 || input.width < 24 || input.height < 24
+        if input.width < 24 || input.height < 24
             || data.color_smoothing != demosaic::smooth::OFF || data.cs_enabled
         {
             return Err("unsupported X-Trans ROI or demosaic postprocessing".into());
@@ -168,7 +171,9 @@ pub(super) fn camera_rgb_roi(
             demosaic::method::PASSTHROUGH_COLOR => DemosaicMode::PhotositeColor,
             method => return Err(format!("unsupported X-Trans demosaic method {method}")),
         };
-        let cfa = input.xtrans.ok_or("missing X-Trans CFA for demosaic")?;
+        let mut cfa = input.xtrans.ok_or("missing X-Trans CFA for demosaic")?;
+        let phased = lx_op_rawprepare::shifted_xtrans(cfa.as_flattened().try_into().unwrap(), left, top);
+        cfa.as_flattened_mut().copy_from_slice(&phased);
         xtrans::demosaic(&mut pixels, &input.pixels, input.width as usize, input.height as usize, &cfa, mode);
     } else {
         demosaic::process(
@@ -230,6 +235,7 @@ fn linear_camera_rgb(
     history: &History,
     mut input: RawPrefix,
     output: demosaic::Roi,
+    reference_workers: usize,
     interpolation: Interpolator,
     mut observe: impl FnMut(&RawPrefix),
 ) -> Result<CameraRgb, String> {
@@ -293,10 +299,18 @@ fn linear_camera_rgb(
         }
         let roi = highlights::Roi::new(0, 0, sensor.width, sensor.height);
         let mut pixels = vec![0.0; input.pixels.len()];
-        highlights::process(
-            &data, &ctx, &mut highlights::opposed::OpposedCache::cold(),
-            &roi, &input.pixels, &roi, &mut pixels,
-        ).map_err(|error| error.to_string())?;
+        if data.mode() == highlights::mode::OPPOSED {
+            highlights::opposed::process_linear_opposed_reference(
+                &ctx, &roi, &input.pixels, &mut pixels,
+                data.clip() * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
+                reference_workers, super::highlight_cube_root,
+            )
+        } else {
+            highlights::process(
+                &data, &ctx, &mut highlights::opposed::OpposedCache::cold(),
+                &roi, &input.pixels, &roi, &mut pixels,
+            ).map(|_| ())
+        }.map_err(|error| error.to_string())?;
         input.pixels = pixels;
         observe(&input);
     } else if output.scale != 1.0 {
