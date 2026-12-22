@@ -6,7 +6,7 @@ use lx_app::{
 };
 use lx_library::{Catalogue, hash_file};
 use lx_semantic::{SemanticState, presence, spec};
-use slint::{ComponentHandle, Model};
+use slint::{ComponentHandle, LogicalPosition, Model, platform::WindowEvent};
 use std::{path::PathBuf, time::Instant};
 
 #[path = "../../../test-support/mod.rs"]
@@ -278,7 +278,14 @@ fn presence_gpu_fit_and_loupe() {
     // Use the small fixture for the Loupe regression. The optional RAW run
     // measures Fit independently from full-resolution presentation.
     if raw.is_none() {
+        h.ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(
+                h.ui.get_photo_x() + h.ui.get_photo_w() * 0.45,
+                h.ui.get_photo_y() + h.ui.get_photo_h() * 0.45,
+            ),
+        });
         h.ui.invoke_menu_loupe();
+        assert!(h.ui.get_loupe_active());
         h.wait(timeout, |h| h.ui.get_loupe_ready()).unwrap();
         let before = h.ui.get_loupe_image();
         let row = control_index(presence::IDS[2]) as i32;

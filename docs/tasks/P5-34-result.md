@@ -1,6 +1,6 @@
 # P5-34 result
 
-## Part 1 ? CPU ports and OpenCL oracle
+## Part 1 — CPU ports and OpenCL oracle
 
 The following implementation, verification and timing notes describe Part 1. Part 2 results follow the original verification record.
 
@@ -94,7 +94,7 @@ All nine conflict files were resolved in the working tree. The merge remains for
 
 The integration adds no platform-specific dependencies or APIs. The Windows test run used an offscreen host and the installed darktable oracle. Metal still needs the macOS test host.
 
-## Part 2 ? Interactive Presence
+## Part 2 — Interactive Presence
 
 - The Native GPU worker and the hybrid worker replay global Presence instances at their existing positions in the native history for Fit and Loupe. The existing CPU blend, grading, defringe and capture-sharpening order is preserved. Export, edited thumbnails and drawn Presence instances retain the CPU implementation.
 - The document keeps a camera-RGB checkpoint for each of Fit and Loupe. It keys the checkpoint by the original history and bounds, so strength-only edits bypass source preparation, highlights reconstruction and demosaic. The GPU kernels keep separate Fit and Loupe inputs and share compute pipelines and scratch storage.
@@ -102,9 +102,21 @@ The integration adds no platform-specific dependencies or APIs. The Windows test
 - Clarity reuses the Lab input upload and submits the Local Laplacian passes together. Dehaze retains the ambient color and depth while the incoming pixels, extent, dark-channel radius and compatibility mode match. As in darktable's preview and HQ full pipe, the estimate covers the available image at the current sampling resolution and remains independent of the strength. The CPU-compatible Vulkan guided-filter path reuses tile scratch across the frame, starting each 512-pixel tile's box scans with the CPU's halo and arithmetic.
 - A single-control edit reads back that spatial result for the native CPU suffix. An edit with several active Presence stages can still read back at each spatial stage, and the current Loupe presenter uploads the finished linear image. Unsupported GPU extents and degenerate ambient models use the CPU stage.
 
+### Develop drag latency
+
+Five warm live changes per slider on the Nikon D750 at 1169 × 782, timed from the control callback through completed offscreen paint. The test committed a starting strength of +100, then measured +80, +60, +40, +20 and -20. Both workers used the same source and Fit extent. The Lab checkpoint added since the initial Part 2 measurement lowered the Native Vulkan Clarity median from 170 ms to 91.1 ms.
+
+| Control | Part 1 CPU median | Native Vulkan median (range) | Hybrid median (range) |
+| --- | ---: | ---: | ---: |
+| Texture | 952 ms | 108.2 ms (97.3–112.8) | 105.2 ms (92.9–109.0) |
+| Clarity | 795 ms | 91.1 ms (79.8–102.3) | 79.9 ms (69.7–82.8) |
+| Dehaze | 794 ms | 131.5 ms (122.6–142.3) | 118.6 ms (117.8–138.0) |
+
+All 30 warm samples met the 150 ms target. The D750 SHA-256 before and after was `f90deb2819863f5a6ca9913c255fdd83a94963f4284eb88df9d389da7a6c7665`. The test waited for baseline Loupe prefetch before measuring. Initial activation includes cache construction and pipeline compilation.
+
 ### Matched photo-sized module benchmark
 
-Five-sample medians after one warmup on the RTX 4090. Fit uses 1169 ? 782 at a scale of 1169/6016. Full uses 6016 ? 4016. Both executables use the same synthetic pixels, parameters and ROI. The shipped adapter measures `process_cl` with upload and download. Vulkan fresh-input samples include resetting the resident data before each timed run. The resident samples reuse the input upload, including Texture's cached decomposition or Dehaze's ambient estimate, and include readback.
+Five-sample medians after one warmup on the RTX 4090. Fit uses 1169 × 782 at a scale of 1169/6016. Full uses 6016 × 4016. Both executables use the same synthetic pixels, parameters and ROI. The shipped adapter measures `process_cl` with upload and download. Vulkan fresh-input samples include resetting the resident data before each timed run. The resident samples reuse the input upload, including Texture's cached decomposition or Dehaze's ambient estimate, and include readback.
 
 | Module | Extent | Shipped OpenCL (ms) | Vulkan fresh input (ms) | Vulkan resident input (ms) |
 | --- | --- | ---: | ---: | ---: |
@@ -139,9 +151,56 @@ foreach ($size in 'fit', 'full') {
 
 The benchmark verified the synthetic host DNG SHA-256 before and after all six shipped OpenCL runs. Its SHA-256 is `26be5e06dfb53a2938dab3ca8f06024533a9c0dd0c652938f39eb48bc325f95e`. The Rust benchmark generated its data in memory. Neither benchmark wrote pixel dumps.
 
+### Part 2 verification
+
+- The offscreen Presence regression passes with both `P534_GPU_ENGINE=native-vulkan` and `P534_GPU_ENGINE=bridge`. Each run asserts a GPU-backed Fit frame on all three sliders, neutral frame restoration, and an updated Loupe image after Dehaze changes. The saved run's Loupe timeout came from invoking the menu with the pointer outside the photo. The test now moves the pointer onto the image and asserts that Loupe is active before waiting for its frame.
+- The final offscreen release `lx-app` suite passed 97 tests across 38 targets, with 17 pre-existing ignored tests. It included all three Presence tests. The suite wrapper hashed 190 inputs before and after and verified the manifests were identical.
+- The saved release `lx-pipe` suite passed 117 tests across 25 targets, with 22 pre-existing ignored tests. Its executed tests include both Presence twin gates. Develop Texture matched the CPU exactly on the tested strength and input changes. Develop Dehaze reached a maximum absolute difference of `5.9604645e-7`. Develop Clarity passed the same `1e-5` ceiling in both directions, and the Local Laplacian border and dispatch fixtures were bit-exact. The shipped OpenCL twin fixtures still matched exactly for Atrous and within `5.9604645e-8` for Dehaze.
+- The corrected Dehaze CPU oracle passed at 1 and 6 workers in Part 1, so both runs matched all 115,164 lanes of the same strict reference. The archived eight-worker run predates that correction. Its maximum difference from the shipped single-worker reference was `2.3841858e-7`, within perceptual parity. The earlier one-worker run reported the same maximum differences and counts. Those summaries provide a perceptual comparison against a common reference. A direct bitwise 1-versus-8 check on the corrected build remains open under the six-thread cap.
+
+The suite commands used the following environment. The combined command is from the saved run. The test-only Loupe fix leaves its pipe results applicable.
+
+```powershell
+$target = 'D:/Dev-temp/luminexis/P5-34/target'
+$env:CARGO_BUILD_JOBS = '3'
+$env:CARGO_PROFILE_RELEASE_DEBUG = '0'
+$env:LX_THREADS = '6'
+$env:OMP_NUM_THREADS = '6'
+$env:OMP_THREAD_LIMIT = '6'
+$env:RAYON_NUM_THREADS = '6'
+$env:LX_QUIET_CRASH = '1'
+$env:LX_RUNTIME = 'C:/Dev/LUMINEXIS/luminexis/runtime/darktable'
+$env:P534_ORACLE_DIR = "$target/oracle"
+$env:LX_DATA = "$target/resumed-part2-app-data"
+$env:LX_LIBRARY_STORE = "$target/resumed-part2-library"
+$env:LX_TEST_SCRATCH = "$target/resumed-part2-scratch"
+$env:LX_TEST_ARTIFACTS = "$target/resumed-part2-artifacts"
+cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe -p lx-app --no-fail-fast -- --nocapture --test-threads=1
+cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-app --no-fail-fast -- --nocapture --test-threads=1
+foreach ($engine in 'native-vulkan', 'bridge') {
+    $env:P534_GPU_ENGINE = $engine
+    cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-app --test presence presence_gpu_fit_and_loupe -- --nocapture --test-threads=1
+}
+```
+
+For the RAW timings, set `P534_DRAG_RAW` to the corpus D750 NEF and `LX_PIPELINE_PROBE_GPU_TIMINGS=1`. Run the same focused test once for each engine and record the original's SHA-256 before and after each run. The synthetic run also checks its source file hash internally.
+
+Logs and SHA-256 manifests are under `D:/Dev-temp/luminexis/P5-34/target`. The saved combined suite is `part2-suite.log`. The final app suite is `resumed-part2-app-['full'].log`. The D750 measurements are `resumed-part2-drag-['d750'].log` and `resumed-part2-drag-['hybrid-d750'].log`.
+
+### Part 2 remaining
+
+- **Fresh input throughput.** Fit Texture takes 12.697 ms against 11.192 ms in OpenCL. Full Dehaze takes 538.048 ms against 433.232 ms. The fresh cases include uploading the input, rebuilding the wavelets or recomputing the full-image CPU ambient estimate, and reading back the result. Cache hits beat OpenCL at both resolutions for all three controls.
+- **Transfers with several active controls.** The history replay still returns each spatial result to CPU for the ordered blends and color stages. Loupe also uploads the finished image to the display device. Removing those transfers requires joining the spatial stages, blends and suffix in a GPU history replay.
+- **Eight-worker Dehaze verification.** The active machine limit allows six test/render workers. When eight are available, rerun the existing strict Dehaze oracle gate with `LX_THREADS=8` against the same single-worker captures.
+- **Metal.** The Windows offscreen validation used Vulkan. The WGSL path adds no Windows-only dependency. The explicit Native Vulkan harness needs a Metal-capable harness on macOS.
+
+### Part 2 workspace
+
+The shared darktable runtime was used as installed. The target on D: contains 11,969,253,024 bytes (11.15 GiB). Command policy rejected PowerShell's recursive `Remove-Item` for the verified stale `part2-scratch` and `resume-scratch` paths, so those folders remain.
+
 ## Proposed STATUS row
 
-| P5-34 | Presence | Partial | Texture, Clarity and Dehaze in Develop and drawn masks. The Native GPU and hybrid paths accelerate global Presence on Fit and Loupe. Strength-only edits reuse wavelets and ambient statistics. Warm Vulkan module timings beat the shipped OpenCL adapter at Fit and full resolution. |
+| P5-34 | Presence | Partial | Texture, Clarity and Dehaze in Develop and drawn masks. The Native GPU and hybrid paths accelerate global Presence on Fit and Loupe. Warm D750 Fit drag medians are 91–132 ms on Native Vulkan and 80–119 ms on hybrid. Resident module timings beat shipped OpenCL at Fit and full resolution. Fresh Fit Texture and full Dehaze remain slower than OpenCL. |
 
 ## Proposed README text
 
