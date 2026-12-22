@@ -198,3 +198,16 @@ better. The tracking is in `docs/CORE-AUDIT.md` (P7-08, measuring now).
   - P7-08 (core audit);
   - P6-27 (Map hidden, brand).
 - **Next:** mask groups part 2 (masks are core), then one job per audit gap, in order of user impact.
+
+**Widened the same day (owner):** NO new development of any kind until EVERY completed item has:
+- total parity, except decided divergences;
+- speed at or better than the reference's best;
+- a GPU twin wired into the app.
+
+CPU-by-nature work (RAW bitstream decoding, metadata, file I/O, the catalogue) stays on the CPU.
+- **Also paused:** P6-27 (Map hide, brand), and the crop UI finishing.
+- **Running:**
+  - P7-05 part 13 (bridge-free coverage);
+  - P5-34 part 2 (Presence on the GPU);
+  - P7-08 (completion audit of everything completed);
+  - P6-26 part 2 (mask groups merge, speed and copy/paste).
