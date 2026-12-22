@@ -570,7 +570,10 @@ impl Controller {
             self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
             self.inner.borrow().shell.harmony.initial_selection(),
         ));
-        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history, requested: Instant::now() });
+        if self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history, requested: Instant::now() }).is_err() {
+            self.cancel_photo_load();
+            self.show_error("The renderer stopped before the photo could load");
+        }
     }
 
     pub fn flush_history(&self) -> Result<(), String> {
@@ -1301,10 +1304,18 @@ impl Controller {
                     if i.gate.is_latest_pending(rev) {
                         i.last_sent = None; // the same edit can be retried
                         drop(i);
+                        if self.loading_photo() {
+                            self.cancel_photo_load();
+                        }
                         self.show_error(&error);
                     }
                 }
-                Msg::Failed(error) => self.show_error(&error),
+                Msg::Failed(error) => {
+                    if self.loading_photo() {
+                        self.cancel_photo_load();
+                    }
+                    self.show_error(&error);
+                }
             }
         }
         let zoom_was_ready = self.ui.upgrade().is_some_and(|ui| ui.get_zoom_ready());

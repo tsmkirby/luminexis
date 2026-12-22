@@ -146,6 +146,14 @@ impl LibraryModel {
         self.select_modified(id, false, false);
     }
     pub fn select_modified(&mut self, id: PhotoId, shift: bool, control: bool) {
+        self.select_modified_framed(id, shift, control, true);
+    }
+    /// Pointer selection keeps the current Library window so the tile stays
+    /// under the cursor for a double-click.
+    pub fn select_pointer(&mut self, id: PhotoId, shift: bool, control: bool) {
+        self.select_modified_framed(id, shift, control, false);
+    }
+    fn select_modified_framed(&mut self, id: PhotoId, shift: bool, control: bool, frame: bool) {
         if shift && self.selection.ids().is_empty() {
             if let Some(anchor) = self.culler.selected {
                 self.selection.click(&self.order, anchor, false, false);
@@ -161,7 +169,9 @@ impl LibraryModel {
                     .find(|id| self.selection.contains(**id))
                     .copied()
             };
-            self.frame_selection();
+            if frame {
+                self.frame_selection();
+            }
         }
     }
     pub fn scrub(&mut self, fraction: f32) {
