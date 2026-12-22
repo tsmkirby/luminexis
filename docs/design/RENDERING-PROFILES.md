@@ -15,13 +15,20 @@
 
 These are designed **together**, as one look. Today they are independent module settings that only happen to coexist.
 
+## Imported profiles and the first test build
+
+The [Adobe profile import plan](ADOBE-PROFILE-IMPORT.md) covers user-installed camera DCPs, lens LCPs,
+and XMP looks. It uses the baseline and versioning rules below. Imported camera profiles can be selected explicitly
+among compatible files, with automatic camera characterization as the default. The authored profile system,
+generic-to-model inheritance, and learned camera looks described here remain on their later schedule.
+
 ## Relationship to what exists
 - **Rendering characters** (`docs/ui/DEVELOP-UI.md`) are the **tone-response component** of a profile. A future profile
   picker can grow out of Compare characters (real full-fit renders, hover to preview, click to apply).
 - **Camera looks** learned from manufacturer JPEGs (`docs/REFERENCES.md` §3) become profiles' camera-characterization
   components.
 - Lightroom profiles and Capture One "base characteristics" are the reference for the idea, and for the final
-  benchmark (ADR-002). We take no Adobe or Phase One data.
+  benchmark (ADR-002). Our authored profiles use independently sourced data.
 
 ## Architecture rules to keep NOW, so profiles slot in later without rework
 1. **The baseline is a layer.** The semantic layer's "neutral = loaded state" already lets a baseline sit under the user's
@@ -62,9 +69,9 @@ These are designed **together**, as one look. Today they are independent module 
 - **Confirmed (owner):** at least one profile is **learned from the embedded JPEG** (manufacturer look; `greycard-match`
   approach).
 - **Candidate: reference-fitted profiles (black-box fit to the output of Lightroom and Capture One).**
-  - **Never** extract, decompile or ship their profile files (DCP/ICC/curves) or code: that is copyright, and the
-    licences forbid reverse engineering.
-  - **Instead:**
+  - Build authored profiles from independently generated inputs and fits. The local interchange feature above
+    reads files supplied by the photographer for use in their own edits.
+  - **Reference workflow:**
     - feed inputs we made: synthetic linear DNG charts, densely sampling camera RGB across exposures and tagged with each
       camera's make/model/matrices, plus corpus RAWs and edge/sine targets;
     - the owner exports the renders on their licensed software;

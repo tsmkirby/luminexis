@@ -64,6 +64,20 @@ Effects, chromatic aberration) wait for this gate.
 - **Exit:** the core flow (import, cull, develop with crop, export) works end to end on the corpus, with Fit edits
   under 150 ms.
 
+## Phase 2 follow-on: Import Lightroom profiles
+
+After the native/core gates and existing editor work, add a Windows-first **Import Lightroom Profiles** workflow
+for the local owner test build. The [implementation plan](design/ADOBE-PROFILE-IMPORT.md) defines the first
+renderable subset and the checks required before enabling it.
+
+- Discover locally installed profiles and accept user-selected files or folders. Import camera DCPs, lens LCPs,
+  and XMP looks with stable IDs and a report for incompatible or unresolved profiles.
+- Apply qualified camera profiles in Develop, lens profiles in Optics, and XMP looks in a Look picker that shares
+  its RGB LUT renderer with `.cube`. Include Adobe Color and representative Vintage, Artistic, Modern, B&W,
+  and Film-Inspired looks in compatibility checks.
+- **Exit:** a tester can import, apply, save, reopen, and export a photo using the supported profiles, with the
+  same selected versions in Develop, Loupe, and Export. The stock pipeline keeps its existing parity gates.
+
 ## Phase 3: Robustness
 
 - **GPU fallbacks:** Vulkan, then DirectX 12, then a software adapter or CPU, with a clear message. Test on NVIDIA, AMD
@@ -85,7 +99,8 @@ Effects, chromatic aberration) wait for this gate.
 ## Gate: the owner tests a local build (before any installer)
 
 - After phases 1-3, build a **portable release build**: a self-contained folder with everything the build will bundle,
-  plus a `README-TEST.txt` covering what to try, known issues and where logs go.
+  plus a `README-TEST.txt` covering what to try, known issues and where logs go. Include a profile-import exercise
+  and the supported formats and limitations.
 - The owner runs and tests it locally. Packaging (phase 4) starts **only after the owner signs off** (owner, 2026-12-21).
 - Each round of owner feedback is fixed, and a new local build is handed over, until sign-off.
 
@@ -149,7 +164,9 @@ No decisions are open.
 ## Not in the first test build
 
 The darktable map view port, tethering, slideshow video export, the Color workspace additions (moodboards, the 3D
-colour space, colour cards), Looks and rendering profiles, the full lcms2 port, Linux builds. macOS comes next (below).
+colour space, colour cards), the full LUMINEXIS-authored Looks and rendering-profiles system, advanced Adobe
+profile variants and Lightroom develop-preset or catalogue migration, the full lcms2 port, and Linux builds.
+macOS comes next (below).
 
 ## After Windows sign-off: macOS (owner, 2026-12-21)
 

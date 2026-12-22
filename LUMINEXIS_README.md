@@ -128,6 +128,14 @@ Expose input, working, display/proof and export selections separately. A wide-ga
 
 A working-profile switch can change module response, gamut behavior and existing edit appearance even when converted correctly. Lock profile into each edit version, warn before conversion, create a new snapshot/version and rerender. Do not promise mathematical equivalence across profiles. Validate each module's assumptions and restrict unsupported combinations. Do not enable ACEScg merely because an ICC profile can be loaded.
 
+#### Profile interchange
+
+The first test build plans local import of user-installed Adobe Camera Raw and Lightroom camera DCPs, lens LCPs,
+and XMP looks. These supply camera characterization, optical correction, and look stages respectively.
+Save profile revisions with the edit, preserve the original photo and existing sidecars, and surface any missing
+dependency or unsupported operation before selection. See the [profile import plan](docs/design/ADOBE-PROFILE-IMPORT.md).
+The broader authored rendering-profile system retains its later milestone.
+
 ### 5.3 Analysis/display/export consistency
 
 Use the same committed edit state for preview and export. Scopes must state whether sampling scene-linear, rendered output, or soft-proof data; specify profile, encoding and clipping definitions. Exposure and RAW clipping are distinct from output clipping. ChromaScope snapshots should represent the rendered image, with embedded ICC and revision identity; do not feed an unlabelled scene-linear buffer into a display-oriented analyzer. Do not bake monitor ICC transforms into exported files. For initial interchange use a tested rendered format supported by both applications; prefer high-bit-depth TIFF with an embedded supported ICC if the original analyzer accepts it, otherwise a documented lossless/profiled alternative. Verify with real files.
@@ -267,7 +275,7 @@ Masks and local edits, Point Color, retouch, virtual copies, reference view, bat
 
 ### Phase 3 — advanced color options
 
-Validated additional working spaces, alternative rendering profiles, selected RawTherapee/ART algorithms, DCP if justified, local semantic masks, HDR/interchange where supported. Each addition needs measured photographic benefit, license approval, domain contract and regression coverage. No second full pipeline by default.
+Validated additional working spaces, alternative rendering profiles, selected RawTherapee/ART algorithms, DCP variants beyond the initial import scope, local semantic masks, HDR/interchange where supported. Each addition needs measured photographic benefit, license approval, domain contract and regression coverage. No second full pipeline by default.
 
 ### Phase 4 — refinement
 
