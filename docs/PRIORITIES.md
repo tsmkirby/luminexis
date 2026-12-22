@@ -70,3 +70,8 @@ A task is done when:
 - originals are unchanged;
 - perceptual parity and speed are met (or the remaining gap is a recorded next task);
 - `docs/STATUS.md` and README are updated when user-visible status changed.
+
+## Owner decisions
+
+- 2026-12-22: AMaZE and LMMSE match darktable's multi-threaded result at a fixed 32 OpenMP threads (static schedule), not single-thread.
+- 2026-12-22: Map (hidden) and Print (being redesigned) are excluded from the priority-4 'completed items' gate.
