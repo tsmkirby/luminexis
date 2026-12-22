@@ -90,8 +90,8 @@ impl Headless {
                 return Ok(());
             }
             if t.elapsed() > timeout {
-                return Err(format!("timed out after {timeout:?} waiting for the engine ({}: {})",
-                    self.ui.get_render_state(), self.ui.get_message()));
+                return Err(format!("timed out after {timeout:?} waiting for the engine ({}: {}; {})",
+                    self.ui.get_render_state(), self.ui.get_message(), self.ctrl.settle_debug()));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -229,8 +229,8 @@ impl GpuHeadless {
             crate::library_viewport::check_shared_device()?;
             if done(self) { return Ok(()); }
             if start.elapsed() >= timeout {
-                return Err(format!("timed out after {timeout:?} waiting for GPU frame ({}: {})",
-                    self.ui.get_render_state(), self.ui.get_message()));
+                return Err(format!("timed out after {timeout:?} waiting for GPU frame ({}: {}; {})",
+                    self.ui.get_render_state(), self.ui.get_message(), self.ctrl.settle_debug()));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -588,7 +588,9 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     h.resize(W, H);
     h.wait(timeout, |h| h.ctrl.settled())?;
     h.ui.invoke_focus_keys();
-    h.key("r", true); h.key("r", false);
+    h.key_special(slint::platform::Key::Shift, true);
+    h.key("R", true); h.key("R", false);
+    h.key_special(slint::platform::Key::Shift, false);
     h.wait(timeout, |h| h.ctrl.compare_hashes().iter().all(Option::is_some))?;
     let fit = h.ctrl.last_frame_px();
     if h.ui.get_compare_tiles().iter().any(|tile| {
@@ -599,8 +601,9 @@ pub fn run_v2_screenshots(dir: &Path, raw: &Path) -> Result<String, String> {
     }
     let rgb = h.render();
     write_png_at(&dir.join("p5-05-compare.png"), &rgb, h.size)?;
-    h.key("r", true); h.key("r", false);
-    if h.ui.get_compare_open() { return Err("R did not close Compare".into()); }
+    h.key_special(slint::platform::Key::Escape, true);
+    h.key_special(slint::platform::Key::Escape, false);
+    if h.ui.get_compare_open() { return Err("Escape did not close Compare".into()); }
 
     let photo = h.ctrl.last_float().ok_or("missing screenshot frame")?;
     let (x0, y0, w, height) = (h.ui.get_photo_x(), h.ui.get_photo_y(), h.ui.get_photo_w(), h.ui.get_photo_h());
@@ -946,8 +949,10 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut compare_all = Vec::new();
     for _ in 0..5 {
         let start = Instant::now();
-        h.key("r", true);
-        h.key("r", false);
+        h.key_special(slint::platform::Key::Shift, true);
+        h.key("R", true);
+        h.key("R", false);
+        h.key_special(slint::platform::Key::Shift, false);
         h.wait(Duration::from_secs(60), |h| h.ctrl.compare_hashes().iter().any(Option::is_some))?;
         h.render();
         compare_first.push(start.elapsed().as_secs_f64() * 1e3);

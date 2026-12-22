@@ -621,6 +621,20 @@ impl Controller {
     pub fn settled(&self) -> bool {
         self.inner.borrow().gate.settled()
     }
+    pub fn settle_debug(&self) -> String {
+        let i = self.inner.borrow();
+        format!(
+            "settled={} issued={} shown={} inputs={} last_sent={} shown_state={} variation={:?} compare={:?}",
+            i.gate.settled(),
+            i.gate.issued(),
+            i.gate.shown(),
+            i.inputs.len(),
+            i.last_sent.is_some(),
+            i.shown_state.is_some(),
+            i.photo.variation_hashes(),
+            i.compare.as_ref().map(|c| c.batch.hashes),
+        )
+    }
     pub fn latencies(&self) -> Vec<f64> {
         self.inner.borrow().latencies.clone()
     }
@@ -1029,9 +1043,14 @@ impl Controller {
             return;
         }
         if i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
-            drop(i);
-            if full { self.recompute_mixer_auto(); }
-            return;
+            // A matching in-flight request can still be lost if its inputs were
+            // cleared or the worker cancelled it. Re-issue rather than leaving
+            // the gate unsettled while the UI reports Ready.
+            if i.gate.settled() || !i.inputs.is_empty() {
+                drop(i);
+                if full { self.recompute_mixer_auto(); }
+                return;
+            }
         }
         let rev = i.gate.next();
         i.inputs.insert(rev, (origin, st.clone()));

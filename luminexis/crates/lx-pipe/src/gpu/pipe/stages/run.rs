@@ -302,19 +302,33 @@ impl GpuPipe {
         let exposure = self.pre_sharpen_source();
         let images = self.images.as_ref().expect("frame");
         let device = self.core.device.as_ref();
-        let src = &exposure;
         let dst = images.sharpen.as_ref().expect("sharpen output");
         let temp = images.sharpen_temp.as_ref().expect("sharpen temp");
+        // Native history is linear Rec.2020. CPU sharpen runs in Lab, so the
+        // native graph converts around the same USM twin. The RGBA graph
+        // already uploads Lab and keeps the original bindings.
+        let native_lab = self.native_running;
+        let (src, out, usm_begin, usm_end) = if native_lab {
+            let lab = images.sharpen_lab.as_ref().expect("sharpen Lab");
+            let lab_out = images.sharpen_lab_out.as_ref().expect("sharpen Lab output");
+            self.record_lab_convert(encoder, &exposure, lab, 0, begin, None);
+            (lab, lab_out, None, None)
+        } else {
+            (&exposure, dst, begin, end)
+        };
         let gv = bind_at(device, &self.twins.sharp_v.layout, &[
             (0, src), (1, temp), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
         ]);
         let gh = bind_at(device, &self.twins.sharp_h.layout, &[
-            (0, src), (1, temp), (2, dst), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
+            (0, src), (1, temp), (2, out), (3, &self.twins.sharp_kernel), (4, &self.twins.sharp_params),
         ]);
         let nx = self.width.div_ceil(16);
         let ny = self.height.div_ceil(16);
-        self.record(encoder, &self.twins.sharp_v.pipeline, &gv, nx, ny, begin, None);
-        self.record(encoder, &self.twins.sharp_h.pipeline, &gh, nx, ny, None, end);
+        self.record(encoder, &self.twins.sharp_v.pipeline, &gv, nx, ny, usm_begin, None);
+        self.record(encoder, &self.twins.sharp_h.pipeline, &gh, nx, ny, None, usm_end);
+        if native_lab {
+            self.record_lab_convert(encoder, out, dst, 1, None, end);
+        }
     }
 
     pub(in crate::gpu::pipe) fn encode_colorequal(

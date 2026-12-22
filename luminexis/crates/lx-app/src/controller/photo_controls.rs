@@ -27,6 +27,10 @@ impl PhotoControls {
     pub(super) fn variation_open(&self) -> bool {
         self.strip.is_some()
     }
+
+    pub(super) fn variation_hashes(&self) -> Option<[Option<u64>; 5]> {
+        self.strip.as_ref().map(|s| s.batch.hashes)
+    }
 }
 
 struct Gesture {

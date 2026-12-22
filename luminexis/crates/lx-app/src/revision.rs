@@ -38,6 +38,12 @@ impl RevisionGate {
     pub fn settled(&self) -> bool {
         self.shown == self.issued
     }
+    pub fn issued(&self) -> u64 {
+        self.issued
+    }
+    pub fn shown(&self) -> u64 {
+        self.shown
+    }
 }
 
 /// A queued render request: revision and frame kind. The semantic state travels beside it (`worker::Req::Render`).

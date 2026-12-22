@@ -1,14 +1,15 @@
-use super::{Intent, Medium, OutputProfile, Result, Settings, Strength, check_cancelled};
-#[cfg(test)]
-use super::Size;
+use super::{Intent, Medium, OutputProfile, Result, Settings, Size, Strength, check_cancelled};
 use lx_cms::{Flags, Format, Profile, RgbCurve, Transform};
 use lx_core::ImageF32;
 #[cfg(test)]
 use lx_dtbridge::{Engine, ExportSize, ImageId, ProcessOutcome};
 use lx_op_colorout::{CurveSpec, ProfileType, builtin_curve, builtin_spec};
 use lx_op_finalscale::{Interpolator, Roi, Sampling};
-use lx_pipe::gpu::GpuPipe;
-use std::sync::atomic::AtomicBool;
+use lx_pipe::gpu::{Core, GpuPipe};
+use std::{
+    cell::RefCell,
+    sync::atomic::AtomicBool,
+};
 #[cfg(test)]
 use std::sync::{Arc, atomic::Ordering};
 
@@ -56,24 +57,53 @@ pub fn render_native_export(
     render_native_export_stages(source, history, grade, settings, |_, _| {})
 }
 
+/// Native Export on an already prepared Develop pipe, reusing its mosaic upload.
+pub fn render_native_export_on(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    grade: lx_grade::GradeV1,
+    settings: &Settings,
+    pipe: &mut GpuPipe,
+    cache: &mut lx_pipe::raw_prefix::NativeGpuSourceCache,
+) -> Result<(ImageF32, Vec<u8>)> {
+    render_native_export_stages_on(source, history, grade, settings, Some((pipe, cache)), |_, _| {})
+}
+
 /// Observe packed stages from the same render used by Native Export.
 pub fn render_native_export_stages(
     source: &lx_pipe::raw_input::RawSource,
     history: &lx_history::History,
     grade: lx_grade::GradeV1,
     settings: &Settings,
+    observe: impl FnMut(&str, &[f32]),
+) -> Result<(ImageF32, Vec<u8>)> {
+    render_native_export_stages_on(source, history, grade, settings, None, observe)
+}
+
+fn render_native_export_stages_on(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    grade: lx_grade::GradeV1,
+    settings: &Settings,
+    gpu: Option<(&mut GpuPipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache)>,
     mut observe: impl FnMut(&str, &[f32]),
 ) -> Result<(ImageF32, Vec<u8>)> {
     let (kind, custom_profile, icc) = export_profile(settings)?;
     let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
     let float_tiff = matches!(settings.format, super::Format::Tiff { depth: super::TiffDepth::Float, .. });
-    let lab = lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(source, history, |width, height| {
-        let (w, h, scale) = settings
-            .size
-            .dimensions(width, height, settings.dont_enlarge)
-            .map_err(|error| error.to_string())?;
-        Ok(Roi::new(0, 0, w as i32, h as i32, scale))
-    }, float_tiff, &mut observe)?;
+    let lab = match try_gpu_export_lab(source, history, settings, gpu) {
+        Ok(lab) => lab,
+        Err(reason) => {
+            eprintln!("Native Export: backend=cpu fallback={reason}");
+            lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(source, history, |width, height| {
+                let (w, h, scale) = settings
+                    .size
+                    .dimensions(width, height, settings.dont_enlarge)
+                    .map_err(|error| error.to_string())?;
+                Ok(Roi::new(0, 0, w as i32, h as i32, scale))
+            }, float_tiff, &mut observe)?
+        }
+    };
     let mut data = vec![0.0; lab.data.len()];
     process_export_colorout(
         &piece,
@@ -86,6 +116,115 @@ pub fn render_native_export_stages(
     )?;
     observe("colorout", &data);
     Ok((ImageF32 { data, ..lab }, icc))
+}
+
+struct ExportGpu {
+    pipe: Option<GpuPipe>,
+    cache: Option<crate::pipeline_cache::Cache>,
+}
+
+impl Drop for ExportGpu {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache {
+            cache.save();
+        }
+        // wgpu/Vulkan TLS teardown has crashed process exit after a headless
+        // export pipe. Keep the device alive until the OS reclaims it.
+        if let Some(pipe) = self.pipe.take() {
+            std::mem::forget(pipe);
+        }
+    }
+}
+
+thread_local! {
+    static EXPORT_GPU: RefCell<ExportGpu> = const {
+        RefCell::new(ExportGpu { pipe: None, cache: None })
+    };
+}
+
+fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cache::Cache>), String> {
+    let mut core = Core::headless_vulkan().map_err(|error| error.to_string())?;
+    let cache = crate::pipeline_cache::Cache::build_key().and_then(|key| {
+        crate::pipeline_cache::Cache::open_for_build(
+            &core,
+            crate::default_paths().cache.join("native-vulkan-pipelines"),
+            key,
+        )
+    });
+    if let Some(cache) = &cache {
+        core.pipeline_cache = Some(cache.gpu.clone());
+    }
+    let pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+    Ok((pipe, cache))
+}
+
+/// Reuse one Vulkan pipe for Native Export on this thread.
+pub(crate) fn with_export_pipe<T>(
+    f: impl FnOnce(&mut GpuPipe) -> T,
+) -> std::result::Result<T, String> {
+    EXPORT_GPU.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.pipe.is_none() {
+            let (pipe, cache) = open_export_gpu()?;
+            slot.pipe = Some(pipe);
+            slot.cache = cache;
+        }
+        Ok(f(slot.pipe.as_mut().expect("export GPU pipe")))
+    })
+}
+
+fn export_fit(source: &lx_pipe::raw_input::RawSource, settings: &Settings) -> Result<Option<(u32, u32, f32)>> {
+    let [left, top, right, bottom] = source.input.crop;
+    let width = source.input.width.saturating_sub(left + right);
+    let height = source.input.height.saturating_sub(top + bottom);
+    let (w, h, scale) = settings.size.dimensions(width, height, settings.dont_enlarge)?;
+    if settings.size == Size::Original || (w, h, scale) == (width, height, 1.0) {
+        Ok(None)
+    } else {
+        Ok(Some((w, h, scale)))
+    }
+}
+
+fn try_gpu_export_lab(
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    settings: &Settings,
+    gpu: Option<(&mut GpuPipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache)>,
+) -> std::result::Result<ImageF32, String> {
+    if std::env::var_os("LX_EXPORT_TRACE_STAGES").is_some() {
+        return Err("stage trace uses the CPU export graph".into());
+    }
+    if std::env::var("LX_GPU").as_deref() == Ok("off") {
+        return Err("LX_GPU=off".into());
+    }
+    let eligibility = lx_pipe::raw_prefix::gpu_history_eligibility(history);
+    if !eligibility.eligible {
+        return Err(eligibility
+            .reason
+            .unwrap_or_else(|| "history is not GPU-plan eligible".into()));
+    }
+    let fit = export_fit(source, settings).map_err(|error| error.to_string())?;
+    let render = |pipe: &mut GpuPipe, cache: Option<&mut lx_pipe::raw_prefix::NativeGpuSourceCache>| {
+        let started = std::time::Instant::now();
+        let lab = match cache {
+            Some(cache) => cache.render_lab(pipe, source, history, fit)?,
+            None => lx_pipe::raw_prefix::render_gpu_lab(pipe, source, history, fit)?,
+        };
+        eprintln!(
+            "Native Export: backend=gpu {}x{} {:?}",
+            lab.w, lab.h, started.elapsed()
+        );
+        if let Some((w, h, _)) = fit {
+            if lab.w != w || lab.h != h {
+                return Err(format!("GPU export size {}x{} != {w}x{h}", lab.w, lab.h));
+            }
+        }
+        Ok(lab)
+    };
+    match gpu {
+        Some((pipe, cache)) => render(pipe, Some(cache)),
+        None => with_export_pipe(|pipe| render(pipe, None))?,
+    }
 }
 
 fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, Vec<u8>)> {

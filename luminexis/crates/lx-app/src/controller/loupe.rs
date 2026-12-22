@@ -209,14 +209,16 @@ impl Controller {
         }
         if !ui.get_loupe_active() && !ui.get_zoomed() {
             let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
-            if !inner.gate.settled() || !inner.shell.harmony.eligible
-                || inner.shell.harmony.measuring_advice() || ui.get_harmony_previewing()
-            {
+            if !inner.gate.settled() {
                 l.idle_since = None;
                 return;
             }
+            // Keep live Fit edits ahead of the background full-resolution graph.
             if l.idle_since.get_or_insert_with(std::time::Instant::now).elapsed()
-                < std::time::Duration::from_millis(180) { return; }
+                < std::time::Duration::from_millis(180)
+            {
+                return;
+            }
         }
         let baseline = inner.history.as_ref().map(|h| h.initial());
         let state = if ui.get_before_view() {

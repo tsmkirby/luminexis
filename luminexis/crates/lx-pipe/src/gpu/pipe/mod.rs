@@ -187,6 +187,10 @@ struct Images {
     ping: Option<wgpu::Buffer>,
     /// One f32 per pixel, row-padded. Sharpen's vertical pass.
     sharpen_temp: Option<wgpu::Buffer>,
+    /// History USM runs in Lab. These hold the working RGB converted to Lab
+    /// and the sharpened Lab before it is converted back to working RGB.
+    sharpen_lab: Option<wgpu::Buffer>,
+    sharpen_lab_out: Option<wgpu::Buffer>,
     ce: Option<CeScratch>,
     f32_bytes: u64,
     u8_bytes: u64,
@@ -666,10 +670,7 @@ impl GpuPipe {
             if !head.contains(&Stage::Sharpen) {
                 head.insert(0, Stage::Sharpen);
             }
-            self.alloc_sharpen_dst()?;
-            if self.twins.live[stages::LIVE_SHARP] && self.sharpening.is_none() {
-                self.alloc_sharpen_temp()?;
-            }
+            self.prepare_history_sharpen()?;
             let (part, gpu) = self.submit(&head, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -723,6 +724,9 @@ impl GpuPipe {
             wall += part;
             stage_gpu.extend(gpu);
         } else {
+            if work.contains(&Stage::Sharpen) {
+                self.prepare_history_sharpen()?;
+            }
             self.alloc_tail()?;
             self.ensure_bound()?;
             let (part, gpu) = self.submit(&work, &stages)?;
@@ -1163,6 +1167,8 @@ impl GpuPipe {
             display: None,
             ping: None,
             sharpen_temp: None,
+            sharpen_lab: None,
+            sharpen_lab_out: None,
             ce: None,
             f32_bytes,
             u8_bytes,
@@ -1509,6 +1515,12 @@ impl Images {
         if self.sharpen_temp.is_some() {
             n += self.line_bytes;
         }
+        if self.sharpen_lab.is_some() {
+            n += self.f32_bytes;
+        }
+        if self.sharpen_lab_out.is_some() {
+            n += self.f32_bytes;
+        }
         if self.display.is_some() {
             n += self.u8_bytes;
         }
@@ -1538,6 +1550,8 @@ impl GpuPipe {
         if let Some(buf) = old.display { self.destroy_buf(buf, old.u8_bytes); }
         if let Some(buf) = old.ping { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.sharpen_temp { self.destroy_buf(buf, old.line_bytes); }
+        if let Some(buf) = old.sharpen_lab { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.sharpen_lab_out { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(ce) = old.ce { self.destroy_ce(ce); }
         self.finish_cmte();
         if self.pool.poll_if_dropped() {
@@ -1613,6 +1627,31 @@ impl GpuPipe {
         let bytes = self.images.as_ref().unwrap().f32_bytes;
         let buf = self.pooled("sharpen-out", bytes);
         self.images.as_mut().unwrap().sharpen = Some(buf);
+        Ok(())
+    }
+
+    fn alloc_sharpen_lab(&mut self) -> Result<(), GpuError> {
+        let bytes = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.f32_bytes;
+        if self.images.as_ref().unwrap().sharpen_lab.is_none() {
+            let buf = self.pooled("sharpen-lab", bytes);
+            self.images.as_mut().unwrap().sharpen_lab = Some(buf);
+        }
+        if self.images.as_ref().unwrap().sharpen_lab_out.is_none() {
+            let buf = self.pooled("sharpen-lab-out", bytes);
+            self.images.as_mut().unwrap().sharpen_lab_out = Some(buf);
+        }
+        Ok(())
+    }
+
+    fn prepare_history_sharpen(&mut self) -> Result<(), GpuError> {
+        self.alloc_sharpen_dst()?;
+        if self.twins.live[stages::LIVE_SHARP] && self.sharpening.is_none() {
+            self.alloc_sharpen_temp()?;
+            if self.native_running {
+                self.alloc_sharpen_lab()?;
+                let _ = self.lab_pipeline(true);
+            }
+        }
         Ok(())
     }
 

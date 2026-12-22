@@ -693,6 +693,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
     let mut document: Option<native::Document> = None;
+    let mut loaded_path: Option<PathBuf> = None;
     let mut gpu_start = vulkan.then(|| native_gpu::PreparedGpu::start_vulkan(paths.cache.clone()));
     let mut gpu: Option<native_gpu::PreparedGpu> = None;
     if !vulkan {
@@ -753,7 +754,19 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     let _ = reply.send(result);
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
-                    let result = native::Document::export(&path, state.as_deref(), &settings);
+                    let result = if loaded_path.as_ref() == Some(&path) {
+                        if let Some(doc) = document.as_mut() {
+                            doc.export_opened(
+                                state.as_deref(),
+                                &settings,
+                                gpu.as_mut().map(|gpu| &mut gpu.pipe),
+                            )
+                        } else {
+                            native::Document::export(&path, state.as_deref(), &settings)
+                        }
+                    } else {
+                        native::Document::export(&path, state.as_deref(), &settings)
+                    };
                     let _ = reply.send(result);
                 }
                 Req::SlideshowFrame(request) => {
@@ -837,6 +850,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                 Req::Load { raw, initial_harmony, saved_history, .. } => {
                     let start = Instant::now();
                     document = None;
+                    loaded_path = None;
                     mixer.open(raw.clone());
                     if !vulkan {
                         mixer.prewarm(&paths.cache);
@@ -844,13 +858,12 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     hybrid.reset_image();
                     let mut early_request = None;
                     let result = (|| {
-                        let mut doc = native::Document::open(&raw)?;
+                        let decode_started = Instant::now();
+                        let raw_decode = raw.clone();
+                        let decode = thread::spawn(move || native::Document::open(&raw_decode));
                         let saved_history = saved_history.recv().unwrap_or_else(|_| crate::edit_storage::Opened {
                             warning: Some("Edit storage worker stopped".into()), ..Default::default()
                         });
-                        let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
-                        let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
-                        let frame_is_before = crate::controller::same_edit(&selected, &before);
                         if let Some(gpu) = gpu.as_mut() {
                             gpu.pipe.clear_presence_inputs();
                         }
@@ -861,6 +874,15 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 Err(_) => native::log_cpu_fallback("Vulkan startup", "GPU preparation panicked"),
                             }
                         }
+                        let gpu_ready = decode_started.elapsed();
+                        let mut doc = decode.join().map_err(|_| "RAW decode panicked".to_string())??;
+                        let decode_ms = decode_started.elapsed();
+                        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+                            eprintln!("first load decode={decode_ms:?} gpu_wait={gpu_ready:?}");
+                        }
+                        let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
+                        let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
+                        let frame_is_before = crate::controller::same_edit(&selected, &before);
                         let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
                         let early_harmony = initial_harmony
                             .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
@@ -881,6 +903,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             });
                         mixer.use_source(doc.source.clone());
                         document = Some(doc);
+                        loaded_path = Some(raw.clone());
                         main_state = selected.clone();
                         baseline_state = before;
                         before_fit = frame_is_before.then_some(bounds);
