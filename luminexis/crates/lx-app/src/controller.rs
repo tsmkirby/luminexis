@@ -18,6 +18,7 @@ mod rendering;
 mod settings;
 mod sharpening;
 mod defringe;
+mod geometry;
 mod v2;
 mod edit_sync;
 
@@ -104,6 +105,7 @@ pub struct Controller {
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     masks: RefCell<masks::Panel>,
+    geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
 }
 
@@ -123,6 +125,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
+        && a.geometry() == b.geometry()
         && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
@@ -314,6 +317,7 @@ impl Controller {
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             masks: RefCell::default(),
+            geometry_drag: Cell::new(None),
             color: RefCell::default(),
             map: RefCell::default(),
             inner: RefCell::new(Inner {
@@ -404,6 +408,7 @@ impl Controller {
     fn wire(self: &Rc<Self>, ui: &MainWindow) {
         self.wire_sharpening(ui);
         self.wire_defringe(ui);
+        self.wire_geometry(ui);
         let c = self.clone();
         ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
         let c = self.clone();
@@ -451,6 +456,7 @@ impl Controller {
         if !self.begin_photo_load(raw) { return; }
         self.stale_mixer_auto("Loading photo…");
         self.reset_masks();
+        self.geometry_drag.set(None);
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
@@ -459,6 +465,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
             ui.set_defringe_picking(false);
+            ui.set_geometry_open(false);
             ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
             ui.set_has_image(false);
@@ -895,7 +902,8 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
-        let st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        let mut st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        self.geometry_preview(&mut st);
         let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
             (
@@ -955,6 +963,7 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        self.show_geometry();
         self.show_masks();
         let sharpening_changed = self.show_sharpening();
         let defringe_changed = self.show_defringe();

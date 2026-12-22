@@ -4,6 +4,7 @@ mod cache;
 mod color;
 mod edit_params;
 mod geometry;
+pub use geometry::compose_orientation;
 mod gpu;
 mod lens;
 mod stock;

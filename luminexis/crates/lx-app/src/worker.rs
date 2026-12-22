@@ -20,6 +20,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 mod hybrid;
+mod geometry;
 mod mask_fit;
 mod mask_thumbnails;
 mod sharpen;
@@ -39,6 +40,7 @@ use harmony::scaled_target;
 pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
 
 pub const FIT: u32 = 1600;
+
 
 fn render_saved_frame(
     engine: &Engine,
@@ -73,7 +75,9 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
 }
 
 fn native_adjustments(state: &SemanticState) -> bool {
-    lx_semantic::presence::active(state) || crate::masks::native::needed(&state.mask_layers)
+    state.geometry().changes_pixels()
+        || lx_semantic::presence::active(state)
+        || crate::masks::native::needed(&state.mask_layers)
 }
 
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {

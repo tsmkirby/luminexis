@@ -1,6 +1,7 @@
 import { NavigatorMap } from "navigator.slint";
 import { EditGroupRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
 export { EditGroupRow, EditSyncState }
+import { CropOverlay, GeometryPanel } from "geometry.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
 import { ImportWindow, ImportState, ImportTile, ImportSourceRow } from "import.slint";
@@ -440,6 +441,22 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-open;
     in-out property <bool> optics-open;
     in property <[RowData]> defringe-rows;
+    in-out property <bool> geometry-open;
+    in property <float> geometry-left;
+    in property <float> geometry-top;
+    in property <float> geometry-right: 1;
+    in property <float> geometry-bottom: 1;
+    in property <bool> geometry-locked;
+    in property <int> geometry-aspect;
+    in property <string> geometry-ratio;
+    in-out property <int> geometry-grid;
+    callback geometry-toggle();
+    callback geometry-orientation(int);
+    callback geometry-aspect-changed(int);
+    callback geometry-custom(string);
+    callback geometry-lock();
+    callback geometry-reset();
+    callback geometry-pointer(int, int, float, float);
     in property <int> defringe-changed;
     out property <bool> defringe-dragging;
     in-out property <bool> defringe-picking;
@@ -657,6 +674,7 @@ export component MainWindow inherits Window {
         if (n == 3) { root.compare-open-requested(); }
         if (n == 4) { root.range-on = !root.range-on; }
         if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
+        if (n == 6) { root.geometry-toggle(); }
     }
     in property <bool> has-image;
     in property <string> camera-title;
@@ -960,7 +978,10 @@ export component MainWindow inherits Window {
                 }
             }
             if (root.strip-open) {
-                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "r" || e.text == "R")) { root.stage-action(3); return accept; }
+                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "r" || e.text == "R")) {
+                    if e.modifiers.shift { root.stage-action(3); } else { root.geometry-toggle(); }
+                    return accept;
+                }
                 if (e.text == Key.Escape) { root.variation-close(); return accept; }
                 if (e.text == Key.Return) { root.variation-apply(root.strip-selected); return accept; }
                 if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
@@ -994,12 +1015,23 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (e.text == Key.Escape && root.mini-open) { root.mini-open = false; keys.focus(); return accept; }
+            if (root.geometry-open && (e.text == Key.Escape || e.text == Key.Return)) {
+                root.geometry-toggle();
+                return accept;
+            }
             if (root.photo-mode == 3 && (e.text == Key.LeftArrow || e.text == Key.RightArrow)) {
                 root.colour-nudge(e.text == Key.RightArrow ? 1 : -1, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
                 return accept;
             }
             if (!e.modifiers.control && !e.modifiers.alt) {
-                if (e.text == "r" || e.text == "R") { root.stage-action(3); return accept; }
+                if (e.text == "r" || e.text == "R") {
+                    if e.modifiers.shift { root.stage-action(3); } else { root.geometry-toggle(); }
+                    return accept;
+                }
+                if root.geometry-open && (e.text == "o" || e.text == "O") {
+                    root.geometry-grid = mod(root.geometry-grid + 1, 3);
+                    return accept;
+                }
                 if (e.text == "y" || e.text == "Y") { root.stage-action(0); return accept; }
                 if (e.text == "j" || e.text == "J") { root.stage-action(1); return accept; }
                 if (e.text == "q" || e.text == "Q") { root.stage-action(4); return accept; }
@@ -1160,7 +1192,7 @@ export component MainWindow inherits Window {
                 y: 10px; width: self.preferred-width;
                 visible: root.wide;
                 split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
-                compare: root.compare-open; range: root.range-on; surround: root.surround;
+                compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                 action(n) => { root.stage-action(n); }
             }
         }
@@ -1233,8 +1265,25 @@ export component MainWindow inherits Window {
                             border-radius: 3px;
                             bt := Text { text: root.before-ready ? "BEFORE" : "LOADING BEFORE"; color: #ffffff; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
                         }
+                        if root.geometry-open && root.has-image && !root.zoomed && !root.before-view && !root.split && !root.compare-open: CropOverlay {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            left: root.geometry-left; top: root.geometry-top;
+                            right: root.geometry-right; bottom: root.geometry-bottom;
+                            grid: root.geometry-grid;
+                            drag(phase, handle, x, y) => { keys.focus(); root.geometry-pointer(phase, handle, x, y); }
+                        }
+                        if root.geometry-open && root.has-image: GeometryPanel {
+                            x: canvas.width - self.width - 12px; y: 82px;
+                            aspect: root.geometry-aspect; ratio: root.geometry-ratio; locked: root.geometry-locked;
+                            select-aspect(index) => { root.geometry-aspect-changed(index); }
+                            custom-aspect(value) => { root.geometry-custom(value); keys.focus(); }
+                            lock => { root.geometry-lock(); keys.focus(); }
+                            orient(action) => { root.geometry-orientation(action); keys.focus(); }
+                            reset => { root.geometry-reset(); keys.focus(); }
+                            done => { root.geometry-toggle(); }
+                        }
                         photo-touch := TouchArea {
-                            enabled: !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
+                            enabled: !root.geometry-open && !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
                             mouse-cursor: root.pan-live ? grabbing : root.space-held ? grab : default;
                             property <length> last-x;
                             property <length> last-y;
@@ -1553,7 +1602,7 @@ export component MainWindow inherits Window {
                             x: 14px; y: 12px; width: parent.width - 28px;
                             compact: root.width < 1350px;
                             split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
-                            compare: root.compare-open; range: root.range-on; surround: root.surround;
+                            compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                             action(n) => { root.stage-action(n); }
                         }
                         if root.river-preview-index >= 0 || root.harmony-previewing: Rectangle {
@@ -1800,7 +1849,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             RenderingAction {
-                                label: root.compare-open ? "Close comparison (R)" : "Compare characters (R)";
+                                label: root.compare-open ? "Close comparison (Shift+R)" : "Compare characters (Shift+R)";
                                 enabled: root.has-image; activated => { root.compare-open-requested(); }
                             }
                             Disclosure {
