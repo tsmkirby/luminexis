@@ -13,7 +13,7 @@ pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
 pub use stock::{
-    render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
+    PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
     render_stages, render_stock, render_stock_cached,
     render_with_colorout_input,
     stock_output,
@@ -386,7 +386,7 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -408,6 +408,7 @@ fn pre_color_suffix(
     export: bool,
     mut masks: Option<&mut HistoryMasks>,
     camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
+    mut presence: Option<&mut stock::PresenceReplay<'_>>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
@@ -466,11 +467,18 @@ fn pre_color_suffix(
         if instance.operation == "hazeremoval" {
             let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                 .ok_or("invalid hazeremoval parameters")?;
-            output.resize(frame.pixels.len(), 0.0);
-            lx_op_hazeremoval::process(
-                &frame.pixels, &mut output, frame.roi.width as usize, frame.roi.height as usize,
-                params, frame.roi.scale, 1.0,
-            );
+            if let Some(gpu) = stock::presence_haze(
+                presence.as_deref_mut(), instance,
+                &frame.pixels, [frame.roi.width as u32, frame.roi.height as u32], params, frame.roi.scale,
+            ) {
+                output = gpu;
+            } else {
+                output.resize(frame.pixels.len(), 0.0);
+                lx_op_hazeremoval::process(
+                    &frame.pixels, &mut output, frame.roi.width as usize, frame.roi.height as usize,
+                    params, frame.roi.scale, 1.0,
+                );
+            }
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
             std::mem::swap(&mut output, &mut frame.pixels);
             observe("hazeremoval", frame);

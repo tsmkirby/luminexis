@@ -60,3 +60,16 @@ impl Drop for PreparedGpu {
         }
     }
 }
+
+/// Replay the native ordered history with the resident Presence kernels.
+pub(super) fn render_presence(
+    pipe: &mut GpuPipe,
+    preview: &mut lx_pipe::raw_prefix::PresencePreview,
+    source: &lx_pipe::raw_input::RawSource,
+    base: &lx_history::History,
+    history: &lx_history::History,
+    fit: Option<super::FitBounds>,
+    adjust_colorout: impl FnOnce(&mut Vec<f32>),
+) -> Result<(lx_core::ImageF32, u64), String> {
+    preview.render(pipe, source, base, history, fit.map(|(w, h)| [w, h]), adjust_colorout)
+}
