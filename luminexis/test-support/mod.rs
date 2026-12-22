@@ -10,18 +10,15 @@ use std::time::Duration;
 pub const COMPLETION: Duration = Duration::from_secs(480);
 
 pub fn scratch(prefix: &str) -> tempfile::TempDir {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("crate lives two levels below the workspace");
     let root = std::env::var_os("LX_TEST_SCRATCH")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .ancestors()
-                        .nth(2)
-                        .expect("crate lives two levels below the workspace")
-                        .join("target")
-                })
+                .map_or_else(|| workspace.join("target"), |dir| workspace.join(dir))
                 .join("test-tmp")
         });
     // Recycle Bin APIs reject paths with `..` components. Normalize the

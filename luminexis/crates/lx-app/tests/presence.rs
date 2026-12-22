@@ -29,12 +29,7 @@ fn gpu_forced_off() -> bool {
 }
 
 fn native_engine() -> bool {
-    matches!(
-        std::env::var("LX_TEST_RENDER_ENGINE")
-            .as_deref()
-            .unwrap_or(lx_app::worker::Worker::DEFAULT_ENGINE),
-        "native" | "native-vulkan"
-    )
+    true
 }
 
 fn expected_gpu(masked: bool) -> bool {

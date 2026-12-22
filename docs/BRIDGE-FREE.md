@@ -1,8 +1,7 @@
 # Milestone: bridge-free
 
-**Goal:** LUMINEXIS runs without darktable. Today the app loads darktable's libraries through `lx-dtbridge` for
-decoding, image setup, the default edit stack, module settings and the Fit preview. When this milestone is reached,
-darktable is used **only as the test reference** (the oracle every port is checked against), never inside the app.
+**Goal:** LUMINEXIS runs without darktable. The production app uses the Native renderer. darktable is used
+**only as the test reference** (the oracle every port is checked against), never inside the shipped binary.
 
 **Order (owner decision, 2026-12-20):**
 1. Close the RAW decoding gaps first:
@@ -25,6 +24,15 @@ darktable is used **only as the test reference** (the oracle every port is check
 remains only in test and oracle code.
 
 ## Checklist
+
+### Work package 6 progress
+
+- [x] Remove `lx-dtbridge` from the normal dependencies of `lx-app`, `lx-library`, `lx-pipe`, `lx-semantic` and `lx-chroma`.
+- [x] Delete or replace every runtime Bridge route with the existing Native equivalent. Library thumbnails go through the Native worker. The hybrid GPU path uses Native CPU as its reference.
+- [x] Keep the Bridge renderer, process-swap adapters and oracle comparisons in test-only code (`dev-dependencies`, `tests/`, examples and `cfg(test)` modules).
+- [x] Remove the app env switch that could select Bridge. `LX_PIPELINE` and `LX_TEST_RENDER_ENGINE` now select Native or Native Vulkan only.
+- [x] Build the release `lx-app` binary with no `lx-dtbridge` in `cargo tree -e normal`, and confirm the PE import table has no darktable or `dtbridge` DLL.
+- [x] Keep the existing suites passing, with darktable remaining the oracle in test and development code. The Bridge crate's Windows-only compile error no longer affects non-test builds.
 
 ### Work package 2 progress
 
@@ -91,7 +99,7 @@ Known externally loaded modules with direct camera/data dependency include `demo
 | 3. Native camera and profile data service | Load/resolve camera matrices, WB presets, noise profiles, profile defaults, lens correction data and metadata inputs into explicit Rust data models. STATUS says cameras.xml is done; validate integration, not assume the other datasets are. | For every corpus camera, compare resolved make/model, matrix coefficients, WB preset match/coefficients, noise profile and selected profile against darktable's 5.6.2 decisions, including missing/ambiguous matches. | L | `cameras.xml` (reported done), `wb_presets.json`, `noiseprofiles.json`, colour matrices and ICC profiles; lensfun DB plus embedded metadata. |
 | 4. Complete native module defaults and compatibility | Ensure every default-history and semantic module has native parameter schema/defaults/legacy translation/commit behavior; finish any modules found by the op inventory, including not-yet-listed ones. | Compare native history module IDs/order and parameter state before/after load, auto-presets, enabling, and XMP/history migration. For each module, compare per-stage pixel output bit-for-bit with the shipped darktable oracle under documented cases. | L to XL (depends on inventory) | Module-specific darktable defaults and preset data; `cameras.xml`, `wb_presets.json`, `noiseprofiles.json`, ICC/profile data where used; lensfun DB where lens operation is active. |
 | 5. Native pipeline, preview and full render | Implement ordered stage graph, module parameter commits, ROI propagation, crop/orientation, preview/full-size scaling, cache invalidation, linear Rec.2020/profile conversions and export. Replace both persistent preview and `render_until` qualification/export calls. | Compare each module boundary and final Fit/full frames bit-for-bit against darktable 5.6.2 for images, edits, resolutions, and thread counts; compare dimensions, ROI, cache invalidation/recompute traces and ICC/profile results. Existing STATUS parity definition provides CPU bit exactness and GPU bounds. | XL | ICC profiles/profile defaults and intent config; camera data/presets/noise profiles; lensfun DB; module-specific presets. Decoder data supplied by package 2. |
-| 6. Remove process swaps and bridge dependencies | Have the native pipeline call Rust modules directly; remove `lx-dtbridge` from `lx-app`, `lx-semantic`, `lx-library`, `lx-pipe`, `lx-grade`, `lx-chroma`, and app examples as relevant. Move all bridge use to oracle/tests only. | Static dependency/call-site audit plus complete app build and all existing suites with no production dependency path to `lx-dtbridge`; compare final output corpus to oracle. This matches the milestone's own Done when. | M | No darktable runtime data files needed at runtime. Keep the pinned darktable 5.6.2 build and data set only in test/oracle infrastructure. |
+| 6. Remove process swaps and bridge dependencies | **Done (P7-12).** The native pipeline calls Rust modules directly. `lx-dtbridge` is a development dependency of `lx-app`, `lx-library`, `lx-pipe`, `lx-semantic` and `lx-chroma`. Bridge use remains in oracle tests, ignored measurement modules and developer examples. | Release suites for those five packages passed. `cargo tree -e normal` shows no `lx-dtbridge`. The shipped `lx-app.exe` import table has no darktable DLL. | M | No darktable runtime data files needed at runtime. Keep the pinned darktable 5.6.2 build and data set only in test/oracle infrastructure. |
 
 #### Done when
 

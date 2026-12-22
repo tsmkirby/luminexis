@@ -35,6 +35,8 @@ struct StoredEdit<'a> {
     sharpening: Option<sharpening::Values>,
     #[serde(default, skip_serializing_if = "defringe::Values::is_default")]
     defringe: defringe::Values,
+    #[serde(default, skip_serializing_if = "geometry::Edit::is_default")]
+    geometry: geometry::Edit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mask_layers: Vec<masks::Layer>,
     #[serde(borrow)]
@@ -107,6 +109,7 @@ impl SemanticState {
             state_version: self.version,
             sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
             defringe: self.defringe,
+            geometry: self.geometry,
             mask_layers: self.mask_layers.clone(),
             controls: ALL
                 .into_iter()
@@ -191,6 +194,7 @@ impl SemanticState {
             mask_layers: edit.mask_layers,
             sharpening,
             defringe: defringe::Values::default(),
+            geometry: edit.geometry.normalized(),
             sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,
             wheel: edit.legacy_wheel,

@@ -1,9 +1,11 @@
 //! LUMINEXIS Develop shell, slice 1 (docs/ui/DEVELOP-UI.md). The UI holds no
-//! pixel algorithms; the darktable engine renders on a worker thread.
+//! pixel algorithms; the Native renderer runs on a worker thread.
 
 mod camera;
 mod color_viewport;
+#[cfg(feature = "map-workspace")]
 mod map;
+#[cfg(feature = "map-workspace")]
 pub use map::tiles as map_tiles;
 mod pipeline_cache;
 pub mod controller;
@@ -26,6 +28,19 @@ pub mod worker;
 slint::include_modules!();
 
 use std::path::PathBuf;
+
+pub const MAP_WORKSPACE_LINK: &str = "luminexis://workspace/map";
+
+/// Route a Map destination from a saved workspace name or a launch link.
+pub fn request_map_workspace(ui: &MainWindow, destination: &str) -> bool {
+    use slint::ComponentHandle;
+
+    if !destination.eq_ignore_ascii_case("map") && destination != MAP_WORKSPACE_LINK {
+        return false;
+    }
+    ui.global::<MapState>().invoke_open();
+    true
+}
 
 /// The default corpus file (P1-08 notes): Nikon D750, 14-bit lossless NEF.
 pub const DEFAULT_RAW: &str = match option_env!("LX_DEFAULT_RAW") {

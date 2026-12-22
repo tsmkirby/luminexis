@@ -1,14 +1,16 @@
-use super::{Intent, Medium, OutputProfile, Result, Settings, Size, Strength, check_cancelled};
+use super::{Intent, Medium, OutputProfile, Result, Settings, Strength, check_cancelled};
+#[cfg(test)]
+use super::Size;
 use lx_cms::{Flags, Format, Profile, RgbCurve, Transform};
 use lx_core::ImageF32;
+#[cfg(test)]
 use lx_dtbridge::{Engine, ExportSize, ImageId, ProcessOutcome};
 use lx_op_colorout::{CurveSpec, ProfileType, builtin_curve, builtin_spec};
 use lx_op_finalscale::{Interpolator, Roi, Sampling};
 use lx_pipe::gpu::GpuPipe;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::{Arc, atomic::Ordering};
 
 fn profile_type(output: &OutputProfile) -> ProfileType {
     match output {
@@ -101,6 +103,7 @@ fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, 
 
 /// Run the saved edit at full resolution and let the export pipe negotiate
 /// finalscale's ROI before it converts to Lab for colorout.
+#[cfg(test)]
 pub fn render_export(
     engine: &Engine,
     id: ImageId,

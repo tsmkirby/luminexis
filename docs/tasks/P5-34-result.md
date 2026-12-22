@@ -200,19 +200,20 @@ The shared darktable runtime was used as installed. The target on D: contains 11
 
 ## Part 3 — Merge resolution
 
-`git merge main` was already in progress on `p534-presence`. The five conflicted files were resolved so that main's Native default, CPU fallback, P7-09 Fit cache, P6-26 mask groups, P7-14 four-colour Bayer and P7-11 colour GPU work stay in place, and the Part 2 GPU Presence replay remains available.
+`git merge main` was already in progress on `p534-presence`. Main now includes WP6 (P7-12, Bridge runtime removed), P8-01 crop/rotate/flip with a geometry-keyed Fit cache, Native as the default renderer with CPU fallback, the P7-09 Fit cache, P6-26 mask groups, P7-14 four-colour Bayer and P7-11 colour GPU parity. The remaining conflicts were in `lx-app/src/worker.rs` and `lx-app/src/worker/hybrid.rs`. Auto-merged files already kept both main's cache/geometry path and the GPU Presence replay.
 
-- `lx-pipe/src/raw_prefix.rs` exports both `PresencePreview` and the cached stock / export-lab entry points.
-- `lx-pipe/src/raw_prefix/stock.rs` keeps main's `StockCache`, `ExportPlan` and raster Lab handling, and still substitutes the GPU twins at Atrous, Local Laplacian and Haze Removal when a Presence replay is active.
-- `lx-app/src/worker/native.rs` keeps the stock cache and stamps cache counts on every Fit frame. Global Presence uses the GPU document pipe when that pipe is present; otherwise the existing Native Fit path, including the GPU capture-sharpening suffix, still runs.
-- `lx-app/src/worker.rs` keeps main's `LX_GPU=off` Loupe guard. Presence remains excluded from the sharpening-only Loupe route through `native_adjustments`.
-- `tests/presence.rs` keeps main's CPU-reference equality and route assertions, plus the Part 2 GPU Fit and Loupe test. The expected GPU route is unchanged: global Presence on Native still reports a GPU frame, and drawn masks stay on the CPU compositor.
+- `lx-pipe/src/raw_prefix.rs` exports `PresencePreview` together with the cached stock and export-lab entry points.
+- `lx-pipe/src/raw_prefix/stock.rs` keeps `StockCache`, export planning, raster Lab handling and crop/flip geometry, and still substitutes the GPU twins at Atrous, Local Laplacian and Haze Removal during a Presence replay.
+- `lx-app/src/worker/native.rs` keeps the stock cache, stamps cache counts on Fit frames, applies geometry in the render history, and uses the GPU document pipe for global Presence when that pipe is present.
+- `lx-app/src/worker.rs` keeps Native as the only runtime engine. Loupe uses the open Native document: GPU capture-sharpening when Presence and masks are idle, otherwise `develop_full`, which replays global Presence on the Vulkan document pipe. The earlier hybrid `native_full` Loupe route opened an unset path after WP6 and timed out.
+- `lx-app/src/worker/hybrid.rs` keeps Presence GPU helpers used by the test hybrid renderer, and main's test-only `native_document`. Bridge calls remain behind `cfg(test)`.
+- `tests/presence.rs` keeps main's forced-CPU reference equality and route assertions, plus the Part 2 GPU Fit and Loupe test. The expected GPU route is unchanged: global Presence on Native still reports a GPU frame, and drawn masks stay on the CPU compositor.
 
 ### Part 3 verification
 
 ```powershell
 $target = 'D:/Dev-temp/luminexis/P5-34/target'
-$env:CARGO_BUILD_JOBS = '3'
+$env:CARGO_BUILD_JOBS = '4'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
 $env:LX_THREADS = '6'
 $env:OMP_NUM_THREADS = '6'
@@ -221,14 +222,14 @@ $env:RAYON_NUM_THREADS = '6'
 $env:LX_QUIET_CRASH = '1'
 $env:LX_RUNTIME = 'C:/Dev/LUMINEXIS-presence/luminexis/runtime/darktable'
 $env:P534_ORACLE_DIR = "$target/oracle"
-$env:LX_DATA = "$target/part3-app-data"
-$env:LX_LIBRARY_STORE = "$target/part3-library"
-$env:LX_TEST_SCRATCH = "$target/part3-scratch"
-$env:LX_TEST_ARTIFACTS = "$target/part3-artifacts"
+$env:LX_DATA = "$target/part3b-app-data2"
+$env:LX_LIBRARY_STORE = "$target/part3b-library2"
+$env:LX_TEST_SCRATCH = "$target/part3b-scratch2"
+$env:LX_TEST_ARTIFACTS = "$target/part3b-artifacts2"
 $env:QT_QPA_PLATFORM = 'offscreen'
+$env:LX_ROTATEPIXELS_CAPTURES = 'C:/Dev/LUMINEXIS-presence/target/p704'
 cargo build --offline --release --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe
 cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --tests --lib --no-fail-fast -- --test-threads=1 --nocapture
-cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test rawspeed_inputs -- --nocapture --test-threads=1
 $env:LX_TEST_RENDER_ENGINE = 'native'
 cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-app --tests --lib --no-fail-fast -- --test-threads=1 --nocapture
 $env:P534_DRAG_RAW = 'C:/Dev/LUMINEXIS_data/corpus/nikon/Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF'
@@ -237,11 +238,11 @@ cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-app --
 ```
 
 - Release build of `lx-app` and `lx-pipe` succeeded.
-- `lx-pipe`: first suite run passed 120 tests and failed `native_raw_input_matches_shipped_loader` after the shipped loader oracle exited `0xc0000005`. The isolated rerun passed **2 tests**, with **77 exact, 10 both rejected, 0 differences across 87 inputs**. `presence_twin`, `stock_cache` and `four_bayer` passed in the suite. 22 tests remained ignored.
-- `lx-app` Native: **127 passed**, 0 failed, 17 ignored, 58 targets. `presence_global_local_and_export` kept the forced-CPU reference and matched it. `presence_gpu_fit_and_loupe` and `presence_on_native_raster` passed.
+- `lx-pipe`: **121 passed**, 0 failed, 22 ignored. `presence_twin` matched Develop Texture to the CPU exactly; Develop Dehaze peaked at `5.9604645e-7`. Shipped OpenCL twins matched exactly for Atrous and within `5.9604645e-8` for Dehaze. `stock_cache`, `four_bayer` and `geometry_twin` passed. Native RAW loader: **77 exact, 10 both rejected, 0 differences across 87 inputs**.
+- `lx-app` Native: **131 passed**, 0 failed, 17 ignored. `presence_global_local_and_export` kept the forced-CPU reference and matched it. `presence_gpu_fit_and_loupe`, `presence_on_native_raster`, `crop_geometry` and `release_binary_has_no_darktable_dll_import` passed.
 - Worktree corpus SHA-256 values matched before and after. D750 `F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665`. Shared `dtbridge.dll` remained `64027131A7195C32577FBD98E676FA54F66A4C0ED915A15A40016F47354C5B4D`.
 
-Logs: `D:/Dev-temp/luminexis/P5-34/target/part3-lx-pipe-suite.log`, `part3-lx-app-suite.log`, `part3-drag-d750-native-vulkan.log`.
+Logs: `D:/Dev-temp/luminexis/P5-34/target/part3b-lx-pipe-suite.log`, `part3b-lx-app-suite2.log`, `part3b-drag-d750-native-vulkan.log`.
 
 ### Part 3 speed
 
@@ -249,24 +250,27 @@ Five warm live changes per slider on the Nikon D750 at 1169 × 782, Native Vulka
 
 | Control | Native Vulkan median (range) |
 | --- | ---: |
-| Texture | 101.9 ms (94.1–115.0) |
-| Clarity | 94.5 ms (77.8–101.5) |
-| Dehaze | 126.1 ms (122.2–135.1) |
+| Texture | 111.3 ms (101.0–126.0) |
+| Clarity | 93.6 ms (80.2–95.7) |
+| Dehaze | 121.2 ms (107.6–142.0) |
+
+All 15 warm samples stayed at or below 142 ms.
 
 ### Part 3 remaining
 
 - Fresh-input Fit Texture and full Dehaze module timings from Part 2 remain slower than OpenCL. Blocker: those cases still upload, rebuild wavelets or recompute the CPU ambient estimate, and read back.
 - History replay still returns each spatial Presence result to the CPU for ordered blends. Blocker: joining the spatial stages, blends and suffix in one GPU history replay.
 - Eight-worker Dehaze verification remains open under the six-thread cap.
+- GPU crop and non-identity flip remain on the CPU stock path. Blocker: the Native Vulkan graph still rejects those stages.
 
 ### Part 3 workspace
 
-The merge of `main` into `p534-presence` is committed on this branch and was not pushed. Generated outputs stayed on D:. Stale scratch folders from Parts 2 and 3 were removed. The cargo target on D: contains 16,424,200,387 bytes (15.30 GiB).
+The merge of `main` into `p534-presence` is committed on this branch and was not pushed. Generated outputs stayed on D:. Scratch folders from this merge run were removed after the suites. The cargo target on D: contains 21,056,759,016 bytes (19.61 GiB).
 
 ## Proposed STATUS row
 
-| P5-34 | Presence | Partial | Texture, Clarity and Dehaze in Develop and drawn masks. After merging main, Native remains the default renderer and global Presence still uses the GPU path on Fit and Loupe. Warm D750 Fit drag medians on Native Vulkan are 102 ms Texture, 95 ms Clarity and 126 ms Dehaze. |
+| P5-34 | Presence | Partial | Texture, Clarity and Dehaze in Develop and drawn masks. After merging main, Native remains the default renderer, Bridge stays out of the runtime, and global Presence still uses the GPU path on Fit and Loupe. Warm D750 Fit drag medians on Native Vulkan are 111 ms Texture, 94 ms Clarity and 121 ms Dehaze. |
 
 ## Proposed README text
 
-Develop groups Texture, Clarity and Dehaze under Presence directly after Tone. The same adjustments are available inside drawn mask layers. Texture adjusts medium-scale lightness detail, Clarity uses Local Laplacian contrast, and Dehaze adjusts atmospheric contrast. Each slider runs from -100 to +100 and defaults to zero. Global Presence previews use GPU acceleration where supported. Texture reuses wavelet detail and Dehaze retains the ambient estimate as you drag.
+Develop groups Texture, Clarity and Dehaze under Presence directly after Tone. The same adjustments are available inside drawn mask layers. Texture adjusts medium-scale lightness detail, Clarity uses Local Laplacian contrast, and Dehaze adjusts atmospheric contrast. Each slider runs from -100 to +100 and defaults to zero. Global Presence previews use GPU acceleration where supported. Texture reuses wavelet detail and Dehaze retains the ambient estimate as you drag. Crop, rotate and flip remain available on the Native renderer.

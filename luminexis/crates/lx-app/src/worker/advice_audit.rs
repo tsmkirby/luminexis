@@ -1,7 +1,7 @@
 //! Compare a real pre-colour Fit checkpoint with the legacy verification path.
 use super::*;
 use lx_chroma::harmony::{Harmony, ORDER, fit_relationship, normalized_wheel};
-use lx_dtbridge::ProcessOutcome;
+use lx_dtbridge::{Engine, ImageId, ProcessOutcome};
 use lx_pipe::gpu::{AnalysisGpu, AnalysisMixerEdit, Core};
 use lx_semantic::mixer::{Band, MixerChannel, MixerId};
 use std::sync::Mutex;

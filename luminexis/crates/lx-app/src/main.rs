@@ -1,5 +1,5 @@
 use lx_app::controller::Controller;
-use lx_app::{data_dir, default_paths, headless, ImportState, MainWindow, DEFAULT_RAW};
+use lx_app::{data_dir, default_paths, headless, ImportState, MainWindow, DEFAULT_RAW, MAP_WORKSPACE_LINK};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -60,20 +60,25 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
-        _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }),
+        Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),
+        _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }, None),
     }
 }
 
-fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
+fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let paths = default_paths();
     let worker = lx_app::worker::Worker::spawn(paths.clone());
     lx_app::library_viewport::select_gui_backend()?;
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     worker.prepare_grade();
     let ctrl = Controller::new_started(&ui, paths, worker, Some(data_dir().join("latency.log")));
-    let first = raws[0].clone();
-    ctrl.set_photo_roll(raws);
-    ctrl.load(&first);
+    if let Some(first) = raws.first().cloned() {
+        ctrl.set_photo_roll(raws);
+        ctrl.load(&first);
+    }
+    if let Some(destination) = workspace {
+        lx_app::request_map_workspace(&ui, destination);
+    }
     let close_after_import = std::rc::Rc::new(std::cell::Cell::new(false));
     {
         let weak = ui.as_weak();

@@ -68,11 +68,7 @@ fn readonly_original_load_thumbnails_and_export() {
         match worker.rx.recv_timeout(WAIT).unwrap() {
             Msg::Loaded { state, frame, .. } => {
                 let engine = std::env::var("LX_TEST_RENDER_ENGINE");
-                let expected = match engine.as_deref().unwrap_or(Worker::DEFAULT_ENGINE) {
-                    "native" | "native-vulkan" => RenderPath::Native,
-                    _ => RenderPath::Bridge,
-                };
-                assert_eq!(frame.info.path, expected);
+                assert_eq!(frame.info.path, RenderPath::Native);
                 if engine.as_deref() == Ok("native-vulkan") {
                     assert!(frame.info.gpu, "read-only Bayer RAW did not render on Vulkan");
                 }

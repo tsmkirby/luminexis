@@ -12,11 +12,12 @@ walkdir = "2.5"
 roxmltree = "0.21.3"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
-lx-dtbridge = { path = "../lx-dtbridge" }
 lx-chroma = { path = "../lx-chroma" }
 
-
 tempfile = "3.27"
+
+[dev-dependencies]
+lx-dtbridge = { path = "../lx-dtbridge" }
 
 
 [target.'cfg(windows)'.dependencies]

@@ -126,7 +126,9 @@ fn rendering_characters_at_full_fit() {
     let entries = h.ctrl.history_len();
     h.ui.set_rendering_open(false);
     h.ui.invoke_focus_keys();
-    char_key(&h, "r");
+    h.key_special(Key::Shift, true);
+    char_key(&h, "R");
+    h.key_special(Key::Shift, false);
     h.wait(WAIT, |h| h.ctrl.compare_hashes().iter().all(Option::is_some)).unwrap();
     let tiles = h.ctrl.compare_hashes();
     assert_eq!(tiles[0], Some(direct[0]));

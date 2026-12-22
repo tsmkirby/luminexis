@@ -1,9 +1,11 @@
 //! Render one explicit darktable-compatible fixture and export its comparison images.
 use lx_app::export::{
     Format, Intent, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings, Size,
-    TiffCompression, TiffDepth, publish, render_export, render_native_export, render_native_export_stages,
+    TiffCompression, TiffDepth, publish, render_native_export, render_native_export_stages,
 };
-use lx_dtbridge::Engine;
+use lx_dtbridge::{Engine, ExportSize};
+#[path = "../../lx-pipe/src/bridge_swap.rs"]
+mod bridge_swap;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -147,14 +149,14 @@ fn render(
             scratch.path().join("cache"),
         )?;
         if matches!(renderer, Renderer::Bridge { stock_oracle: false }) {
-            lx_pipe::apply_swap(&engine)?;
+            bridge_swap::apply_swap(&engine)?;
         }
         let id = engine.load(source)?;
         engine.apply_xmp(id, xmp)?;
-        let session = (engine, scratch);
+        let session = (engine, scratch, source.to_owned(), xmp.to_owned());
         render = Box::new(move |settings| {
-            let (engine, _scratch) = &session;
-            render_export(engine, id, lx_grade::GradeV1::default(), settings)
+            let (engine, _scratch, source, xmp) = &session;
+            bridge_export(engine, id, source, xmp, settings)
         });
     }
     let cancelled = AtomicBool::new(false);
@@ -263,4 +265,36 @@ fn render(
         output.display()
     );
     Ok(())
+}
+
+fn bridge_export(
+    engine: &Engine,
+    id: lx_dtbridge::ImageId,
+    source: &Path,
+    xmp: &Path,
+    settings: &Settings,
+) -> Result<(lx_core::ImageF32, Vec<u8>)> {
+    let upscale = !settings.dont_enlarge;
+    let size = match settings.size {
+        Size::Original => ExportSize::Original,
+        Size::LongEdge(edge) => ExportSize::Fit(edge, edge),
+        Size::Fit(w, h) => ExportSize::Fit(w, h),
+        Size::Percent(percent) => ExportSize::Scale(percent / 100.0),
+        Size::ShortEdge(_) | Size::Megapixels(_) => {
+            let full = engine.render_export(id, ExportSize::Original, false)?;
+            let (w, h) = (f64::from(full.w), f64::from(full.h));
+            let scale = match settings.size {
+                Size::ShortEdge(edge) => f64::from(edge) / w.min(h),
+                Size::Megapixels(mp) => (mp * 1_000_000.0 / (w * h)).sqrt(),
+                _ => unreachable!(),
+            };
+            ExportSize::Scale(scale)
+        }
+    };
+    let frame = engine.render_export(id, size, upscale)?;
+    let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
+    let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
+    let history = lx_history::History::load_import(raw.metadata.clone(), Default::default(), imported)?;
+    let (_, icc) = render_native_export(&raw, &history, lx_grade::GradeV1::default(), settings)?;
+    Ok((frame, icc))
 }

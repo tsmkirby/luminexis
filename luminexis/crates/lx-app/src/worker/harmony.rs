@@ -16,6 +16,8 @@ use lx_semantic::GradeRange;
 use lx_semantic::mixer::{MixerChannel, MixerId};
 use lx_semantic::mixer;
 #[cfg(test)]
+use lx_dtbridge::{Engine, ImageId};
+#[cfg(test)]
 use std::path::Path;
 
 #[cfg(test)]

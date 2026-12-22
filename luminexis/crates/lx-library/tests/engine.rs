@@ -23,6 +23,17 @@ impl ThumbnailRenderer for Raster {
         Ok(image::open(path)?)
     }
 }
+struct BridgeRenderer(lx_dtbridge::Engine);
+fn bridge_thumb(engine: &lx_dtbridge::Engine, path: &Path, edge: u32) -> Result<DynamicImage> {
+    let id = engine.load(path)?;
+    let frame = engine.render(id, lx_dtbridge::RenderSize::Fit(edge, edge))?;
+    preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
+}
+impl ThumbnailRenderer for BridgeRenderer {
+    fn render(&self, path: &Path, edge: u32) -> Result<DynamicImage> {
+        bridge_thumb(&self.0, path, edge)
+    }
+}
 fn record(i: i64) -> FileRecord {
     FileRecord {
         path: PathBuf::from(format!("synthetic/{i:05}.jpg")),
@@ -467,11 +478,11 @@ fn bridge_render_fallback() {
         let copy = temp.path().join("fallback.NEF");
         test_support::io_retry(|| fs::copy(raw, &copy)).unwrap();
         assert_eq!(hash_file(&copy).unwrap(), guard.1);
-        let rendered = ThumbnailRenderer::render(&engine, &copy, 256).unwrap();
+        let rendered = bridge_thumb(&engine, &copy, 256).unwrap();
         assert_eq!(rendered.width().max(rendered.height()), 256);
         assert_eq!(hash_file(&copy).unwrap(), guard.1);
     }
-    let cache = ThumbnailCache::new(&c, exiv, Arc::new(engine));
+    let cache = ThumbnailCache::new(&c, exiv, Arc::new(BridgeRenderer(engine)));
     let thumb = cache
         .generate(&ThumbnailRequest {
             file,
