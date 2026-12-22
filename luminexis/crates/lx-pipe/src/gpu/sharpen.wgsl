@@ -23,6 +23,15 @@ struct SharpParams {
 @group(0) @binding(3) var<storage, read> kernel: array<f32>;
 @group(0) @binding(4) var<storage, read> params: SharpParams;
 
+var<workgroup> rounded: array<atomic<u32>, 256>;
+var<private> lane: u32;
+fn pin(v: f32) -> f32 {
+    atomicStore(&rounded[lane], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&rounded[lane]));
+}
+fn add(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
+
 fn pix(y: u32, x: u32) -> vec4<f32> {
     return src[y * params.stride + x];
 }
@@ -34,7 +43,7 @@ fn vert_at(y: u32, x: u32) -> f32 {
 fn sequential_v(x: u32, y0: u32) -> f32 {
     var s = 0.0;
     for (var k = 0u; k < params.wd; k++) {
-        s += kernel[k] * vert_at(y0 + k, x);
+        s = add(s, mul(kernel[k], vert_at(y0 + k, x)));
     }
     return s;
 }
@@ -51,15 +60,15 @@ fn red4_v(x: u32, y0: u32) -> f32 {
     let n4 = n / 4u;
     for (var q = 0u; q < n4; q++) {
         let b = 4u * q;
-        l0 += kernel[b] * vert_at(y0 + b, x);
-        l1 += kernel[b + 1u] * vert_at(y0 + b + 1u, x);
-        l2 += kernel[b + 2u] * vert_at(y0 + b + 2u, x);
-        l3 += kernel[b + 3u] * vert_at(y0 + b + 3u, x);
+        l0 = add(l0, mul(kernel[b], vert_at(y0 + b, x)));
+        l1 = add(l1, mul(kernel[b + 1u], vert_at(y0 + b + 1u, x)));
+        l2 = add(l2, mul(kernel[b + 2u], vert_at(y0 + b + 2u, x)));
+        l3 = add(l3, mul(kernel[b + 3u], vert_at(y0 + b + 3u, x)));
     }
-    var s = (l0 + l2) + (l1 + l3);
+    var s = add(add(l0, l2), add(l1, l3));
     let tail = n4 * 4u;
     for (var k = tail; k < n; k++) {
-        s += kernel[k] * vert_at(y0 + k, x);
+        s = add(s, mul(kernel[k], vert_at(y0 + k, x)));
     }
     return s;
 }
@@ -71,7 +80,7 @@ fn red4_h(row: u32, x: u32) -> f32 {
     if (n <= 3u) {
         var s = 0.0;
         for (var k = 0u; k < n; k++) {
-            s += kernel[k] * temp[base + k];
+            s = add(s, mul(kernel[k], temp[base + k]));
         }
         return s;
     }
@@ -82,21 +91,23 @@ fn red4_h(row: u32, x: u32) -> f32 {
     let n4 = n / 4u;
     for (var q = 0u; q < n4; q++) {
         let b = 4u * q;
-        l0 += kernel[b] * temp[base + b];
-        l1 += kernel[b + 1u] * temp[base + b + 1u];
-        l2 += kernel[b + 2u] * temp[base + b + 2u];
-        l3 += kernel[b + 3u] * temp[base + b + 3u];
+        l0 = add(l0, mul(kernel[b], temp[base + b]));
+        l1 = add(l1, mul(kernel[b + 1u], temp[base + b + 1u]));
+        l2 = add(l2, mul(kernel[b + 2u], temp[base + b + 2u]));
+        l3 = add(l3, mul(kernel[b + 3u], temp[base + b + 3u]));
     }
-    var s = (l0 + l2) + (l1 + l3);
+    var s = add(add(l0, l2), add(l1, l3));
     let tail = n4 * 4u;
     for (var k = tail; k < n; k++) {
-        s += kernel[k] * temp[base + k];
+        s = add(s, mul(kernel[k], temp[base + k]));
     }
     return s;
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn vertical(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn vertical(@builtin(global_invocation_id) gid: vec3<u32>,
+            @builtin(local_invocation_index) lid: u32) {
+    lane = lid;
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
@@ -117,7 +128,9 @@ fn vertical(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn horizontal(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn horizontal(@builtin(global_invocation_id) gid: vec3<u32>,
+              @builtin(local_invocation_index) lid: u32) {
+    lane = lid;
     if (gid.x >= params.width || gid.y >= params.height) {
         return;
     }
@@ -129,12 +142,12 @@ fn horizontal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let sum = red4_h(gid.y * params.stride, gid.x);
-    let diff = p.x - sum;
+    let diff = pin(p.x - sum);
     let absdiff = abs(diff);
     var detail = 0.0;
     if (absdiff > params.threshold) {
         let sign = select(-1.0, 1.0, diff > 0.0);
-        detail = sign * max(absdiff - params.threshold, 0.0);
+        detail = mul(sign, max(pin(absdiff - params.threshold), 0.0));
     }
-    dst[i] = vec4<f32>(p.x + detail * params.amount, p.y, p.z, 0.0);
+    dst[i] = vec4<f32>(add(p.x, mul(detail, params.amount)), p.y, p.z, 0.0);
 }

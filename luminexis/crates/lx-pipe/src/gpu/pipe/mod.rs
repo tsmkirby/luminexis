@@ -40,6 +40,7 @@ mod local_laplacian;
 mod presence;
 mod soft_proof;
 pub(super) mod filmic;
+mod dx12_precise;
 mod filmic_recon;
 mod analysis;
 pub use analysis::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
@@ -478,10 +479,8 @@ impl GpuPipe {
         })
     }
 
-    fn require_f64(&self, stage: &str) -> Result<(), GpuError> {
-        if !self.core.device.features().contains(wgpu::Features::SHADER_F64) {
-            return Err(GpuError::Message(format!("{stage}: unsupported on this adapter (SHADER_F64)")));
-        }
+    fn require_f64(&self, _stage: &str) -> Result<(), GpuError> {
+        // DX12 has no SHADER_F64. The twins now run in pinned f32/df64.
         Ok(())
     }
 
@@ -1828,14 +1827,30 @@ fn build_stage_cached_keep_pin(device: &wgpu::Device, label: &str, source: &str,
     let source = source.to_owned();
     let shader_entry = entry.to_owned();
     build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
-        if device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            filmic::precise_shader_keep_pin(device, label, &source, &shader_entry, bindings)
+        if dx12_precise::spirv_available(device) {
+            (
+                filmic::precise_shader_keep_pin(device, label, &source, &shader_entry, bindings),
+                shader_entry.clone(),
+            )
+        } else if dx12_precise::hlsl_available(device) {
+            dx12_precise::precise_shader(device, label, &source, &shader_entry, bindings, false)
         } else {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-            })
+            (
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+                }),
+                shader_entry.clone(),
+            )
         }
+    })
+}
+
+fn build_stage_dx12_unpinned(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)]) -> StagePipe {
+    let source = source.to_owned();
+    let shader_entry = entry.to_owned();
+    build_stage_with_module(device, label, entry, bindings, None, move |device, label, bindings| {
+        dx12_precise::precise_shader(device, label, &source, &shader_entry, bindings, true)
     })
 }
 
@@ -1843,13 +1858,19 @@ fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &
     let source = source.to_owned();
     let shader_entry = entry.to_owned();
     build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
-        if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            filmic::precise_shader(device, label, &source, &shader_entry, bindings)
+        if precise && dx12_precise::spirv_available(device) {
+            (
+                filmic::precise_shader(device, label, &source, &shader_entry, bindings),
+                shader_entry.clone(),
+            )
         } else {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-            })
+            (
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+                }),
+                shader_entry.clone(),
+            )
         }
     })
 }
@@ -1860,7 +1881,7 @@ fn build_stage_with_module(
     entry: &str,
     bindings: &[(u32, bool)],
     cache: Option<wgpu::PipelineCache>,
-    module: impl Fn(&wgpu::Device, &str, &[(u32, bool)]) -> wgpu::ShaderModule + Send + Sync + 'static,
+    module: impl Fn(&wgpu::Device, &str, &[(u32, bool)]) -> (wgpu::ShaderModule, String) + Send + Sync + 'static,
 ) -> StagePipe {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
@@ -1887,7 +1908,7 @@ fn build_stage_with_module(
     let pipeline = LazyPipeline::new(move || {
         let (device, label, entry, layout) = (&device, label.as_str(), entry.as_str(), &bind_layout);
         let start = std::time::Instant::now();
-        let module = module(device, label, &bindings);
+        let (module, hlsl_entry) = module(device, label, &bindings);
         let shader = start.elapsed();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -1898,7 +1919,7 @@ fn build_stage_with_module(
             label: Some(label),
             layout: Some(&pipeline_layout),
             module: &module,
-            entry_point: Some(entry),
+            entry_point: Some(hlsl_entry.as_str()),
             compilation_options: Default::default(),
             cache: cache.as_ref(),
         });

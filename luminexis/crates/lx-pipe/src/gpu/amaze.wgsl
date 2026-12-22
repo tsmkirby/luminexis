@@ -53,14 +53,15 @@ var<workgroup> last_row: atomic<i32>;
 var<workgroup> last_col: atomic<i32>;
 var<workgroup> weight_rows: array<f32, ts>;
 
-var<private> pinned_bits: u32;
+var<workgroup> rounded: array<atomic<u32>, 256>;
 fn pin(value: f32) -> f32 {
     if native_rounding { return value; }
-    // A private store/load keeps the rounded bits without a workgroup atomic.
-    pinned_bits = bitcast<u32>(value);
-    return bitcast<f32>(pinned_bits);
+    atomicStore(&rounded[lane], bitcast<u32>(value));
+    return bitcast<f32>(atomicLoad(&rounded[lane]));
 }
 fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
+fn add(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn sub(a: f32, b: f32) -> f32 { return pin(a - b); }
 fn square(a: f32) -> f32 { return mul(a, a); }
 fn scale_exp(value: f32, exponent: i32) -> f32 {
     let bits = bitcast<u32>(value);
@@ -114,9 +115,9 @@ fn fill_rect(y1: i32, y2: i32, x1: i32, x2: i32, corner: bool) {
 }
 fn gradient_weight(i: i32, step: i32, d: f32) -> f32 {
     let center = at(cfa, i);
-    let next = abs(at(cfa, i + 2 * step) - center);
-    let previous = abs(center - at(cfa, i - 2 * step));
-    return (next + d) + (previous + eps);
+    let next = abs(sub(at(cfa, i + 2 * step), center));
+    let previous = abs(sub(center, at(cfa, i - 2 * step)));
+    return add(add(next, d), add(previous, eps));
 }
 
 fn cardinal_estimate(i: i32, step: i32, weights: i32, green_site: bool) -> vec4<f32> {
@@ -128,52 +129,52 @@ fn cardinal_estimate(i: i32, step: i32, weights: i32, green_site: bool) -> vec4<
     let w = at(weights, i);
     let wb = at(weights, i - 2 * step);
     let wa = at(weights, i + 2 * step);
-    let ratio_b = div(mul(before, wb + w), mul(center + eps, wb) + mul(before_two + eps, w));
-    let ratio_a = div(mul(after, wa + w), mul(center + eps, wa) + mul(after_two + eps, w));
-    let hb = before + half(center - before_two);
-    let h_a = after + half(center - after_two);
-    let ab = select(hb, mul(center, ratio_b), abs(1.0 - ratio_b) < ratio_threshold);
-    let aa = select(h_a, mul(center, ratio_a), abs(1.0 - ratio_a) < ratio_threshold);
-    let weight = div(at(weights, i - step), at(weights, i - step) + at(weights, i + step));
-    let alternative = mul(weight, h_a) + mul(1.0 - weight, hb);
+    let ratio_b = div(mul(before, add(wb, w)), add(mul(add(center, eps), wb), mul(add(before_two, eps), w)));
+    let ratio_a = div(mul(after, add(wa, w)), add(mul(add(center, eps), wa), mul(add(after_two, eps), w)));
+    let hb = add(before, half(sub(center, before_two)));
+    let h_a = add(after, half(sub(center, after_two)));
+    let ab = select(hb, mul(center, ratio_b), abs(sub(1.0, ratio_b)) < ratio_threshold);
+    let aa = select(h_a, mul(center, ratio_a), abs(sub(1.0, ratio_a)) < ratio_threshold);
+    let weight = div(at(weights, i - step), add(at(weights, i - step), at(weights, i + step)));
+    let alternative = add(mul(weight, h_a), mul(sub(1.0, weight), hb));
     let weighted_after = mul(weight, aa);
-    let difference = select((mul(ab, 1.0 - weight) - center) + weighted_after,
-                            (center + mul(ab, weight - 1.0)) - weighted_after, green_site);
-    return vec4<f32>(alternative, difference, square(hb - h_a), square(ab - aa));
+    let difference = select(add(sub(mul(ab, sub(1.0, weight)), center), weighted_after),
+                            sub(add(center, mul(ab, sub(weight, 1.0))), weighted_after), green_site);
+    return vec4<f32>(alternative, difference, square(sub(hb, h_a)), square(sub(ab, aa)));
 }
 fn variance3(a: f32, b: f32, c: f32) -> f32 {
-    return mul(3.0, (square(a) + square(b)) + square(c)) - square((a + b) + c);
+    return sub(mul(3.0, add(add(square(a), square(b)), square(c))), square(add(add(a, b), c)));
 }
 fn bound_difference(i: i32, step: i32, primary: i32, alternative: i32, previous: f32, green_site: bool) -> f32 {
     let center = at(cfa, i);
     let a = variance3(at(alternative, i - 2 * step), at(alternative, i), at(alternative, i + 2 * step));
     let b = variance3(previous, at(primary, i), at(primary, i + 2 * step));
     let value = select(at(primary, i), at(alternative, i), a < b);
-    let estimate = select(value + center, center - value, green_site);
+    let estimate = select(add(value, center), sub(center, value), green_site);
     let before = at(cfa, i - step);
     let after = at(cfa, i + step);
     let low = min(before, after);
     let high = max(before, after);
     let limited = clamp(estimate, low, high);
-    let sum = estimate + center;
+    let sum = add(estimate, center);
     let triple = mul(3.0, value);
     let vertical = step == ts;
-    let correction = select(select(value, (value - center) + center, vertical), center - limited,
+    let correction = select(select(value, add(sub(value, center), center), vertical), sub(center, limited),
                             estimate < low || estimate >= high);
     if green_site && value > 0.0 {
         if triple > sum || estimate > p.clip { return correction; }
-        let ratio = div(triple, sum + eps);
-        return mul(1.0 - ratio, value) + mul(ratio, correction);
+        let ratio = div(triple, add(sum, eps));
+        return add(mul(sub(1.0, ratio), value), mul(ratio, correction));
     }
     if !green_site && value < 0.0 {
-        if estimate > p.clip { return limited - center; }
+        if estimate > p.clip { return sub(limited, center); }
         if triple < -sum {
-            return select(limited - center, value, !vertical && estimate >= low && estimate < high);
+            return select(sub(limited, center), value, !vertical && estimate >= low && estimate < high);
         }
-        let ratio = div(triple, sum + eps);
-        return mul(1.0 + ratio, value) + mul(ratio, center - limited);
+        let ratio = div(triple, add(sum, eps));
+        return add(mul(add(1.0, ratio), value), mul(ratio, sub(center, limited)));
     }
-    if estimate > p.clip { return select(limited - center, correction, green_site); }
+    if estimate > p.clip { return select(sub(limited, center), correction, green_site); }
     return value;
 }
 
@@ -182,48 +183,48 @@ fn variance4(plane: i32, i: i32, axis: i32) -> f32 {
     let b = at(plane, i + axis);
     let c = at(plane, i + 2 * axis);
     let d = at(plane, i + 3 * axis);
-    let partial = (a + b) + c;
-    let sum = partial + d;
-    return (square(a - sum) + square(b - sum)) + (square(c - sum) + square(partial));
+    let partial = add(add(a, b), c);
+    let sum = add(partial, d);
+    return add(add(square(sub(a, sum)), square(sub(b, sum))), add(square(sub(c, sum)), square(partial)));
 }
 fn variation(plane: i32, i: i32, axis: i32) -> f32 {
-    return (at(plane, i) + at(plane, i + axis)) + at(plane, i + 2 * axis);
+    return add(add(at(plane, i), at(plane, i + axis)), at(plane, i + 2 * axis));
 }
 fn direction_weight(i: i32) -> f32 {
-    let v = div(at(vw, i - ts), at(vw, i - ts) + at(vw, i + ts));
-    let h = div(at(hw, i - 1), at(hw, i - 1) + at(hw, i + 1));
-    let vertical = mul(v, variance4(vd, i, ts)) + mul(1.0 - v, variance4(vd, i, -ts));
-    let horizontal = (mul(h, variance4(hd, i, 1)) + eps_sq) + mul(1.0 - h, variance4(hd, i, -1));
-    let var_weight = div(horizontal, (horizontal + eps_sq) + vertical);
-    let down = mul(v, variation(vf, i, ts)) + eps_sq;
-    let up = mul(1.0 - v, variation(vf, i, -ts));
-    let horizontal_var = (mul(h, variation(hf, i, 1)) + eps_sq) + mul(1.0 - h, variation(hf, i, -1));
-    let diff = div(horizontal_var, down + (horizontal_var + up));
-    let dv = 0.5 - var_weight;
-    let dd = 0.5 - diff;
+    let v = div(at(vw, i - ts), add(at(vw, i - ts), at(vw, i + ts)));
+    let h = div(at(hw, i - 1), add(at(hw, i - 1), at(hw, i + 1)));
+    let vertical = add(mul(v, variance4(vd, i, ts)), mul(sub(1.0, v), variance4(vd, i, -ts)));
+    let horizontal = add(add(mul(h, variance4(hd, i, 1)), eps_sq), mul(sub(1.0, h), variance4(hd, i, -1)));
+    let var_weight = div(horizontal, add(add(horizontal, eps_sq), vertical));
+    let down = add(mul(v, variation(vf, i, ts)), eps_sq);
+    let up = mul(sub(1.0, v), variation(vf, i, -ts));
+    let horizontal_var = add(add(mul(h, variation(hf, i, 1)), eps_sq), mul(sub(1.0, h), variation(hf, i, -1)));
+    let diff = div(horizontal_var, add(down, add(horizontal_var, up)));
+    let dv = sub(0.5, var_weight);
+    let dd = sub(0.5, diff);
     return select(diff, var_weight, ((dv > 0.0 && dd > 0.0) || (dv < 0.0 && dd < 0.0)) && abs(dd) < abs(dv));
 }
 
 fn diagonal_sum(plane: i32, i: i32, radius: i32) -> f32 {
-    return (at(plane, i - ts * radius - radius) + at(plane, i - ts * radius + radius)) +
-           (at(plane, i + ts * radius - radius) + at(plane, i + ts * radius + radius));
+    return add(add(at(plane, i - ts * radius - radius), at(plane, i - ts * radius + radius)),
+               add(at(plane, i + ts * radius - radius), at(plane, i + ts * radius + radius)));
 }
 fn axis_sum(plane: i32, i: i32, radius: i32) -> f32 {
-    return (at(plane, i - ts * radius) + at(plane, i - radius)) +
-           (at(plane, i + radius) + at(plane, i + ts * radius));
+    return add(add(at(plane, i - ts * radius), at(plane, i - radius)),
+               add(at(plane, i + radius), at(plane, i + ts * radius)));
 }
 fn nyquist_score(i: i32) -> f32 {
-    let near = (at(gradient, i - ts) + at(gradient, i + 1)) + (at(gradient, i - 1) + at(gradient, i + ts));
-    let outer = ((at(gradient, i - 2 * ts - 1) + at(gradient, i - 2 * ts + 1)) +
-                 (at(gradient, i - ts - 2) + at(gradient, i - ts + 2))) +
-                ((at(gradient, i + ts - 2) + at(gradient, i + ts + 2)) +
-                 (at(gradient, i + 2 * ts - 1) + at(gradient, i + 2 * ts + 1)));
-    let center = mul(0.14659728, at(squared_diff, i)) - mul(0.03692206, at(gradient, i));
-    let mid = (mul(0.103592716, diagonal_sum(squared_diff, i, 1)) + mul(0.073203616, axis_sum(squared_diff, i, 2))) -
-              mul(0.018437097, axis_sum(gradient, i, 2));
-    let far = mul(0.036554355, diagonal_sum(squared_diff, i, 2)) -
-              (mul(0.03103756, near) + mul(0.02609091, diagonal_sum(gradient, i, 1)));
-    return ((center - mul(0.009206597, diagonal_sum(gradient, i, 2))) - mul(0.015498661, outer)) + (mid + far);
+    let near = add(add(at(gradient, i - ts), at(gradient, i + 1)), add(at(gradient, i - 1), at(gradient, i + ts)));
+    let outer = add(add(add(at(gradient, i - 2 * ts - 1), at(gradient, i - 2 * ts + 1)),
+                        add(at(gradient, i - ts - 2), at(gradient, i - ts + 2))),
+                    add(add(at(gradient, i + ts - 2), at(gradient, i + ts + 2)),
+                        add(at(gradient, i + 2 * ts - 1), at(gradient, i + 2 * ts + 1))));
+    let center = sub(mul(0.14659728, at(squared_diff, i)), mul(0.03692206, at(gradient, i)));
+    let mid = sub(add(mul(0.103592716, diagonal_sum(squared_diff, i, 1)), mul(0.073203616, axis_sum(squared_diff, i, 2))),
+                  mul(0.018437097, axis_sum(gradient, i, 2)));
+    let far = sub(mul(0.036554355, diagonal_sum(squared_diff, i, 2)),
+                  add(mul(0.03103756, near), mul(0.02609091, diagonal_sum(gradient, i, 1))));
+    return add(sub(sub(center, mul(0.009206597, diagonal_sum(gradient, i, 2))), mul(0.015498661, outer)), add(mid, far));
 }
 fn majority_vote(i: i32) -> u32 {
     let count = flag(nyquist, (i - 2 * ts) / 2) + flag(nyquist, (i + 2 * ts) / 2) +
@@ -242,43 +243,43 @@ fn nyquist_area(i: i32) -> f32 {
                 let center = at(cfa, j);
                 let left = at(cfa, j - 1); let right = at(cfa, j + 1);
                 let up = at(cfa, j - ts); let down = at(cfa, j + ts);
-                c += center; h += left + right; v += up + down;
-                hh += square(center - left) + square(center - right);
-                vv += square(center - up) + square(center - down);
-                count += 1.0;
+                c = add(c, center); h = add(h, add(left, right)); v = add(v, add(up, down));
+                hh = add(hh, add(square(sub(center, left)), square(sub(center, right))));
+                vv = add(vv, add(square(sub(center, up)), square(sub(center, down))));
+                count = add(count, 1.0);
             }
         }
     }
-    let horizontal = abs(mul(half(count), hh) - square(c - half(h))) + eps_sq;
-    let vertical = abs(mul(half(count), vv) - square(c - half(v))) + eps_sq;
-    return div(horizontal, vertical + horizontal);
+    let horizontal = add(abs(sub(mul(half(count), hh), square(sub(c, half(h))))), eps_sq);
+    let vertical = add(abs(sub(mul(half(count), vv), square(sub(c, half(v))))), eps_sq);
+    return div(horizontal, add(vertical, horizontal));
 }
 fn curvature_at(i: i32, offset: i32, direction: i32) -> f32 {
     return at(vf, 2 * ((i + offset) / 2) + direction);
 }
 fn curvature(i: i32, direction: i32) -> f32 {
-    let cross = (curvature_at(i, -2 * ts, direction) + curvature_at(i, -2, direction)) +
-                (curvature_at(i, 2, direction) + curvature_at(i, 2 * ts, direction));
-    let diagonals = (curvature_at(i, -ts - 1, direction) + curvature_at(i, -ts + 1, direction)) +
-                    (curvature_at(i, ts - 1, direction) + curvature_at(i, ts + 1, direction));
-    let corners = (curvature_at(i, -2 * ts - 2, direction) + curvature_at(i, -2 * ts + 2, direction)) +
-                  (curvature_at(i, 2 * ts - 2, direction) + curvature_at(i, 2 * ts + 2, direction));
-    return ((mul(cross, 0.069855) + mul(diagonals, 0.108947)) +
-            (mul(corners, 0.0287182) + mul(curvature_at(i, 0, direction), 0.169917))) + eps_sq;
+    let cross = add(add(curvature_at(i, -2 * ts, direction), curvature_at(i, -2, direction)),
+                    add(curvature_at(i, 2, direction), curvature_at(i, 2 * ts, direction)));
+    let diagonals = add(add(curvature_at(i, -ts - 1, direction), curvature_at(i, -ts + 1, direction)),
+                        add(curvature_at(i, ts - 1, direction), curvature_at(i, ts + 1, direction)));
+    let corners = add(add(curvature_at(i, -2 * ts - 2, direction), curvature_at(i, -2 * ts + 2, direction)),
+                      add(curvature_at(i, 2 * ts - 2, direction), curvature_at(i, 2 * ts + 2, direction)));
+    return add(add(add(mul(cross, 0.069855), mul(diagonals, 0.108947)),
+                   add(mul(corners, 0.0287182), mul(curvature_at(i, 0, direction), 0.169917))), eps_sq);
 }
 
 fn diagonal_estimate(i: i32, step: i32) -> f32 {
     let center = at(cfa, i);
     let adjacent = at(cfa, i + step);
     let outer = at(cfa, i + 2 * step);
-    let ratio = div(scale_exp(adjacent, 1), (center + eps) + outer);
-    return select(adjacent + half(center - outer), center * ratio, abs(1.0 - ratio) < ratio_threshold);
+    let ratio = div(scale_exp(adjacent, 1), add(add(center, eps), outer));
+    return select(add(adjacent, half(sub(center, outer))), mul(center, ratio), abs(sub(1.0, ratio)) < ratio_threshold);
 }
 fn diagonal_blend(i: i32, step: i32, gradients: i32) -> f32 {
     let j = i / 2;
-    let before = (at(gradients, (i - 2 * step) / 2) + (at(gradients, j) + eps)) + at(gradients, (i - step) / 2);
-    let after = (at(gradients, (i + 2 * step) / 2) + (at(gradients, j) + eps)) + at(gradients, (i + step) / 2);
-    var estimate = div(mul(before, diagonal_estimate(i, step)) + mul(after, diagonal_estimate(i, -step)), before + after);
+    let before = add(add(at(gradients, (i - 2 * step) / 2), add(at(gradients, j), eps)), at(gradients, (i - step) / 2));
+    let after = add(add(at(gradients, (i + 2 * step) / 2), add(at(gradients, j), eps)), at(gradients, (i + step) / 2));
+    var estimate = div(add(mul(before, diagonal_estimate(i, step)), mul(after, diagonal_estimate(i, -step))), add(before, after));
     let a = at(cfa, i - step);
     let b = at(cfa, i + step);
     let bounded = clamp(estimate, min(a, b), max(a, b));
@@ -287,41 +288,41 @@ fn diagonal_blend(i: i32, step: i32, gradients: i32) -> f32 {
         if scale_exp(estimate, 1) < center {
             estimate = bounded;
         } else {
-            let sum = select((estimate + eps) + center, (center + estimate) + eps, step == ts - 1);
-            let weight = div(scale_exp(center - estimate, 1), sum);
-            estimate = mul(weight, estimate) + mul(1.0 - weight, bounded);
+            let sum = select(add(add(estimate, eps), center), add(add(center, estimate), eps), step == ts - 1);
+            let weight = div(scale_exp(sub(center, estimate), 1), sum);
+            estimate = add(mul(weight, estimate), mul(sub(1.0, weight), bounded));
         }
     }
     if estimate > p.clip { return clamp(estimate, min(a, b), max(a, b)); }
     return estimate;
 }
 fn diagonal_variance(plane: i32, i: i32) -> vec2<f32> {
-    let cross = (at(plane, (i - ts) / 2) + at(plane, (i + ts) / 2)) +
-                (at(plane, (i - 1) / 2) + at(plane, (i + 1) / 2));
-    let corners = (at(plane, (i - 2 * ts - 1) / 2) + at(plane, (i - 2 * ts + 1) / 2)) +
-                  (at(plane, (i + 2 * ts - 1) / 2) + at(plane, (i + 2 * ts + 1) / 2));
-    let sides = (at(plane, (i - ts - 2) / 2) + at(plane, (i - ts + 2) / 2)) +
-                (at(plane, (i + ts - 2) / 2) + at(plane, (i + ts + 2) / 2));
-    return vec2<f32>(mul(cross, 0.13719495) + eps_sq, (sides + corners) * 0.056402527);
+    let cross = add(add(at(plane, (i - ts) / 2), at(plane, (i + ts) / 2)),
+                    add(at(plane, (i - 1) / 2), at(plane, (i + 1) / 2)));
+    let corners = add(add(at(plane, (i - 2 * ts - 1) / 2), at(plane, (i - 2 * ts + 1) / 2)),
+                      add(at(plane, (i + 2 * ts - 1) / 2), at(plane, (i + 2 * ts + 1) / 2)));
+    let sides = add(add(at(plane, (i - ts - 2) / 2), at(plane, (i - ts + 2) / 2)),
+                    add(at(plane, (i + ts - 2) / 2), at(plane, (i + ts + 2) / 2)));
+    return vec2<f32>(add(mul(cross, 0.13719495), eps_sq), mul(add(sides, corners), 0.056402527));
 }
 fn diagonal_green_estimate(i: i32, step: i32, center: f32) -> f32 {
     let sample = at(cfa, i + step);
     let outer = at(red_blue, i / 2 + step);
-    let ratio = div(2.0 * sample, (center + eps) + outer);
-    return select(sample + half(center - outer), center * ratio, abs(1.0 - ratio) < ratio_threshold);
+    let ratio = div(mul(2.0, sample), add(add(center, eps), outer));
+    return select(add(sample, half(sub(center, outer))), mul(center, ratio), abs(sub(1.0, ratio)) < ratio_threshold);
 }
 fn diagonal_green(i: i32, step: i32, weights: i32, center: f32) -> f32 {
     let before = at(weights, i - step);
     let after = at(weights, i + step);
-    var value = div(mul(before, diagonal_green_estimate(i, step, center)) +
-                    mul(after, diagonal_green_estimate(i, -step, center)), before + after);
+    var value = div(add(mul(before, diagonal_green_estimate(i, step, center)),
+                        mul(after, diagonal_green_estimate(i, -step, center))), add(before, after));
     let a = at(cfa, i - step); let b = at(cfa, i + step);
     if value < center {
         let limited = clamp(value, min(a, b), max(a, b));
-        if 2.0 * value < center { value = limited; }
+        if mul(2.0, value) < center { value = limited; }
         else {
-            let weight = div(2.0 * (center - value), (center + eps) + value);
-            value = mul(weight, value) + mul(1.0 - weight, limited);
+            let weight = div(mul(2.0, sub(center, value)), add(add(center, eps), value));
+            value = add(mul(weight, value), mul(sub(1.0, weight), limited));
         }
     }
     if value > p.clip { return clamp(value, min(a, b), max(a, b)); }
@@ -332,30 +333,30 @@ fn chroma_tap(base: i32, i: i32, near: i32, far: i32, weight_far: i32, side: i32
     let a = at(va, base + (i + near) / 2);
     let b = at(va, base + (i - near) / 2);
     let c = at(va, base + (i + far) / 2);
-    let weight = div(1.0, (abs(a - b) + abs(a - at(va, base + (i + weight_far) / 2))) + (abs(b - c) + eps));
-    let value = (mul(1.325, a) - mul(0.075, at(va, base + (i + down) / 2))) -
-                (mul(0.175, c) + mul(0.075, at(va, base + (i + side) / 2)));
-    return vec2<f32>(weight * value, weight);
+    let weight = div(1.0, add(add(abs(sub(a, b)), abs(sub(a, at(va, base + (i + weight_far) / 2)))), add(abs(sub(b, c)), eps)));
+    let value = sub(sub(mul(1.325, a), mul(0.075, at(va, base + (i + down) / 2))),
+                    add(mul(0.175, c), mul(0.075, at(va, base + (i + side) / 2))));
+    return vec2<f32>(mul(weight, value), weight);
 }
 fn chroma_interpolate(i: i32, base: i32) -> f32 {
     let nw = chroma_tap(base, i, -ts - 1, -3 * ts - 3, -3 * ts - 3, -ts - 3, -3 * ts - 1);
     let ne = chroma_tap(base, i, -ts + 1, -3 * ts + 3, -3 * ts + 3, -ts + 3, ts + 1);
     let sw = chroma_tap(base, i, ts - 1, 3 * ts - 3, 3 * ts + 3, ts - 3, -ts - 1);
     let se = chroma_tap(base, i, ts + 1, 3 * ts + 3, 3 * ts - 3, ts + 3, 3 * ts + 1);
-    let sum = (se + nw) + (sw + ne);
+    let sum = vec2<f32>(add(add(se.x, nw.x), add(sw.x, ne.x)), add(add(se.y, nw.y), add(sw.y, ne.y)));
     return div(sum.x, sum.y);
 }
 fn output_chroma(i: i32, base: i32, rb_site: bool, rb_odd: bool) -> f32 {
     let sample = at(green, i);
-    if rb_site { return sample - at(va, base + i / 2); }
+    if rb_site { return sub(sample, at(va, base + i / 2)); }
     let up = (i - ts) / 2; let down = (i + ts) / 2;
     let left = (i - 1) / 2; let right = (i + 1) / 2;
     let u = at(cardinal_weight, up); let d = at(cardinal_weight, down);
     let l = at(cardinal_weight, left); let r = at(cardinal_weight, right);
-    let vertical = mul(u, at(va, base + up)) + mul(d, at(va, base + down));
-    let horizontal = mul(l - 1.0, at(va, base + left)) + mul(r - 1.0, at(va, base + right));
-    let denom = select((u + d) + ((2.0 - l) - r), ((u + d) + 2.0) - (r + l), rb_odd);
-    return sample + mul(horizontal - vertical, div(1.0, denom));
+    let vertical = add(mul(u, at(va, base + up)), mul(d, at(va, base + down)));
+    let horizontal = add(mul(sub(l, 1.0), at(va, base + left)), mul(sub(r, 1.0), at(va, base + right)));
+    let denom = select(add(add(u, d), sub(sub(2.0, l), r)), sub(add(add(u, d), 2.0), add(r, l)), rb_odd);
+    return add(sample, mul(sub(horizontal, vertical), div(1.0, denom)));
 }
 fn clamp_output(value: f32) -> f32 {
     let bits = bitcast<u32>(value) & 0x7fffffffu;
@@ -501,22 +502,22 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     if pair { weight = at(plane, row * (ts / 2) + col_lane); }
                     if pair && row < rows - 8 && col >= 8 && col < cols - 8 {
                         let i = row * ts + col; let j = i / 2;
-                        let preferred = scale_exp((previous_weight(plane, row, 8, (i - ts - 1) / 2) +
-                                                   previous_weight(plane, row, 8, (i - ts + 1) / 2)) +
-                                                  (at(plane, (i + ts - 1) / 2) + at(plane, (i + ts + 1) / 2)), -2);
-                        weight = select(weight, preferred, abs(0.5 - weight) < abs(0.5 - preferred));
+                        let preferred = scale_exp(add(add(previous_weight(plane, row, 8, (i - ts - 1) / 2),
+                                                   previous_weight(plane, row, 8, (i - ts + 1) / 2)),
+                                                  add(at(plane, (i + ts - 1) / 2), at(plane, (i + ts + 1) / 2))), -2);
+                        weight = select(weight, preferred, abs(sub(0.5, weight)) < abs(sub(0.5, preferred)));
                         put(plane, j, weight);
                         let h = at(hd, i);
-                        let difference = h + mul(weight, at(vd, i) - h);
-                        let sample = at(cfa, i) + difference;
+                        let difference = add(h, mul(weight, sub(at(vd, i), h)));
+                        let sample = add(at(cfa, i), difference);
                         put(va, j, difference);
                         put(green, i, sample);
                         // Both curvature neighbors are green photosites, so their CFA
                         // values have survived unchanged from the tile fill.
                         var curv = vec2<f32>(0.0);
                         if flag(majority, j) != 0u {
-                            curv.x = square(sample - half(at(cfa, i - 1) + at(cfa, i + 1)));
-                            curv.y = square(sample - half(at(cfa, i - ts) + at(cfa, i + ts)));
+                            curv.x = square(sub(sample, half(add(at(cfa, i - 1), at(cfa, i + 1)))));
+                            curv.y = square(sub(sample, half(add(at(cfa, i - ts), at(cfa, i + ts)))));
                         }
                         put(vf, 2 * j, curv.x); put(vf, 2 * j + 1, curv.y);
                     }
@@ -535,10 +536,10 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                         let tl = previous_weight(pm_weight, row, 10, (i - ts - 1) / 2);
                         let tr = previous_weight(pm_weight, row, 10, (i - ts + 1) / 2);
                         let bl = at(pm_weight, (i + ts - 1) / 2); let br = at(pm_weight, (i + ts + 1) / 2);
-                        let preferred = scale_exp((bl + tr) + (br + tl), -2);
-                        weight = select(weight, preferred, abs(0.5 - weight) < abs(0.5 - preferred));
+                        let preferred = scale_exp(add(add(bl, tr), add(br, tl)), -2);
+                        weight = select(weight, preferred, abs(sub(0.5, weight)) < abs(sub(0.5, preferred)));
                         put(pm_weight, j, weight);
-                        put(red_blue, j, half((at(cfa, i) + mul(at(ip, j), weight)) + mul(at(im, j), 1.0 - weight)));
+                        put(red_blue, j, half(add(add(at(cfa, i), mul(at(ip, j), weight)), mul(at(im, j), sub(1.0, weight)))));
                     }
                     if pair { weight_rows[(row % 2) * (ts / 2) + col_lane] = weight; }
                     workgroupBarrier();
@@ -552,11 +553,11 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             case 1: { // Cardinal gradients
                 if row >= 2 && row < rows - 2 && col >= 2 && col < cols - 2 {
                     let i = row * ts + col;
-                    let h = abs(at(cfa, i + 1) - at(cfa, i - 1));
-                    let v = abs(at(cfa, i + ts) - at(cfa, i - ts));
+                    let h = abs(sub(at(cfa, i + 1), at(cfa, i - 1)));
+                    let v = abs(sub(at(cfa, i + ts), at(cfa, i - ts)));
                     put(hw, i, gradient_weight(i, 1, h));
                     put(vw, i, gradient_weight(i, ts, v));
-                    put(gradient, i, square(h) + square(v));
+                    put(gradient, i, add(square(h), square(v)));
                 }
             }
             case 2: { // Interpolate directional differences
@@ -566,10 +567,10 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     let vertical = cardinal_estimate(i, ts, vw, g);
                     let horizontal = cardinal_estimate(i, 1, hw, g);
                     let center = at(cfa, i);
-                    let near_clip = 0.8 * p.clip;
+                    let near_clip = mul(0.8, p.clip);
                     let highlights = center > near_clip || vertical.x > near_clip || horizontal.x > near_clip;
-                    let alt_v = select(vertical.x - center, center - vertical.x, g);
-                    let alt_h = select(horizontal.x - center, center - horizontal.x, g);
+                    let alt_v = select(sub(vertical.x, center), sub(center, vertical.x), g);
+                    let alt_h = select(sub(horizontal.x, center), sub(center, horizontal.x), g);
                     put(va, i, alt_v); put(ha, i, alt_h);
                     put(vd, i, select(vertical.y, alt_v, highlights));
                     put(hd, i, select(horizontal.y, alt_h, highlights));
@@ -579,7 +580,7 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
             }
             case 4: { // Prepare Nyquist score inputs
                 if row >= 4 && row < rows - 4 && col >= 4 && col < cols - 4 && rb(row, col) {
-                    put(squared_diff, i, square(at(vd, i) - at(hd, i)));
+                    put(squared_diff, i, square(sub(at(vd, i), at(hd, i))));
                 }
                 if row >= 6 && row < rows - 6 && col >= 6 && col < cols - 6 && rb(row, col) {
                     put(cardinal_weight, i / 2, direction_weight(i));
@@ -616,18 +617,18 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                    rb(row, col) && flag(majority, i / 2) != 0u {
                     let h = curvature(i, 0);
                     let v = curvature(i, 1);
-                    let difference = div(mul(at(hd, i), v) + mul(at(vd, i), h), v + h);
+                    let difference = div(add(mul(at(hd, i), v), mul(at(vd, i), h)), add(v, h));
                     put(va, i / 2, difference);
-                    put(green, i, at(cfa, i) + difference);
+                    put(green, i, add(at(cfa, i), difference));
                 }
                 if row >= 6 && row < rows - 6 && col >= 6 && col < cols - 6 && col % 2 == 0 {
                     let parity = color(row, 2) & 1;
                     let c = i + parity;
                     let g = i + 1 - parity;
-                    put(gp, i / 2, abs(at(cfa, c + ts - 1) - at(cfa, c - ts + 1)));
-                    put(gm, i / 2, abs(at(cfa, c + ts + 1) - at(cfa, c - ts - 1)));
-                    put(gp2, i / 2, square(at(cfa, g) - at(cfa, g - ts + 1)) + square(at(cfa, g) - at(cfa, g + ts - 1)));
-                    put(gm2, i / 2, square(at(cfa, g) - at(cfa, g - ts - 1)) + square(at(cfa, g) - at(cfa, g + ts + 1)));
+                    put(gp, i / 2, abs(sub(at(cfa, c + ts - 1), at(cfa, c - ts + 1))));
+                    put(gm, i / 2, abs(sub(at(cfa, c + ts + 1), at(cfa, c - ts - 1))));
+                    put(gp2, i / 2, add(square(sub(at(cfa, g), at(cfa, g - ts + 1))), square(sub(at(cfa, g), at(cfa, g + ts - 1)))));
+                    put(gm2, i / 2, add(square(sub(at(cfa, g), at(cfa, g - ts - 1))), square(sub(at(cfa, g), at(cfa, g + ts + 1)))));
                 }
             }
             case 10: { // Diagonal interpolation
@@ -637,8 +638,8 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                     put(im, j, diagonal_blend(i, ts + 1, gm));
                     let minus = diagonal_variance(gm2, i);
                     let plus = diagonal_variance(gp2, i);
-                    let m = minus.x + minus.y;
-                    put(pm_weight, j, div(m, plus.x + (plus.y + m)));
+                    let m = add(minus.x, minus.y);
+                    put(pm_weight, j, div(m, add(plus.x, add(plus.y, m))));
                 }
             }
             case 12: { // Store the written diagonal aliases
@@ -660,13 +661,13 @@ fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                 }
                 if row >= 12 && row < rows - 12 && col >= 12 && col < cols - 12 && rb(row, col) {
                     let weight = at(cardinal_weight, j);
-                    if !(abs(0.5 - at(pm_weight, j)) < abs(0.5 - weight)) {
+                    if !(abs(sub(0.5, at(pm_weight, j))) < abs(sub(0.5, weight))) {
                         let center = at(red_blue, j);
                         let h = diagonal_green(i, 1, hw, center);
                         let v = diagonal_green(i, ts, vw, center);
-                        let sample = mul(h, 1.0 - weight) + mul(v, weight);
+                        let sample = add(mul(h, sub(1.0, weight)), mul(v, weight));
                         put(green, i, sample);
-                        put(va, j, sample - at(cfa, i));
+                        put(va, j, sub(sample, at(cfa, i)));
                     }
                 }
             }

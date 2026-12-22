@@ -76,7 +76,7 @@ const VNG: &str = include_str!("../xtrans_vng.wgsl");
 const DUAL: &str = include_str!("../xtrans_dual.wgsl");
 const FDC: &str = include_str!("../xtrans_fdc.wgsl");
 const TILE: u32 = 122;
-const TILE_BATCH: u32 = 96;
+const TILE_BATCH: u32 = 384;
 const VNG_ROWS: u32 = 128;
 
 fn fc(cfa: &XTrans, y: i32, x: i32) -> i32 {
@@ -289,7 +289,7 @@ impl GpuPipe {
         self.core
             .device
             .features()
-            .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            .contains(wgpu::Features::SHADER_F64 | wgpu::Features::PASSTHROUGH_SHADERS)
     }
 
     pub fn eval_xtrans(

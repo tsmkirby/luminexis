@@ -55,7 +55,7 @@ lx-lensfun = { path = "../../../ports/lx-lensfun" }
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 wgpu = "30"
-naga = { version = "30", features = ["wgsl-in", "spv-out"] }
+naga = { version = "30", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 [dev-dependencies]
 tempfile = "3.27"
 lx-op-demosaic-rcd = { path = "../../../ports/lx-op-demosaic-rcd" }

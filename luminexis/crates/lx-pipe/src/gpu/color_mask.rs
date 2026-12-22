@@ -115,7 +115,7 @@ impl ColorMaskKernels {
         let precise_pipeline = |label, bindings: &[(u32, bool)]| {
             if !device
                 .features()
-                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+                .contains(wgpu::Features::SHADER_F64 | wgpu::Features::PASSTHROUGH_SHADERS)
             {
                 return pipeline(label);
             }

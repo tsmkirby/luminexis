@@ -215,7 +215,7 @@ impl GpuPipe {
                     .core
                     .device
                     .features()
-                    .contains(wgpu::Features::PASSTHROUGH_SHADERS);
+                    .contains(wgpu::Features::SHADER_F64 | wgpu::Features::PASSTHROUGH_SHADERS);
                 let source = include_str!("../rotatepixels.wgsl");
                 let source = if precise {
                     std::borrow::Cow::Owned(

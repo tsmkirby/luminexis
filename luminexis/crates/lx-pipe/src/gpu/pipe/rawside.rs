@@ -366,11 +366,15 @@ impl RawTwins {
                 _ => unreachable!(),
             };
             let opposed = opposed.clone();
+            let shader_entry = entry.to_owned();
             build_stage_with_module(device, "highlights", entry, bindings, cache.cloned(), move |device, label, _| {
-                opposed.get_or_init(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(HIGHLIGHTS_WGSL.into()),
-                })).clone()
+                (
+                    opposed.get_or_init(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(HIGHLIGHTS_WGSL.into()),
+                    })).clone(),
+                    shader_entry.clone(),
+                )
             })
         });
         let cin = build("colorin", COLORIN_WGSL, "cs", &[
