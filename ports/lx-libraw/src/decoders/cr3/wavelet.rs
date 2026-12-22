@@ -135,7 +135,8 @@ struct BandStream<'a> {
     row: usize,
     empty: bool,
     wavelet: bool,
-    decoder: Option<BandDecoder<'a>>,
+    decoder: Option<BandDecoder>,
+    predecoded: Option<&'a [i32]>,
     q: i32,
     k: u32,
     supports_partial: bool,
@@ -152,6 +153,7 @@ impl<'a> BandStream<'a> {
         y: BandAxis,
         wavelet: bool,
         quantizer: Option<Quantizer<'a>>,
+        predecoded: Option<&'a [i32]>,
     ) -> Self {
         let band = &component.subbands[index];
         let predicted = index == 0 && component.supports_partial;
@@ -166,8 +168,9 @@ impl<'a> BandStream<'a> {
             row: 0,
             empty: band.data.is_empty(),
             wavelet,
-            decoder: (!band.data.is_empty())
+            decoder: (predecoded.is_none() && !band.data.is_empty())
                 .then(|| BandDecoder::new(band.data, x.size, predicted, rounding)),
+            predecoded,
             q: i32::from(band.q_param),
             k: 0,
             supports_partial: band.supports_partial,
@@ -180,6 +183,14 @@ impl<'a> BandStream<'a> {
     fn next_line(&mut self, band: &Subband<'_>) -> Result<&[i32], Error> {
         if self.row >= self.height {
             return Err(InvalidCrxMedia);
+        }
+        if let Some(values) = self.predecoded {
+            let start = self.row * self.width;
+            let line = values
+                .get(start..start + self.width)
+                .ok_or(InvalidCrxMedia)?;
+            self.row += 1;
+            return Ok(line);
         }
         if self.empty {
             self.line.fill(0);
@@ -564,6 +575,7 @@ fn quantizer<'a>(
 fn build_level<'a>(
     tile: &'a Tile<'a>,
     component: &'a Component<'a>,
+    decoded: &'a [Vec<i32>],
     x: Axis,
     y: Axis,
     xs: &[(BandAxis, BandAxis)],
@@ -594,6 +606,7 @@ fn build_level<'a>(
                     x: xs[levels - 1].0,
                     y: ys[levels - 1].0,
                 }),
+                decoded.first().map(Vec::as_slice),
             ),
             index: 0,
         }
@@ -601,6 +614,7 @@ fn build_level<'a>(
         LowSource::Level(Box::new(build_level(
             tile,
             component,
+            decoded,
             x,
             y,
             xs,
@@ -623,6 +637,7 @@ fn build_level<'a>(
             low_y,
             true,
             quantizer(steps, levels, level, high_x, low_y),
+            decoded.get(index).map(Vec::as_slice),
         ),
         hl_index: index,
         high: HighPair {
@@ -633,6 +648,7 @@ fn build_level<'a>(
                 high_y,
                 true,
                 quantizer(steps, levels, level, low_x, high_y),
+                decoded.get(index + 1).map(Vec::as_slice),
             ),
             hh: BandStream::new(
                 component,
@@ -641,6 +657,7 @@ fn build_level<'a>(
                 high_y,
                 true,
                 quantizer(steps, levels, level, high_x, high_y),
+                decoded.get(index + 2).map(Vec::as_slice),
             ),
             lh_index: index + 1,
             hh_index: index + 2,
@@ -664,22 +681,110 @@ fn build_level<'a>(
     })
 }
 
-fn decode_plain(component: &Component<'_>, width: usize, height: usize) -> Result<Vec<i32>, Error> {
-    let x = BandAxis {
-        size: width,
-        before: 0,
-        after: 0,
-    };
-    let y = BandAxis {
-        size: height,
-        before: 0,
-        after: 0,
-    };
-    let mut stream = BandStream::new(component, 0, x, y, false, None);
-    let mut values = vec![0; width * height];
-    for row in 0..height {
-        let line = stream.next_line(&component.subbands[0])?;
-        values[row * width..(row + 1) * width].copy_from_slice(line);
+fn tile_axes(compression: Compression, tile: &Tile<'_>) -> (Axis, Axis) {
+    let scale = if compression.planes == 4 { 2 } else { 1 };
+    (
+        Axis {
+            size: tile.width as usize,
+            before: tile.column != 0,
+            after: (tile.column + 1) * (compression.tile_width / scale) < compression.width / scale,
+        },
+        Axis {
+            size: tile.height as usize,
+            before: tile.row != 0,
+            after: (tile.row + 1) * (compression.tile_height / scale) < compression.height / scale,
+        },
+    )
+}
+
+fn band_quantizer<'a>(
+    tile: &'a Tile<'a>,
+    levels: usize,
+    index: usize,
+    x: BandAxis,
+    y: BandAxis,
+) -> Option<Quantizer<'a>> {
+    let steps = tile.quantization.as_slice();
+    if steps.is_empty() || levels == 0 {
+        return None;
+    }
+    if index == 0 {
+        Some(Quantizer {
+            steps,
+            level: 0,
+            shift: 2 - (levels - 1),
+            x,
+            y,
+        })
+    } else {
+        let level = levels - 1 - (index - 1) / 3;
+        quantizer(steps, levels, level, x, y)
+    }
+}
+
+fn band_axes(
+    compression: Compression,
+    tile: &Tile<'_>,
+    index: usize,
+) -> Result<(BandAxis, BandAxis, bool), Error> {
+    let (x, y) = tile_axes(compression, tile);
+    let levels = usize::from(compression.levels);
+    if levels == 0 {
+        if index != 0 {
+            return Err(InvalidCrxMedia);
+        }
+        return Ok((
+            BandAxis {
+                size: x.size,
+                before: 0,
+                after: 0,
+            },
+            BandAxis {
+                size: y.size,
+                before: 0,
+                after: 0,
+            },
+            false,
+        ));
+    }
+    let xs = x.bands(levels);
+    let ys = y.bands(levels);
+    if index == 0 {
+        return Ok((xs[levels - 1].0, ys[levels - 1].0, true));
+    }
+    if index > 3 * levels {
+        return Err(InvalidCrxMedia);
+    }
+    let level = levels - 1 - (index - 1) / 3;
+    let (low_x, high_x) = xs[level];
+    let (low_y, high_y) = ys[level];
+    Ok(match (index - 1) % 3 {
+        0 => (high_x, low_y, true),
+        1 => (low_x, high_y, true),
+        _ => (high_x, high_y, true),
+    })
+}
+
+pub(super) fn decode_band(
+    compression: Compression,
+    tile: &Tile<'_>,
+    component: &Component<'_>,
+    index: usize,
+) -> Result<Vec<i32>, Error> {
+    let (axis_x, axis_y, wavelet) = band_axes(compression, tile, index)?;
+    let levels = usize::from(compression.levels);
+    let mut stream = BandStream::new(
+        component,
+        index,
+        axis_x,
+        axis_y,
+        wavelet,
+        band_quantizer(tile, levels, index, axis_x, axis_y),
+        None,
+    );
+    let mut values = Vec::with_capacity(axis_x.size * axis_y.size);
+    for _ in 0..axis_y.size {
+        values.extend_from_slice(stream.next_line(&component.subbands[index])?);
     }
     Ok(values)
 }
@@ -689,32 +794,49 @@ pub(super) fn decode_component(
     tile: &Tile<'_>,
     component: &Component<'_>,
 ) -> Result<Vec<i32>, Error> {
+    let decoded = (0..component.subbands.len())
+        .map(|index| decode_band(compression, tile, component, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut values = Vec::new();
+    decode_component_lines(compression, tile, component, &decoded, |_, line| {
+        values.extend_from_slice(line);
+        Ok(())
+    })?;
+    Ok(values)
+}
+
+pub(super) fn decode_component_lines(
+    compression: Compression,
+    tile: &Tile<'_>,
+    component: &Component<'_>,
+    decoded: &[Vec<i32>],
+    mut emit: impl FnMut(usize, &[i32]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let levels = usize::from(compression.levels);
-    let scale = if compression.planes == 4 { 2 } else { 1 };
-    let x = Axis {
-        size: tile.width as usize,
-        before: tile.column != 0,
-        after: (tile.column + 1) * (compression.tile_width / scale) < compression.width / scale,
-    };
-    let y = Axis {
-        size: tile.height as usize,
-        before: tile.row != 0,
-        after: (tile.row + 1) * (compression.tile_height / scale) < compression.height / scale,
-    };
+    let (x, y) = tile_axes(compression, tile);
+    if decoded.len() != component.subbands.len() {
+        return Err(InvalidCrxMedia);
+    }
     if levels == 0 {
-        return decode_plain(component, x.size, y.size);
+        let values = decoded.first().ok_or(InvalidCrxMedia)?;
+        if values.len() != x.size * y.size {
+            return Err(InvalidCrxMedia);
+        }
+        for row in 0..y.size {
+            emit(row, &values[row * x.size..(row + 1) * x.size])?;
+        }
+        return Ok(());
     }
 
     let xs = x.bands(levels);
     let ys = y.bands(levels);
-    let mut level = build_level(tile, component, x, y, &xs, &ys, levels, 0)?;
-    let mut values = vec![0; x.size * y.size];
+    let mut level = build_level(tile, component, decoded, x, y, &xs, &ys, levels, 0)?;
     for row in 0..y.size {
         let line = level.next_line(component)?;
         if line.len() != x.size {
             return Err(InvalidCrxMedia);
         }
-        values[row * x.size..(row + 1) * x.size].copy_from_slice(line);
+        emit(row, line)?;
     }
-    Ok(values)
+    Ok(())
 }

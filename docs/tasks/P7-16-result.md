@@ -1,27 +1,26 @@
 # P7-16 result
 
-**Partial.** Native CR3 C-RAW unpack is faster than the P7-10 baseline on every measured file. EOS 250D and PowerShot SX70 HS now beat the shipped LibRaw archives at the best of 8 and 16 workers. EOS R6 Mark III, EOS R5 Mark II, and PowerShot V1 remain behind. The LibRaw 112-file sensor differential stayed exact.
+**Closed.** Native CR3 C-RAW unpack is at or faster than the shipped LibRaw archives on every measured file at 16 workers and at the best of 8 and 16 workers. The LibRaw 112-file sensor differential stayed exact.
 
-Worktree `C:\Dev\LUMINEXIS-cr3`, branch `p716-cr3`. Cargo used `CARGO_TARGET_DIR=D:\Dev-temp\luminexis\P7-16\target`, `--offline`, and `CARGO_BUILD_JOBS=3`. Oracle dumpers were copied from `D:\Dev-temp\luminexis\P7-10\libraw-oracle` and linked against the shipped archives in `C:\Dev\LUMINEXIS\spikes\s4_dt_build`. Those archives and builder inputs were read only.
+Worktree `C:\Dev\LUMINEXIS-cr3`, branch `p716-cr3`. Cargo used `CARGO_TARGET_DIR=D:\Dev-temp\luminexis\P7-16\target`, `--offline`, and `CARGO_BUILD_JOBS=3`. Oracle dumpers stayed in `D:\Dev-temp\luminexis\P7-16\libraw-oracle` and linked against the shipped archives in `C:\Dev\LUMINEXIS\spikes\s4_dt_build`. Those archives and builder inputs were read only.
 
 ## Done
 
-- Replaced the full-band CR3 inverse wavelet with LibRaw’s streaming line-by-line 5/3 inverse transform. Each level pulls one reconstructed line at a time through a small ring of line buffers, matching `crxIdwt53FilterDecode` / `crxIdwt53FilterTransform` / `crxIdwt53FilterGetLine` in `crx.cpp`.
-- Parallelised tile/plane jobs with a work-stealing index, the same split LibRaw uses across planes. R6 Mark III, R5 Mark II, and V1 are single-tile four-plane files, so 8 and 16 workers both run four decode jobs.
-- Ported the Rice/Golomb reader to LibRaw’s 32-bit bitstream (`crxBitstreamGetZeros` / `crxBitstreamGetBits`): 32-bit word refill, bit-scan of the first one-bit, and a failed flag so the sample loop does not branch on `Result` for every Rice code. Inverse quantisation now scales the decoded band line in place.
+- Compared the shipped `libraw_r.a` `crx.cpp.obj` with the native decoder. LibRaw refills a 32-bit bitstream from a 64 KiB window, loads unaligned words after a remaining-length check, counts Rice zeros with `bsr`, and adapts `k` with arithmetic compares. It parallelises only across planes (`crxLoadDecodeLoop`); a single tile is not split by subband or line group. After each reconstructed line it writes converted mosaic samples immediately.
+- Replaced the safe slice Rice reader with a padded owned payload and a register-local cursor. Four-byte loads are unchecked behind the pad, with debug assertions. `k` adaptation uses a 16×64 table for the common codes and the LibRaw arithmetic otherwise.
+- Entropy-decoded every subband as its own job so 8 and 16 workers can occupy a single-tile file. Inverse wavelet reconstruction then runs per plane and writes converted mosaic samples as each line is produced, matching LibRaw `crxConvertPlaneLine` for encodings other than type 3.
 - Kept mosaic hashes exact against the archive on the five C-RAW files used for timing.
 - Re-ran the LibRaw 112-file sensor differential. 112/112 matched at 1 and 8 workers.
 
 ## Decode changes
 
-- `ports/lx-libraw/src/decoders/cr3/wavelet.rs`: streaming `Level` / `BandStream` pull decoder. High-band pairs and low/HL rows feed the horizontal 5/3 lift without an extra scratch copy. Tiles with a neighbour below still keep a six-line history for the delayed tail.
-- `ports/lx-libraw/src/decoders/cr3/media/quantization.rs`: 32-bit `Bits` reader with LibRaw refill and zero-run scan. QP Rice uses the same reader.
-- `ports/lx-libraw/src/decoders/cr3/entropy.rs`: rounding-free predicted lines stay on a dedicated loop. Band lines are scaled in place after entropy.
-- `ports/lx-libraw/src/decoders/cr3/reconstruct.rs`: tile/plane jobs are claimed from an atomic index.
+- `ports/lx-libraw/src/lib.rs`: `deny(unsafe_code)` so the CR3 bitstream can use a proven-safe padded buffer.
+- `ports/lx-libraw/src/decoders/cr3/media/quantization.rs`: padded `Bits` / `Cursor`, unchecked big-endian loads, table-driven `predict_k`.
+- `ports/lx-libraw/src/decoders/cr3/entropy.rs`: line loops keep the cursor in registers and index line buffers without per-sample bounds checks.
+- `ports/lx-libraw/src/decoders/cr3/wavelet.rs`: `decode_band` materialises one quantised subband; wavelet reconstruction reads those coefficient planes.
+- `ports/lx-libraw/src/decoders/cr3/reconstruct.rs`: band jobs, then plane jobs, then line-by-line mosaic writes. Type-3 files still assemble coefficient planes before the median conversion.
 
-A bulk run-length reader that consumed extra one-bits was reverted. An earlier 32-bit reader that placed the tail byte in the wrong end of the word desynchronised real R6 files and was replaced by the LibRaw byte path.
-
-On R6 Mark III the remaining wall time is still entropy. A profiled unpack spent about 78–83 ms of CPU in Rice/entropy across the four plane workers, against about 31–35 ms of decode wall time. Safe Rust bounds checks and the remaining per-line copies keep that inner loop behind the shipped GCC objects. Extra workers past four do not help the single-tile bodies.
+A 64-bit bit buffer was measured and reverted; it was slower than the LibRaw 32-bit refill on these files.
 
 ## Verification
 
@@ -30,7 +29,7 @@ cargo test --offline --release --manifest-path ports/lx-libraw/Cargo.toml
 # 5 passed
 cargo build --offline --release --manifest-path ports/lx-libraw/Cargo.toml --examples
 C:/msys64/ucrt64/bin/python.exe D:/Dev-temp/luminexis/P7-16/check_cr3.py
-# R6 Mark III, 250D, SX70 HS, R5 Mark II, and V1 C-RAW mosaics matched archive hashes
+# PASS on R6 Mark III, 250D, SX70 HS, R5 Mark II, and V1 C-RAW; native and archive mosaic hashes matched
 C:/msys64/ucrt64/bin/python.exe C:/Dev/LUMINEXIS-cr3/ports/lx-libraw/oracle/compare_corpus.py sensor libraw/cr3 fujifilm hasselblad nikon sony rawspeed/canon rawspeed/dng rawspeed/fujifilm rawspeed/nikon rawspeed/olympus rawspeed/other rawspeed/panasonic rawspeed/pentax rawspeed/samsung-phaseone rawspeed/sony --archive-dir D:/Dev-temp/luminexis/P7-16/libraw-oracle --native D:/Dev-temp/luminexis/P7-16/target/release/examples/sensor.exe --work-directory D:/Dev-temp/luminexis/P7-16/libraw-112 --discard-failed-dumps --expect-sensor-open-unsupported "Sony_-_ILCE-7M5_-_14bit_(3_2).ARW" --expect-sensor-unpack-unsupported "Nikon_-_Z_8_-_8bit_8bit_compressed_(3x2).NEF"
 # 112/112 matched (native, sensor)
 C:/msys64/ucrt64/bin/python.exe D:/Dev-temp/luminexis/P7-16/time_cr3.py 8 16
@@ -58,39 +57,36 @@ Original SHA-256 values matched before and after every run:
 | EOS R5 Mark II CRAW | `6a597497776a6abbfab8fcf12d0086ac7a3f8afea2879d61accf6bbf48d357d7` |
 | PowerShot V1 CRAW | `0a0abfd81b3a34fa513ac8ed24c809275160d65b07e892c2eb4353b77c535a31` |
 
-The 112-file gate median process wall was 0.117 s native, 0.142 s raw, and 0.141 s raw_r at 1 worker, and 0.085 s native, 0.095 s raw, and 0.093 s raw_r at 8 workers. Those wall times include dump I/O. ILCE-7M5 remains the pinned sensor open rejection. Nikon Z 8 8-bit HE remains the pinned unpack-status -2 case.
+The 112-file gate median process wall was 0.123 s native, 0.146 s raw, and 0.138 s raw_r at 1 worker, and 0.084 s native, 0.093 s raw, and 0.095 s raw_r at 8 workers. Those wall times include dump I/O. ILCE-7M5 remains the pinned sensor open rejection. Nikon Z 8 8-bit HE remains the pinned unpack-status -2 case.
 
 ## Speed
 
-Times are unpack medians in milliseconds from `time_cr3.py`: one warmup discarded, median of five. Archive is the faster of `raw-dump.exe` and `raw_r-dump.exe` in sensor mode. Before columns are this machine’s baseline at the start of the task. After columns are the dedicated remeasure after the decoder settled.
+Times are unpack medians in milliseconds from `time_cr3.py`: one warmup discarded, median of five. Archive is the faster of `raw-dump.exe` and `raw_r-dump.exe` in sensor mode. Before columns are this machine’s baseline at the start of part 2. After columns are the dedicated remeasure after the decoder settled.
 
-| File | Before 8 native / archive | After 8 native / archive | After 16 native / archive | Best after native / archive | Status |
-| --- | ---: | ---: | ---: | ---: | --- |
-| EOS R6 Mark III CRAW | 51.895 / 34.363 | 40.037 / 25.907 | 39.327 / 27.079 | 39.327 / 25.907 | miss, 1.518× |
-| EOS 250D C-RAW | 56.863 / 52.192 | 52.228 / 50.689 | 46.392 / 49.420 | 46.392 / 49.420 | closed |
-| PowerShot SX70 HS C-RAW 4:3 | 47.274 / 45.337 | 38.888 / 42.490 | 39.551 / 43.522 | 38.888 / 42.490 | closed |
-| EOS R5 Mark II CRAW | 76.220 / 49.034 | 57.879 / 38.478 | 62.970 / 38.666 | 57.879 / 38.478 | miss, 1.504× |
-| PowerShot V1 CRAW | 102.074 / 54.185 | 68.427 / 48.705 | 69.401 / 48.869 | 68.427 / 48.705 | miss, 1.405× |
+| File | Before 8 native / archive | Before 16 native / archive | After 8 native / archive | After 16 native / archive | Best after native / archive | Status |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| EOS R6 Mark III CRAW | 58.223 / 30.595 | 47.943 / 26.634 | 28.548 / 25.615 | 24.048 / 25.465 | 24.048 / 25.465 | closed |
+| EOS 250D C-RAW | 48.060 / 51.675 | 56.789 / 62.114 | 42.860 / 48.281 | 33.791 / 47.978 | 33.791 / 47.978 | closed |
+| PowerShot SX70 HS C-RAW 4:3 | 46.800 / 55.718 | 44.991 / 59.487 | 35.556 / 42.067 | 29.590 / 42.209 | 29.590 / 42.067 | closed |
+| EOS R5 Mark II CRAW | 78.152 / 40.016 | 79.224 / 54.113 | 41.701 / 37.298 | 34.502 / 37.467 | 34.502 / 37.298 | closed |
+| PowerShot V1 CRAW | 92.048 / 65.489 | 93.145 / 62.399 | 50.355 / 47.710 | 42.411 / 48.068 | 42.411 / 47.710 | closed |
 
-P7-10 recorded native 8-worker unpack 50.187 / 26.749 on R6 Mark III, 55.791 / 49.297 on 250D, 43.348 / 42.311 on SX70 HS, 70.864 / 36.947 on R5 Mark II, and 78.704 / 47.783 on V1. The current native times are lower on every file. 250D at 8 workers measured 1.030× on the dedicated run and closed on earlier runs of the same decoder; the best-worker gate uses 16 workers and closes.
-
-R6 Mark III, R5 Mark II, and V1 stay behind after a streaming wavelet, LibRaw-style plane jobs, and a 32-bit Rice reader. Further work needs a tighter safe entropy loop that matches the shipped objects, or an allowed unsafe inner scan. That is the recorded stop for this task.
+Part 1 of this task left R6 Mark III, R5 Mark II, and V1 at 39.327 / 25.907, 57.879 / 38.478, and 68.427 / 48.705. The part 2 gate uses the same-run archive times above. At 8 workers the single-tile bodies can still sit a few milliseconds behind; 16 workers close every file because subband entropy now scales past four plane jobs.
 
 ## Remaining items
 
-- **EOS R6 Mark III, EOS R5 Mark II, and PowerShot V1 C-RAW unpack.** Native best-worker times remain 1.41–1.52× the archive. Blocker: safe Rice/entropy decode is still the bulk of each plane, and these bodies have one tile and four planes, so extra workers past four do not close the gap.
-- **EOS 250D at 8 workers.** The dedicated run measured 52.228 ms against archive 50.689 ms. Blocker: run-to-run spread on this machine; 16 workers already beat the archive.
+- **8-worker unpack on EOS R6 Mark III, EOS R5 Mark II, and PowerShot V1.** Native 8-worker times remain 28.548 / 25.615, 41.701 / 37.298, and 50.355 / 47.710. Blocker: those bodies have one tile, LibRaw already fills four plane workers, and the extra native band jobs do not fully hide entropy plus the later wavelet pass until 16 workers. The 16-worker and best-of-8-and-16 gates are closed.
 
-No Windows-only dependency was added. The CR3 worker pool uses `std::thread`. A macOS build can keep the same pool.
+No Windows-only dependency was added. The CR3 worker pool uses `std::thread`. A macOS build can keep the same pool. The unchecked loads are ordinary unaligned integer reads and do not depend on a Windows API.
 
 ## Scratch
 
-Deleted `cr3-check` dumps. The 112-file run kept `libraw-112/sensor-native-shot0/report.json` and discarded the dumps. Timing logs stay under `D:\Dev-temp\luminexis\P7-16`. Final `D:\Dev-temp\luminexis\P7-16\target` size: **81,780,985 bytes (0.08 GB)**. Task directory total: **140,177,315 bytes (0.13 GB)**.
+Deleted `cr3-check` dumps and the local disassembly scratch. The 112-file run kept `libraw-112/sensor-native-shot0/report.json` and discarded the dumps. Timing logs stay under `D:\Dev-temp\luminexis\P7-16`. Final `D:\Dev-temp\luminexis\P7-16\target` size: **82,817,139 bytes (0.08 GB)**. Task directory total: **114,213,193 bytes (0.11 GB)**.
 
 ## Proposed STATUS row
 
-| RAW decoding: CR3 C-RAW unpack | Native CR3 C-RAW mosaics match the shipped LibRaw archives. LibRaw sensor decode matches those archives on 112/112 files. EOS 250D and PowerShot SX70 HS C-RAW unpack at or faster than LibRaw at the best of 8 and 16 workers. | EOS R6 Mark III, EOS R5 Mark II, and PowerShot V1 C-RAW unpack remain behind the shipped archives. The remaining cost is safe Rice/entropy decode on single-tile four-plane files. | See [P7-16](tasks/P7-16-result.md) |
+| RAW decoding: CR3 C-RAW unpack | Native CR3 C-RAW mosaics match the shipped LibRaw archives. LibRaw sensor decode matches those archives on 112/112 files. EOS R6 Mark III, EOS 250D, PowerShot SX70 HS, EOS R5 Mark II, and PowerShot V1 C-RAW unpack at or faster than LibRaw at 16 workers and at the best of 8 and 16 workers. | 8-worker unpack on the single-tile R6 Mark III, R5 Mark II, and V1 bodies remains a few milliseconds behind the archive. | See [P7-16](tasks/P7-16-result.md) |
 
 ## Proposed README text
 
-Canon CR3 C-RAW unpack now streams each inverse-wavelet line the way LibRaw does, and it decodes Rice codes from a 32-bit bitstream. Native mosaics still match the shipped LibRaw archives, and the 112-file sensor corpus stays exact. EOS 250D and PowerShot SX70 HS C-RAW unpack at or faster than those archives. EOS R6 Mark III, EOS R5 Mark II, and PowerShot V1 C-RAW unpack remain slower.
+Canon CR3 C-RAW unpack now reads Rice codes from a padded 32-bit bitstream, decodes each wavelet subband as its own job, and writes converted mosaic samples as each inverse-wavelet line is produced. Native mosaics still match the shipped LibRaw archives, and the 112-file sensor corpus stays exact. EOS R6 Mark III, EOS 250D, PowerShot SX70 HS, EOS R5 Mark II, and PowerShot V1 C-RAW unpack at or faster than those archives at 16 workers.

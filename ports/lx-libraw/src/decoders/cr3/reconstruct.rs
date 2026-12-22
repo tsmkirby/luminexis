@@ -2,9 +2,22 @@
 // Derived from src/decoders/crx.cpp.
 // Copyright 2019-2025 LibRaw LLC (info@libraw.org).
 
-use super::{wavelet::decode_component, Compression, Media};
+#![allow(unsafe_code)]
+
+use super::{
+    wavelet::{decode_band, decode_component, decode_component_lines},
+    Compression, Media,
+};
 use crate::Error;
 use Error::InvalidCrxMedia;
+
+/// Shared mosaic written by independent plane jobs. Each job owns a disjoint
+/// set of CFA sites, matching LibRaw `crxConvertPlaneLine`.
+#[derive(Clone, Copy)]
+struct MosaicPtr(*mut u16);
+
+unsafe impl Send for MosaicPtr {}
+unsafe impl Sync for MosaicPtr {}
 
 #[derive(Debug)]
 pub struct Mosaic {
@@ -25,56 +38,6 @@ pub(super) fn unpack(media: &Media<'_>, workers: usize) -> Result<Mosaic, Error>
     }
     let tiles = media.tiles()?;
     let planes = usize::from(header.planes);
-    let mut decoded: Vec<[Option<Vec<i32>>; 4]> =
-        (0..tiles.len()).map(|_| Default::default()).collect();
-    let mut active = [true; 4];
-    let mut jobs = Vec::new();
-    for (index, tile) in tiles.iter().enumerate() {
-        for (plane, component) in tile.components.iter().enumerate() {
-            if header.levels == 0 && component.subbands[0].data.is_empty() {
-                active[plane] = false;
-            }
-            if active[plane] {
-                jobs.push((index, tile, plane, component));
-            }
-        }
-    }
-    let count = workers.clamp(1, jobs.len().max(1));
-    let decode = |(index, tile, plane, component)| {
-        Ok((index, plane, decode_component(header, tile, component)?))
-    };
-    let chunks: Vec<_> = if count == 1 {
-        vec![jobs
-            .into_iter()
-            .map(decode)
-            .collect::<Result<Vec<_>, Error>>()?]
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..count)
-                .map(|_| {
-                    let jobs = &jobs;
-                    let next = &next;
-                    let decode = &decode;
-                    scope.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(job) = jobs.get(index).copied() else {
-                                break;
-                            };
-                            local.push(decode(job)?);
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().map_err(|_| InvalidCrxMedia)?)
-                .collect::<Result<_, Error>>()
-        })?
-    };
     let width = header.width as usize;
     let height = header.height as usize;
     let maximum = (1 << header.bits) - 1;
@@ -84,38 +47,198 @@ pub(super) fn unpack(media: &Media<'_>, workers: usize) -> Result<Mosaic, Error>
         .try_reserve_exact(width * height)
         .map_err(|_| InvalidCrxMedia)?;
     pixels.resize(width * height, 0);
-    for (index, plane, values) in chunks.into_iter().flatten() {
-        decoded[index][plane] = Some(values);
-    }
-    let row_count = height / scale;
-    let rows_per_thread = row_count.div_ceil(workers.clamp(1, row_count));
-    let finish = |rows: &mut [u16], start_row| match header.encoding {
-        3 => {
+
+    if header.encoding == 3 {
+        let mut decoded: Vec<[Option<Vec<i32>>; 4]> =
+            (0..tiles.len()).map(|_| Default::default()).collect();
+        let mut active = [true; 4];
+        let mut jobs = Vec::new();
+        for (index, tile) in tiles.iter().enumerate() {
+            for (plane, component) in tile.components.iter().enumerate() {
+                if header.levels == 0 && component.subbands[0].data.is_empty() {
+                    active[plane] = false;
+                }
+                if active[plane] {
+                    jobs.push((index, tile, plane, component));
+                }
+            }
+        }
+        let chunks = run_jobs(workers, jobs, |(index, tile, plane, component)| {
+            Ok((index, plane, decode_component(header, tile, component)?))
+        })?;
+        for (index, plane, values) in chunks.into_iter().flatten() {
+            decoded[index][plane] = Some(values);
+        }
+        let row_count = height / scale;
+        let rows_per_thread = row_count.div_ceil(workers.clamp(1, row_count));
+        let finish = |rows: &mut [u16], start_row| {
             scatter::<3>(rows, start_row, header, &decoded);
             convert_type3(rows, width, header);
+        };
+        if rows_per_thread == row_count {
+            finish(&mut pixels, 0);
+        } else {
+            std::thread::scope(|scope| {
+                for (chunk, rows) in pixels
+                    .chunks_mut(rows_per_thread * scale * width)
+                    .enumerate()
+                {
+                    let finish = &finish;
+                    scope.spawn(move || finish(rows, chunk * rows_per_thread));
+                }
+            });
         }
-        1 => scatter::<1>(rows, start_row, header, &decoded),
-        _ => scatter::<0>(rows, start_row, header, &decoded),
-    };
-    if rows_per_thread == row_count {
-        finish(&mut pixels, 0);
-    } else {
-        std::thread::scope(|scope| {
-            for (chunk, rows) in pixels
-                .chunks_mut(rows_per_thread * scale * width)
-                .enumerate()
-            {
-                let finish = &finish;
-                scope.spawn(move || finish(rows, chunk * rows_per_thread));
-            }
+        return Ok(Mosaic {
+            width,
+            height,
+            maximum,
+            pixels,
         });
     }
+
+    let mut active = [true; 4];
+    let mut band_jobs = Vec::new();
+    let mut plane_jobs = Vec::new();
+    for (tile_index, tile) in tiles.iter().enumerate() {
+        for (plane, component) in tile.components.iter().enumerate() {
+            if header.levels == 0 && component.subbands[0].data.is_empty() {
+                active[plane] = false;
+            }
+            if active[plane] {
+                plane_jobs.push((tile_index, tile, plane, component));
+                for band in 0..component.subbands.len() {
+                    band_jobs.push((tile_index, plane, band, tile, component));
+                }
+            }
+        }
+    }
+    let mut decoded_bands: Vec<Vec<Vec<Vec<i32>>>> = tiles
+        .iter()
+        .map(|tile| {
+            tile.components
+                .iter()
+                .map(|component| vec![Vec::new(); component.subbands.len()])
+                .collect()
+        })
+        .collect();
+    let writer = MosaicPtr(pixels.as_mut_ptr());
+    let convert = |value: i32| match header.encoding {
+        1 => {
+            let middle = 1i32 << (header.bits - 1);
+            value.clamp(-middle, middle - 1) as u16
+        }
+        _ => value
+            .wrapping_add(1i32 << (header.bits - 1))
+            .clamp(0, (1 << header.bits) - 1) as u16,
+    };
+    let band_chunks = run_jobs(workers, band_jobs, |(tile_index, plane, band, tile, component)| {
+        Ok((
+            tile_index,
+            plane,
+            band,
+            decode_band(header, tile, component, band)?,
+        ))
+    })?;
+    for (tile_index, plane, band, values) in band_chunks.into_iter().flatten() {
+        decoded_bands[tile_index][plane][band] = values;
+    }
+    let decoded_bands = &decoded_bands;
+    run_jobs(workers, plane_jobs, |(tile_index, tile, plane, component)| {
+        decode_component_lines(
+            header,
+            tile,
+            component,
+            &decoded_bands[tile_index][plane],
+            |row, line| {
+                write_plane_line(writer, width, header, tile, plane, row, line, convert);
+                Ok(())
+            },
+        )
+    })?;
     Ok(Mosaic {
         width,
         height,
         maximum,
         pixels,
     })
+}
+
+fn run_jobs<T, J, F>(workers: usize, jobs: Vec<J>, decode: F) -> Result<Vec<Vec<T>>, Error>
+where
+    T: Send,
+    J: Copy + Send + Sync,
+    F: Fn(J) -> Result<T, Error> + Sync,
+{
+    let count = workers.clamp(1, jobs.len().max(1));
+    if count == 1 {
+        return Ok(vec![jobs
+            .into_iter()
+            .map(decode)
+            .collect::<Result<Vec<_>, Error>>()?]);
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..count)
+            .map(|_| {
+                let jobs = &jobs;
+                let next = &next;
+                let decode = &decode;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(index).copied() else {
+                            break;
+                        };
+                        local.push(decode(job)?);
+                    }
+                    Ok(local)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| InvalidCrxMedia)?)
+            .collect::<Result<_, Error>>()
+    })
+}
+
+fn write_plane_line(
+    writer: MosaicPtr,
+    mosaic_width: usize,
+    header: Compression,
+    tile: &super::Tile<'_>,
+    plane: usize,
+    row: usize,
+    line: &[i32],
+    convert: impl Fn(i32) -> u16,
+) {
+    let scale = if header.planes == 4 { 2 } else { 1 };
+    let tile_width = header.tile_width as usize / scale;
+    let tile_height = header.tile_height as usize / scale;
+    let origin_x = tile.column as usize * tile_width;
+    let origin_y = tile.row as usize * tile_height;
+    if scale == 1 {
+        let dest = (origin_y + row) * mosaic_width + origin_x;
+        for (index, &value) in line.iter().enumerate() {
+            // SAFETY: a single-plane job writes one mosaic row inside the
+            // allocated width×height buffer.
+            unsafe {
+                *writer.0.add(dest + index) = convert(value);
+            }
+        }
+        return;
+    }
+    let mapped = plane ^ usize::from(header.cfa_layout);
+    let dest_row = (origin_y + row) * 2 + (mapped >> 1);
+    let dest_col = origin_x * 2 + (mapped & 1);
+    for (index, &value) in line.iter().enumerate() {
+        // SAFETY: four-plane jobs write disjoint CFA sites: `mapped` selects
+        // the row pair and column parity, and tiles occupy disjoint origins.
+        unsafe {
+            *writer.0.add(dest_row * mosaic_width + dest_col + 2 * index) = convert(value);
+        }
+    }
 }
 
 fn scatter<const ENCODING: u8>(
