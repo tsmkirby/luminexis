@@ -12,7 +12,9 @@ mod settings;
 mod tests;
 
 pub use metadata::Metadata;
-pub use render::{finish_linear_rec2020, render_export, render_native_export};
+pub use render::{finish_linear_rec2020, render_native_export, render_native_export_stages};
+#[cfg(test)]
+pub use render::render_export;
 pub use settings::*;
 
 use lx_core::ImageF32;
@@ -59,7 +61,7 @@ pub fn publish(
         )?);
     }
     let name = settings::expand_name(&settings.filename, source, metadata, sequence)?;
-    fs::create_dir_all(&folder)?;
+    fs::create_dir_all(&folder).map_err(|error| crate::errors::export_io(error, &folder))?;
     for suffix in 0..100_000 {
         check_cancelled(cancelled)?;
         let stem = if suffix == 0 {
@@ -73,7 +75,8 @@ pub fn publish(
         }
         let mut temporary = tempfile::Builder::new()
             .prefix(".luminexis-export-")
-            .tempfile_in(&folder)?;
+            .tempfile_in(&folder)
+            .map_err(|error| crate::errors::export_io(error, &folder))?;
         encode::write(
             temporary.as_file_mut(),
             image,
@@ -83,13 +86,24 @@ pub fn publish(
             source,
             &path,
             cancelled,
-        )?;
-        temporary.as_file().sync_all()?;
+        )
+        .map_err(|error| {
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                crate::errors::export_io(
+                    io::Error::new(io.kind(), io.to_string()),
+                    &path,
+                )
+                .into()
+            } else {
+                error
+            }
+        })?;
+        temporary.as_file().sync_all().map_err(|error| crate::errors::export_io(error, &path))?;
         check_cancelled(cancelled)?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => return Ok(path),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.error.into()),
+            Err(error) => return Err(crate::errors::export_io(error.error, &path).into()),
         }
     }
     Err("No free export filename".into())

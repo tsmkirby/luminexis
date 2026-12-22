@@ -1,10 +1,11 @@
 //! Develop scope, mask tools and history transactions.
 
 use super::{Controller, MainWindow};
-use crate::MaskParameter;
+use crate::{MaskParameter, MaskTreeRow};
+use crate::worker::{MaskThumbnail, MaskThumbnails, PhotoFrame};
 use crate::{masks, worker::Req};
 use lx_mask::{Mode, Pos, Shape, Stroke};
-use lx_semantic::{Grade, GradeRange, masks::{AiKind, Component, Layer, Raster, Source}};
+use lx_semantic::{Grade, GradeRange, masks::{AiKind, Component, Layer, Raster, Source, tree_order}};
 use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,8 +16,10 @@ pub(super) struct Panel {
     selected: Option<u64>,
     component: Option<usize>,
     hovered: Option<usize>,
+    hovered_row: Option<u64>,
     overlay: bool,
     adjustment_group: usize,
+    move_targets: Vec<i32>,
     tool: Option<i32>,
     draft: Option<Draft>,
     live_value: bool,
@@ -25,6 +28,10 @@ pub(super) struct Panel {
     pending: Option<(u64, u64, AiKind)>,
     token: u64,
     overlay_cache: Option<Overlay>,
+    thumbnail_frame: Option<Arc<PhotoFrame>>,
+    thumbnail_layers: Vec<Layer>,
+    thumbnail_planes: Vec<Option<Arc<[f32]>>>,
+    thumbnail_revision: u64,
 }
 
 struct Draft {
@@ -33,6 +40,7 @@ struct Draft {
 }
 
 struct Overlay {
+    id: u64,
     guide: Arc<lx_core::ImageF32>,
     layers: Vec<Layer>,
     component: Option<usize>,
@@ -136,15 +144,20 @@ impl Controller {
     }
 
     pub(super) fn reset_masks(&self) {
-        let token = self.masks.borrow().token;
+        let panel = self.masks.borrow();
+        let token = panel.token;
+        let thumbnail_revision = panel.thumbnail_revision.wrapping_add(1);
+        drop(panel);
         *self.masks.borrow_mut() = Panel {
             token,
+            thumbnail_revision,
             ..Panel::default()
         };
         if let Some(ui) = self.ui.upgrade() {
             ui.set_mask_license("".into());
             ui.set_mask_message("".into());
             ui.set_mask_overlay_visible(false);
+            ui.set_mask_thumbnails(ModelRc::default());
         }
         self.show_masks();
     }
@@ -159,6 +172,7 @@ impl Controller {
             .and_then(|id| layers.iter().position(|layer| layer.id == id));
         let layer = selected.and_then(|i| layers.get(i));
         if selected.is_none() {
+            panel.selected = None;
             panel.component = None;
             panel.hovered = None;
             panel.tool = None;
@@ -175,6 +189,7 @@ impl Controller {
         let component =
             layer.and_then(|layer| panel.component.and_then(|i| layer.components.get(i)));
         ui.set_mask_layer(selected.map_or(-1, |i| i as i32));
+        ui.set_mask_group_selected(layer.is_some_and(|layer| layer.group));
         ui.set_mask_component(component.map_or(-1, |_| panel.component.unwrap_or_default() as i32));
         ui.set_mask_scope(
             layer.map_or_else(|| "Global".into(), |layer| layer.name.as_str().into()),
@@ -208,6 +223,31 @@ impl Controller {
                 .map(|layer| SharedString::from(layer.name.as_str())),
             |model| ui.set_mask_layers(model),
         );
+        let tree = tree_order(layers);
+        let rows: Vec<_> = tree.iter().map(|&(index, depth, enabled)| {
+            let layer = &layers[index];
+            MaskTreeRow {
+                index: index as i32, depth: depth as i32, group: layer.group, enabled,
+                name: layer.name.as_str().into(),
+            }
+        }).collect();
+        if !ui.get_mask_tree().iter().eq(rows.iter().cloned()) {
+            ui.set_mask_tree(ModelRc::new(VecModel::from(rows)));
+        }
+        let targets: Vec<_> = std::iter::once(-1).chain(tree.iter().filter_map(|&(index, _, _)| {
+            let target = &layers[index];
+            let layer = layer?;
+            (target.group && target.id != layer.id && !descends_from(layers, target.id, layer.id))
+                .then_some(index as i32)
+        })).collect();
+        let current = layer.and_then(|layer| layer.parent);
+        sync_names(ui.get_mask_targets(), targets.iter().map(|&index| {
+            layers.get(index as usize).map_or_else(|| "Top level".into(), |layer| layer.name.as_str().into())
+        }), |model| ui.set_mask_targets(model));
+        ui.set_mask_move_target(targets.iter().position(|&index| {
+            layers.get(index as usize).map(|target| target.id) == current
+        }).unwrap_or_default() as i32);
+        panel.move_targets = targets;
         let names = layer
             .into_iter()
             .flat_map(|layer| &layer.components)
@@ -256,20 +296,72 @@ impl Controller {
         drop(panel);
         drop(inner);
         self.show_mask_overlay();
+        self.request_mask_thumbnails();
+    }
+
+    pub(super) fn request_mask_thumbnails(&self) {
+        let Some(ui) = self.ui.upgrade().filter(|ui| ui.get_masks_open()) else { return };
+        let inner = self.inner.borrow();
+        if !inner.gate.settled() {
+            return;
+        }
+        let Some(frame) = &inner.last_float else { return };
+        let layers = &inner.state.mask_layers;
+        let mut panel = self.masks.borrow_mut();
+        if panel.thumbnail_frame.as_ref().is_some_and(|old| Arc::ptr_eq(old, frame))
+            && panel.thumbnail_layers.len() == layers.len()
+            && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b))
+        {
+            return;
+        }
+        if !panel.thumbnail_layers.iter().map(|layer| layer.id).eq(layers.iter().map(|layer| layer.id)) {
+            ui.set_mask_thumbnails(ModelRc::default());
+        }
+        panel.thumbnail_frame = Some(frame.clone());
+        panel.thumbnail_layers = layers.clone();
+        panel.thumbnail_planes.clear();
+        panel.thumbnail_revision = panel.thumbnail_revision.wrapping_add(1);
+        if !layers.is_empty() {
+            let _ = self.worker.tx.send(Req::MaskThumbnails {
+                revision: panel.thumbnail_revision,
+                frame: frame.clone(),
+                layers: layers.clone(),
+            });
+        }
+    }
+
+    pub(super) fn receive_mask_thumbnails(&self, revision: u64, thumbnails: MaskThumbnails) {
+        let mut panel = self.masks.borrow_mut();
+        if panel.thumbnail_revision != revision {
+            return;
+        }
+        panel.thumbnail_planes = thumbnails.planes;
+        drop(panel);
+        if let Some(ui) = self.ui.upgrade() {
+            let images = thumbnails.images.into_iter().map(|image| match image {
+                MaskThumbnail::Texture(texture) => Image::try_from(texture).expect("shared mask thumbnail"),
+                MaskThumbnail::Pixels(pixels) => Image::from_rgba8(pixels),
+            }).collect::<Vec<_>>();
+            ui.set_mask_thumbnails(ModelRc::new(VecModel::from(images)));
+        }
     }
 
     pub(super) fn show_mask_overlay(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let (id, component) = {
             let panel = self.masks.borrow();
-            let Some(id) = panel
+            if let Some(id) = panel.hovered_row {
+                (id, None)
+            } else {
+                let Some(id) = panel
                 .selected
                 .filter(|_| panel.overlay || panel.hovered.is_some())
-            else {
-                ui.set_mask_overlay_visible(false);
-                return;
-            };
-            (id, panel.hovered.or(panel.component))
+                else {
+                    ui.set_mask_overlay_visible(false);
+                    return;
+                };
+                (id, panel.hovered.or(panel.component))
+            }
         };
         let inner = self.inner.borrow();
         let layers = &inner.state.mask_layers;
@@ -299,10 +391,11 @@ impl Controller {
         }
         let start = Instant::now();
         let image = frame.mask_guide();
-        let relevant = &layers[..=index];
+        let relevant = if layers[index].group { layers.as_slice() } else { &layers[..=index] };
         let mut panel = self.masks.borrow_mut();
         if panel.overlay_cache.as_ref().is_some_and(|cached| {
             Arc::ptr_eq(&image, &cached.guide)
+                && cached.id == id
                 && cached.component == component
                 && cached.layers.len() == relevant.len()
                 && cached
@@ -314,14 +407,17 @@ impl Controller {
             ui.set_mask_overlay_visible(true);
             return;
         }
-        let mut coverage = masks::Coverage::new(&image);
+        let cached = panel.thumbnail_frame.as_ref().filter(|previous| Arc::ptr_eq(previous, frame))
+            .filter(|_| panel.thumbnail_layers.len() == layers.len()
+                && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b)))
+            .and_then(|_| panel.thumbnail_planes.get(index)).and_then(Option::as_ref);
         let weights =
-            if let Some(component) = component.and_then(|n| layers[index].components.get(n)) {
-                coverage
-                    .component(&layers[..index], component)
-                    .map(Into::into)
+            if let Some(part) = component.and_then(|n| layers[index].components.get(n)) {
+                masks::Coverage::new(&image).component(&layers[..index], part).map(Into::into)
+            } else if let Some(weights) = cached {
+                Ok(weights.clone())
             } else {
-                coverage.layer(layers, id)
+                masks::Coverage::new(&image).layer(layers, id)
             };
         if let Ok(weights) = weights {
             let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(image.w, image.h);
@@ -336,6 +432,7 @@ impl Controller {
             ui.set_mask_overlay(Image::from_rgba8(pixels));
             ui.set_mask_overlay_visible(true);
             panel.overlay_cache = Some(Overlay {
+                id,
                 guide: image,
                 layers: relevant.to_vec(),
                 component,
@@ -350,12 +447,41 @@ impl Controller {
 
     fn mask_action(&self, action: &str, value: i32) {
         let Some(ui) = self.ui.upgrade() else { return };
+        match action {
+            "toggle" => {
+                if ui.get_masks_open() {
+                    self.cancel_mask_drawing();
+                    if ui.get_gesture_live() { ui.invoke_canvas_release(false); }
+                    ui.set_masks_open(false);
+                    self.mask_action("scope", -1);
+                } else if ui.get_has_image() {
+                    ui.set_focus_mode(false);
+                    ui.set_masks_open(true);
+                    self.request_mask_thumbnails();
+                }
+                return;
+            }
+            "escape" => {
+                if self.cancel_mask_drawing() { return; }
+                if !ui.get_mask_license().is_empty() {
+                    self.mask_action("license", 0);
+                } else if self.masks.borrow().selected.is_some() {
+                    self.mask_action("scope", -1);
+                } else {
+                    ui.set_masks_open(false);
+                    ui.set_mask_overlay_visible(false);
+                }
+                return;
+            }
+            _ => {}
+        }
         if !ui.get_has_image() {
             return;
         }
         match action {
             "adjustments" => self.masks.borrow_mut().adjustment_group = value.max(0) as usize,
             "scope" => {
+                self.cancel_mask_drawing();
                 let id = self
                     .inner
                     .borrow()
@@ -367,25 +493,34 @@ impl Controller {
                 panel.selected = id;
                 panel.component = None;
                 panel.hovered = None;
+                panel.hovered_row = None;
                 panel.tool = None;
                 panel.consent = None;
                 panel.live_value = false;
                 ui.set_mask_license("".into());
                 ui.set_mask_message("".into());
             }
-            "new" | "duplicate" => {
+            "new" | "new-group" | "add-mask" | "duplicate" => {
+                if !ui.get_mask_license().is_empty() { return; }
+                self.cancel_mask_drawing();
                 let mut inner = self.inner.borrow_mut();
                 let layers = &mut inner.state.mask_layers;
                 let id = layers.iter().map(|layer| layer.id).max().unwrap_or(0) + 1;
-                let mut layer = Layer::new(id);
+                let mut layer = if action == "new-group" { Layer::group(id) } else { Layer::new(id) };
                 let mut panel = self.masks.borrow_mut();
+                let selected = layers.iter().find(|layer| Some(layer.id) == panel.selected);
+                if action == "add-mask" {
+                    let Some(group) = selected.filter(|layer| layer.group) else { return };
+                    layer.parent = Some(group.id);
+                }
                 if action == "duplicate" {
-                    let Some(layer_id) = panel.selected else {
+                    let Some(original) = selected.filter(|layer| !layer.group) else {
                         return;
                     };
+                    layer.parent = original.parent;
                     layer
                         .components
-                        .push(Component::new(Source::Reuse { layer: layer_id }));
+                        .push(Component::new(Source::Reuse { layer: original.id }));
                 }
                 layers.push(layer);
                 panel.selected = Some(id);
@@ -397,7 +532,30 @@ impl Controller {
                 self.commit_current();
                 return;
             }
+            "move-target" => {
+                let target = self.masks.borrow().move_targets.get(value as usize).copied();
+                if let Some(target) = target { self.mask_action("move", target); }
+                return;
+            }
+            "move" => {
+                self.cancel_mask_drawing();
+                let Some(id) = self.masks.borrow().selected else { return };
+                let mut inner = self.inner.borrow_mut();
+                let layers = &mut inner.state.mask_layers;
+                let parent = if value == -1 { None } else {
+                    let Some(group) = layers.get(value as usize).filter(|layer| layer.group) else { return };
+                    if group.id == id || descends_from(layers, group.id, id) { return; }
+                    Some(group.id)
+                };
+                let Some(layer) = layers.iter_mut().find(|layer| layer.id == id) else { return };
+                if layer.parent == parent { return; }
+                layer.parent = parent;
+                drop(inner);
+                self.commit_current();
+                return;
+            }
             "delete-layer" => {
+                self.cancel_mask_drawing();
                 let mut panel = self.masks.borrow_mut();
                 let Some(id) = panel.selected else { return };
                 let mut inner = self.inner.borrow_mut();
@@ -413,9 +571,14 @@ impl Controller {
                     );
                     return;
                 }
+                let parent = layers.iter().find(|layer| layer.id == id).and_then(|layer| layer.parent);
                 layers.retain(|layer| layer.id != id);
+                for child in layers.iter_mut().filter(|layer| layer.parent == Some(id)) {
+                    child.parent = parent;
+                }
                 panel.selected = None;
                 panel.pending = None;
+                panel.hovered_row = None;
                 drop(inner);
                 drop(panel);
                 self.commit_current();
@@ -432,12 +595,21 @@ impl Controller {
                 self.show_mask_overlay();
                 return;
             }
+            "row-enter" | "row-leave" => {
+                let id = self.inner.borrow().state.mask_layers.get(value as usize).map(|layer| layer.id);
+                let mut panel = self.masks.borrow_mut();
+                if action == "row-enter" { panel.hovered_row = id; }
+                else if panel.hovered_row == id { panel.hovered_row = None; }
+                drop(panel);
+                self.show_mask_overlay();
+                return;
+            }
             "overlay" => {
                 let mut panel = self.masks.borrow_mut();
                 panel.overlay = !panel.overlay;
             }
             "add" => {
-                if self.masks.borrow().selected.is_none() {
+                if self.masks.borrow().selected.is_none() || ui.get_mask_group_selected() {
                     return;
                 }
                 match value {
@@ -521,6 +693,22 @@ impl Controller {
             _ => return,
         }
         self.show_masks();
+    }
+
+    fn cancel_mask_drawing(&self) -> bool {
+        let (tool, point) = {
+            let panel = self.masks.borrow();
+            (panel.tool, panel.draft.as_ref().and_then(|draft| draft.points.last().copied()))
+        };
+        if tool.is_none() { return false; }
+        if let Some(point) = point { self.mask_pointer(3, point); }
+        self.masks.borrow_mut().tool = None;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_gesture_live(false);
+            ui.set_mask_message("".into());
+        }
+        self.show_masks();
+        true
     }
 
     fn mask_value(&self, name: &str, value: f32, commit: bool) {
@@ -880,6 +1068,17 @@ impl Controller {
             self.commit_current();
         }
     }
+}
+
+fn descends_from(layers: &[Layer], mut id: u64, ancestor: u64) -> bool {
+    for _ in layers {
+        let Some(parent) = layers.iter().find(|layer| layer.id == id).and_then(|layer| layer.parent) else {
+            return false;
+        };
+        if parent == ancestor { return true; }
+        id = parent;
+    }
+    false
 }
 
 fn sync_names(

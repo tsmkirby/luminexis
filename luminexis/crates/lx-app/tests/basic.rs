@@ -114,7 +114,7 @@ fn basic_controls_bound_through_semantic_layer() {
     // ---- semantic values on screen: Exposure 0.00 = the loaded state (the shell used to show +0.70)
     assert_eq!(h.ctrl.current_exposure(), Some(0.0));
     let rows = h.ui.get_rows();
-    assert_eq!(rows.row_count(), 10);
+    assert_eq!(rows.row_count(), lx_semantic::ALL.len());
     let exp_row = rows.row_data(2).unwrap();
     assert_eq!(exp_row.text.as_str(), "0.00");
     assert!(!exp_row.changed);
@@ -141,8 +141,10 @@ fn basic_controls_bound_through_semantic_layer() {
             _ => 100.0,
         };
         let hi = stats(&refr, &set(&mut h, id, amp));
-        assert_ne!(h.ctrl.last_hash(), loaded_hash, "{}: +{amp} changed nothing", s.label);
+        let hi_hash = h.ctrl.last_hash();
+        assert_ne!(hi_hash, loaded_hash, "{}: +{amp} changed nothing", s.label);
         let lo = stats(&refr, &set(&mut h, id, -amp));
+        let lo_hash = h.ctrl.last_hash();
         // back to neutral through the reset gesture
         h.ctrl.control_reset(control_index(id));
         settle(&mut h);
@@ -158,6 +160,10 @@ fn basic_controls_bound_through_semantic_layer() {
             }
             ControlId::Highlights | ControlId::Whites => (hi.top > lo.top, format!("top-3% luma {:.5} (-) < {:.5} (+), base {:.5}", lo.top, hi.top, b.top)),
             ControlId::Shadows | ControlId::Blacks => (hi.bottom > lo.bottom, format!("bottom-30% luma {:.6} (-) < {:.6} (+), base {:.6}", lo.bottom, hi.bottom, b.bottom)),
+            ControlId::Texture | ControlId::Clarity | ControlId::Dehaze => (
+                lo_hash != hi_hash && lo_hash != loaded_hash,
+                format!("render hashes -100={lo_hash:x} 0={loaded_hash:x} +100={hi_hash:x}"),
+            ),
             ControlId::Vibrance | ControlId::Saturation => (hi.chroma > b.chroma && b.chroma > lo.chroma, format!("chroma {:.4} < {:.4} < {:.4}", lo.chroma, b.chroma, hi.chroma)),
         };
         report.push_str(&format!("{}: {what}\n", s.label));

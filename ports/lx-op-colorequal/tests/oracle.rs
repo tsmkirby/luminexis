@@ -2,7 +2,9 @@ use lx_op_colorequal::{commit_params, process, Data, Params, WORK_REC2020};
 use serde_json::Value;
 use std::{fs, path::{Path, PathBuf}};
 
-const FIXTURES: &str = r"C:\Dev\LUMINEXIS\ports\fixtures\colorequal";
+fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/colorequal")
+}
 
 fn fnum(v: &Value) -> f32 {
     if let Some(bits) = v.get("bits").and_then(Value::as_str) {
@@ -50,7 +52,7 @@ fn read_f32(p: &Path) -> Vec<f32> {
 }
 
 fn meta_paths() -> Vec<PathBuf> {
-    let mut metas = fs::read_dir(FIXTURES).unwrap().map(|e| e.unwrap().path())
+    let mut metas = fs::read_dir(fixtures_dir()).unwrap().map(|e| e.unwrap().path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
         .collect::<Vec<_>>();
     metas.sort();

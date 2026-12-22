@@ -10,7 +10,9 @@ mod culling;
 mod edit_history;
 mod filter_index;
 mod geography;
+mod import;
 mod metadata;
+mod parallel;
 mod removal;
 mod saved_filters;
 mod selection;
@@ -21,6 +23,7 @@ pub use culling::*;
 pub use edit_history::*;
 pub use filter_index::*;
 pub use geography::*;
+pub use import::*;
 pub use metadata::*;
 pub use removal::*;
 pub use saved_filters::*;
@@ -108,6 +111,9 @@ impl Catalogue {
         if version == SCHEMA_VERSION {
             return Ok(Self { db, store, newer_version: None });
         }
+        if version > 0 && version < SCHEMA_VERSION {
+            backup_catalogue(&db, &store)?;
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
@@ -182,6 +188,10 @@ impl Catalogue {
     }
     pub fn store(&self) -> &Path {
         &self.store
+    }
+    /// Copy the catalogue database and its WAL beside the store, keeping the last five backups.
+    pub fn backup(&self) -> Result<PathBuf> {
+        backup_catalogue(&self.db, &self.store)
     }
     pub fn import_records(&mut self, root: &Path, records: &[FileRecord]) -> Result<Vec<PhotoId>> {
         let tx = self.db.transaction()?;
@@ -300,6 +310,45 @@ impl Catalogue {
             .collect::<rusqlite::Result<_>>()?)
     }
 }
+const BACKUP_KEEP: usize = 5;
+
+fn backup_catalogue(db: &Connection, store: &Path) -> Result<PathBuf> {
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup = store.join(format!("catalogue-backup-{stamp}.sqlite3"));
+    let source = store.join("catalogue.sqlite3");
+    fs::copy(&source, &backup)?;
+    let wal = store.join("catalogue.sqlite3-wal");
+    if wal.exists() {
+        fs::copy(&wal, store.join(format!("catalogue-backup-{stamp}.sqlite3-wal")))?;
+    }
+    prune_backups(store)?;
+    Ok(backup)
+}
+
+fn prune_backups(store: &Path) -> Result<()> {
+    let mut backups: Vec<_> = fs::read_dir(store)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("catalogue-backup-") && name.ends_with(".sqlite3"))
+        })
+        .collect();
+    backups.sort();
+    while backups.len() > BACKUP_KEEP {
+        let oldest = backups.remove(0);
+        let wal = PathBuf::from(format!("{}-wal", oldest.display()));
+        let _ = fs::remove_file(&oldest);
+        let _ = fs::remove_file(wal);
+    }
+    Ok(())
+}
+
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| "Non-Unicode file path".into())
 }
@@ -309,6 +358,10 @@ fn root_id(db: &Connection, root: &Path) -> Result<i64> {
     Ok(db.query_row("SELECT id FROM roots WHERE path=?", [path], |r| r.get(0))?)
 }
 fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
+    upsert_photo(db, root, f, true)
+}
+
+fn upsert_photo(db: &Connection, root: i64, f: &FileRecord, read_sidecar: bool) -> Result<PhotoId> {
     let m = &f.metadata;
     let existing: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM photos WHERE path=?)",
@@ -356,7 +409,7 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
         ],
         |r| r.get(0),
     )?;
-    if !existing {
+    if !existing && read_sidecar {
         if let Some(xmp) = ImportedXmp::sidecar(&f.path)? {
             xmp.apply(db, id)?;
         }
@@ -420,6 +473,13 @@ impl Catalogue {
         };
         let mut report = ScanReport::default();
         let mut pending = Vec::new();
+        struct Work {
+            path: PathBuf,
+            size: i64,
+            mtime_ns: i64,
+            modified: bool,
+        }
+        let mut work = Vec::new();
         for entry in walkdir::WalkDir::new(&root)
             .follow_links(false)
             .sort_by_file_name()
@@ -429,7 +489,7 @@ impl Catalogue {
                 continue;
             }
             let path = entry.path();
-            if !progress(report.unchanged + pending.len() + report.modified, path) {
+            if !progress(report.unchanged + work.len() + report.modified, path) {
                 return Ok(ScanReport {
                     cancelled: true,
                     ..Default::default()
@@ -437,28 +497,43 @@ impl Catalogue {
             }
             let stat = entry.metadata()?;
             let mtime = stamp(&stat)?;
-            let prior = old.remove(path_text(path)?);
-            if let Some((id, _, size, mt, _, gps_read)) = &prior {
+            let prior = old.get(path_text(path)?);
+            if let Some((id, _, size, mt, _, gps_read)) = prior {
                 if *gps_read && *size == i64::try_from(stat.len())? && *mt == mtime {
                     tx.execute("UPDATE photos SET present=1 WHERE id=?", [id])?;
+                    old.remove(path_text(path)?);
                     report.unchanged += 1;
                     continue;
                 }
             }
-            let hash = hash_file(path)?;
-            let metadata = reader.read(path)?;
-            let after = fs::metadata(path)?;
-            if after.len() != stat.len() || stamp(&after)? != mtime {
-                return Err("File changed during scan".into());
-            }
-            let record = FileRecord {
+            work.push(Work {
                 path: path.into(),
-                hash,
                 size: i64::try_from(stat.len())?,
                 mtime_ns: mtime,
-                metadata,
-            };
-            if prior.is_some() {
+                modified: prior.is_some(),
+            });
+        }
+        let mapped = parallel::map(&work, None, |item| {
+            (|| -> Result<FileRecord> {
+                let hash = hash_file(&item.path)?;
+                let metadata = reader.read(&item.path)?;
+                let after = fs::metadata(&item.path)?;
+                if i64::try_from(after.len())? != item.size || stamp(&after)? != item.mtime_ns {
+                    return Err("File changed during scan".into());
+                }
+                Ok(FileRecord {
+                    path: item.path.clone(),
+                    hash,
+                    size: item.size,
+                    mtime_ns: item.mtime_ns,
+                    metadata,
+                })
+            })()
+        });
+        for (item, result) in work.iter().zip(mapped) {
+            let record = result.ok_or("Scan worker stopped")??;
+            old.remove(path_text(&item.path)?);
+            if item.modified {
                 upsert(&tx, rid, &record)?;
                 report.modified += 1;
             } else {

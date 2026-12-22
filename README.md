@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/brand/png/logo-horizontal-colour-on-dark.png" alt="LUMINEXIS" width="420"></p>
+
 # LUMINEXIS
 
 **A RAW photo editor with darktable's proven image processing and a fast, intuitive interface that lets you edit by
@@ -93,9 +95,8 @@ and IPTC records from supported originals. Copyright and Contact limits the expo
 omits camera and catalogue metadata.
 
 ### Map, Print and Slideshow
-- **Map:** your photos on a 3D globe that flattens into a map as you zoom in, with clusters, geotagging by drag, place
-  search or a GPS track, and selections that become Library filters. Locations are stored in the catalogue only, never
-  in your files. The world and country views work offline.
+- **Map (later):** a map view built on darktable's map module is planned after the first test build. An early globe
+  prototype exists but is hidden.
 - **Print:** colour-managed printing with page layouts, margins, borders and presets, a soft proof of how the print
   will look, and output to your printer or to a TIFF or PDF at printer resolution.
 - **Slideshow:** play a selection or collection full screen with your edits, in order or shuffled, with smooth
@@ -152,40 +153,55 @@ Library, and that goes to the Recycle Bin.
 
 ## Project status
 
-LUMINEXIS is in **early development**. There are no packaged builds yet.
+LUMINEXIS is in **early development**. There are no packaged builds yet; the first public test build is planned in
+[`docs/ROADMAP-TEST-BUILD.md`](docs/ROADMAP-TEST-BUILD.md).
 
 **Working today:**
-- **Processing:** darktable's core processing modules, ported exactly and with GPU versions:
-  - Bayer RCD, PPG, VNG4, RCD dual and both photosite passthrough modes in the native pipeline;
-  - highlight reconstruction;
-  - white balance and colour input/output;
-  - exposure;
-  - the tone mappers;
+- **Processing:** darktable's core processing, ported exactly, with GPU versions:
+  - every Bayer demosaic (RCD, RCD dual, PPG, VNG4, LMMSE, AMaZE and AMaZE dual, photosite passthrough) and every
+    X-Trans mode for Fujifilm;
+  - highlight reconstruction, white balance, and colour input and output;
+  - exposure and the tone mappers;
   - colour balance, colour equalizer and curves;
-  - the tone equalizer;
-  - local contrast and shadows and highlights;
-  - X-Trans demosaic for Fujifilm, every mode exact, with GPU versions;
-  - Bayer RCD, RCD dual, PPG, VNG4 and photosite passthrough, with GPU versions and native Bayer preview selection;
+  - the tone equalizer, local contrast, and shadows and highlights;
   - lens correction, including the correction data cameras store in their RAW files;
   - geometry and output scaling.
-- **Sharpening engine.** Amount, Radius, Detail and Masking control a darktable unsharp-mask base and a fine-detail
-  adjustment guided by GreyCard capture deconvolution. The native GPU pipeline also produces four greyscale previews.
-  Develop controls are pending.
-- **The Develop interface:** touch editing, the strips, the Live wheel and the editing panels.
+- **Detail:**
+  - **profiled denoise**, faster than darktable's fastest backend;
+  - **AI denoise** for Bayer and X-Trans;
+  - **Lightroom-style sharpening** (Amount 40 by default);
+  - **GreyCard defringe**.
+- **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules. Their Develop speed
+  is being moved to the GPU.
+- **Masks:** brush, gradient, shape, colour, tone-range and AI masks (subject, sky, people, depth and more), combined
+  into layers.
+- **Native pipeline:** darktable's processing runs natively on the CPU and on Vulkan, matching darktable on every
+  reference frame and export comparison. Switching it on by default is the next step.
+- **RAW decoding:** native rawspeed decoding (faster than darktable for every camera family) and a native LibRaw port
+  that reads all 112 reference files exactly.
+- **The Develop interface:** touch editing, the strips, the Live wheel, the Loupe, zoom and pan, and the editing
+  panels.
+- **Library:**
+  - an Import window for folders, files and memory cards, with verified copying;
+  - culling and filters;
+  - copy, paste and sync of edits across photos, as in Lightroom.
+- **Workspaces:** Color, Print and Slideshow; Export.
 - **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
-  survive restarts, and nothing is written next to your photos.
-- **The Library:** the catalogue engine and its first interface.
+  survive restarts.
+- **Originals are never altered:** photos are opened read-only, and nothing is written next to them.
 
 **In progress:**
-- **Profiled denoise:** camera and ISO noise profiles, non-local means, and RGB and luma/chroma wavelets. The CPU matches the single-thread darktable reference on the mode and history fixtures. GPU wavelet precision at RAW resolutions is still being verified.
+- **Crop and geometry:** crop, 90-degree rotation and flip work; straighten and Upright-style perspective (an exact
+  port of darktable's perspective module) are being built.
+- **Mask groups:** groups whose masks inherit the group's adjustments, with a live thumbnail per mask.
+- **Brand in the app:** the new icon, window icon and About screen.
 
-- **Native RAW decoding:** the LibRaw port decodes Canon CR3 and Sigma X3F files. Pixels, colour data, black and white levels, geometry and embedded previews match LibRaw exactly on every CR3 and X3F reference file. The app still opens these formats through darktable until native import is wired in.
-
-**Next:**
-- **Bayer demosaic:** AMaZE, AMaZE dual and LMMSE.
-- **More detail controls.**
-- **Masks:** local adjustments with masks.
-- **AI denoise.**
+**Next, for the first test build:**
+- heal, clone, and AI Remove and AI Heal;
+- Effects: post-crop vignette, grain and glow;
+- chromatic aberration correction;
+- a redesigned Print workspace;
+- robustness work, then a local test build.
 
 ## Repository guide
 

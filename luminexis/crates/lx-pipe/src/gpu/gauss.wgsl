@@ -34,6 +34,28 @@ struct GaussOp {
 // rows in `buf`; the next band's vertical warmup still has to see them.
 @group(0) @binding(4) var<storage, read_write> hold: array<vec4<f32>>;
 
+// DX12 FXC contracts the IIR mul/add recurrence. Pin each CPU rounding point.
+const native_rounding = false;
+var<workgroup> rounded: array<atomic<u32>, 32>;
+var<private> rounding_lane: u32;
+fn pin(v: f32) -> f32 {
+    if (native_rounding) { return v; }
+    atomicStore(&rounded[rounding_lane], bitcast<u32>(v));
+    return bitcast<f32>(atomicLoad(&rounded[rounding_lane]));
+}
+fn add(a: f32, b: f32) -> f32 { return pin(a + b); }
+fn sub(a: f32, b: f32) -> f32 { return pin(a - b); }
+fn mul(a: f32, b: f32) -> f32 { return pin(a * b); }
+fn add4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(add(a.x, b.x), add(a.y, b.y), add(a.z, b.z), add(a.w, b.w));
+}
+fn sub4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(sub(a.x, b.x), sub(a.y, b.y), sub(a.z, b.z), sub(a.w, b.w));
+}
+fn mul4s(a: vec4<f32>, s: f32) -> vec4<f32> {
+    return vec4<f32>(mul(a.x, s), mul(a.y, s), mul(a.z, s), mul(a.w, s));
+}
+
 const RANGE: f32 = 1e9;
 
 fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
@@ -142,16 +164,16 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
         let p0 = load_src(line, 0u, vertical);
         let s = clamp4(p0);
         xp = s;
-        yb = s * coefp;
-        yp = s * coefp;
+        yb = mul4s(s, coefp);
+        yp = mul4s(s, coefp);
     }
     for (var i = begin; i < end; i++) {
         let p = load_src(line, i, vertical);
         let xc = clamp4(p);
-        var yc = (a0 * xc - b1 * yp) + (a1 * xp - b2 * yb);
+        var yc = add4(sub4(mul4s(xc, a0), mul4s(yp, b1)), sub4(mul4s(xp, a1), mul4s(yb, b2)));
         // Lane one of the general two-channel CPU recurrence groups sums.
         if (op.chan_mask == 3u) {
-            yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
+            yc.y = sub(add(mul(a0, xc.y), mul(a1, xp.y)), add(mul(b1, yp.y), mul(b2, yb.y)));
         }
         xp = xc;
         yb = yp;
@@ -173,16 +195,16 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
         let s = clamp4(pe);
         xn = s;
         xa = s;
-        yn = s * coefn;
-        ya = s * coefn;
+        yn = mul4s(s, coefn);
+        ya = mul4s(s, coefn);
     }
     var i = start;
     loop {
         let p = load_src(line, i, vertical);
         let xc = clamp4(p);
-        var y = (a2 * xn - b1 * yn) + (a3 * xa - b2 * ya);
+        var y = add4(sub4(mul4s(xn, a2), mul4s(yn, b1)), sub4(mul4s(xa, a3), mul4s(ya, b2)));
         if (op.chan_mask == 3u) {
-            y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
+            y.y = sub(add(mul(a2, xn.y), mul(a3, xa.y)), add(mul(b1, yn.y), mul(b2, ya.y)));
         }
         xa = xn;
         xn = xc;
@@ -191,7 +213,7 @@ fn gauss_line(gid: vec3<u32>, vertical: bool) {
         if (i < end) {
             let at = dst_index(line, i, vertical);
             let o = load_dst(at, vertical);
-            store_dst(at, vertical, select(o, o + y, keep));
+            store_dst(at, vertical, select(o, add4(o, y), keep));
         }
         if (i == origin) { break; }
         i = i - 1u;
@@ -241,16 +263,16 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     if (begin == 0u) {
         let s = clamp4(tile[lid]);
         xp = s;
-        yb = s * coefp;
-        yp = s * coefp;
+        yb = mul4s(s, coefp);
+        yp = mul4s(s, coefp);
     }
     for (var i = begin; i < end; i++) {
         let p = tile[(i - begin) * 32u + lid];
         let xc = clamp4(p);
-        var yc = (a0 * xc - b1 * yp) + (a1 * xp - b2 * yb);
+        var yc = add4(sub4(mul4s(xc, a0), mul4s(yp, b1)), sub4(mul4s(xp, a1), mul4s(yb, b2)));
         // Lane one of the general two-channel CPU recurrence groups sums.
         if (op.chan_mask == 3u) {
-            yc.y = (a0 * xc.y + a1 * xp.y) - (b1 * yp.y + b2 * yb.y);
+            yc.y = sub(add(mul(a0, xc.y), mul(a1, xp.y)), add(mul(b1, yp.y), mul(b2, yb.y)));
         }
         xp = xc;
         yb = yp;
@@ -268,16 +290,16 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         let s = clamp4(tile[(start - begin) * 32u + lid]);
         xn = s;
         xa = s;
-        yn = s * coefn;
-        ya = s * coefn;
+        yn = mul4s(s, coefn);
+        ya = mul4s(s, coefn);
     }
     var i = start;
     loop {
         let p = tile[(i - begin) * 32u + lid];
         let xc = clamp4(p);
-        var y = (a2 * xn - b1 * yn) + (a3 * xa - b2 * ya);
+        var y = add4(sub4(mul4s(xn, a2), mul4s(yn, b1)), sub4(mul4s(xa, a3), mul4s(ya, b2)));
         if (op.chan_mask == 3u) {
-            y.y = (a2 * xn.y + a3 * xa.y) - (b1 * yn.y + b2 * ya.y);
+            y.y = sub(add(mul(a2, xn.y), mul(a3, xa.y)), add(mul(b1, yn.y), mul(b2, ya.y)));
         }
         xa = xn;
         xn = xc;
@@ -285,7 +307,7 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         yn = y;
         if (i < end) {
             let slot = i - origin;
-            fwd[slot] = select(fwd[slot], fwd[slot] + y, keep);
+            fwd[slot] = select(fwd[slot], add4(fwd[slot], y), keep);
         }
         if (i == origin) { break; }
         i = i - 1u;
@@ -297,24 +319,32 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn gauss_v(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gauss_v(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+           @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     gauss_fast(gid, lid.x, true);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn gauss_h(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gauss_h(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>,
+           @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     gauss_fast(gid, lid.x, false);
 }
 
 // FXC rejects the workgroup barrier in the tiled fast path. The existing
 // line recurrence covers the same chunks without workgroup memory.
 @compute @workgroup_size(32, 1, 1)
-fn gauss_v_line(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn gauss_v_line(@builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     gauss_line(gid, true);
 }
 
 @compute @workgroup_size(32, 1, 1)
-fn gauss_h_line(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn gauss_h_line(@builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
     gauss_line(gid, false);
 }
 

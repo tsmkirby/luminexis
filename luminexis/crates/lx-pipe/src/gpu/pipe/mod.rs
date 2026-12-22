@@ -37,6 +37,7 @@ mod native_lens;
 mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
+mod presence;
 mod soft_proof;
 pub(super) mod filmic;
 mod filmic_recon;
@@ -297,10 +298,14 @@ pub struct GpuPipe {
     native_running: bool,
     native_history_uses_sigmoid: bool,
     native_exposure_layers: Option<native_masks::ExposureLayers>,
+    grouped_mask_kernels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::ColorMaskKernels>>>,
+    grouped_coverage: Option<native_masks::GroupedCoverage>,
+    grouped_camera: Option<native::GroupedCamera>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
     bilateral_grid: bilateral_grid::Pipelines,
+    presence: presence::Kernels,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
     soft_proof: soft_proof::State,
@@ -344,7 +349,7 @@ impl GpuPipe {
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let twins = stages::Twins::new(&core);
         let raw = rawside::RawTwins::new(device, core.pipeline_cache.as_ref());
-        let cmte = cmte::CmTe::new(device, &core.queue);
+        let cmte = cmte::CmTe::new(device, &core.queue, core.pipeline_cache.as_ref());
         if let Some(err) = scope.pop().await {
             return Err(GpuError::Message(err.to_string()));
         }
@@ -452,10 +457,14 @@ impl GpuPipe {
             native_running: false,
             native_history_uses_sigmoid: true,
             native_exposure_layers: None,
+            grouped_mask_kernels: Default::default(),
+            grouped_coverage: None,
+            grouped_camera: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
             bilateral_grid: Default::default(),
+            presence: Default::default(),
             native_lab: Default::default(),
             local_laplacian: Default::default(),
             soft_proof: Default::default(),
@@ -1815,7 +1824,44 @@ fn build_stage_with_rounding(device: &wgpu::Device, label: &str, source: &str, e
     build_stage_cached(device, label, source, entry, bindings, precise, None)
 }
 
+fn build_stage_cached_keep_pin(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], cache: Option<wgpu::PipelineCache>) -> StagePipe {
+    let source = source.to_owned();
+    let shader_entry = entry.to_owned();
+    build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
+        if device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            filmic::precise_shader_keep_pin(device, label, &source, &shader_entry, bindings)
+        } else {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            })
+        }
+    })
+}
+
 fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &str, bindings: &[(u32, bool)], precise: bool, cache: Option<wgpu::PipelineCache>) -> StagePipe {
+    let source = source.to_owned();
+    let shader_entry = entry.to_owned();
+    build_stage_with_module(device, label, entry, bindings, cache, move |device, label, bindings| {
+        if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            filmic::precise_shader(device, label, &source, &shader_entry, bindings)
+        } else {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
+            })
+        }
+    })
+}
+
+fn build_stage_with_module(
+    device: &wgpu::Device,
+    label: &str,
+    entry: &str,
+    bindings: &[(u32, bool)],
+    cache: Option<wgpu::PipelineCache>,
+    module: impl Fn(&wgpu::Device, &str, &[(u32, bool)]) -> wgpu::ShaderModule + Send + Sync + 'static,
+) -> StagePipe {
     let entries: Vec<wgpu::BindGroupLayoutEntry> = bindings
         .iter()
         .map(|&(binding, read_only)| wgpu::BindGroupLayoutEntry {
@@ -1835,33 +1881,31 @@ fn build_stage_cached(device: &wgpu::Device, label: &str, source: &str, entry: &
     });
     let device = device.clone();
     let label = label.to_owned();
-    let source = source.to_owned();
     let entry = entry.to_owned();
     let bind_layout = layout.clone();
     let bindings = bindings.to_vec();
     let pipeline = LazyPipeline::new(move || {
-        let (device, label, source, entry, layout) = (&device, label.as_str(), source.as_str(), entry.as_str(), &bind_layout);
-        let module = if precise && device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) {
-            filmic::precise_shader(device, label, source, entry, &bindings)
-        } else {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
+        let (device, label, entry, layout) = (&device, label.as_str(), entry.as_str(), &bind_layout);
+        let start = std::time::Instant::now();
+        let module = module(device, label, &bindings);
+        let shader = start.elapsed();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
             module: &module,
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: cache.as_ref(),
-        })
+        });
+        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+            eprintln!("native compile {label}/{entry} shader={shader:?} pipeline={:?}", start.elapsed() - shader);
+        }
+        pipeline
     });
     StagePipe { layout, pipeline }
 }

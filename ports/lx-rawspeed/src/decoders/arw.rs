@@ -3,7 +3,7 @@
 // decompressors/SonyArw{1,2}Decompressor.cpp.
 
 use crate::adt::{NonOverlappingRanges, Point, Rectangle};
-use crate::bitstreams::{BitOrder, BitPump};
+use crate::bitstreams::BitOrder;
 use crate::common::RawImage;
 use crate::decoders::{
     decoder_error, DecoderInput, DecoderState, Family, RawDecoder, Registration,
@@ -200,47 +200,67 @@ fn arw1(image: &mut RawImage, input: &[u8]) -> Result<()> {
             w, h
         )));
     }
+    if input.len() < 4 {
+        return Err(Error::io("Bit stream size is smaller than MaxProcessBytes"));
+    }
+    let mut padded = vec![0u8; input.len() + 16];
+    padded[..input.len()].copy_from_slice(input);
+    let input = padded.as_slice();
     let stride = image.pitch() / size_of::<u16>();
     let samples = image.u16_storage_mut()?;
-    let mut bits = BitPump::new(input, BitOrder::Msb)?;
+    let mut position = 0usize;
+    let mut cache = 0u64;
+    let mut fill = 0u32;
     let mut pred: i32 = 0;
-    const COLUMNS: usize = 16;
-    let mut columns = vec![0; COLUMNS * h];
-    for start in (0..w).step_by(COLUMNS).rev() {
-        let width = (w - start).min(COLUMNS);
-        let scratch = &mut columns[..width * h];
-        scratch.fill(0);
-        let result = scratch.rchunks_exact_mut(h).try_for_each(|column| {
-            for parity in 0..2 {
-                for sample in column[parity..].iter_mut().step_by(2) {
-                    bits.fill_32()?;
-                    let (consumed, diff) = ARW1_SHORT[bits.peek_filled_msb(8) as usize];
-                    if consumed == 0 {
-                        pred += arw1_long_difference(&mut bits);
-                    } else {
-                        bits.skip_filled_msb(consumed);
-                        pred += i32::from(diff);
-                    }
-                    if !(0..4096).contains(&pred) {
-                        return Err(decoder_error("Error decompressing"));
-                    }
-                    *sample = pred as u16;
+    for x in (0..w).rev() {
+        for parity in 0..2 {
+            for y in (parity..h).step_by(2) {
+                if fill < 32 {
+                    arw1_refill(input, &mut position, &mut cache, &mut fill);
+                }
+                let (consumed, diff) = ARW1_SHORT[(cache >> 56) as usize];
+                if consumed == 0 {
+                    pred += arw1_long_difference(input, &mut position, &mut cache, &mut fill);
+                } else {
+                    cache <<= consumed;
+                    fill -= u32::from(consumed);
+                    pred += i32::from(diff);
+                }
+                if pred as u32 >= 4096 {
+                    return Err(decoder_error("Error decompressing"));
+                }
+                #[allow(unsafe_code)]
+                unsafe {
+                    *samples.get_unchecked_mut(y * stride + x) = pred as u16;
                 }
             }
-            Ok(())
-        });
-        // Publish the samples decoded before an error as on the direct path.
-        for (y, row) in samples.chunks_exact_mut(stride).enumerate() {
-            for (pixel, column) in row[start..start + width]
-                .iter_mut()
-                .zip(scratch.chunks_exact(h))
-            {
-                *pixel = column[y];
-            }
         }
-        result?;
     }
-    Ok(())
+    if position > padded.len().saturating_sub(16).saturating_add(8) {
+        Err(Error::io("Buffer overflow read in BitStreamer"))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn arw1_refill(input: &[u8], position: &mut usize, cache: &mut u64, fill: &mut u32) {
+    if *fill >= 32 {
+        return;
+    }
+    #[allow(unsafe_code)]
+    let word = unsafe {
+        u32::from_be_bytes(
+            input
+                .as_ptr()
+                .add(*position)
+                .cast::<[u8; 4]>()
+                .read_unaligned(),
+        )
+    };
+    *cache |= u64::from(word) << (32 - *fill);
+    *fill += 32;
+    *position += 4;
 }
 
 // Resolve prefixes and residuals contained in the next eight stream bits.
@@ -265,11 +285,28 @@ const ARW1_SHORT: [(u8, i8); 256] = {
     table
 };
 
-#[inline]
-fn arw1_long_difference(bits: &mut BitPump<'_>) -> i32 {
-    bits.skip_filled_msb(2);
-    let len = 4 + bits.read_filled_msb_unary(13);
-    arw1_extend(bits.get_filled_msb(len) as i32, len)
+#[inline(always)]
+fn arw1_long_difference(
+    input: &[u8],
+    position: &mut usize,
+    cache: &mut u64,
+    fill: &mut u32,
+) -> i32 {
+    *cache <<= 2;
+    *fill -= 2;
+    let peeked = (*cache >> 51) as u32;
+    let zeros = (peeked << 19).leading_zeros().min(13);
+    let skipped = (zeros + 1).min(13);
+    *cache <<= skipped;
+    *fill -= skipped;
+    let len = 4 + zeros;
+    if *fill < len {
+        arw1_refill(input, position, cache, fill);
+    }
+    let raw = (*cache >> (64 - len)) as i32;
+    *cache <<= len;
+    *fill -= len;
+    arw1_extend(raw, len as u8)
 }
 
 const fn arw1_extend(raw: i32, len: u8) -> i32 {
@@ -758,59 +795,45 @@ fn decode_ljpeg(state: &mut DecoderState, file: Buffer<'_>, raw: &TiffIfd<'_>) -
         }
         Ok(())
     };
-    let workers = super::worker_count(ny as usize);
+    let workers = super::worker_count(tiles.len());
     if workers == 1 {
         decode_tiles(image, &tiles)?;
     } else {
         let layout = ljpeg::JpegLayout::from(&*image);
         let cpp = image.cpp();
-        let tile_rows_per_worker = (ny as usize).div_ceil(workers);
         let stride = image.pitch() / size_of::<u16>();
-        let band_len = stride * th as usize;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = tiles
-                .chunks(tile_rows_per_worker * tiles_per_row)
-                .zip(
-                    image
-                        .u16_storage_mut()?
-                        .chunks_mut(tile_rows_per_worker * band_len),
-                )
-                .map(|(tile_rows, dest)| {
-                    scope.spawn(move || {
-                        for (tiles, dest) in tile_rows
-                            .chunks(tiles_per_row)
-                            .zip(dest.chunks_mut(band_len))
-                        {
-                            for (column, &data) in tiles.iter().enumerate() {
-                                let first = column * tw as usize * cpp;
-                                let end = first + tw as usize * cpp;
-                                let mut rows: Vec<_> = dest
-                                    .chunks_exact_mut(stride)
-                                    .map(|row| &mut row[first..end])
-                                    .collect();
-                                if let Err(error) = ljpeg::decode_tile_rows(
-                                    ByteStream::new(data, Endianness::Little),
-                                    layout,
-                                    tile_size,
-                                    tile_size,
-                                    false,
-                                    &mut rows,
-                                ) {
-                                    // A failed band was never copied into the image.
-                                    dest.fill(0);
-                                    return Err(tile_error(&error.message));
-                                }
-                            }
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            for worker in workers {
-                worker.join().expect("Sony lossless JPEG worker panicked")?;
+        let mut output = image.u16_storage_mut()?.chunks_exact_mut(stride);
+        let mut jobs = Vec::with_capacity(tiles.len());
+        for inputs in tiles.chunks(tiles_per_row) {
+            let first = jobs.len();
+            for &data in inputs {
+                jobs.push((data, Vec::with_capacity(th as usize)));
             }
-            Ok(())
-        })?;
+            for mut row in output.by_ref().take(th as usize) {
+                for (_, rows) in &mut jobs[first..] {
+                    let (tile, rest) = row.split_at_mut(tw as usize * cpp);
+                    rows.push(tile);
+                    row = rest;
+                }
+            }
+        }
+        let first_error = crate::pool::map_mut(&mut jobs, workers, |index, (data, rows)| {
+            let input = ByteStream::new(*data, Endianness::Little);
+            ljpeg::decode_tile_rows(input, layout, tile_size, tile_size, false, rows)
+                .err()
+                .map(|error| (index, error))
+        })
+        .into_iter()
+        .flatten()
+        .min_by_key(|(index, _)| *index);
+        if let Some((index, error)) = first_error {
+            for (_, rows) in &mut jobs[index + 1..] {
+                for row in rows {
+                    row.fill(0);
+                }
+            }
+            return Err(tile_error(&error.message));
+        }
     }
     let size = raw.entry(TiffTag::SONYRAWIMAGESIZE)?;
     image.sub_frame(Rectangle::new(

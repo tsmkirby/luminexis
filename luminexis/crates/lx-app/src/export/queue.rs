@@ -193,7 +193,7 @@ fn run(
             Err(_) if job.cancelled.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) => {
                 Status::Cancelled
             }
-            Err(error) => Status::Failed(error.to_string()),
+            Err(error) => Status::Failed(crate::errors::map_error(error.as_ref(), None, "export")),
         });
     }
     if batch.settings.open_folder && !stop.load(Ordering::Relaxed) {

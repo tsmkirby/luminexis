@@ -43,6 +43,34 @@ pub struct Tile {
     pub stack: bool,
 }
 
+pub(crate) struct LibrarySnapshot {
+    index: lx_library::FilterIndex,
+    photos: HashMap<PhotoId, Photo>,
+    hashes: HashMap<[u8; 32], Vec<PhotoId>>,
+    decks: HashMap<PhotoId, Vec<PhotoId>>,
+}
+
+impl LibrarySnapshot {
+    pub(crate) fn load(catalogue: &Catalogue) -> Result<Self> {
+        let mut snapshot = Self {
+            index: lx_library::FilterIndex::load(catalogue)?,
+            photos: HashMap::new(),
+            hashes: HashMap::new(),
+            decks: HashMap::new(),
+        };
+        for id in catalogue.query(&Filter::default())? {
+            if let Some(photo) = catalogue.photo(id)? {
+                snapshot.hashes.entry(*photo.file.hash.as_bytes()).or_default().push(id);
+                if let Some(burst) = photo.burst {
+                    snapshot.decks.entry(burst).or_default().push(id);
+                }
+                snapshot.photos.insert(id, photo);
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
 impl LibraryModel {
     pub fn new(catalogue: Catalogue) -> Result<Self> {
         let mut model = Self {
@@ -74,22 +102,13 @@ impl LibraryModel {
         Ok(model)
     }
     pub fn reload(&mut self) -> Result<()> {
-        self.index = lx_library::FilterIndex::load(&self.catalogue)?;
-        self.photos.clear();
-        self.hashes.clear();
-        self.decks.clear();
-        for id in self.catalogue.query(&Filter::default())? {
-            if let Some(photo) = self.catalogue.photo(id)? {
-                self.hashes
-                    .entry(*photo.file.hash.as_bytes())
-                    .or_default()
-                    .push(id);
-                if let Some(burst) = photo.burst {
-                    self.decks.entry(burst).or_default().push(id);
-                }
-                self.photos.insert(id, photo);
-            }
-        }
+        self.apply_snapshot(LibrarySnapshot::load(&self.catalogue)?)
+    }
+    pub(crate) fn apply_snapshot(&mut self, snapshot: LibrarySnapshot) -> Result<()> {
+        self.index = snapshot.index;
+        self.photos = snapshot.photos;
+        self.hashes = snapshot.hashes;
+        self.decks = snapshot.decks;
         self.culler
             .discard_missing(|id| self.photos.contains_key(&id));
         self.locations_revision += 1;
@@ -277,6 +296,7 @@ impl LibraryModel {
         self.refresh()?;
         self.remember_filter()
     }
+    #[cfg(feature = "map-workspace")]
     pub(crate) fn map_selection(&mut self, cell: Option<lx_library::MapCell>) -> Result<()> {
         self.chips.retain(|chip| chip.facet != lx_library::Facet::Location);
         self.chips.extend(cell.map(lx_library::MapCell::chip));
@@ -286,6 +306,7 @@ impl LibraryModel {
         }
         self.remember_filter()
     }
+    #[cfg(feature = "map-workspace")]
     pub(crate) fn set_locations(&mut self, updates: &[(PhotoId, Option<lx_library::Coordinate>)]) -> Result<()> {
         self.catalogue.set_locations(updates)?;
         for &(id, gps) in updates {

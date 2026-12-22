@@ -465,29 +465,21 @@ impl<'a> Tiles<'a> {
         }
 
         let batch_size = jobs.len().div_ceil(workers);
-        let first_error = std::thread::scope(|scope| {
-            let handles: Vec<_> = jobs
-                .chunks_mut(batch_size)
-                .enumerate()
-                .map(|(batch, jobs)| {
-                    scope.spawn(move || {
-                        for (i, (data, size, rows)) in jobs.iter_mut().enumerate() {
-                            let input = ByteStream::new(*data, order);
-                            if let Err(error) = ljpeg::decode_tile_rows(
-                                input, layout, *size, maximum, fix_ljpeg, rows,
-                            ) {
-                                return Some((batch * batch_size + i, error));
-                            }
-                        }
-                        None
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| handle.join().unwrap())
-                .next()
-        });
+        let mut batches: Vec<_> = jobs.chunks_mut(batch_size).collect();
+        let first_error = crate::pool::map_mut(&mut batches, workers, |batch, jobs| {
+            for (i, (data, size, rows)) in jobs.iter_mut().enumerate() {
+                let input = ByteStream::new(*data, order);
+                if let Err(error) =
+                    ljpeg::decode_tile_rows(input, layout, *size, maximum, fix_ljpeg, rows)
+                {
+                    return Some((batch * batch_size + i, error));
+                }
+            }
+            None
+        })
+        .into_iter()
+        .flatten()
+        .min_by_key(|(index, _)| *index);
         if let Some((index, error)) = first_error {
             // Keep the same partially decoded image as serial dispatch on failure.
             for (_, _, rows) in &mut jobs[index + 1..] {

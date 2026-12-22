@@ -288,8 +288,30 @@ distinct from the packed returned-frame gate.
 
 ## D. Promotion and WP6
 
-- [ ] Flip the default only after every gate passes. Re-audit each original
-  bridge call site and the post-audit export calls on the default route.
+- [x] P7-06 recorded 48/48 Vulkan cases at both one and eight workers at
+  `1e-5`, including Color Equalizer, AgX and Color Balance RGB. The peak
+  was `6.765127e-6`, the GPU hashes were worker invariant, and the CPU matched
+  the oracle's packed frames. See [P7-06 qualification](../tasks/P7-06-result.md).
+- [ ] Replay the archived P6-07 export gates on the integrated build at their
+  existing per-format thresholds, including sizes, profiles, metadata and the
+  pinned loader's rejects. Parts 7 and 8 recorded 315 and 53 passing encoded
+  pairs. Part 10 includes application Export coverage. The integrated archive,
+  HDR, raster ICC and remaining geometry cases are open.
+- [x] The stock Native Vulkan probe beat darktable 5.6.2 OpenCL in the quiet
+  disk-hit comparison and against the archived same-machine empty-cache
+  reference. The Fit render-entry medians were 225.909 ms seeded and 331.738 ms
+  empty. Startup and full-first also cleared their respective references.
+  Stock packed hashes and worker invariance held. Repeat the cold comparison
+  when the full Vulkan graph is wired into Develop. See [Part 10 timings](../tasks/P7-05-result.md).
+- [x] Both offscreen `lx-app` configurations passed their applicable tests
+  across the complete runs and focused reruns. The Bridge split test passed
+  under Bridge. Native startup and Export passed with the Bridge runtime
+  unavailable. See [Part 10 verification](../tasks/P7-05-result.md).
+- [ ] Switch the default after the promotion gates pass. The selectable path in
+  the offscreen app uses the CPU reference for the core Develop graph and shares
+  GPU presentation where qualified. Wire the full Native Vulkan graph into
+  Develop and re-audit the original Bridge and export call sites before
+  promotion. Bridge is the current default.
 - [ ] WP6 removes the bridge selection, process-swap adapters, runtime staging
   and production dependencies from app, pipe, semantic, library, grade and
   chroma as applicable. Move remaining developer examples and API utilities to
@@ -431,16 +453,88 @@ Flip swaps extents when the transpose bit is set and permutes the packed lanes
 before Color Input. The export size callback uses the processed extent.
 When TIFF IFD1 carries CFA data, its orientation overrides IFD0
 (`common/exif.cc:1737–1750`), as on the Sinar STI sample.
+For a resized Sinar Export, Finalscale asks Flip for 4992 × 6665 pixels.
+Flip reads that rectangle starting at sensor row 3. Before demosaic,
+`develop/pixelpipe_hb.c:1318–1334` shifts both the packed filter word and
+the X-Trans table by the raw piece's input origin. Highlights has already
+recovered from the full mosaic and retains its original CFA phase.
+
+### CPU Develop admission
+
+Darktable's export-type Develop pipe uses full demosaic at Fit scale
+(`iop/demosaic.c:273–290`). `modify_roi_in` divides the requested ROI by
+its scale before processing (`:508–521`). `process` dispatches the committed
+demosaic method in that sensor rectangle, then resizes the result with the
+ordinary interpolation preference (`:839–900`, `develop/imageop_math.c:186–193`).
+This applies to Bayer and X-Trans. The X-Trans port requires at least 24 pixels
+per axis for its interpolation modes. Native still rejects demosaic capture
+sharpening and color smoothing on X-Trans.
+
+Filterless linear RAW has a separate early resampling point. Opposed
+Highlights divides the Fit ROI by its scale (`iop/highlights.c:356–381`),
+performs recovery over the resulting sensor rectangle, and resamples the
+four-lane result (`:884–902`). The reference comparison must include both
+the full extent and a Fit request where flooring changes the shorter edge.
+The linear chrominance accumulation uses static row partitions
+(`iop/hlreconstruct/opposed.c:165–179`). The shipped Windows
+`libhighlights.dll` calls UCRT `cbrtf` and adds the input to the running
+sum before subtracting the reconstructed reference
+(`_process_linear_opposed._omp_fn.2`, addresses `0x342662e80` and
+`0x342662ec5`). Native Develop uses one reference partition and Native
+Export uses eight, independently of the Native execution worker count.
 
 ### Vulkan first-render probes
 
 Set `LX_PIPELINE_PROBE_PREWARM=1` with `LX_PIPELINE=native-gpu` to compile
-the stock Bayer pipelines while the first source imports. The pipe shares its
-Vulkan pipeline cache across dispatches on the same device. Raw Prepare reads
-packed integer source samples and expands them before subtracting the black
-level and normalizing. Its float-source entry uses the same stage and ROI.
+the stock Bayer pipelines while the first source imports. The Vulkan pipe
+loads and saves driver pipeline data under `LX_DATA/cache/native-vulkan-pipelines`
+when the adapter exposes wgpu PipelineCache. Its envelope checks the executable,
+adapter and driver, size, and checksum. The backend also validates the cache
+payload. Set `LX_PIPELINE_PROBE_NO_CACHE=1` to collect a process baseline
+without the disk cache. The source session retains a read-only GPU mosaic
+across Fit, full and edits. Raw Prepare reads packed integer samples and
+expands them before subtracting black and normalizing.
 
 Use `LX_PIPELINE_PROBE_FRAMES=full-first` to time full resolution with a fresh
 pipe and `warm` to time Fit and full in one session.
-`LX_PIPELINE_PROBE_GPU_TIMINGS=1` records per-stage timing and colorout plus
-readback. The per-frame timing excludes setup completed before render entry.
+`LX_PIPELINE_PROBE_GPU_TIMINGS=1` records first decode, device and cache
+setup, shader module and compute pipeline creation, upload staging, stage
+times and Color Output plus readback. `LX_PIPELINE_PROBE_STAGE_TIMINGS=1`
+enables synchronized timing of each Highlights pass for diagnosis. The first-frame startup measurement
+ends before hashing. The per-frame TSV timing starts at render entry.
+
+### Offscreen app readiness
+
+Set `LX_TEST_RENDER_ENGINE=native` for the software and GPU offscreen app
+harnesses. The worker loads and edits the native CPU history for Develop and
+routes its thumbnail, export and slideshow requests through the native
+source. Advanced drawn-mask adjustments use the public per-instance history
+and the same Native CPU reference with either engine selected. The existing
+mask compositor handles brush, range and AI previews for its supported
+adjustments. Frame diagnostics report the source engine and GPU composition
+independently. Mixer Auto pre-warms its native GPU kernels in the background at worker
+startup or on image open. The standalone Bayer GPU probe qualifies the
+full GPU graph. Settings > Advanced displays the locked Render engine
+selector while the promotion checks are pending.
+
+The shipped JPEG loader fills four normalized float lanes
+(`imageio/imageio_jpeg.c:758–801`). The raster import carries those source
+samples, orientation and ICC to history. `imageio/imageio.c:910–938`
+normalizes JPEG with a float reciprocal and multiply. The PNG and TIFF
+loaders also multiply by a precomputed reciprocal for 8- and 16-bit
+integer samples (`imageio/imageio_png.c:224–251`,
+`imageio/imageio_tiff.c:98–148`). The shipped WebP loader's OpenMP body at
+`0x1fd8671c0` likewise uses `mulss` at `0x1fd86724c`, despite the division
+spelling in `imageio/imageio_webp.c:153`. The Native source normalizes
+integer RGB in the same operation order and starts the spare lane at zero.
+The V50 JPEG order
+(`common/iop_order.c:539–573`) puts Color Input before Flip, Exposure and
+Tone Equalizer. The CPU base-buffer resize in `develop/pixelpipe_hb.c:1979–1981`
+uses the ordinary interpolation preference through
+`develop/imageop_math.c:153–178`. Keep the Color Input Lab result through an
+idle prelude, including Flip when its committed orientation is the identity.
+Active RGB stages request the working-profile conversion. Full rendering
+also requests RGB at Finalscale, while Fit disables that stage. Avoiding the
+extra Fit conversion made five synthetic JPEG, PNG, TIFF and WebP cases
+bit-exact at both sizes. Orientation, embedded profiles and higher bit
+depths still need a wider raster oracle matrix.

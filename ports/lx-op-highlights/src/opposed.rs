@@ -143,7 +143,11 @@ fn refavg(
 /// `_calc_linear_refavg` (opposed.c:49): a four-lane sample, so all three cube roots come
 /// from the same photosite.
 pub fn calc_linear_refavg(inp: &[f32], color: usize) -> f32 {
-    let ins = [cbrtf(inp[0].max(0.0)), cbrtf(inp[1].max(0.0)), cbrtf(inp[2].max(0.0))];
+    linear_refavg(inp, color, &cbrtf)
+}
+
+fn linear_refavg(inp: &[f32], color: usize, cube_root: &impl Fn(f32) -> f32) -> f32 {
+    let ins: [f32; 3] = std::array::from_fn(|i| cube_root(inp[i].max(0.0)));
     let opp = [0.5 * (ins[1] + ins[2]), 0.5 * (ins[0] + ins[2]), 0.5 * (ins[0] + ins[1])];
     fcube(opp[color])
 }
@@ -643,6 +647,39 @@ pub fn process_linear_opposed(
     quality: bool,
     clipval: f32,
 ) -> Result<(), Error> {
+    linear_opposed::<false>(ctx, cache, roi_in, input, roi_out, output, quality, clipval, 1, cbrtf)
+}
+
+/// Reproduce the shipped linear RAW reduction with a fixed reference team.
+#[allow(clippy::too_many_arguments)]
+pub fn process_linear_opposed_reference(
+    ctx: &Ctx,
+    roi: &Roi,
+    input: &[f32],
+    output: &mut [f32],
+    clipval: f32,
+    reference_workers: usize,
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Result<(), Error> {
+    linear_opposed::<true>(
+        ctx, &mut OpposedCache::cold(), roi, input, roi, output, ctx.high_quality,
+        clipval, reference_workers, cube_root,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn linear_opposed<const SHIPPED: bool>(
+    ctx: &Ctx,
+    cache: &mut OpposedCache,
+    roi_in: &Roi,
+    input: &[f32],
+    roi_out: &Roi,
+    output: &mut [f32],
+    quality: bool,
+    clipval: f32,
+    reference_workers: usize,
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Result<(), Error> {
     if roi_in.scale != roi_out.scale {
         return Err(Error::NotPorted("linear opposed internal downscaler"));
     }
@@ -719,25 +756,43 @@ pub fn process_linear_opposed(
                     }
                 }
             }
-            // (opposed.c:165-179) the same rectangle, single-threaded in the port because
-            // the sums are a scalar reduction whose order the source leaves to OpenMP.
-            let mut sums = [0.0f32; 4];
-            let mut cnts = [0.0f32; 4];
-            for row in 3..h.saturating_sub(3) {
-                for col in 3..w.saturating_sub(3) {
-                    let idx = (row * w + col) * 4;
-                    let cmap = raw_to_cmap(mwidth, row, col);
-                    for c in 0..3 {
-                        let inval = input[idx + c];
-                        if inval > 0.2 * clips[c] && inval < clips[c] && mask[(c + 3) * msize + cmap] != 0 {
-                            sums[c] += inval - calc_linear_refavg(&input[idx..], c);
-                            cnts[c] += 1.0;
+            // opposed.c:165-179 applies static scheduling to rows.
+            let rows = h.saturating_sub(6);
+            let workers = reference_workers.clamp(1, rows.max(1));
+            let mut partials = vec![Acc::default(); workers];
+            par_bands_mut(&mut partials, 1, 1, |first, band| {
+                for (worker, acc) in (first..).zip(band) {
+                    let extra = rows % workers;
+                    let start = 3 + worker * (rows / workers) + worker.min(extra);
+                    let end = start + rows / workers + usize::from(worker < extra);
+                    for row in start..end {
+                        for col in 3..w.saturating_sub(3) {
+                            let idx = (row * w + col) * 4;
+                            let cmap = raw_to_cmap(mwidth, row, col);
+                            for c in 0..3 {
+                                let inval = input[idx + c];
+                                if inval > 0.2 * clips[c] && inval < clips[c] && mask[(c + 3) * msize + cmap] != 0 {
+                                    let reference = linear_refavg(&input[idx..], c, &cube_root);
+                                    let sum = &mut acc.sums[c];
+                                    *sum = if SHIPPED {
+                                        // libhighlights.dll 0x342662e80 and 0x342662ec5.
+                                        (inval + *sum) - reference
+                                    } else {
+                                        *sum + (inval - reference)
+                                    };
+                                    acc.cnts[c] += 1.0;
+                                }
+                            }
                         }
                     }
                 }
+            });
+            let mut total = Acc::default();
+            for part in &partials {
+                total.add(part);
             }
             for c in 0..3 {
-                chrominance[c] = if cnts[c] > 30.0 { sums[c] / cnts[c] } else { 0.0 };
+                chrominance[c] = if total.cnts[c] > 30.0 { total.sums[c] / total.cnts[c] } else { 0.0 };
             }
         }
         if ctx.full_pipe {
@@ -763,9 +818,12 @@ pub fn process_linear_opposed(
                 }
                 let idx = (irow * w + icol) * 4;
                 for c in 0..3 {
-                    let refavg = calc_linear_refavg(&input[idx..], c);
                     let inval = input[idx + c].max(0.0);
-                    row[odx + c] = if inval >= clips[c] { inval.max(refavg + chrominance[c]) } else { inval };
+                    row[odx + c] = if inval >= clips[c] {
+                        inval.max(linear_refavg(&input[idx..], c, &cube_root) + chrominance[c])
+                    } else {
+                        inval
+                    };
                 }
                 // `for_three_channels` leaves lane 3 untouched in the source, and the buffer
                 // it writes is fresh `dt_alloc_align_float` memory. The port copies the input

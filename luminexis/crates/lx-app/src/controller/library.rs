@@ -14,7 +14,6 @@ use std::sync::{
 enum Event {
     Progress(usize),
     Imported(Result<String, String>),
-    Folder(Result<Option<PathBuf>, String>),
     Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>, Vec<(PhotoId, u64)>),
     EditedThumbnail { id: PhotoId, epoch: u64, hash: blake3::Hash, key: PathBuf, size: [u32; 2],
         rgba: Vec<u8>, pixels: Arc<Vec<u8>> },
@@ -26,18 +25,6 @@ struct Renderer {
 }
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
-        if matches!(
-            source
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str(),
-            "jpg" | "jpeg" | "tif" | "tiff"
-        ) {
-            // A malformed raster must not fall through to native Magick decoders.
-            return Ok(image::open(source)?.thumbnail(edge, edge));
-        }
         let (reply, result) = mpsc::channel();
         self.worker.send(Req::LibraryThumbnail {
             path: source.to_owned(),
@@ -83,15 +70,48 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
     let source = temp.path().join("broken.jpg");
     crate::test_support::io_retry(|| std::fs::write(&source, b"not a JPEG")).unwrap();
     let (worker, requests) = mpsc::channel();
+    let expected = source.clone();
     std::thread::scope(|scope| {
         scope.spawn(move || {
             let renderer = Renderer { worker };
             assert!(renderer.render(&source, 256).is_err());
         });
-        // Observe either a fallback request or the renderer exiting and
-        // disconnecting. A fixed sleep can miss a late fallback.
-        assert!(requests.recv().is_err(), "corrupt raster entered the bridge");
+        // Native thumbnails always go through the worker. A missing reply
+        // means the worker channel closed without a Bridge fallback.
+        match requests.recv() {
+            Ok(Req::LibraryThumbnail { path, edge, reply }) => {
+                assert_eq!(path, expected);
+                assert_eq!(edge, 256);
+                let _ = reply.send(Err("corrupt raster".into()));
+            }
+            Ok(_) => panic!("corrupt raster thumbnail request was not LibraryThumbnail"),
+            Err(_) => panic!("worker channel closed before LibraryThumbnail"),
+        }
     });
+}
+
+#[cfg(test)]
+#[test]
+fn native_raster_thumbnails_use_the_worker() {
+    let scratch = crate::test_support::scratch("native-thumbnail-");
+    for extension in ["jpg", "tiff"] {
+        let source = scratch.path().join("source").with_extension(extension);
+        image::RgbImage::new(4, 4).save(&source).unwrap();
+        let (worker, requests) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let path = &source;
+            scope.spawn(move || {
+                let renderer = Renderer { worker };
+                assert_eq!(renderer.render(path, 256).unwrap().width(), 7);
+            });
+            let Req::LibraryThumbnail { path, edge, reply } = requests.recv().unwrap() else {
+                panic!("expected a Library thumbnail request");
+            };
+            assert_eq!(path, source);
+            assert_eq!(edge, 256);
+            reply.send(Ok(image::DynamicImage::ImageRgb8(image::RgbImage::new(7, 7)))).unwrap();
+        });
+    }
 }
 
 pub(crate) fn exiv2() -> Exiv2 {
@@ -126,7 +146,6 @@ pub(super) struct LibraryController {
     batch_cancel: Option<Arc<AtomicBool>>,
     request_pending: bool,
     cancel: Option<Arc<AtomicBool>>,
-    choosing: bool,
     summary_revision: Option<u64>,
     removal_plan: Option<(lx_library::RemovalPlan, lx_library::RemovalMode)>,
     removal_confirmed: Option<bool>,
@@ -135,6 +154,7 @@ pub(super) struct LibraryController {
 }
 
 impl LibraryController {
+    #[cfg(feature = "map-workspace")]
     pub(super) fn map_thumbnail(&self, id: PhotoId) -> Option<Image> {
         self.images.get(&id).cloned()
     }
@@ -166,7 +186,6 @@ impl LibraryController {
             batch_cancel: None,
             request_pending: false,
             cancel: None,
-            choosing: false,
             summary_revision: None,
             removal_plan: None,
             removal_confirmed: None,
@@ -312,28 +331,6 @@ impl LibraryController {
                 })
             })();
             let _ = tx.send(Event::Imported(result.map_err(|e| e.to_string())));
-        });
-    }
-    #[cfg(windows)]
-    fn browse(&mut self) {
-        if self.choosing || self.cancel.is_some() {
-            return;
-        }
-        self.choosing = true;
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            use std::os::windows::process::CommandExt;
-            let result = std::process::Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command",
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; $dialog.Description = 'Choose a folder of photos to reference'; $dialog.ShowNewFolderButton = $false; if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.SelectedPath) }; $dialog.Dispose()"])
-                .creation_flags(0x08000000).output()
-                .map_err(|e| e.to_string())
-                .and_then(|output| {
-                    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
-                });
-            let _ = tx.send(Event::Folder(result));
         });
     }
     fn filter_options(&self, ui: &MainWindow) -> lx_library::Result<()> {
@@ -967,8 +964,34 @@ fn tint(photo: &lx_library::Photo) -> Color {
 }
 
 impl Controller {
+    pub(super) fn library_settings_selection(&self) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let library = self.library.borrow();
+        let Some(lib) = library.as_ref() else { return (None, Vec::new()); };
+        let current = lib.model.selected().map(|photo| photo.file.path.clone());
+        let mut targets: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id))
+            .filter_map(|id| lib.model.photos.get(id).map(|photo| photo.file.path.clone())).collect();
+        if let Some(path) = &current {
+            if targets.is_empty() { targets.push(path.clone()); }
+        }
+        (current, targets)
+    }
+
+    pub(super) fn refresh_after_import(&self, ui: &MainWindow, snapshot: crate::library::LibrarySnapshot) {
+        if let Some(library) = self.library.borrow_mut().as_mut() {
+            if let Err(error) = library.model.apply_snapshot(snapshot) {
+                ui.global::<LibraryState>().set_message(error.to_string().into());
+                return;
+            }
+            library.attempted.clear();
+            library.images.clear();
+            library.thumbnail_paths.clear();
+            library.show(ui, true);
+        }
+    }
+
     pub fn install_library(&self, catalogue: Catalogue) -> lx_library::Result<()> {
-        self.map.borrow_mut().index_revision = None;
+        #[cfg(feature = "map-workspace")]
+        { self.map.borrow_mut().index_revision = None; }
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
             Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
@@ -1034,7 +1057,7 @@ impl Controller {
                 lib.attempted.remove(&id);
                 lib.images.remove(&id);
                 lib.thumbnail_paths.remove(&id);
-                lib.request_pending |= lib.model.active;
+                lib.request_pending |= lib.model.active || lib.filmstrip_visible.contains(&id);
             } else {
                 lib.catalogue_changed = true;
             }
@@ -1328,17 +1351,6 @@ impl Controller {
             }
         });
         let c = self.clone();
-        state.on_browse_folder(move || {
-            // The offscreen controller accepts path injection only.
-            if c.offscreen {
-                return;
-            }
-            #[cfg(windows)]
-            if let Some(lib) = c.library.borrow_mut().as_mut() {
-                lib.browse();
-            }
-        });
-        let c = self.clone();
         state.on_cancel_import(move || {
             if let Some(cancel) = c
                 .library
@@ -1372,6 +1384,9 @@ impl Controller {
                 let photo = lib.model.selected()?;
                 let path = photo.file.path.clone();
                 let mut ids = lib.model.deck();
+                let selected: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id)).copied().collect();
+                let burst = selected.len() <= 1 && ids.len() > 1;
+                if selected.len() > 1 { ids = selected.clone(); }
                 if ids.is_empty() {
                     ids.push(photo.id);
                 }
@@ -1387,10 +1402,13 @@ impl Controller {
                     .collect::<Vec<_>>();
                 lib.filmstrip = ids;
                 lib.filmstrip_visible = lib.filmstrip.iter().take(4).copied().collect();
-                Some((path, deck))
+                let selected_paths = selected.iter().filter_map(|id| lib.model.photos.get(id))
+                    .map(|photo| photo.file.path.clone()).collect();
+                Some((path, deck, selected_paths, burst))
             });
-            if let Some((path, deck)) = data {
-                c.add_library_roll(deck);
+            if let Some((path, deck, selected, burst)) = data {
+                c.add_library_roll(deck, burst);
+                c.set_roll_selection(selected);
                 c.toggle_library();
                 c.load(&path);
             }
@@ -1419,9 +1437,13 @@ impl Controller {
                 return;
             }
             lib.motion_pending = Some(std::time::Instant::now());
+            let previous = lib.model.selected().map(|photo| photo.file.path.clone());
             if let Err(error) = action(lib) {
                 ui.global::<LibraryState>()
                     .set_message(error.to_string().into());
+            }
+            if previous.as_deref() != lib.model.selected().map(|photo| photo.file.path.as_path()) {
+                self.edit_sync.borrow_mut().previous_library = previous;
             }
             lib.show(&ui, true);
             ui.invoke_focus_keys();
@@ -1453,16 +1475,6 @@ impl Controller {
             match event {
                 Event::Progress(n) => {
                     state.set_message(format!("Scanning folder · {n} files").into())
-                }
-                Event::Folder(result) => {
-                    lib.choosing = false;
-                    match result {
-                        Ok(Some(path)) => {
-                            state.set_import_path(path.to_string_lossy().as_ref().into())
-                        }
-                        Ok(None) => {}
-                        Err(error) => state.set_message(error.into()),
-                    }
                 }
                 Event::Imported(result) => {
                     lib.cancel = None;

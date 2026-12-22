@@ -3,6 +3,9 @@
 use lx_app::headless::{Headless, write_png};
 use lx_dtbridge::{Engine, RenderSize};
 use lx_pipe::gpu::XTransMode;
+
+#[path = "../../lx-pipe/src/bridge_swap.rs"]
+mod bridge_swap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -69,7 +72,7 @@ fn compare(raw: &Path, full: bool) {
             .unwrap();
         let stock = render();
         assert!(
-            lx_pipe::install_xtrans(&engine, || None).unwrap(),
+            bridge_swap::install_xtrans(&engine, || None).unwrap(),
             "stage the X-Trans bridge DLL"
         );
         let gpu = render();

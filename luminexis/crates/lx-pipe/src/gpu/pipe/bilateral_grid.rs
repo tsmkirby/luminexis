@@ -7,6 +7,7 @@ use lx_op_shadhi::{BILATERAL, Data, UNBOUND_BILATERAL};
 use std::time::Duration;
 
 const SOURCE: &str = include_str!("../bilateral_grid.wgsl");
+const LOCAL_SOURCE: &str = include_str!("../bilateral_grid_local.wgsl");
 const SPLAT_WINDOW: u32 = 4096;
 const SAMPLES_PER_DISPATCH: u32 = 8_000_000;
 
@@ -16,6 +17,7 @@ pub(super) struct Pipelines {
     splat_sliced: Option<StagePipe>,
     merge: Option<StagePipe>,
     blur: Option<StagePipe>,
+    blur_local: Option<StagePipe>,
     slice: Option<StagePipe>,
     slice_local: Option<StagePipe>,
 }
@@ -153,7 +155,7 @@ impl GpuPipe {
                     build_stage_with_rounding(
                         device,
                         "bilateral sliced splat",
-                        SOURCE,
+                        LOCAL_SOURCE,
                         "splat_sliced",
                         &[(0, true), (1, true), (2, false), (5, true)],
                         true,
@@ -167,7 +169,7 @@ impl GpuPipe {
                     build_stage_with_rounding(
                         device,
                         "bilateral merge",
-                        SOURCE,
+                        LOCAL_SOURCE,
                         "merge_slices",
                         &[(2, false), (5, true)],
                         true,
@@ -181,7 +183,7 @@ impl GpuPipe {
                     build_stage_with_rounding(
                         device,
                         "bilateral Local contrast slice",
-                        SOURCE,
+                        LOCAL_SOURCE,
                         "slice_local",
                         &[(0, true), (3, true), (5, true), (6, false)],
                         true,
@@ -220,20 +222,35 @@ impl GpuPipe {
                 .clone();
             (splat, None, slice, 4)
         };
-        let blur = self
-            .bilateral_grid
-            .blur
-            .get_or_insert_with(|| {
-                build_stage_with_rounding(
-                    device,
-                    "bilateral blur",
-                    SOURCE,
-                    "blur",
-                    &[(2, false), (3, true), (5, true)],
-                    true,
-                )
-            })
-            .clone();
+        let blur = if request.local_contrast {
+            self.bilateral_grid
+                .blur_local
+                .get_or_insert_with(|| {
+                    build_stage_with_rounding(
+                        device,
+                        "bilateral Local contrast blur",
+                        LOCAL_SOURCE,
+                        "blur",
+                        &[(2, false), (3, true), (5, true)],
+                        true,
+                    )
+                })
+                .clone()
+        } else {
+            self.bilateral_grid
+                .blur
+                .get_or_insert_with(|| {
+                    build_stage_with_rounding(
+                        device,
+                        "bilateral blur",
+                        SOURCE,
+                        "blur",
+                        &[(2, false), (3, true), (5, true)],
+                        true,
+                    )
+                })
+                .clone()
+        };
         let bounds_buf = param_buffer(device, "bilateral splat bounds", ranges.len() as u64 * 8);
         self.core
             .queue

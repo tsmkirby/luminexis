@@ -24,6 +24,23 @@ impl Device {
 }
 static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
 
+#[derive(Clone, Debug)]
+pub struct RenderBackend {
+    pub name: &'static str,
+    pub reason: String,
+    pub message: String,
+}
+
+static RENDER_BACKEND: OnceLock<RenderBackend> = OnceLock::new();
+
+pub fn render_backend() -> Option<RenderBackend> {
+    RENDER_BACKEND.get().cloned()
+}
+
+fn requested_backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN | wgpu::Backends::DX12)
+}
+
 fn request_adapter(backends: wgpu::Backends) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = backends;
@@ -34,16 +51,16 @@ fn request_adapter(backends: wgpu::Backends) -> Result<(wgpu::Instance, wgpu::Ad
     Ok((instance, adapter))
 }
 
-fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+fn open_named_backend(backends: wgpu::Backends, name: &str) -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+    let (instance, adapter) = request_adapter(backends)?;
+    open_adapter(instance, adapter).map_err(|error| format!("{name}: {error}"))
+}
+
+fn open_adapter(
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+) -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
     let start = Instant::now();
-    // Vulkan is the preferred discrete GPU path (and supports the persistent
-    // pipeline cache). Avoid initializing the unused DX12 backend on this path.
-    // Retain the original combined selection for systems without discrete Vulkan.
-    let (instance, adapter) = match request_adapter(wgpu::Backends::VULKAN) {
-        Ok((instance, adapter)) if adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu => (instance, adapter),
-        _ => request_adapter(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)?,
-    };
-    let selected = Instant::now();
     let info = adapter.get_info();
     let mut requested = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::SHADER_F64;
     if info.backend == wgpu::Backend::Vulkan {
@@ -56,9 +73,10 @@ fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
         required_limits: adapter.limits(),
         ..Default::default()
     }))
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| crate::errors::readable_gpu(e.to_string()))?;
+    crate::crash::note_gpu(&format!("{} {:?} {:?}", info.name, info.device_type, info.backend));
     if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
-        eprintln!("P522 shared GPU adapter={:?} device={:?}", selected.duration_since(start), selected.elapsed());
+        eprintln!("P522 shared GPU device={:?}", start.elapsed());
     }
     let fault = Arc::new(Mutex::new(None));
     let errors = fault.clone();
@@ -87,6 +105,79 @@ fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
     ))
 }
 
+fn open_device() -> Result<(wgpu::Instance, wgpu::Adapter, Device), String> {
+    let allowed = requested_backends();
+    let mut reasons = Vec::new();
+    if allowed.contains(wgpu::Backends::VULKAN) {
+        match open_named_backend(wgpu::Backends::VULKAN, "Vulkan") {
+            Ok(opened) => {
+                remember_backend("Vulkan", "Vulkan adapter and device opened".into());
+                return Ok(opened);
+            }
+            Err(error) => reasons.push(error),
+        }
+    } else {
+        reasons.push("Vulkan was turned off".into());
+    }
+    if allowed.contains(wgpu::Backends::DX12) {
+        match open_named_backend(wgpu::Backends::DX12, "DX12") {
+            Ok(opened) => {
+                remember_backend("DX12", reasons.join("; "));
+                return Ok(opened);
+            }
+            Err(error) => reasons.push(error),
+        }
+    } else if !allowed.contains(wgpu::Backends::VULKAN) {
+        reasons.push("DX12 was turned off".into());
+    } else {
+        reasons.push("DX12 was turned off".into());
+    }
+    #[cfg(target_os = "macos")]
+    if allowed.contains(wgpu::Backends::METAL) {
+        match open_named_backend(wgpu::Backends::METAL, "Metal") {
+            Ok(opened) => {
+                remember_backend("Metal", format!("earlier backends failed ({})", reasons.join("; ")));
+                return Ok(opened);
+            }
+            Err(error) => reasons.push(error),
+        }
+    }
+    let reason = if reasons.is_empty() {
+        "no GPU backend was enabled".into()
+    } else {
+        reasons.join("; ")
+    };
+    remember_backend("CPU", reason.clone());
+    Err(reason)
+}
+
+fn remember_backend(name: &'static str, reason: String) {
+    let message = match name {
+        "Vulkan" => "Using the Vulkan GPU backend.".into(),
+        "DX12" => format!("Using the Direct3D 12 GPU backend because {reason}."),
+        "Metal" => format!("Using the Metal GPU backend because {reason}."),
+        _ => format!("Using CPU rendering because {reason}."),
+    };
+    let _ = RENDER_BACKEND.set(RenderBackend { name, reason, message: message.clone() });
+    crate::crash::log(&message);
+}
+
+/// Probe the same Vulkan → DX12 → CPU order used at GUI start, without opening a window.
+pub fn probe_render_backend() -> RenderBackend {
+    match open_device() {
+        Ok(_) => render_backend().unwrap_or(RenderBackend {
+            name: "GPU",
+            reason: "adapter opened".into(),
+            message: "Using a GPU backend.".into(),
+        }),
+        Err(_) => render_backend().unwrap_or(RenderBackend {
+            name: "CPU",
+            reason: "no working GPU".into(),
+            message: "Using CPU rendering because no working GPU was found.".into(),
+        }),
+    }
+}
+
 pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), String> {
     let (instance, _, gpu) = open_device()?;
     let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone());
@@ -107,19 +198,27 @@ pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
 }
 
 pub fn select_gui_backend() -> Result<(), String> {
-    let (instance, adapter, gpu) = open_device()?;
-    slint::BackendSelector::new()
-        .require_wgpu_30(WGPUConfiguration::Manual {
-            instance,
-            adapter,
-            device: gpu.device.clone(),
-            queue: gpu.queue.clone(),
-        })
-        .select()
-        .map_err(|e| e.to_string())?;
-    GUI_DEVICE
-        .set(gpu)
-        .map_err(|_| "Library device already installed".to_owned())
+    match open_device() {
+        Ok((instance, adapter, gpu)) => {
+            slint::BackendSelector::new()
+                .require_wgpu_30(WGPUConfiguration::Manual {
+                    instance,
+                    adapter,
+                    device: gpu.device.clone(),
+                    queue: gpu.queue.clone(),
+                })
+                .select()
+                .map_err(|e| e.to_string())?;
+            GUI_DEVICE
+                .set(gpu)
+                .map_err(|_| "Library device already installed".to_owned())
+        }
+        Err(_) => slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()
+            .map_err(|e| e.to_string()),
+    }
 }
 
 #[derive(Clone)]

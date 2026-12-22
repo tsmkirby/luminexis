@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use lx_core::ImageF32;
 use lx_history::{History, Instance, IopOrder, ModuleDefaults, StoredForm};
@@ -16,7 +17,14 @@ use super::{
 pub struct NativeGpuSession<'a> {
     pipe: &'a mut GpuPipe,
     source: &'a RawSource,
-    fit: Option<(FitKey, ImageF32)>,
+    cache: NativeGpuSourceCache,
+}
+
+/// Retained Fit pixels and mosaic upload for one source on one GPU pipe.
+#[derive(Default)]
+pub struct NativeGpuSourceCache {
+    fit: Option<(FitKey, Arc<ImageF32>)>,
+    mosaic: Option<wgpu::Buffer>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -25,12 +33,13 @@ struct FitKey {
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
     forms: Vec<StoredForm>,
+    gpu_masks: bool,
 }
 
 impl<'a> NativeGpuSession<'a> {
     pub fn new(pipe: &'a mut GpuPipe, source: &'a RawSource) -> Self {
         pipe.set_native_stage_trace(None);
-        Self { pipe, source, fit: None }
+        Self { pipe, source, cache: NativeGpuSourceCache::default() }
     }
 
     /// Full renders and stage traces evaluate the graph directly. A stage trace
@@ -41,11 +50,59 @@ impl<'a> NativeGpuSession<'a> {
         fit: Option<[u32; 2]>,
         trace: Option<PathBuf>,
     ) -> Result<ImageF32, String> {
+        self.render_shared(history, fit, trace).map(Arc::unwrap_or_clone)
+    }
+
+    /// Share an immutable returned Fit frame with the caller and its cache.
+    pub fn render_shared(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.cache.render_shared(self.pipe, self.source, history, fit, trace)
+    }
+}
+
+impl NativeGpuSourceCache {
+    pub fn render_shared(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.render(pipe, source, history, fit, trace, false)
+    }
+
+    /// Render drawn exposure instances with resident GPU coverage and blending.
+    /// Histories outside this graph return an error so the caller can select its
+    /// usual native render path.
+    pub fn render_shared_drawn(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.render(pipe, source, history, fit, None, true)
+    }
+
+    fn render(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        trace: Option<PathBuf>,
+        gpu_masks: bool,
+    ) -> Result<Arc<ImageF32>, String> {
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
-            self.pipe.set_native_stage_trace(trace);
-            let result = render_gpu(self.pipe, self.source, history, fit);
-            self.pipe.set_native_stage_trace(None);
-            return result;
+            pipe.set_native_stage_trace(trace);
+            let result = render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks);
+            pipe.set_native_stage_trace(None);
+            return result.map(Arc::new);
         };
         let order = history.order();
         let modules = order
@@ -58,13 +115,14 @@ impl<'a> NativeGpuSession<'a> {
             order: order.clone(),
             modules,
             forms: history.active_forms().to_vec(),
+            gpu_masks,
         };
         if let Some((cached_key, image)) = &self.fit {
             if *cached_key == key {
                 return Ok(image.clone());
             }
         }
-        let image = render_gpu(self.pipe, self.source, history, fit)?;
+        let image = Arc::new(render_gpu_with_mosaic(pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks)?);
         self.fit = Some((key, image.clone()));
         Ok(image)
     }
@@ -110,12 +168,25 @@ pub fn render_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    prepare_gpu(pipe, source, history, fit)?;
+    render_gpu_with_mosaic(pipe, source, history, fit, None, false)
+}
+
+fn render_gpu_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
+    gpu_masks: bool,
+) -> Result<ImageF32, String> {
+    let prepare = std::time::Instant::now();
+    prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks)?;
+    let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
     let readback = std::time::Instant::now();
     let result = pipe.read_native_linear_rec2020().map_err(|error| error.to_string());
     if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
-        eprintln!("native run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
+        eprintln!("native graph commit/upload {commit:?}, run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
     }
     result
 }
@@ -127,6 +198,17 @@ pub fn prepare_gpu(
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
+) -> Result<(), String> {
+    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false)
+}
+
+fn prepare_gpu_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
+    gpu_masks: bool,
 ) -> Result<(), String> {
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
@@ -207,6 +289,7 @@ pub fn prepare_gpu(
         &hl_context,
         demosaic::processed_maximum(&hl_context.processed_maximum),
         NativeOptions::default(),
+        mosaic,
     )
     .map_err(map_error)?;
     pipe.set_native_highlights_reference_order();
@@ -347,15 +430,23 @@ pub fn prepare_gpu(
         return Err("missing enabled native GPU colorout".into());
     }
     if exposure_layers > 1 || exposure_history {
-        pipe.set_native_exposure_history(
-            Some(history),
-            lx_op_exposure::ImageBias {
-                exposure_bias: Some(source.metadata.exposure_bias),
-                highlight_preservation: source.metadata.highlight_preservation_ev,
-            },
-            Some(colorin.camera_to_lab()),
-        )
-        .map_err(map_error)?;
+        let bias = lx_op_exposure::ImageBias {
+            exposure_bias: Some(source.metadata.exposure_bias),
+            highlight_preservation: source.metadata.highlight_preservation_ev,
+        };
+        let roi = lx_blend::Roi {
+            x: 0, y: 0, width: width as usize, height: height as usize, scale,
+        };
+        if gpu_masks {
+            if effective("lens")?.enabled || !pipe.try_set_grouped_exposures(
+                history, bias, [input.width, input.height], raw.crop, roi,
+            ).map_err(map_error)? {
+                return Err("unsupported drawn exposure history for the native GPU graph".into());
+            }
+        } else {
+            pipe.set_native_exposure_history(Some(history), bias, Some(colorin.camera_to_lab()))
+                .map_err(map_error)?;
+        }
     } else if exposure_layers == 1 {
         pipe.set_exposure(&commit_exposure(source, &effective("exposure")?)?)
             .map_err(map_error)?;
@@ -364,6 +455,9 @@ pub fn prepare_gpu(
             0.0, 0.0, 50.0, -4.0, false,
         ))
         .map_err(map_error)?;
+    }
+    if gpu_masks && fit.is_some() && !effective("lens")?.enabled {
+        pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
     pipe.set_native_linear_output(fit.is_some());
     Ok(())

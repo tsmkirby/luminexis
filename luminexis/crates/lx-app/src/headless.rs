@@ -59,7 +59,7 @@ impl Headless {
         slint::platform::set_platform(Box::new(HeadlessPlatform { window: window.clone(), start: Instant::now() }))
             .map_err(|e| format!("set_platform: {e}"))?;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         worker.prepare_grade();
         let ui = MainWindow::new().map_err(|e| e.to_string())?;
         window.set_size(PhysicalSize::new(width, height));
@@ -188,7 +188,7 @@ impl GpuHeadless {
         use slint::platform::femtovg_renderer::FemtoVGWGPURenderer;
         use slint::wgpu_30::wgpu;
         let paths = default_paths();
-        let worker = crate::worker::Worker::spawn(paths.clone());
+        let worker = crate::worker::Worker::spawn_offscreen(paths.clone());
         let (instance, core) = crate::library_viewport::offscreen_core()?;
         let renderer = FemtoVGWGPURenderer::new(instance, (*core.device).clone(), (*core.queue).clone())
             .map_err(|e| e.to_string())?;
@@ -787,8 +787,85 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
         size.1,
         fresh.len(),
         build,
-        lx_pipe::swap_report(),
+        "native",
         stats(&fresh)
+    ))
+}
+
+fn drag_visible_samples(
+    h: &mut Headless,
+    n: usize,
+    mut apply: impl FnMut(&mut Headless, usize),
+) -> Result<(Vec<f64>, crate::worker::FrameInfo), String> {
+    apply(h, 0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    h.render();
+    let mut samples = Vec::with_capacity(n);
+    let mut last = h.ctrl.last_frame_info();
+    for i in 1..=n {
+        let t0 = Instant::now();
+        let n0 = h.ctrl.latencies_split().0.len();
+        apply(h, i);
+        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
+        h.render();
+        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+        last = h.ctrl.last_frame_info();
+    }
+    Ok((samples, last))
+}
+
+/// Fit drag timings for the P7-09 controls, using the same input-to-visible
+/// boundary as `--bench-latency`.
+pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
+    use crate::controller::control_index;
+    use lx_semantic::ControlId;
+    let mut h = Headless::new()?;
+    h.load_and_wait(raw, Duration::from_secs(180))?;
+    h.render();
+    let first = h.ctrl.last_frame_info();
+    let px = h.ctrl.last_frame_px();
+    let expo = control_index(ControlId::Exposure);
+    let contrast = control_index(ControlId::Contrast);
+    let colour = control_index(ControlId::Saturation);
+    let tone = control_index(ControlId::Highlights);
+    let (exposure, exposure_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(expo, (i as f64 - 10.0) * 0.1);
+    })?;
+    h.ctrl.control_commit(expo, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (contrast_s, contrast_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(contrast, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(contrast, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (colour_s, colour_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(colour, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(colour, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (tone_s, tone_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ctrl.control_live(tone, (i as f64 - 10.0) * 2.0);
+    })?;
+    h.ctrl.control_commit(tone, 0.0);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let (sharpen_s, sharpen_info) = drag_visible_samples(&mut h, 20, |h, i| {
+        h.ui.invoke_sharpening_live(0, 20.0 + i as f32);
+    })?;
+    let row = |label: &str, times: &[f64], info: crate::worker::FrameInfo| {
+        format!(
+            "{label}\t{}x{}\t{}\t{}\tuploads={}\trenders={}",
+            px.0, px.1, times.len(), stats(times), info.prefix_uploads, info.prefix_renders
+        )
+    };
+    Ok(format!(
+        "control\tfit\tn\tslider input -> visible\n{}\n{}\n{}\n{}\n{}\nfirst_uploads={} first_renders={}",
+        row("exposure", &exposure, exposure_info),
+        row("contrast", &contrast_s, contrast_info),
+        row("saturation", &colour_s, colour_info),
+        row("highlights", &tone_s, tone_info),
+        row("sharpen-amount", &sharpen_s, sharpen_info),
+        first.prefix_uploads,
+        first.prefix_renders,
     ))
 }
 
@@ -816,6 +893,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut full_px = (0, 0);
     let mut gpu_drag = Vec::new();
     let mut bridge_drag = Vec::new();
+    let mut native_drag = Vec::new();
     let mut memory = first;
     for i in 0..20 {
         let ev = base + (i as f64 - 10.0) * 0.2 + 0.07;
@@ -827,9 +905,13 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         let visible_ms = t0.elapsed().as_secs_f64() * 1e3;
         a.push(visible_ms);
         let info = h.ctrl.last_frame_info();
-        let samples = match info.path {
-            RenderPath::Gpu => &mut gpu_drag,
-            RenderPath::Bridge | RenderPath::NativeCpu => &mut bridge_drag,
+        let samples = if info.gpu {
+            &mut gpu_drag
+        } else {
+            match info.path {
+                RenderPath::Bridge => &mut bridge_drag,
+                RenderPath::Native => &mut native_drag,
+            }
         };
         samples.push(visible_ms);
         if info.gpu_peak_bytes >= memory.gpu_peak_bytes {
@@ -875,12 +957,13 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
     }
-    let row = |path: RenderPath, times: &[f64]| {
+    let row = |label: &str, times: &[f64]| {
         let timings = if times.is_empty() { "unavailable".into() } else { stats(times) };
-        format!("{}\t{}x{}\t{}\t{timings}", path.label(), int_px.0, int_px.1, times.len())
+        format!("{}\t{}x{}\t{}\t{timings}", label, int_px.0, int_px.1, times.len())
     };
     Ok(format!(
         "path\tfit\tn\tslider input -> visible
+{}
 {}
 {}
 first_frame path={} fit={}x{} input_to_visible_ms={first_visible:.1} engine_init_ms={init_ms:.1} load_and_render_ms={load_ms:.1} render_ms={render_ms:.1} prefix_taps={} prefix_uploads={}
@@ -893,7 +976,7 @@ slider input -> first visible frame (live drag frame {}x{}, full-window software
          compare open -> first tile (n=5): {}
          compare open -> all four tiles (n=5): {}
          {}",
-        row(RenderPath::Gpu, &gpu_drag), row(RenderPath::Bridge, &bridge_drag),
+        row("gpu", &gpu_drag), row("bridge", &bridge_drag), row("native", &native_drag),
         first.path.label(), first_px.0, first_px.1, first.prefix_taps, first.prefix_uploads,
         memory.gpu_resident_bytes, memory.gpu_peak_bytes, memory.readback_bytes,
         int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),

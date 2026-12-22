@@ -1,10 +1,11 @@
 use lx_app::controller::Controller;
-use lx_app::{data_dir, default_paths, headless, MainWindow, DEFAULT_RAW};
+use lx_app::{data_dir, default_paths, headless, ImportState, MainWindow, DEFAULT_RAW, MAP_WORKSPACE_LINK};
 use slint::ComponentHandle;
 use std::path::PathBuf;
 use std::time::Duration;
 
 fn main() -> std::process::ExitCode {
+    lx_app::crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match run(&args) {
         Ok(()) => 0,
@@ -52,29 +53,62 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", headless::run_bench(&raw_of(1))?);
             Ok(())
         }
-        Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)");
+        Some("--bench-fit-drag") => {
+            println!("{}", headless::run_fit_drag_bench(&raw_of(1))?);
             Ok(())
         }
-        _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }),
+        Some("--help") | Some("-h") => {
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
+            Ok(())
+        }
+        Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),
+        _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }, None),
     }
 }
 
-fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
+fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let paths = default_paths();
     let worker = lx_app::worker::Worker::spawn(paths.clone());
     lx_app::library_viewport::select_gui_backend()?;
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     worker.prepare_grade();
     let ctrl = Controller::new_started(&ui, paths, worker, Some(data_dir().join("latency.log")));
-    let first = raws[0].clone();
-    ctrl.set_photo_roll(raws);
-    ctrl.load(&first);
+    ctrl.show_startup_notices();
+    if let Some(first) = raws.first().cloned() {
+        ctrl.set_photo_roll(raws);
+        ctrl.load(&first);
+    }
+    if let Some(destination) = workspace {
+        lx_app::request_map_workspace(&ui, destination);
+    }
+    let close_after_import = std::rc::Rc::new(std::cell::Cell::new(false));
+    {
+        let weak = ui.as_weak();
+        let close_after_import = close_after_import.clone();
+        ui.window().on_close_requested(move || {
+            if let Some(ui) = weak.upgrade() {
+                let import = ui.global::<ImportState>();
+                if import.get_working() {
+                    close_after_import.set(true);
+                    import.invoke_cancel();
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
     let timer = slint::Timer::default();
     {
         let c = ctrl.clone();
+        let weak = ui.as_weak();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
             c.pump();
+            if close_after_import.get()
+                && weak.upgrade().is_some_and(|ui| !ui.global::<ImportState>().get_working())
+            {
+                close_after_import.set(false);
+                let _ = slint::quit_event_loop();
+            }
         });
     }
     ui.invoke_focus_keys();
@@ -85,6 +119,12 @@ fn run_gui(raws: Vec<PathBuf>) -> Result<(), String> {
     let mut menu_input = lx_app::WinitMenuInput::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        if let WindowEvent::DroppedFile(path) = event {
+            if let Some(path) = path.to_str() {
+                ui.global::<ImportState>().invoke_drop_path(path.into());
+            }
+            return EventResult::PreventDefault;
+        }
         menu_input.observe(&ui, event);
         if matches!(event, WindowEvent::Focused(false)) { ui.invoke_cancel_pan(); control = false; phased_scroll = false; }
         if let WindowEvent::ModifiersChanged(modifiers) = event { control = modifiers.state().control_key(); }

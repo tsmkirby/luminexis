@@ -1,0 +1,9 @@
+[package]
+name = "p536-defringe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lx-gc-defringe = { path = "../../ports/lx-gc-defringe" }
+lx-lensfun = { path = "../../ports/lx-lensfun" }
+lx-op-lens = { path = "../../ports/lx-op-lens" }

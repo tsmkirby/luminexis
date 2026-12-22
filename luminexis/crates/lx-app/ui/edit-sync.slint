@@ -1,0 +1,60 @@
+import { Button, CheckBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Tokens } from "tokens.slint";
+
+export struct EditGroupRow { label: string, checked: bool, available: bool }
+
+export global EditSyncState {
+    in-out property <bool> open;
+    in property <bool> busy;
+    in property <bool> auto-sync;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    in property <string> title;
+    in property <string> confirm-label;
+    in property <string> message;
+    in property <[EditGroupRow]> groups;
+    callback toggle(int, bool);
+    callback confirm();
+    callback cancel();
+}
+
+export component EditSyncDialog inherits Rectangle {
+    visible: EditSyncState.open;
+    background: #0008;
+    public function focus-dialog() { cancel-button.focus(); }
+    TouchArea {}
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { EditSyncState.cancel(); return accept; }
+            reject
+        }
+        Rectangle {
+            width: min(396px, parent.width - 32px);
+            height: contents.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Tokens.bg-panel;
+            border-color: Tokens.border-strong;
+            border-width: 1px;
+            border-radius: Tokens.radius;
+            TouchArea {}
+            contents := VerticalBox {
+                padding: 20px;
+                spacing: 8px;
+                Text { text: EditSyncState.title; color: Tokens.text; font-size: 20px; }
+                for group[i] in EditSyncState.groups: CheckBox {
+                    text: group.available ? group.label : group.label + " (unavailable)";
+                    checked: group.checked;
+                    enabled: group.available;
+                    toggled => { EditSyncState.toggle(i, self.checked); }
+                }
+                HorizontalBox {
+                    padding: 0px;
+                    Rectangle { horizontal-stretch: 1; }
+                    cancel-button := Button { text: "Cancel"; clicked => { EditSyncState.cancel(); } }
+                    Button { text: EditSyncState.confirm-label; clicked => { EditSyncState.confirm(); } }
+                }
+            }
+        }
+    }
+}

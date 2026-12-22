@@ -12,12 +12,15 @@ walkdir = "2.5"
 roxmltree = "0.21.3"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
-lx-dtbridge = { path = "../lx-dtbridge" }
 lx-chroma = { path = "../lx-chroma" }
-
+lx-exiv2 = { path = "../../../ports/lx-exiv2" }
+lx-jpeg = { path = "../../../ports/lx-jpeg" }
 
 tempfile = "3.27"
 
+[dev-dependencies]
+lx-dtbridge = { path = "../lx-dtbridge" }
+
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }

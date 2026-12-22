@@ -28,21 +28,28 @@ pub(super) fn decode(data: Buffer<'_>, image: &mut RawImage) -> Result<()> {
             if scan.frame.size != image.dimensions {
                 return Err(decoder_error("LJPEG frame does not match EXIF dimensions"));
             }
-            let table = scan.table(0)?;
+            let table = scan.table(0)?.huffman_lut();
             validate_difference_lengths(input, scan.frame.components[0].table)?;
             let mut pump = BitPump::new(data, BitOrder::Msb32)?;
             let initial = i32::from(scan.initial_predictor());
             let width = image.dimensions.x as usize;
-            for y in 0..image.dimensions.y as usize {
+            let height = image.dimensions.y as usize;
+            let stride = image.pitch() / 2;
+            let pixels = image.u16_storage_mut()?;
+            for y in 0..height {
                 let mut first = initial;
                 let mut second = initial;
-                let row = image.u16_row_mut(y, false)?;
-                for pair in row[..width].as_chunks_mut::<2>().0 {
-                    let first_len = table.decode_msb(&mut pump)? as u8;
-                    let second_len = table.decode_msb(&mut pump)? as u8;
+                let row = &mut pixels[y * stride..y * stride + width];
+                for pair in row.as_chunks_mut::<2>().0 {
+                    pump.fill_huffman_msb32_wide()?;
+                    let first_len = table.decode_cached(&mut pump)? as u8;
+                    if pump.fill_level() < 32 {
+                        pump.fill_huffman_msb32()?;
+                    }
+                    let second_len = table.decode_cached(&mut pump)? as u8;
                     let bits = first_len + second_len;
                     if bits != 0 {
-                        pump.fill(bits)?;
+                        pump.fill_32()?;
                         let (a, b) = pump.get_filled_msb_pair(first_len, second_len);
                         first += difference(a as i32, first_len);
                         second += difference(b as i32, second_len);

@@ -1,10 +1,10 @@
 //! GPU preview for the app's existing local-exposure checkpoint.
 
-use crate::masks::{Coverage, same_mask};
+use crate::masks::{Coverage, CoverageCache, same_mask};
 use lx_core::ImageF32;
 use lx_mask::{BrushOp, Mode, Pos, Shape, Stroke};
 use lx_pipe::gpu::Core;
-use lx_semantic::masks::{Component, Layer, Source};
+use lx_semantic::masks::{Component, Layer, Source, tree_order};
 use slint::wgpu_30::wgpu::{self, util::DeviceExt};
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
@@ -21,6 +21,7 @@ pub(super) struct RenderedMask {
     pub uploaded: u64,
     pub dirty_pixels: u64,
     pub rerendered: u64,
+    pub coverage: CoverageCache,
 }
 
 pub(super) struct MaskFit {
@@ -32,10 +33,13 @@ pub(super) struct MaskFit {
     lut: wgpu::Buffer,
     base: Option<(Arc<ImageF32>, wgpu::Buffer)>,
     layers: Vec<CachedLayer>,
+    grouped: bool,
+    coverage: CoverageCache,
 }
 
 struct CachedLayer {
     layer: Layer,
+    enabled: bool,
     coverage: wgpu::Buffer,
     brush: Option<Brush>,
     output: Option<wgpu::Buffer>,
@@ -74,9 +78,9 @@ impl MaskFit {
     pub(super) fn supports(core: &Core, source: &ImageF32, layers: &[Layer]) -> bool {
         source.data.len() as u64 * 4
             <= u64::from(core.device.limits().max_storage_buffer_binding_size)
-            && layers
-                .iter()
-                .all(|layer| !layer.enabled || layer.adjustments.sharpening == 0.0)
+            && tree_order(layers).into_iter().all(|(index, _, enabled)| {
+                !enabled || layers[index].adjustments.sharpening == 0.0
+            })
     }
 
     pub(super) fn new(core: Core, lut: &[u8]) -> Self {
@@ -107,6 +111,8 @@ impl MaskFit {
             core,
             base: None,
             layers: Vec::new(),
+            grouped: false,
+            coverage: CoverageCache::default(),
         }
     }
 
@@ -132,6 +138,12 @@ impl MaskFit {
                 upload(device, bytemuck::cast_slice(&source.data)),
             ));
             self.layers.clear();
+            self.coverage = CoverageCache::default();
+        }
+        let grouped = layers.iter().any(|layer| layer.group);
+        if self.grouped != grouped {
+            self.layers.clear();
+            self.grouped = grouped;
         }
         let (_, mut input) = self.base.as_ref().unwrap().clone();
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -140,9 +152,13 @@ impl MaskFit {
         let mut upstream_changed = false;
         let mut overlays = Vec::new();
         let previous = std::mem::take(&mut self.layers);
+        let order = tree_order(layers);
+        let group_members_changed = grouped && (order.len() != previous.len()
+            || order.iter().zip(&previous).any(|(&(index, _, _), old)| !same_mask(&old.layer, &layers[index])));
         let mut previous = previous.into_iter();
         let mut next = Vec::with_capacity(layers.len());
-        for (index, layer) in layers.iter().enumerate() {
+        for (index, _, enabled) in order {
+            let layer = &layers[index];
             let candidate = previous.next();
             if candidate
                 .as_ref()
@@ -154,14 +170,16 @@ impl MaskFit {
             let reused_mask_changed = layer.components.iter().any(|component| {
                 matches!(component.source, Source::Reuse { layer } if changed_masks.contains(&layer))
             });
-            let mask_changed =
-                reused_mask_changed || old.as_ref().is_none_or(|old| !same_mask(&old.layer, layer));
+            let mask_changed = group_members_changed
+                || reused_mask_changed || old.as_ref().is_none_or(|old| !same_mask(&old.layer, layer));
             if mask_changed {
                 changed_masks.insert(layer.id);
             }
-            let brush = trailing_brush(layer);
+            // The group union needs the complete raster of each child.
+            let brush = if grouped { None } else { trailing_brush(layer) };
             let coverage = if let Some(old) = old.as_ref().filter(|old| {
                 !reused_mask_changed
+                    && !group_members_changed
                     && (!mask_changed
                         || (brush.is_some()
                             && brush_prefix(&old.layer) == brush_prefix(layer)
@@ -248,15 +266,14 @@ impl MaskFit {
                 });
                 Brush { weights, texture }
             });
-            let active =
-                layer.enabled && layer.adjustments.exposure != 0.0 && !layer.components.is_empty();
+            let active = enabled && layer.adjustments.exposure != 0.0 && layer.has_coverage();
             let old_output = old.as_ref().and_then(|old| old.output.as_ref());
             let output = if active {
                 let changed = upstream_changed
                     || mask_changed
                     || old_output.is_none()
                     || old.as_ref().is_some_and(|old| {
-                        old.layer.adjustments.exposure != layer.adjustments.exposure
+                        old.enabled != enabled || old.layer.adjustments.exposure != layer.adjustments.exposure
                     });
                 let dst = old_output
                     .cloned()
@@ -304,12 +321,14 @@ impl MaskFit {
             };
             next.push(CachedLayer {
                 layer: layer.clone(),
+                enabled,
                 coverage,
                 brush,
                 output,
             });
         }
         self.layers = next;
+        cpu.retain(layers, &mut self.coverage);
         let display = texture(device, size);
         dispatch(
             device,
@@ -339,6 +358,7 @@ impl MaskFit {
             uploaded,
             dirty_pixels,
             rerendered,
+            coverage: self.coverage.clone(),
         })
     }
 }
@@ -552,6 +572,37 @@ mod tests {
             "Fit CPU/GPU exposure and brush: {} float lanes, max absolute error {worst}",
             source.data.len() * 5
         );
+        assert!(worst <= 1e-5, "max absolute error {worst}");
+    }
+
+    #[test]
+    fn grouped_exposure_matches_cpu_when_members_move() {
+        let core = Core::headless().unwrap();
+        let mut gpu = MaskFit::new(core, crate::display::EncodeLut::new().codes());
+        let source = Arc::new(ImageF32::new(160, 96, 4, [0.2, 0.16, 0.12, 0.8].repeat(160 * 96)).unwrap());
+        let mut layers = [Layer::group(1), Layer::group(2), Layer::new(3), Layer::new(4)];
+        layers[1].parent = Some(1);
+        layers[2].parent = Some(2);
+        for (index, x) in [(2, 0.42), (3, 0.6)] {
+            layers[index].components.push(Component::new(Source::Circle {
+                center: [x, 0.48], radius: 0.18, feather: 0.12,
+            }));
+        }
+        for (index, exposure) in [0.6, 0.4, -0.3, 0.7].into_iter().enumerate() {
+            layers[index].adjustments.exposure = exposure;
+        }
+        let mut worst = 0.0f32;
+        for parent in [None, Some(1), Some(2), None] {
+            layers[3].parent = parent;
+            gpu.render(source.clone(), &layers).unwrap();
+            let actual = read_output(&gpu, 3);
+            let reference = crate::masks::apply(&source, &layers).unwrap();
+            for (actual, expected) in actual.iter().zip(&reference.data) {
+                assert!(actual.is_finite() && expected.is_finite());
+                worst = worst.max((actual - expected).abs());
+            }
+        }
+        eprintln!("Grouped exposure GPU twin: {} lanes, max error {worst}", source.data.len() * 4);
         assert!(worst <= 1e-5, "max absolute error {worst}");
     }
 }

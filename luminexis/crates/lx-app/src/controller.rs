@@ -8,8 +8,10 @@ mod export;
 mod print;
 mod slideshow;
 mod loupe;
+#[cfg(feature = "map-workspace")]
 mod map;
 mod menu;
+mod import;
 mod mixer_auto;
 pub(crate) mod library;
 mod photo_controls;
@@ -17,7 +19,9 @@ mod rendering;
 mod settings;
 mod sharpening;
 mod defringe;
+mod geometry;
 mod v2;
+mod edit_sync;
 
 use crate::edit::History;
 use crate::edit_storage::{EditStorage, Event as EditEvent};
@@ -86,8 +90,10 @@ pub struct Controller {
     band_dots: Rc<VecModel<BandDot>>,
     touch_sample_path: PathBuf,
     library: RefCell<Option<library::LibraryController>>,
+    import: RefCell<import::ImportController>,
     library_store: RefCell<Option<PathBuf>>,
     edit_storage: RefCell<EditStorage>,
+    edit_sync: RefCell<edit_sync::EditSync>,
     edit_key: Cell<u64>,
     active_edit_key: Cell<Option<u64>>,
     edit_save_error: RefCell<Option<String>>,
@@ -96,10 +102,12 @@ pub struct Controller {
     print: RefCell<print::PrintController>,
     slideshow: RefCell<slideshow::Workspace>,
     color: RefCell<color::Workspace>,
+    #[cfg(feature = "map-workspace")]
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     masks: RefCell<masks::Panel>,
+    geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
 }
 
@@ -116,8 +124,10 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
+        && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
+        && a.geometry() == b.geometry()
         && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
 }
@@ -293,10 +303,12 @@ impl Controller {
             sharpening_preview: Cell::new(None),
             touch_sample_path: touch_sample_path.clone(),
             library: RefCell::new(None),
+            import: RefCell::default(),
             library_store: RefCell::new(std::env::var_os("LX_LIBRARY_STORE").map(PathBuf::from)
                 .or_else(|| (offscreen || std::env::var_os("LX_DATA").is_some()).then(|| paths.config.join("library")))
                 .or_else(|| lx_library::Catalogue::default_store().ok())),
             edit_storage: RefCell::new(EditStorage::new()),
+            edit_sync: RefCell::new(edit_sync::EditSync::default()),
             edit_key: Cell::new(0),
             active_edit_key: Cell::new(None),
             edit_save_error: RefCell::new(None),
@@ -307,7 +319,9 @@ impl Controller {
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             masks: RefCell::default(),
+            geometry_drag: Cell::new(None),
             color: RefCell::default(),
+            #[cfg(feature = "map-workspace")]
             map: RefCell::default(),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -397,6 +411,7 @@ impl Controller {
     fn wire(self: &Rc<Self>, ui: &MainWindow) {
         self.wire_sharpening(ui);
         self.wire_defringe(ui);
+        self.wire_geometry(ui);
         let c = self.clone();
         ui.on_control_live(move |i, v| c.control_live(i as usize, v as f64));
         let c = self.clone();
@@ -427,13 +442,94 @@ impl Controller {
         self.wire_harmony(ui);
         self.wire_color(ui);
         self.wire_library(ui);
+        self.wire_import(ui);
+        #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
+        #[cfg(not(feature = "map-workspace"))]
+        {
+            let c = self.clone();
+            ui.global::<crate::MapState>().on_open(move || {
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<crate::MapState>().set_active(false);
+                    if ui.get_slideshow_mode() {
+                        ui.global::<crate::SlideshowState>().invoke_close();
+                    }
+                    ui.set_print_mode(false);
+                    ui.set_color_mode(false);
+                    ui.global::<crate::ExportState>().invoke_close(0);
+                    if !ui.get_library_mode() {
+                        c.toggle_library();
+                    }
+                }
+            });
+        }
         self.wire_menu(ui);
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_third_party_notices(include_str!("../../../../docs/THIRD_PARTY.md").into());
+        self.wire_edit_sync(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
+        let c = self.clone();
+        ui.on_notice_open(move || {
+            if let Err(error) = crate::crash::open_crashes_folder() {
+                c.show_error(&format!("Could not open the crash folder: {error}"));
+            }
+        });
+        let c = self.clone();
+        ui.on_notice_dismiss(move || {
+            crate::crash::dismiss_notice();
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_notice("".into());
+                ui.set_notice_open_folder(false);
+            }
+        });
+    }
+
+    pub fn show_startup_notices(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if let Some(backend) = crate::library_viewport::render_backend() {
+            ui.set_notice(backend.message.into());
+            ui.set_notice_open_folder(false);
+        }
+        if let Some(crash) = crate::crash::startup_notice() {
+            let current = ui.get_notice();
+            let text = if current.is_empty() {
+                crash
+            } else {
+                format!("{current} {crash}")
+            };
+            ui.set_notice(text.into());
+            ui.set_notice_open_folder(true);
+        }
+    }
+
+    fn backup_catalogue(&self) {
+        let result = (|| -> Result<std::path::PathBuf, String> {
+            self.ensure_library().map_err(|error| error.to_string())?;
+            let library = self.library.borrow();
+            let catalogue = library
+                .as_ref()
+                .ok_or_else(|| "The catalogue is not open".to_string())?;
+            catalogue.model.catalogue.backup().map_err(|error| error.to_string())
+        })();
+        if let Some(ui) = self.ui.upgrade() {
+            match result {
+                Ok(path) => {
+                    let message = format!("Catalogue backed up to {}", path.display());
+                    ui.set_notice(message.clone().into());
+                    ui.global::<crate::LibraryState>().set_message(message.into());
+                }
+                Err(error) => {
+                    let message = format!("Catalogue backup failed: {error}");
+                    ui.set_notice(message.clone().into());
+                    ui.global::<crate::LibraryState>().set_message(message.into());
+                }
+            }
+        }
     }
 
     pub fn load(&self, raw: &Path) {
+        if self.settings_busy() { return; }
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -441,6 +537,7 @@ impl Controller {
         if !self.begin_photo_load(raw) { return; }
         self.stale_mixer_auto("Loading photo…");
         self.reset_masks();
+        self.geometry_drag.set(None);
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
         self.reset_loupe(raw);
@@ -449,6 +546,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
             ui.set_defringe_picking(false);
+            ui.set_geometry_open(false);
             ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
             ui.set_has_image(false);
@@ -489,7 +587,7 @@ impl Controller {
 
     pub fn is_loaded(&self) -> bool {
         let i = self.inner.borrow();
-        i.history.is_some() && !i.shell.loading()
+        i.history.is_some() && !i.shell.loading() && !self.settings_busy()
     }
     /// A snapshot of the current semantic state.
     pub fn state(&self) -> SemanticState {
@@ -549,6 +647,7 @@ impl Controller {
 
     fn log_line(&self, line: &str) {
         eprintln!("{line}");
+        crate::crash::log(line);
         if let Some(f) = self.inner.borrow_mut().log.as_mut() {
             let _ = writeln!(f, "{line}");
         }
@@ -639,11 +738,9 @@ impl Controller {
     }
 
     pub fn control_reset(&self, idx: usize) {
-        if idx >= ALL.len() {
-            return;
+        if let Some(&id) = ALL.get(idx) {
+            self.edit(|state| state.reset(id));
         }
-        let n = spec(ALL[idx]).neutral;
-        self.control_commit(idx, n);
     }
 
     pub fn control_typed(&self, idx: usize, text: &str) {
@@ -736,7 +833,7 @@ impl Controller {
                 }
                 Command::ResetAll => {
                     self.edit(|s| s.reset_all());
-                    CmdOutcome::Applied("All Basic controls reset".into())
+                    CmdOutcome::Applied("Basic and Detail controls reset".into())
                 }
                 Command::Search(t) => match best_match(&t) {
                     Some(i) => {
@@ -764,6 +861,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        if self.batch_history(true, false) { return; }
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
         if let Some(s) = s {
@@ -773,6 +871,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        if self.batch_history(false, false) { return; }
         if !self.is_loaded() { return; }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
         if let Some(s) = s {
@@ -845,7 +944,7 @@ impl Controller {
             Command::Preset(p) => format!("Set White Balance to {}", p.label()),
             Command::Reset(c) => format!("Reset {}", spec(c).label),
             Command::ResetWb => "Reset White Balance".into(),
-            Command::ResetAll if !text.trim().is_empty() => "Reset all Basic controls".into(),
+            Command::ResetAll if !text.trim().is_empty() => "Reset Basic and Detail controls".into(),
             Command::Search(t) if !t.trim().is_empty() => match best_match(&t) {
                 Some(PRESET_ROW) => "Open White Balance".into(),
                 Some(i) => format!("Focus {}", spec(ALL[i]).label),
@@ -862,6 +961,12 @@ impl Controller {
 
     /// Record one edit, then reuse the displayed or in-flight full-fit render if it matches.
     fn commit_current(&self) {
+        if self.settings_busy() { return; }
+        let states = self.auto_sync_enabled().then(|| {
+            let inner = self.inner.borrow();
+            inner.history.as_ref().map(|history| (history.current(), inner.state.clone()))
+        }).flatten();
+        if states.is_some_and(|(before, next)| self.commit_auto_sync(&before, &next)) { return; }
         let mut i = self.inner.borrow_mut();
         let st = i.state.clone();
         if let Some(h) = i.history.as_mut() {
@@ -879,7 +984,8 @@ impl Controller {
     }
 
     fn sync_render(&self, full: bool, origin: Instant) {
-        let st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        let mut st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        self.geometry_preview(&mut st);
         let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
             (
@@ -939,6 +1045,7 @@ impl Controller {
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
     fn show_all(&self) {
+        self.show_geometry();
         self.show_masks();
         let sharpening_changed = self.show_sharpening();
         let defringe_changed = self.show_defringe();
@@ -1051,7 +1158,9 @@ impl Controller {
     pub fn pump(&self) -> bool {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
-        any |= self.pump_map();
+        any |= self.pump_import();
+        #[cfg(feature = "map-workspace")]
+        { any |= self.pump_map(); }
         any |= self.pump_export();
         any |= self.pump_print();
         any |= self.pump_slideshow();
@@ -1064,6 +1173,7 @@ impl Controller {
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
+                Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
                 Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history, prefetch_full } => {
                     self.set_loupe_prefetch(prefetch_full);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
@@ -1189,10 +1299,14 @@ impl Controller {
 
     fn pump_edit_storage(&self) -> bool {
         let mut changed = false;
-        let mut storage = self.edit_storage.borrow_mut();
-        while let Ok(event) = storage.events.try_recv() {
+        loop {
+            let event = {
+                let mut storage = self.edit_storage.borrow_mut();
+                let Ok(event) = storage.events.try_recv() else { break; };
+                storage.finished();
+                event
+            };
             changed = true;
-            storage.finished();
             match event {
                 EditEvent::Saved { store, id, edited } => self.library_edit_saved(&store, id, edited),
                 EditEvent::Failed { key, error } => {
@@ -1211,6 +1325,7 @@ impl Controller {
                     }
                 }
                 EditEvent::Skipped => {}
+                EditEvent::Batch(result) => self.finish_settings(*result),
             }
         }
         changed
@@ -1267,6 +1382,9 @@ impl Controller {
         }
         self.refresh_canvas();
         self.show_mask_overlay();
+        if settled {
+            self.request_mask_thumbnails();
+        }
         self.inner.borrow_mut().last_frame_info.image_handoff_ms = handoff_start.elapsed().as_secs_f64() * 1e3;
         let ms = input.map(|t| t.elapsed().as_secs_f64() * 1e3);
         if let Some(ms) = ms {

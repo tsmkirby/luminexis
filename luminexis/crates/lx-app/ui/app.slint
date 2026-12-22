@@ -1,6 +1,12 @@
 import { NavigatorMap } from "navigator.slint";
+import { AboutDialog } from "about.slint";
+import { EditGroupRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
+export { EditGroupRow, EditSyncState }
+import { CropOverlay, GeometryPanel } from "geometry.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
+import { ImportWindow, ImportState, ImportTile, ImportSourceRow } from "import.slint";
+export { ImportState, ImportTile, ImportSourceRow }
 import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
 import { PrintSpace, PrintState } from "print.slint";
@@ -16,7 +22,7 @@ import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
 import { Tab, ParamRow } from "widgets.slint";
 import { ScrollView, Palette } from "std-widgets.slint";
-import { MaskParameter, MasksPanel } from "masks.slint";
+import { MaskParameter, MasksPanel, MaskTreeRow } from "masks.slint";
 export { MaskParameter }
 import { MenuState, MenuGate } from "menu-state.slint";
 import { SystemMenu } from "system-menu.slint";
@@ -128,17 +134,31 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    // Compare the desired logical size against each PNG's physical size.
+    icon: 32px <= 32phx ? @image-url("../assets/brand/icon-32.png") :
+        32px <= 48phx ? @image-url("../assets/brand/icon-48.png") : @image-url("../assets/brand/icon-64.png");
+    in property <string> app-version;
+    in property <string> third-party-notices;
+    out property <string> about-license: "GPL-3.0";
+    out property <image> about-splash: @image-url("../assets/brand/splash.png");
+    out property <bool> about-open: about-dialog.visible;
+    in-out property <bool> about-notices-open;
+    public function open-about() {
+        root.about-notices-open = false;
+        about-dialog.visible = true;
+        about-dialog.focus-dialog();
+    }
+    title: ImportState.opened ? "LUMINEXIS - Import" : root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
     in-out property <bool> print-mode;
     in-out property <bool> slideshow-mode;
     in-out property <bool> color-mode;
-    in-out property <bool> map-mode;
+    out property <bool> map-mode: MapState.available && MapState.active;
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
-    property <bool> dark-widgets: root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
+    property <bool> dark-widgets: root.about-open || EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -166,7 +186,7 @@ export component MainWindow inherits Window {
     }
     out property <length> system-menu-height: MenuState.fallback ? 32px : 0px;
     out property <bool> system-menu-alt-available: MenuState.fallback && MenuState.open-index < 0
-        && !SlideshowState.playing && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
+        && !root.about-open && !SlideshowState.playing && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
     if MenuState.fallback && !SlideshowState.playing: SystemMenu {
         x: 0px; y: 0px; width: root.width; height: root.system-menu-height;
         item-enabled(gate) => { root.menu-enabled(gate) }
@@ -175,18 +195,19 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        if SlideshowState.playing { return false; }
+        if root.about-open || SlideshowState.playing || ImportState.opened { return false; }
         let library = root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
         let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let image = develop && root.has-image && !root.compare-open && !root.strip-open && !root.gesture-live;
-        if LibraryState.delete-open && library { return false; }
+        if (LibraryState.delete-open && library) || EditSyncState.open || EditSyncState.busy { return false; }
+        if gate == MenuGate.photo-settings { return image || (culling && LibraryState.selection-count > 0); }
         if gate == MenuGate.library { return culling; }
         if gate == MenuGate.selection { return culling && LibraryState.selection-count > 0; }
         if gate == MenuGate.removal { return culling && LibraryState.can-undo-removal; }
         if gate == MenuGate.import { return !LibraryState.importing; }
-        if gate == MenuGate.undo { return library ? culling && LibraryState.can-undo : image && root.edit-can-undo; }
-        if gate == MenuGate.redo { return library ? culling && LibraryState.can-redo : image && root.edit-can-redo; }
+        if gate == MenuGate.undo { return library ? culling && (LibraryState.can-undo || EditSyncState.can-undo) : image && (root.edit-can-undo || EditSyncState.can-undo); }
+        if gate == MenuGate.redo { return library ? culling && (LibraryState.can-redo || EditSyncState.can-redo) : image && (root.edit-can-redo || EditSyncState.can-redo); }
         if gate == MenuGate.develop { return develop; }
         if gate == MenuGate.image { return image; }
         if gate == MenuGate.zoom { return image && root.navigator-available; }
@@ -230,7 +251,8 @@ export component MainWindow inherits Window {
     property <length> stage-center-y: (canvas.height + (root.wide ? 0px : 36px)) / 2;
     property <length> stage-content-height: canvas.height - (root.wide ? 0px : 36px);
     property <bool> navigator-available: root.has-image && !root.library-mode && !root.compare-open && !root.strip-open;
-    out property <bool> navigator-active: root.navigator-available && root.zoomed;
+    in property <int> navigator-mode;
+    out property <bool> navigator-active: root.navigator-available && (root.navigator-mode == 1 || (root.navigator-mode == 0 && root.zoomed));
     in-out property <int> navigator-size: 188;
     callback navigator-size-selected(int);
     out property <length> navigator-x: navigator-map.absolute-position.x;
@@ -240,7 +262,7 @@ export component MainWindow inherits Window {
     out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
-    out property <bool> zoom-input-active: !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
+    out property <bool> zoom-input-active: !root.about-open && !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
     out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
     out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
     out property <bool> zoomed: root.zoom-level != 0 && !root.compare-open && !root.harmony-previewing && root.river-preview-index < 0 && (root.detail-width == 0 || root.actual-zoom > root.fit-scale + 0.0001);
@@ -356,6 +378,11 @@ export component MainWindow inherits Window {
     in property <image> loupe-image;
     in property <string> mask-scope: "Global";
     in property <[string]> mask-layers;
+    in property <[MaskTreeRow]> mask-tree;
+    in property <[image]> mask-thumbnails;
+    in property <[string]> mask-targets;
+    in-out property <int> mask-move-target;
+    in property <bool> mask-group-selected;
     in property <[string]> mask-components;
     in property <[MaskParameter]> mask-range-parameters;
     in property <[MaskParameter]> mask-adjustment-parameters;
@@ -429,6 +456,22 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-open;
     in-out property <bool> optics-open;
     in property <[RowData]> defringe-rows;
+    in-out property <bool> geometry-open;
+    in property <float> geometry-left;
+    in property <float> geometry-top;
+    in property <float> geometry-right: 1;
+    in property <float> geometry-bottom: 1;
+    in property <bool> geometry-locked;
+    in property <int> geometry-aspect;
+    in property <string> geometry-ratio;
+    in-out property <int> geometry-grid;
+    callback geometry-toggle();
+    callback geometry-orientation(int);
+    callback geometry-aspect-changed(int);
+    callback geometry-custom(string);
+    callback geometry-lock();
+    callback geometry-reset();
+    callback geometry-pointer(int, int, float, float);
     in property <int> defringe-changed;
     out property <bool> defringe-dragging;
     in-out property <bool> defringe-picking;
@@ -620,6 +663,10 @@ export component MainWindow inherits Window {
     callback river-restore(int);
     callback river-pin();
     callback roll-selected(int);
+    callback roll-select-modified(int, bool, bool);
+    callback settings-shortcut(string);
+    property <bool> edit-sync-open: EditSyncState.open;
+    changed edit-sync-open => { if self.edit-sync-open { sync-dialog.focus-dialog(); } }
     callback roll-visible(int, int);
     callback character-selected(int);
 
@@ -642,6 +689,7 @@ export component MainWindow inherits Window {
         if (n == 3) { root.compare-open-requested(); }
         if (n == 4) { root.range-on = !root.range-on; }
         if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
+        if (n == 6) { root.geometry-toggle(); }
     }
     in property <bool> has-image;
     in property <string> camera-title;
@@ -678,6 +726,10 @@ export component MainWindow inherits Window {
     in property <bool> before-ready;
     in property <string> message;
     in property <string> history-message;
+    in-out property <string> notice;
+    in-out property <bool> notice-open-folder;
+    callback notice-open();
+    callback notice-dismiss();
 
     in property <int> preset-current;
     property <int> preset-focus;
@@ -837,6 +889,8 @@ export component MainWindow inherits Window {
         x: 0px; y: root.system-menu-height; width: root.width; height: root.height - self.y;
         visible: !root.slideshow-mode;
         key-pressed(e) => {
+            if EditSyncState.busy { return accept; }
+            if EditSyncState.open { if e.text == Key.Escape { EditSyncState.cancel(); } return accept; }
             if e.modifiers.control && !e.modifiers.alt && !LibraryState.delete-open &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}") {
                 root.cmd-open = true;
@@ -867,6 +921,17 @@ export component MainWindow inherits Window {
                 if (e.text == Key.Escape || e.text == Key.F2) { root.color-mode = false; return accept; }
                 return reject;
             }
+            if e.modifiers.control && !LibraryState.delete-open {
+                if e.modifiers.shift && !e.modifiers.alt {
+                    if e.text == "c" || e.text == "C" || e.text == "\u{3}" { root.settings-shortcut("Copy Settings"); return accept; }
+                    if e.text == "v" || e.text == "V" || e.text == "\u{16}" { root.settings-shortcut("Paste Settings"); return accept; }
+                    if e.text == "s" || e.text == "S" || e.text == "\u{13}" { root.settings-shortcut("Sync Settings"); return accept; }
+                }
+                if e.modifiers.alt && !e.modifiers.shift {
+                    if e.text == "v" || e.text == "V" || e.text == "\u{16}" { root.settings-shortcut("Paste Previous"); return accept; }
+                    if e.text == "n" || e.text == "N" || e.text == "\u{e}" { root.settings-shortcut("Show / Hide Navigator"); return accept; }
+                }
+            }
             if (e.modifiers.control && e.modifiers.shift && (e.text == "e" || e.text == "E" || e.text == "\u{5}")) {
                 if (e.modifiers.alt) { ExportState.quick-export(root.library-mode ? 1 : 0); }
                 else { ExportState.open(root.library-mode ? 1 : 0); }
@@ -878,6 +943,13 @@ export component MainWindow inherits Window {
             }
             if (e.text == Key.F2) { root.toggle-library(); return accept; }
             if (root.library-mode) {
+                if e.modifiers.control && !e.modifiers.alt {
+                    if e.text == "z" || e.text == "Z" || e.text == "\u{1a}" { root.settings-shortcut(e.modifiers.shift ? "Redo" : "Undo"); return accept; }
+                    if e.text == "y" || e.text == "Y" || e.text == "\u{19}" { root.settings-shortcut("Redo"); return accept; }
+                }
+                if !e.modifiers.control && !e.modifiers.alt && (e.text == "[" || e.text == "]") {
+                    root.settings-shortcut(e.text == "[" ? "Undo" : "Redo"); return accept;
+                }
                 if (e.text == Key.Tab || e.text == Key.Alt) { return reject; }
                 if (e.text == "/") { LibraryState.focus-search = true; return accept; }
                 if (!e.modifiers.control && !e.modifiers.alt && (e.text == "f" || e.text == "F")) { LibraryState.filter-open = !LibraryState.filter-open; LibraryState.filter-facet(LibraryState.facet); return accept; }
@@ -925,7 +997,10 @@ export component MainWindow inherits Window {
                 }
             }
             if (root.strip-open) {
-                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "r" || e.text == "R")) { root.stage-action(3); return accept; }
+                if (!e.modifiers.control && !e.modifiers.alt && (e.text == "r" || e.text == "R")) {
+                    if e.modifiers.shift { root.stage-action(3); } else { root.geometry-toggle(); }
+                    return accept;
+                }
                 if (e.text == Key.Escape) { root.variation-close(); return accept; }
                 if (e.text == Key.Return) { root.variation-apply(root.strip-selected); return accept; }
                 if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
@@ -941,17 +1016,41 @@ export component MainWindow inherits Window {
                     return accept;
                 }
             }
+            if (root.masks-open && !root.cmd-open && !root.settings-open && !root.mini-open && e.text == Key.Escape) {
+                if (root.gesture-live && !root.mask-drawing) { root.canvas-release(false); }
+                else { root.mask-action("escape", 0); }
+                return accept;
+            }
+            if (!root.cmd-open && !root.settings-open && e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta) {
+                if (e.text == "W" || e.text == "w") { root.mask-action("toggle", 0); return accept; }
+                if (root.masks-open && !root.gesture-live && root.mask-license == "") {
+                    if (e.text == "M" || e.text == "m") { root.mask-action("new", 0); return accept; }
+                    if (e.text == "G" || e.text == "g") { root.mask-action("new-group", 0); return accept; }
+                    if (root.mask-group-selected && (e.text == "A" || e.text == "a")) { root.mask-action("add-mask", 0); return accept; }
+                }
+            }
             if (root.gesture-live) {
                 if (e.text == Key.Escape) { root.canvas-release(false); }
                 return accept;
             }
             if (e.text == Key.Escape && root.mini-open) { root.mini-open = false; keys.focus(); return accept; }
+            if (root.geometry-open && (e.text == Key.Escape || e.text == Key.Return)) {
+                root.geometry-toggle();
+                return accept;
+            }
             if (root.photo-mode == 3 && (e.text == Key.LeftArrow || e.text == Key.RightArrow)) {
                 root.colour-nudge(e.text == Key.RightArrow ? 1 : -1, e.modifiers.shift, e.modifiers.control, e.modifiers.alt);
                 return accept;
             }
             if (!e.modifiers.control && !e.modifiers.alt) {
-                if (e.text == "r" || e.text == "R") { root.stage-action(3); return accept; }
+                if (e.text == "r" || e.text == "R") {
+                    if e.modifiers.shift { root.stage-action(3); } else { root.geometry-toggle(); }
+                    return accept;
+                }
+                if root.geometry-open && (e.text == "o" || e.text == "O") {
+                    root.geometry-grid = mod(root.geometry-grid + 1, 3);
+                    return accept;
+                }
                 if (e.text == "y" || e.text == "Y") { root.stage-action(0); return accept; }
                 if (e.text == "j" || e.text == "J") { root.stage-action(1); return accept; }
                 if (e.text == "q" || e.text == "Q") { root.stage-action(4); return accept; }
@@ -1043,7 +1142,7 @@ export component MainWindow inherits Window {
                     export-tab := Tab { y: 9px; height: 30px; label: "Export"; accessible-role: button; accessible-label: "Export"; }
                     TouchArea { clicked => { ExportState.open(0); } }
                 }
-                Rectangle {
+                if MapState.available: Rectangle {
                     width: map-tab.preferred-width + 12px;
                     map-tab := Tab { y: 9px; height: 30px; label: "Map"; accessible-role: button; accessible-label: "Map"; }
                     TouchArea { clicked => { MapState.open(); } }
@@ -1112,7 +1211,7 @@ export component MainWindow inherits Window {
                 y: 10px; width: self.preferred-width;
                 visible: root.wide;
                 split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
-                compare: root.compare-open; range: root.range-on; surround: root.surround;
+                compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                 action(n) => { root.stage-action(n); }
             }
         }
@@ -1185,8 +1284,25 @@ export component MainWindow inherits Window {
                             border-radius: 3px;
                             bt := Text { text: root.before-ready ? "BEFORE" : "LOADING BEFORE"; color: #ffffff; font-size: Tokens.fs; horizontal-alignment: center; vertical-alignment: center; }
                         }
+                        if root.geometry-open && root.has-image && !root.zoomed && !root.before-view && !root.split && !root.compare-open: CropOverlay {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            left: root.geometry-left; top: root.geometry-top;
+                            right: root.geometry-right; bottom: root.geometry-bottom;
+                            grid: root.geometry-grid;
+                            drag(phase, handle, x, y) => { keys.focus(); root.geometry-pointer(phase, handle, x, y); }
+                        }
+                        if root.geometry-open && root.has-image: GeometryPanel {
+                            x: canvas.width - self.width - 12px; y: 82px;
+                            aspect: root.geometry-aspect; ratio: root.geometry-ratio; locked: root.geometry-locked;
+                            select-aspect(index) => { root.geometry-aspect-changed(index); }
+                            custom-aspect(value) => { root.geometry-custom(value); keys.focus(); }
+                            lock => { root.geometry-lock(); keys.focus(); }
+                            orient(action) => { root.geometry-orientation(action); keys.focus(); }
+                            reset => { root.geometry-reset(); keys.focus(); }
+                            done => { root.geometry-toggle(); }
+                        }
                         photo-touch := TouchArea {
-                            enabled: !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
+                            enabled: !root.geometry-open && !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
                             mouse-cursor: root.pan-live ? grabbing : root.space-held ? grab : default;
                             property <length> last-x;
                             property <length> last-y;
@@ -1505,7 +1621,7 @@ export component MainWindow inherits Window {
                             x: 14px; y: 12px; width: parent.width - 28px;
                             compact: root.width < 1350px;
                             split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
-                            compare: root.compare-open; range: root.range-on; surround: root.surround;
+                            compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                             action(n) => { root.stage-action(n); }
                         }
                         if root.river-preview-index >= 0 || root.harmony-previewing: Rectangle {
@@ -1527,11 +1643,6 @@ export component MainWindow inherits Window {
             Rectangle {
                 y: 0px; height: 59px;
                 Text { x: 16px; y: 25px; text: root.mask-scope; color: Tokens.text; font-size: 15px; font-weight: 600; }
-                Pill {
-                    y: 24px; width: self.preferred-width; x: parent.width - self.width - 12px;
-                    label: root.masks-open ? "Adjustments" : "Masks";
-                    activated => { root.masks-open = !root.masks-open; if (!root.masks-open) { root.mask-action("scope", -1); } }
-                }
                 Text {
                     visible: !root.masks-open;
                     y: 8px;
@@ -1546,10 +1657,18 @@ export component MainWindow inherits Window {
                     accessible-live-region: polite;
                 }
                 Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
+                Pill {
+                    y: 24px; width: self.preferred-width; x: parent.width - self.width - 12px;
+                    label: root.masks-open ? "Adjustments" : "Masks";
+                    enabled: root.has-image;
+                    tooltip: root.masks-open ? "Return to adjustments · Shift+W" : "Open Masks · Shift+W";
+                    activated => { root.mask-action("toggle", 0); }
+                }
             }
             if root.masks-open: MasksPanel {
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
-                layers: root.mask-layers; components: root.mask-components;
+                tree: root.mask-tree; components: root.mask-components; thumbnails: root.mask-thumbnails;
+                group-selected: root.mask-group-selected; targets: root.mask-targets; move-target <=> root.mask-move-target;
                 range-parameters: root.mask-range-parameters;
                 adjustment-parameters: root.mask-adjustment-parameters;
                 adjustment-group: root.mask-adjustment-group;
@@ -1629,6 +1748,10 @@ export component MainWindow inherits Window {
                             r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            Text { text: "Presence"; color: Tokens.text; font-weight: 600; }
+                            r10 := CtlRow { idx: 10; d: root.rows[10]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r11 := CtlRow { idx: 11; d: root.rows[11]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r12 := CtlRow { idx: 12; d: root.rows[12]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                         }
                         colour-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(1);
@@ -1745,7 +1868,7 @@ export component MainWindow inherits Window {
                                 }
                             }
                             RenderingAction {
-                                label: root.compare-open ? "Close comparison (R)" : "Compare characters (R)";
+                                label: root.compare-open ? "Close comparison (Shift+R)" : "Compare characters (Shift+R)";
                                 enabled: root.has-image; activated => { root.compare-open-requested(); }
                             }
                             Disclosure {
@@ -1967,7 +2090,7 @@ export component MainWindow inherits Window {
                 hover(n) => { root.river-hover(n); }
                 nearest(a, b, pitch, scale) => { root.river-nearest(a, b, pitch, scale) }
                 restore(n) => { root.river-restore(n); keys.focus(); }
-                select-photo(n) => { root.roll-selected(n); keys.focus(); }
+                select-photo(n, shift, control) => { root.roll-select-modified(n, shift, control); keys.focus(); }
                 visible-photos(first, count) => { root.roll-visible(first, count); }
                 Rectangle { y: 0px; height: 1px; background: Tokens.border; }
             }
@@ -2028,9 +2151,53 @@ export component MainWindow inherits Window {
                     }
                 }
                 Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }
+                Text { text: "Advanced"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Text { text: "Render engine"; color: Tokens.text; vertical-alignment: center; }
+                    Pill { label: "Bridge"; selected: true; enabled: false; }
+                    Pill { label: "Native"; enabled: false; }
+                }
                 if root.settings-message != "": Text {
                     text: root.settings-message; color: Tokens.text; wrap: word-wrap;
                 }
+            }
+        }
+        sync-dialog := EditSyncDialog { width: parent.width; height: parent.height; z: 20; }
+        if EditSyncState.busy: TouchArea { width: parent.width; height: parent.height; z: 19; }
+        if !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode && (EditSyncState.busy || EditSyncState.auto-sync || EditSyncState.message != ""): Rectangle {
+            x: 16px; y: parent.height - self.height - 12px; z: 5;
+            width: min(parent.width - 32px, sync-message.preferred-width + 24px);
+            height: sync-message.preferred-height + 12px;
+            border-radius: Tokens.radius;
+            background: Tokens.bg-panel;
+            sync-message := Text {
+                x: 12px; width: parent.width - 24px; y: 6px; wrap: word-wrap;
+                text: EditSyncState.busy ? "Working…" : EditSyncState.auto-sync && EditSyncState.message != "Auto Sync on" ? "Auto Sync on   " + EditSyncState.message : EditSyncState.message;
+                color: Tokens.text; font-size: 12px;
+            }
+        }
+        if root.notice != "": Rectangle {
+            x: 16px; y: parent.height - self.height - 12px; z: 6;
+            width: min(parent.width - 32px, 640px);
+            height: notice-text.preferred-height + 20px;
+            border-radius: Tokens.radius;
+            background: Tokens.bg-panel;
+            notice-text := Text {
+                x: 12px; y: 8px; width: parent.width - 168px; wrap: word-wrap;
+                text: root.notice; color: Tokens.text; font-size: 12px;
+            }
+            if root.notice-open-folder: Rectangle {
+                x: parent.width - 148px; y: 6px; width: 88px; height: 24px;
+                border-radius: 4px; background: Tokens.bg-raised;
+                Text { text: "Open folder"; color: Tokens.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.notice-open(); } }
+            }
+            Rectangle {
+                x: parent.width - 52px; y: 6px; width: 40px; height: 24px;
+                border-radius: 4px; background: Tokens.bg-raised;
+                Text { text: "Dismiss"; color: Tokens.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.notice-dismiss(); } }
             }
         }
         if root.cmd-open: Rectangle {
@@ -2068,6 +2235,20 @@ export component MainWindow inherits Window {
                 Text { text: "Enter to apply · Esc to close"; color: Tokens.text-dim; font-size: Tokens.fs; }
             }
         }
+    }
+    import-window := ImportWindow {
+        y: root.system-menu-height; width: root.width; height: root.height - self.y;
+        z: 19; visible: ImportState.opened;
+    }
+    public function focus-import() { import-window.focus-panel(); }
+    about-dialog := AboutDialog {
+        width: root.width; height: root.height; z: 30; visible: false;
+        splash: root.about-splash;
+        version: root.app-version;
+        license: root.about-license;
+        notices: root.third-party-notices;
+        notices-open <=> root.about-notices-open;
+        close => { self.visible = false; root.focus-keys(); }
     }
     slideshow-keys := FocusScope {
         x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;

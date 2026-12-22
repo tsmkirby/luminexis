@@ -22,6 +22,7 @@ pub mod lookup;
 pub mod metadata;
 pub mod oracle;
 pub mod parsers;
+mod pool;
 pub mod tiff;
 mod tiff_tags;
 pub mod uncompressed;

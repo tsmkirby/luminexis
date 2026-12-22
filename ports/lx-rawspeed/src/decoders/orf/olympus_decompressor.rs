@@ -4,72 +4,22 @@
 // Copyright (C) 2014-2015 Pedro Côrte-Real
 // Copyright (C) 2017-2024 Roman Lebedev
 
-use crate::bitstreams::{BitOrder, BitPump};
 use crate::common::{RawImage, RawImageType};
 use crate::decoders::decoder_error;
 use crate::io::ByteStream;
-use crate::Result;
+use crate::{Error, Result};
 
-#[derive(Clone, Copy, Default)]
-struct DifferenceDecoder {
-    magnitude: i32,
-    correction: i32,
-    small_count: i32,
-}
-
-impl DifferenceDecoder {
-    fn difference(&mut self, bits: &mut BitPump<'_>) -> Result<i32> {
-        bits.fill_32()?;
-        // Large magnitudes reset small_count, so widths above 14 always lose
-        // two bits here. The escape always has a positive high-bit count.
-        let bias = if self.small_count < 3 { 2 } else { 0 };
-        let active = u16::BITS - (self.magnitude as u16).leading_zeros();
-        let low_count = (active as i32 - bias).max(2 + bias) as u8;
-
-        let prefix = bits.peek_filled_msb(15);
-        let sign = -((prefix >> 14) as i32);
-        let low = ((prefix >> 12) & 3) as i32;
-        let zeros = ((prefix & 4095) as u16).leading_zeros() as u8 - 4;
-        let high = if zeros != 12 {
-            bits.skip_filled_msb(zeros + 4);
-            u32::from(zeros)
-        } else {
-            bits.skip_filled_msb(15);
-            let high_count = 15 - low_count;
-            let high = bits.peek_filled_msb(high_count);
-            bits.skip_filled_msb(1 + high_count);
-            high
-        };
-        let remainder = bits.peek_filled_msb(low_count);
-        bits.skip_filled_msb(low_count);
-        self.magnitude = ((high << low_count) | remainder) as i32;
-        let diff = (self.magnitude ^ sign) + self.correction;
-        self.correction = (diff * 3 + self.correction) >> 5;
-        self.small_count = if self.magnitude > 16 {
-            0
-        } else {
-            self.small_count + 1
-        };
-        Ok((diff * 4) | low)
+const LEADING_ZEROS: [u8; 4096] = {
+    let mut table = [0; 4096];
+    let mut value = 0;
+    while value < table.len() {
+        table[value] = (value as u16).leading_zeros() as u8 - 4;
+        value += 1;
     }
-}
+    table
+};
 
-fn predict(left: i32, up: i32, northwest: i32) -> i32 {
-    let left_delta = left - northwest;
-    let up_delta = up - northwest;
-    if (left_delta ^ up_delta) < 0 && left_delta != 0 && up_delta != 0 {
-        if left_delta.abs() > 32 || up_delta.abs() > 32 {
-            left + up_delta
-        } else {
-            (left + up) >> 1
-        }
-    } else if left_delta.abs() > up_delta.abs() {
-        left
-    } else {
-        up
-    }
-}
-
+#[inline(never)]
 pub(super) fn decompress(input: ByteStream<'_>, image: &mut RawImage) -> Result<()> {
     if image.cpp() != 1 || image.data_type() != RawImageType::U16 || image.bpp() != 2 {
         return Err(decoder_error("Unexpected component count / data type"));
@@ -83,49 +33,195 @@ pub(super) fn decompress(input: ByteStream<'_>, image: &mut RawImage) -> Result<
         )));
     }
     image.create_data()?;
-    let mut bits = BitPump::new(input.remaining_bytes(), BitOrder::Msb)?;
+    let input_bytes = input.remaining_bytes();
+    if input_bytes.len() < 4 {
+        return Err(Error::io("Bit stream size is smaller than MaxProcessBytes"));
+    }
+    // Zero padding lets the hot refill load a word without a tail branch.
+    let mut padded = vec![0u8; input_bytes.len() + 16];
+    padded[..input_bytes.len()].copy_from_slice(input_bytes);
+    let bytes = padded.as_slice();
     let width = dim.x as usize;
+    let height = dim.y as usize;
     let stride = image.pitch() / 2;
-    // Each CFA lane depends on samples two columns and two rows back.
     let pixels = image.u16_storage_mut()?;
-    for row in pixels.chunks_exact_mut(stride).take(2) {
-        let mut carry = [DifferenceDecoder::default(); 2];
-        let mut left = [0i32; 2];
-        for pair in row[..width].as_chunks_mut::<2>().0 {
-            for c in 0..2 {
-                pair[c] = (left[c] + carry[c].difference(&mut bits)?) as u16;
-                left[c] = i32::from(pair[c]);
-            }
-        }
-    }
-    for y in 2..dim.y as usize {
-        let (previous, current) = pixels.split_at_mut(y * stride);
-        let above = &previous[(y - 2) * stride..][..width];
-        let row = &mut current[..width];
-        let mut carry = [DifferenceDecoder::default(); 2];
-        let mut left = [0i32; 2];
-        let mut northwest = [0i32; 2];
-        for (group, (pair, above_pair)) in row
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(above.as_chunks::<2>().0)
-            .enumerate()
-        {
-            for c in 0..2 {
-                let up = i32::from(above_pair[c]);
-                let pred = if group == 0 {
-                    up
-                } else {
-                    predict(left[c], up, northwest[c])
+    let pixel_ptr = pixels.as_mut_ptr();
+    let mut position = 0usize;
+    let mut cache = 0u64;
+    let mut fill = 0u32;
+
+    macro_rules! refill {
+        () => {
+            if fill < 32 {
+                #[allow(unsafe_code)]
+                let word = unsafe {
+                    u32::from_be_bytes(
+                        bytes
+                            .as_ptr()
+                            .add(position)
+                            .cast::<[u8; 4]>()
+                            .read_unaligned(),
+                    )
                 };
-                pair[c] = (pred + carry[c].difference(&mut bits)?) as u16;
-                left[c] = i32::from(pair[c]);
-                northwest[c] = up;
+                cache |= u64::from(word) << (32 - fill);
+                fill += 32;
+                position += 4;
             }
+        };
+    }
+
+    macro_rules! next_difference {
+        ($magnitude:expr, $correction:expr, $small_count:expr) => {{
+            refill!();
+            let bias = if $small_count < 3 { 2 } else { 0 };
+            let magnitude = $magnitude as u16;
+            let active = if magnitude == 0 {
+                0
+            } else {
+                16 - magnitude.leading_zeros()
+            };
+            let low_count = (active as i32 - bias).max(2 + bias) as u32;
+            let prefix = (cache >> 49) as u32;
+            let sign = -((prefix >> 14) as i32);
+            let low = ((prefix >> 12) & 3) as i32;
+            #[allow(unsafe_code)]
+            let zeros = unsafe { *LEADING_ZEROS.get_unchecked((prefix & 4095) as usize) };
+            let high = if zeros != 12 {
+                let used = u32::from(zeros) + 4;
+                cache <<= used;
+                fill -= used;
+                u32::from(zeros)
+            } else {
+                cache <<= 15;
+                fill -= 15;
+                refill!();
+                let high_count = 15 - low_count;
+                let high = if high_count == 0 {
+                    0
+                } else {
+                    (cache >> (64 - high_count)) as u32
+                };
+                cache <<= 1 + high_count;
+                fill -= 1 + high_count;
+                high
+            };
+            if fill < low_count {
+                refill!();
+            }
+            let remainder = (cache >> (64 - low_count)) as u32;
+            cache <<= low_count;
+            fill -= low_count;
+            $magnitude = ((high << low_count) | remainder) as i32;
+            let diff = ($magnitude ^ sign) + $correction;
+            $correction = (diff * 3 + $correction) >> 5;
+            $small_count = if $magnitude > 16 { 0 } else { $small_count + 1 };
+            (diff * 4) | low
+        }};
+    }
+
+    macro_rules! predict {
+        ($left:expr, $up:expr, $northwest:expr) => {{
+            let left_delta = $left - $northwest;
+            let up_delta = $up - $northwest;
+            if (left_delta ^ up_delta) < 0 && left_delta != 0 && up_delta != 0 {
+                if left_delta.abs() > 32 || up_delta.abs() > 32 {
+                    $left + up_delta
+                } else {
+                    ($left + $up) >> 1
+                }
+            } else if left_delta.abs() > up_delta.abs() {
+                $left
+            } else {
+                $up
+            }
+        }};
+    }
+
+    for y in 0..2.min(height) {
+        let mut magnitude0 = 0i32;
+        let mut correction0 = 0i32;
+        let mut small0 = 0i32;
+        let mut magnitude1 = 0i32;
+        let mut correction1 = 0i32;
+        let mut small1 = 0i32;
+        let mut left0 = 0i32;
+        let mut left1 = 0i32;
+        let mut x = 0;
+        while x < width {
+            let sample0 =
+                left0.wrapping_add(next_difference!(magnitude0, correction0, small0)) as u16;
+            #[allow(unsafe_code)]
+            unsafe {
+                *pixel_ptr.add(y * stride + x) = sample0;
+            }
+            left0 = i32::from(sample0);
+            let sample1 = left1.wrapping_add(next_difference!(magnitude1, correction1, small1)) as u16;
+            #[allow(unsafe_code)]
+            unsafe {
+                *pixel_ptr.add(y * stride + x + 1) = sample1;
+            }
+            left1 = i32::from(sample1);
+            x += 2;
         }
     }
-    Ok(())
+
+    for y in 2..height {
+        let mut magnitude0 = 0i32;
+        let mut correction0 = 0i32;
+        let mut small0 = 0i32;
+        let mut magnitude1 = 0i32;
+        let mut correction1 = 0i32;
+        let mut small1 = 0i32;
+        #[allow(unsafe_code)]
+        let up0 = i32::from(unsafe { *pixel_ptr.add((y - 2) * stride) });
+        let sample0 = up0.wrapping_add(next_difference!(magnitude0, correction0, small0)) as u16;
+        #[allow(unsafe_code)]
+        unsafe {
+            *pixel_ptr.add(y * stride) = sample0;
+        }
+        #[allow(unsafe_code)]
+        let up1 = i32::from(unsafe { *pixel_ptr.add((y - 2) * stride + 1) });
+        let sample1 = up1.wrapping_add(next_difference!(magnitude1, correction1, small1)) as u16;
+        #[allow(unsafe_code)]
+        unsafe {
+            *pixel_ptr.add(y * stride + 1) = sample1;
+        }
+        let mut left0 = i32::from(sample0);
+        let mut left1 = i32::from(sample1);
+        let mut northwest0 = up0;
+        let mut northwest1 = up1;
+        let mut x = 2;
+        while x < width {
+            let index = y * stride + x;
+            #[allow(unsafe_code)]
+            let up0 = i32::from(unsafe { *pixel_ptr.add(index - 2 * stride) });
+            let pred0 = predict!(left0, up0, northwest0);
+            let sample0 = pred0.wrapping_add(next_difference!(magnitude0, correction0, small0)) as u16;
+            #[allow(unsafe_code)]
+            unsafe {
+                *pixel_ptr.add(index) = sample0;
+            }
+            left0 = i32::from(sample0);
+            northwest0 = up0;
+            #[allow(unsafe_code)]
+            let up1 = i32::from(unsafe { *pixel_ptr.add(index - 2 * stride + 1) });
+            let pred1 = predict!(left1, up1, northwest1);
+            let sample1 = pred1.wrapping_add(next_difference!(magnitude1, correction1, small1)) as u16;
+            #[allow(unsafe_code)]
+            unsafe {
+                *pixel_ptr.add(index + 1) = sample1;
+            }
+            left1 = i32::from(sample1);
+            northwest1 = up1;
+            x += 2;
+        }
+    }
+
+    if position > input_bytes.len().saturating_add(8) {
+        Err(Error::io("Buffer overflow read in BitStreamer"))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

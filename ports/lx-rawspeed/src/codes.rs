@@ -197,6 +197,12 @@ impl HuffmanLut<'_> {
     #[inline(always)]
     pub(crate) fn decode<const JPEG: bool>(self, pump: &mut BitPump<'_>) -> Result<i32> {
         pump.fill_huffman::<JPEG>()?;
+        self.decode_cached(pump)
+    }
+
+    /// Decode after the caller has already filled at least 32 bits.
+    #[inline(always)]
+    pub(crate) fn decode_cached(self, pump: &mut BitPump<'_>) -> Result<i32> {
         let index = pump.peek_filled_msb(LUT_BITS) as usize;
         debug_assert!(index < self.entries.len());
         // The top eleven bits are always in the fixed 2048-entry table.

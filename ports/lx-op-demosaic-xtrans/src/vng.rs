@@ -316,9 +316,23 @@ pub fn vng_bayer(
     filters: u32,
     linear_only: bool,
 ) {
+    let filters4 = filters | if filters & 3 == 1 { 0x03030303 } else { 0x0c0c0c0c };
+    vng_bayer_planes(out, input, width, height, filters4, linear_only, true);
+}
+
+/// Keep the original four CFA planes for the CYGM camera conversion.
+pub fn vng_four_color_bayer(
+    out: &mut [f32], input: &[f32], width: usize, height: usize, filters: u32,
+) {
+    vng_bayer_planes(out, input, width, height, filters, false, false);
+}
+
+fn vng_bayer_planes(
+    out: &mut [f32], input: &[f32], width: usize, height: usize, filters4: u32,
+    linear_only: bool, mix_greens: bool,
+) {
     assert_eq!(input.len(), width * height);
     assert_eq!(out.len(), input.len() * 4);
-    let filters4 = filters | if filters & 3 == 1 { 0x03030303 } else { 0x0c0c0c0c };
     let color = |y: i32, x: i32| ((filters4 >> ((((y * 2) & 14) + (x & 1)) * 2)) & 3) as usize;
     let (w, h) = (width as i32, height as i32);
     let mut linear = vec![[0.0; 4]; input.len()];
@@ -363,7 +377,8 @@ pub fn vng_bayer(
                 } else {
                     linear[index as usize]
                 };
-                pixel.copy_from_slice(&[r.max(0.0), (0.5 * (g1 + g2)).max(0.0), b.max(0.0), 0.0]);
+                let planes = if mix_greens { [r, 0.5 * (g1 + g2), b, 0.0] } else { [r, g1, b, g2] };
+                pixel.copy_from_slice(&planes.map(|value| value.max(0.0)));
             }
         }
     });

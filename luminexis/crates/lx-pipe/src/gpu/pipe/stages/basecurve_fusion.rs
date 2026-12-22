@@ -88,9 +88,9 @@ impl Fusion {
     }
 
     pub(super) fn new(device: &wgpu::Device) -> Self {
-        let code = include_str!("../../basecurve_fusion.wgsl");
+        let code = super::fusion_wgsl(device);
         let make = |entry, bindings: &[(u32, bool)]| {
-            build_stage_with_rounding(device, entry, code, entry, bindings, true)
+            build_stage_with_rounding(device, entry, &code, entry, bindings, true)
         };
         let reduce = &[(0, true), (1, false), (3, true)];
         let expand = &[(1, false), (2, true), (3, true)];
@@ -98,7 +98,7 @@ impl Fusion {
             curve: build_stage_with_rounding(
                 device,
                 "fusion_curve",
-                super::BASE_WGSL,
+                &super::base_wgsl(device),
                 "fusion_curve",
                 &[(0, true), (1, false), (2, true), (3, true)],
                 true,

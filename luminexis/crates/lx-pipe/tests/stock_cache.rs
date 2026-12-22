@@ -1,0 +1,61 @@
+//! Cached native stock renders must stay bit-identical to the uncached pipe,
+//! and later-stage edits must not rebuild RAW or demosaic checkpoints.
+
+use lx_pipe::raw_input;
+use lx_pipe::raw_prefix::{render_stock, render_stock_cached, StockCache};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+const NIKON: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\corpus\d750.nef");
+
+fn hash_file(path: &Path) -> Vec<u8> {
+    Sha256::digest(std::fs::read(path).unwrap()).to_vec()
+}
+
+fn bits(image: &lx_core::ImageF32) -> Vec<u32> {
+    image.data.iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+fn stock_cache_matches_uncached_and_survives_exposure() {
+    let path = Path::new(NIKON);
+    let before = hash_file(path);
+    let source = raw_input::open(path, 1).expect("open D750");
+    let mut history = source.history(Default::default()).expect("history");
+    let fit = Some([1600, 1600]);
+    let mut cache = StockCache::default();
+
+    let fresh = render_stock(&source, &history, fit).expect("uncached stock");
+    let cached = render_stock_cached(&mut cache, &source, &history, fit).expect("cached stock");
+    assert_eq!(bits(&fresh), bits(&cached));
+    assert_eq!(cache.raw_renders, 1);
+    assert_eq!(cache.demosaic_renders, 1);
+    assert_eq!(cache.prefix_renders, 1);
+
+    let again = render_stock_cached(&mut cache, &source, &history, fit).expect("stock hit");
+    assert_eq!(bits(&fresh), bits(&again));
+    assert_eq!(cache.raw_renders, 1);
+    assert_eq!(cache.demosaic_renders, 1);
+    assert_eq!(cache.prefix_renders, 1);
+
+    let loaded = history.get_param("exposure", "exposure").unwrap_or(0.7);
+    history.set_param("exposure", "exposure", loaded + 0.5).expect("exposure");
+    let exposed_fresh = render_stock(&source, &history, fit).expect("uncached exposure");
+    let exposed_cached = render_stock_cached(&mut cache, &source, &history, fit).expect("cached exposure");
+    assert_eq!(bits(&exposed_fresh), bits(&exposed_cached));
+    assert_ne!(bits(&fresh), bits(&exposed_fresh));
+    assert_eq!(cache.raw_renders, 1, "exposure must not rebuild the RAW prefix");
+    assert_eq!(cache.demosaic_renders, 1, "exposure must not rebuild demosaic");
+    assert_eq!(cache.prefix_renders, 2);
+
+    history.set_param("exposure", "exposure", loaded).expect("restore exposure");
+    if history.get_param("colorbalancergb", "contrast").is_ok() {
+        history.set_param("colorbalancergb", "contrast", 0.2).ok();
+        let contrast_fresh = render_stock(&source, &history, fit).expect("uncached contrast");
+        let contrast_cached = render_stock_cached(&mut cache, &source, &history, fit).expect("cached contrast");
+        assert_eq!(bits(&contrast_fresh), bits(&contrast_cached));
+        assert_eq!(cache.demosaic_renders, 1, "contrast must not rebuild demosaic");
+    }
+
+    assert_eq!(before, hash_file(path), "source RAW changed");
+}
