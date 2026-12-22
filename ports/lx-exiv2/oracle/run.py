@@ -19,7 +19,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 CRATE = ROOT / "ports/lx-exiv2"
-TARGET = Path("D:/Dev-temp/luminexis/P4-97/target")
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "D:/Dev-temp/luminexis/P8-06/target"))
 UCRT = Path("C:/msys64/ucrt64")
 DLL = UCRT / "bin/libexiv2-28.dll"
 DLL_HASH = "b967ed5786276b24816a41370f817a49e503131148ddc28a6c7a5c1cfc7bdb94"
@@ -263,7 +263,7 @@ def image_fixtures(oracle, probe, work, env):
     print("Image oracle 4 formats, 8 create and 8 modify writes, exact repeats per stage", flush=True)
 
 
-def corpus(oracle, probe, work, env):
+def corpus(oracle, probe, work, env, *, native_audit=False, strict_replay=True):
     roots = [ROOT / "bench/work/corpus", Path("C:/Dev/LUMINEXIS_data/corpus")]
     paths = []
     for root in roots:
@@ -274,18 +274,30 @@ def corpus(oracle, probe, work, env):
         paths.extend(files)
 
     def capture(path):
-        result = run([oracle, "dump-model", path], env=env, statuses=(0, 2), timeout=60)
+        result = run([oracle, "dump-model", path], env=env, statuses=(0, 2), timeout=180)
         rows = result.stdout.splitlines(keepends=True)
         lines = [row.rstrip(b"\r\n") for row in rows if not row.startswith(b"MODEL\t")]
         if not lines or (result.returncode == 0 and not lines[-1].startswith(b"PACKET\t")):
             raise RuntimeError(f"Incomplete capture for {path}")
         counts = Counter(line[:1].decode() for line in lines if line[:2] in (b"E\t", b"I\t", b"X\t"))
         errors = [line.decode() for line in lines if line.startswith(b"ERROR\t")]
-        model = replay_model(probe, env, [row.rstrip(b"\r\n") for row in rows], path)
-        tiff = compare_dng_exif(probe, env, lines, path) if path.suffix.lower() == ".dng" else None
+        model = {}
+        replay_error = ""
+        if strict_replay:
+            try:
+                model = replay_model(probe, env, [row.rstrip(b"\r\n") for row in rows], path)
+            except AssertionError as error:
+                if not native_audit:
+                    raise
+                replay_error = str(error)
+        if native_audit:
+            tiff = compare_native_exif(probe, env, lines, path) if result.returncode == 0 else None
+        else:
+            tiff = compare_native_exif(probe, env, lines, path, command="tiff") if path.suffix.lower() == ".dng" else None
         digest = hashlib.sha256(b"".join(row for row in rows if not row.startswith(b"MODEL\t")))
         return {"path": str(path), "status": result.returncode, "counts": counts, "errors": errors,
-                "digest": digest.hexdigest(), "model": model, "native_tiff_exif": tiff}
+                "digest": digest.hexdigest(), "model": model, "replay_error": replay_error,
+                "native_tiff_exif": tiff}
 
     with ThreadPoolExecutor(8) as pool:
         before = list(pool.map(sha_file, paths))
@@ -302,32 +314,48 @@ def corpus(oracle, probe, work, env):
                 raise AssertionError("Corpus source bytes changed")
     for record, digest in zip(baseline, before):
         record["source_sha256"] = digest
-    (work / "corpus.json").write_text(json.dumps(baseline, indent=2), encoding="utf-8")
+    name = "native-exif-audit.json" if native_audit else "corpus.json"
+    (work / name).write_text(json.dumps(baseline, indent=2), encoding="utf-8")
     status = Counter(record["status"] for record in baseline)
     counts = sum((record["counts"] for record in baseline), Counter())
     model = sum((Counter(record["model"]) for record in baseline), Counter())
     print(f"Oracle capture {dict(status)}, records {dict(counts)}, "
           f"all {len(paths)} source hashes unchanged", flush=True)
-    print(f"Native value replay per worker setting {dict(model)}", flush=True)
+    if strict_replay:
+        print(f"Native value replay per worker setting {dict(model)}", flush=True)
     tiff = [record["native_tiff_exif"] for record in baseline if record["native_tiff_exif"] is not None]
-    print(f"Native DNG EXIF at each worker setting: {sum(row['ordered_match'] for row in tiff)}/{len(tiff)} "
+    label = "all corpus formats" if native_audit else "DNG"
+    print(f"Native {label} EXIF at each worker setting: {sum(row['ordered_match'] for row in tiff)}/{len(tiff)} "
           f"whole ordered captures matched, {sum(row['exact_rows'] for row in tiff)} exact rows out of "
           f"{sum(row['dll_rows'] for row in tiff)} DLL and {sum(row['native_rows'] for row in tiff)} native rows",
           flush=True)
+    if native_audit:
+        print(f"Native container reads: {sum(row['parsed'] for row in tiff)}/{len(tiff)}, "
+              f"{sum(row['exact_value_rows'] for row in tiff)} exact key/type/count/copied/raw rows, "
+              f"{sum(row['pending_printers'] for row in tiff)} native rows with pending printers",
+              flush=True)
+    replay_errors = [record["replay_error"] for record in baseline if record["replay_error"]]
+    if replay_errors:
+        raise AssertionError(f"Strict replay failed on {len(replay_errors)} files. First mismatch: {replay_errors[0]}")
 
 
-def compare_dng_exif(probe, env, lines, path):
+def compare_native_exif(probe, env, lines, path, command="image-exif"):
     expected = [row for row in lines if row.startswith(b"E\t")]
-    output = run([probe, "tiff", path], env=env, statuses=(0, 1), timeout=60)
+    output = run([probe, command, path], env=env, statuses=(0, 1), timeout=180)
     actual = [row for row in output.stdout.splitlines() if row.startswith(b"E\t")]
     missing = Counter(expected) - Counter(actual)
     groups = Counter()
     for row, count in missing.items():
         key = bytes.fromhex(row.split(b"\t", 2)[1].decode()).decode()
         groups[key.split(".")[1]] += count
-    return {"ordered_match": output.returncode == 0 and actual == expected,
+    def without_print(rows):
+        return Counter(row.rsplit(b"\t", 1)[0] for row in rows)
+    parsed = output.returncode == 0 and output.stdout.startswith(b"TIFF\t")
+    return {"ordered_match": parsed and actual == expected, "parsed": parsed,
             "dll_rows": len(expected), "native_rows": len(actual),
             "exact_rows": len(expected) - sum(missing.values()),
+            "exact_value_rows": sum((without_print(expected) & without_print(actual)).values()),
+            "pending_printers": sum(row.endswith(b"\t-") for row in actual),
             "missing_or_different_by_group": dict(groups),
             "error": output.stderr.decode(errors="replace").strip()}
 
@@ -413,6 +441,9 @@ def value_fixtures(oracle, probe, env):
         for payload in [b"1/3 -2/-5", b"7 / -2", b"4/0", b"F2.8", b"1/2 F4", b"4294967295/1", b"1.2", b"1/2 "]:
             case(kind, ("t", b"6/7"), ("t", payload))
         case(kind, ("b", bytes.fromhex("ffffffff000000fe00000003fffffffd")))
+        for order, prefix in [("b", ">"), ("l", "<")]:
+            case(kind, (order, struct.pack(prefix + "IIII",
+                                          0x80000000, 0, 0xffffffff, 0x7fffffff)))
     rng = random.Random(497)
     for kind, code in [(11, "f"), (12, "d")]:
         for number in [0.0, -0.0, 1.25, -2.5, 1.234567890123456, 1.234e-5, 1.234e-4,
@@ -539,6 +570,21 @@ def tiff_fixtures(oracle, probe, work, env):
         mark = b"II" if order == "<" else b"MM"
         return mark + struct.pack(order + "HIH", 42, 8, count) + tail
 
+    def maker_graph(order, make, parent_tag, note):
+        pack = lambda fmt, *args: struct.pack(order + fmt, *args)
+        make_offset = 38
+        payload = make + b"\0"
+        payload += b"\0" * (len(payload) % 2)
+        note_offset = make_offset + len(payload)
+        if parent_tag == 0x927c:
+            photo = pack("HHHIII", 1, parent_tag, 7, len(note), note_offset + 18, 0)
+            pointer = pack("HHII", 0x8769, 4, 1, note_offset)
+        else:
+            photo = b""
+            pointer = pack("HHII", parent_tag, 7, len(note), note_offset)
+        return simple(order, 2, pack("HHII", 0x010f, 2, len(make) + 1, make_offset)
+                      + pointer + pack("I", 0) + payload + photo + note)
+
     with tempfile.TemporaryDirectory(dir=work, prefix="tiff-") as scratch:
         fixtures = []
         for order in "<>":
@@ -572,19 +618,47 @@ def tiff_fixtures(oracle, probe, work, env):
         replacements = [(fixtures[i], key, text) for i in (0, 4) for key, text in
                         [("Exif.Image.Orientation", "3"), ("Exif.Image.Make", "LX"),
                          ("Exif.Image.Make", "Lumi 1"), ("Exif.Photo.ExposureTime", "1/250")]]
+        makers = []
+        for order in "<>":
+            pack = lambda fmt, *args: struct.pack(order + fmt, *args)
+            order_mark = b"II" if order == "<" else b"MM"
+            # The Pentax external date is relative to the maker note, even in a big-endian TIFF.
+            pentax = (b"PENTAX \0" + order_mark + pack("HHHII", 1, 0x0006, 7, 6, 28)
+                      + pack("I", 0) + b"YYYYYY")
+            # Four camera-settings components are stored at an absolute offset.
+            canon = (pack("HHHII", 1, 1, 3, 4, 80) + pack("I", 0)
+                     + pack("HHHH", 8, 1, 0, 3))
+            for name, data in (
+                ("pentax", maker_graph(order, b"PENTAX", 0xc634, pentax)),
+                ("canon", maker_graph(order, b"Canon", 0x927c, canon)),
+            ):
+                path = Path(scratch) / f"{name}-{ord(order)}.tif"
+                path.write_bytes(data)
+                makers.append(path)
+        rebuilds = []
+        for order in "<>":
+            pack = lambda fmt, *args: struct.pack(order + fmt, *args)
+            source = Path(scratch) / f"rebuild-source-{ord(order)}.tif"
+            # IFD0 has Make and a Photo pointer. Photo contains one external rational.
+            source.write_bytes(simple(order, 2, pack("HHI", 0x010f, 2, 3) + b"LX\0\0"
+                                      + pack("HHII", 0x8769, 4, 1, 38) + pack("I", 0)
+                                      + pack("HHHIII", 1, 0x829a, 5, 1, 56, 0)
+                                      + pack("II", 1, 200)))
+            rebuilds.append((source, "Exif.Image.Make", "Luminexis", "rebuild-tiff"))
+        writes = [(*case, "replace-tiff") for case in replacements] + rebuilds
 
         def compare_write(case):
-            index, (source, key, text) = case
+            index, (source, key, text, operation) = case
             before = sha_file(source)
             expected = source.with_name(f"write-{index}-dll.tif")
             actual = source.with_name(f"write-{index}-rust.tif")
             try:
                 shutil.copyfile(source, expected)
                 shutil.copyfile(source, actual)
-                run([oracle, "replace-tiff", expected, key, text], env=env)
-                run([probe, "replace-tiff", actual, key, text], env=env)
+                run([oracle, operation, expected, key, text], env=env)
+                run([probe, operation, actual, key, text], env=env)
                 if expected.read_bytes() != actual.read_bytes() or sha_file(actual) == before:
-                    raise AssertionError(f"Non-intrusive TIFF output differs for {source.name} {key} = {text}")
+                    raise AssertionError(f"{operation} output differs for {source.name} {key} = {text}")
                 return compare(actual)
             finally:
                 if before != sha_file(source):
@@ -593,15 +667,21 @@ def tiff_fixtures(oracle, probe, work, env):
         for workers in (1, 8):
             with ThreadPoolExecutor(workers) as pool:
                 count = sum(pool.map(compare, fixtures))
-                rewritten = sum(pool.map(compare_write, enumerate(replacements)))
+                maker_count = sum(pool.map(compare, makers))
+                rewritten = list(pool.map(compare_write, enumerate(writes)))
             print(f"{len(fixtures)} classic TIFF fixtures, {count} exact EXIF rows at {workers} workers", flush=True)
-            print(f"{len(replacements)} non-intrusive TIFF writes matched whole-file bytes and {rewritten} EXIF rows "
+            print(f"{len(makers)} maker-note fixtures, {maker_count} exact EXIF rows at {workers} workers", flush=True)
+            print(f"{len(replacements)} non-intrusive TIFF writes matched whole-file bytes and "
+                  f"{sum(rewritten[:len(replacements)])} EXIF rows "
                   f"at {workers} workers", flush=True)
+            print(f"{len(rebuilds)} intrusive TIFF writes matched whole-file bytes and "
+                  f"{sum(rewritten[len(replacements):])} EXIF rows at {workers} workers", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", action="store_true")
+    parser.add_argument("--native-audit", action="store_true")
     parser.add_argument("--timings", action="store_true")
     args = parser.parse_args()
     work = TARGET / "exiv2-oracle"
@@ -615,10 +695,10 @@ def main():
     tiff_fixtures(oracle, probe, work, env)
     iptc_fixtures(oracle, probe, work, env)
     image_fixtures(oracle, probe, work, env)
-    if args.corpus:
-        corpus(oracle, probe, work, env)
     if args.timings:
         timings(oracle, probe, env)
+    if args.native_audit or args.corpus:
+        corpus(oracle, probe, work, env, native_audit=args.native_audit, strict_replay=args.corpus)
 
 
 if __name__ == "__main__":

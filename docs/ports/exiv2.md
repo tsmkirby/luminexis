@@ -46,6 +46,19 @@ The source baseline is `spikes/exiv2/exiv2-0.28.9`. The MSYS2 UCRT64 `0.28.9-2` 
 - `src/tiffimage_int.cpp:2045–2095` attempts an in-place encoder visitor, then rebuilds the tree in memory if the visitor flags structural changes. The rebuild depends on the source image-tag classification, strip and tile data, copied subtrees and offset fixups.
 - `src/tiffvisitor_int.cpp:582–610,875–897` and `src/tiffcomposite_int.cpp:187–208` zero the existing payload before copying a replacement and update the type and count. When the replacement now fits in the offset field, the directory writer moves it inline and clears the old payload. The Rust update covers same-type, size-fitting ordinary EXIF entries.
 
+## Maker-note source trace
+
+- `src/tags_int.cpp:37–164` registers the maker-note groups, including aliases that share a tag table. Each group still uses its own IFD ID. The `*mn_int.cpp` sources define those tables and their printers. The shared lookup templates in `src/tags_int.hpp:86–284` distinguish scalar lookups, multi-component text, masks and numbered bit lists.
+- `src/makernote_int.cpp:108–161,644–849` dispatches by the IFD0 camera make and checks the maker-note signature and minimum length. Nikon3 offsets are relative to its embedded TIFF header. Olympus2, OM System, Fujifilm, PentaxDng and Samsung use the maker-note start as their offset base. Fujifilm and Casio2 specify byte order independently of the outer TIFF.
+- `src/tiffvisitor_int.cpp:228–246,1177–1230` keeps the source maker-note entry and inserts its offset and effective byte order before visiting camera-specific tags. `src/tiffimage_int.cpp:1429–1442,1538,1593–1940` registers the Canon CMT3 root, MakerNote and DNGPrivateData, child IFDs and binary arrays.
+- `src/tiffvisitor_int.cpp:1335–1430` expands a fixed binary array into typed element values whose tag numbers derive from the byte offset and default element width. The 41 fixed layouts generated for Rust use the original byte order, field widths and gap handling.
+
+## Metadata-only TIFF rebuild and container source trace
+
+- `src/tiffcomposite_int.cpp:787–949,1006–1018` sorts ordinary directory entries by tag, writes inline values or offsets, aligns external values on word boundaries, then writes child directory data and the next IFD. The Rust writer covers a replacement in an existing metadata-only tree with ordinary values and standard directory pointers. Image strip, tile and thumbnail relocation is still required for general TIFF rewriting.
+- `src/jpgimage.cpp:148–205,1055–1068` recognizes APP1 EXIF in JPEG and EXV. `src/bmffimage.cpp:164–174,502–539,629–643` locates the four Canon CMT TIFF roots in CR3 containers. `src/rafimage.cpp:224–321` reads the embedded JPEG, records its location and processes a secondary TIFF when present. `src/mrwimage.cpp:56–111` reads the TIFF payload from a TTW block.
+- `src/rw2image.cpp:92–169` reads the PanasonicRaw directory and merges EXIF from a single embedded preview JPEG. It removes the first preview occurrence of a duplicate raw EXIF key and filters JPEG-specific entries before appending the remaining tags.
+
 ## Reproduce the current gates
 
 ```powershell
@@ -53,6 +66,8 @@ $env:CARGO_BUILD_JOBS = '4'
 cargo test --offline --manifest-path ports/lx-exiv2/Cargo.toml
 & C:/msys64/ucrt64/bin/python.exe -B ports/lx-exiv2/oracle/run.py --corpus --timings
 ```
+
+Use `--native-audit` to compare ordered native EXIF reads from the corpus. The audit reports unsupported formats, incomplete values and pending printers as differences. `--corpus` runs the strict shared value replay gate.
 
 `run.py` builds the UCRT64 C++ oracle against the installed headers and import library and checks both DLL hashes and the actual loader path. Differential cases cover stream operations, file mappings, IPTC IIM, shared value conversions and descriptors, and classic TIFF directory reads and in-place writes. The corpus step records DLL baselines with before and after source hashes, compares native value replay, and audits direct native EXIF decoding for DNG. The generated image step records reproducible DLL create and modify outputs for JPEG, exv, PNG and JP2. Both capture steps store compact digests under the task target directory. See [P4-97 results](../tasks/P4-97-result.md) for counts and outstanding gates.
 

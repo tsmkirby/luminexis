@@ -25,7 +25,7 @@ def uncomment(code):
 
 
 def entries(code, array):
-    start = re.search(rf"\b{array}\[\]\s*=\s*\{{", code).end()
+    start = re.search(rf"\b{array}\[\]\s*(?:=\s*)?\{{", code).end()
     tokens = re.compile(rf"{LITERAL}|[{{}},()]|[^\s{{}},()\"]+")
     fields, parts = [], []
     depth = 0
@@ -73,27 +73,55 @@ def descriptor(lines, name, fields):
                   "    },"])
 
 
+def vendor_tables():
+    vendors = ("canon", "nikon", "olympus", "panasonic", "pentax", "sony",
+               "minolta", "fuji", "samsung", "sigma", "casio")
+    sources = {
+        vendor: uncomment((SOURCE / f"src/{vendor}mn_int.cpp").read_text(encoding="utf-8"))
+        for vendor in vendors
+    }
+    tables = {}
+    for code in sources.values():
+        for method, array in re.findall(
+            r"const TagInfo\*\s+(\w+::tagList\w*)\(\)\s*\{\s*return\s+(\w+);\s*\}", code
+        ):
+            tables[method] = (code, f"{method.split('::')[0]}::{array}")
+    return sources, tables
+
+
 def exif_tables():
     code = uncomment((SOURCE / "src/tags_int.cpp").read_text(encoding="utf-8"))
-    panasonic = uncomment((SOURCE / "src/panasonicmn_int.cpp").read_text(encoding="utf-8"))
+    vendors, vendor_methods = vendor_tables()
     header = uncomment((SOURCE / "include/exiv2/tags.hpp").read_text(encoding="utf-8"))
     ifds, sections = (enum_members(header, enum) for enum in ("IfdId", "SectionId"))
-    tables = {"ifdTagList": ("IMAGE", "ifdTagInfo"), "exifTagList": ("PHOTO", "exifTagInfo"),
-              "gpsTagList": ("GPS", "gpsTagInfo"), "iopTagList": ("IOP", "iopTagInfo"),
-              "mpfTagList": ("MPF", "mpfTagInfo"), "mnTagList": ("MAKER_NOTE", "mnTagInfo"),
-              "PanasonicMakerNote::tagListRaw": ("PANASONIC_RAW", "tagInfoRaw_")}
+    tables = {method: (name, code, array) for method, name, array in [
+        ("ifdTagList", "IMAGE", "ifdTagInfo"), ("exifTagList", "PHOTO", "exifTagInfo"),
+        ("gpsTagList", "GPS", "gpsTagInfo"), ("iopTagList", "IOP", "iopTagInfo"),
+        ("mpfTagList", "MPF", "mpfTagInfo"), ("mnTagList", "MAKER_NOTE", "mnTagInfo"),
+    ]}
+    group_entries = [row for row in entries(code, "groupInfo") if row[-1] != "nullptr"]
+    for _, _, group, method in group_entries:
+        if method in tables:
+            continue
+        source, array = vendor_methods[method]
+        tables[method] = (string(group).strip('"').upper(), source, array)
     lines = ["use super::{ExifGroup, TagInfo, TypeId};", ""]
     count = 0
-    lookup_tables = set()
+    lookup_tables = {}
+    string_tables = {}
     aliases = dict(re.findall(
-        r"std::ostream& (\w+)\([^{}]+\)\s*\{\s*return EXV_PRINT_TAG\((\w+)\)\(os, value, metadata\);\s*\}",
-        code,
+        r"std::ostream& ([\w:]+)\([^{}]+\)\s*\{\s*return EXV_PRINT_TAG\((\w+)\)\(os, value, metadata\);\s*\}",
+        "\n".join([code, *vendors.values()]),
     ))
-    for table, array in tables.values():
+    for table, source, array in tables.values():
         lines.append(f"static {table}: &[TagInfo] = &[")
         for tag, name, title, desc, ifd, section, kind, count_field, printer in entries(
-            panasonic if table == "PANASONIC_RAW" else code, array
+            source, array
         ):
+            if "::" in array and printer.isidentifier():
+                member = array.split("::")[0] + "::" + printer
+                if re.search(rf"\b{member}\s*\(", source):
+                    printer = member
             descriptor(lines, "TagInfo", [
                 ("tag", tag), ("name", string(name)), ("title", string(title)),
                 ("description", string(desc)), ("preferred_ifd", str(ifds[ifd.split("::")[1]])),
@@ -101,17 +129,26 @@ def exif_tables():
                 ("kind", f"TypeId::{TYPES[kind.split('::')[-1]]}"), ("count", count_field),
                 ("printer", f'"{printer}"'),
             ])
-            if printer.startswith("EXV_PRINT_TAG("):
-                lookup_tables.add(printer.removeprefix("EXV_PRINT_TAG(").removesuffix(")"))
-            elif printer in aliases:
-                lookup_tables.add(aliases[printer])
+            macro = re.fullmatch(
+                r"(EXV_PRINT_TAG(?:_NO_ERROR|_BITMASK|_BITLIST_ALL_LE)?|EXV_PRINT_STRING_TAG_[124]|"
+                r"EXV_PRINT_COMBITAG(?:_MULTI)?)\((\w+)(?:,\d+)*\)", printer
+            )
+            lookup = macro[2] if macro else aliases.get(printer)
+            if lookup:
+                origin = next(
+                    (s for s in [source, code, *vendors.values()]
+                     if re.search(rf"\b{lookup}\[\]\s*[={{]", s)), None
+                )
+                if origin is None:
+                    raise ValueError(f"Missing lookup {lookup} in {array}")
+                collection = (string_tables if macro and macro[1].startswith("EXV_PRINT_STRING")
+                              else lookup_tables)
+                assert collection.setdefault(lookup, origin) == origin, lookup
             count += 1
         lines.extend(["];", ""])
     lines.append("pub(super) static GROUPS: &[ExifGroup] = &[")
     groups = 0
-    for ifd, name, group, table in entries(code, "groupInfo"):
-        if table not in tables:
-            continue
+    for ifd, name, group, table in group_entries:
         descriptor(lines, "ExifGroup", [
             ("id", str(ifds[ifd.split("::")[1]])), ("ifd_name", string(name)),
             ("name", string(group)), ("tags", tables[table][0]),
@@ -122,10 +159,18 @@ def exif_tables():
                   "    match table {"])
     for table in sorted(lookup_tables):
         lines.append(f'        "{table}" => Some(&[')
-        for number, label in entries(code, table):
+        for number, label in entries(lookup_tables[table], table):
             if re.fullmatch(r"'.'", number):
                 number = ord(number[1])
             lines.append(f"            ({number}, {string(label)}),")
+        lines.append("        ]),")
+    lines.extend(["        _ => None,", "    }", "}"])
+    lines.extend(["", "pub(super) fn string_labels(table: &str) -> Option<&'static [(&'static str, &'static str)]> {",
+                  "    match table {"])
+    for table, source in sorted(string_tables.items()):
+        lines.append(f'        "{table}" => Some(&[')
+        for key, label in entries(source, table):
+            lines.append(f"            ({string(key)}, {string(label)}),")
         lines.append("        ]),")
     lines.extend(["        _ => None,", "    }", "}"])
     lines.extend(["", "pub(super) fn enum_alias(printer: &str) -> Option<&'static str> {", "    match printer {"])
@@ -133,7 +178,7 @@ def exif_tables():
         if table in lookup_tables:
             lines.append(f'        "{printer}" => Some("{table}"),')
     lines.extend(["        _ => None,", "    }", "}"])
-    write("exif_tables.rs", "tags_int.cpp, tags.hpp and panasonicmn_int.cpp", lines)
+    write("exif_tables.rs", "tags_int.cpp, tags.hpp and the maker-note descriptor sources", lines)
     print(f"Translated {count} EXIF descriptors including sentinels across {groups} groups")
 
 
@@ -183,7 +228,60 @@ def xmp_tables():
     print(f"Translated {count} XMP property descriptors across {len(namespaces)} prefixes")
 
 
+def maker_arrays():
+    code = uncomment((SOURCE / "src/tiffimage_int.cpp").read_text(encoding="utf-8"))
+    header = uncomment((SOURCE / "include/exiv2/tags.hpp").read_text(encoding="utf-8"))
+    ifds = enum_members(header, "IfdId")
+    types = dict(zip(
+        "ttUnsignedByte ttAsciiString ttUnsignedShort ttUnsignedLong ttUnsignedRational "
+        "ttSignedByte ttUndefined ttSignedShort ttSignedLong ttSignedRational".split(),
+        "BYTE ASCII SHORT LONG RATIONAL SBYTE UNDEFINED SSHORT SLONG SRATIONAL".split(),
+        strict=True,
+    ))
+    orders = {"invalidByteOrder": "Invalid", "littleEndian": "Little", "bigEndian": "Big"}
+    rows = re.findall(
+        r"\{\{(0x[\da-fA-F]+),\s*IfdId::(\w+)\},\s*EXV_(?:SIMPLE_)?BINARY_ARRAY"
+        r"\((\w+)(?:,\s*(\w+))?\)\}", code
+    )
+    lines = ["use super::{ArrayLayout, ByteOrder, TypeId};", "",
+             "pub(in crate::tiff) fn array_layout(ifd: u32, tag: u16) -> Option<ArrayLayout> {",
+             "    match (ifd, tag) {"]
+    count = 0
+    for tag, parent, cfg, definitions in rows:
+        match = re.search(
+            rf"\b{cfg}\s*=\s*\{{\s*IfdId::(\w+),\s*(\w+),\s*\w+,\s*(\w+),"
+            r"\s*\w+,\s*\w+,\s*(\w+),\s*\{\s*0,\s*(\w+),\s*1\s*\}", code
+        )
+        group, order, transform, concat, default = match.groups()
+        if transform != "notEncrypted":
+            continue
+        lines.extend([
+            f"        ({ifds[parent]}, {tag}) => Some(ArrayLayout {{",
+            f"            ifd: {ifds[group]},",
+            f"            order: ByteOrder::{orders[order]},",
+            f"            concat_gaps: {concat},",
+            f"            default: TypeId::{types[default]},",
+            "            fields: &[",
+        ])
+        if definitions:
+            for offset, kind, size in entries(code, definitions):
+                lines.append(f"                ({offset}, TypeId::{types[kind]}, {size}),")
+        lines.extend(["            ],", "        }),"])
+        count += 1
+    lines.extend(["        _ => None,", "    }", "}"])
+    path = DESTINATION.parent / "tiff/maker/arrays.rs"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(
+        "// SPDX-License-Identifier: GPL-2.0-or-later\n"
+        "// Derived from Exiv2 0.28.9 tiffimage_int.cpp by the Exiv2 authors.\n"
+        "// Regenerate with oracle/metadata_tables.py.\n\n" + "\n".join(lines) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Translated {count} fixed maker-note binary array layouts")
+
+
 if __name__ == "__main__":
     DESTINATION.mkdir(exist_ok=True)
     exif_tables()
     xmp_tables()
+    maker_arrays()

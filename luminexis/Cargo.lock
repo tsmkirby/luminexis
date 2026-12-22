@@ -3078,6 +3078,7 @@ dependencies = [
  "lx-cms",
  "lx-core",
  "lx-dtbridge",
+ "lx-exiv2",
  "lx-grade",
  "lx-history",
  "lx-jpeg",
@@ -3167,6 +3168,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-exiv2"
+version = "0.1.0"
+
+[[package]]
 name = "lx-grade"
 version = "0.1.0"
 dependencies = [
@@ -3213,6 +3218,8 @@ dependencies = [
  "image",
  "lx-chroma",
  "lx-dtbridge",
+ "lx-exiv2",
+ "lx-jpeg",
  "roxmltree",
  "rusqlite",
  "tempfile",

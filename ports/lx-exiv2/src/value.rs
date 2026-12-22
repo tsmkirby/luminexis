@@ -434,6 +434,9 @@ impl Value {
                     ]
                     .concat(),
                 ),
+                TypeId::RATIONAL | TypeId::SRATIONAL => {
+                    Cow::Owned(print_rational_components(self.kind, bytes).into_bytes())
+                }
                 kind => {
                     let width = if kind.numeric() { kind.size() } else { 1 };
                     let mut printed = String::new();
@@ -526,6 +529,33 @@ impl Value {
     pub fn to_rational(&self, index: usize) -> Result<Conversion<Rational>, ValueError> {
         Ok(self.scalar(index)?.to_rational())
     }
+}
+
+fn print_rational_components(kind: TypeId, bytes: &[u8]) -> String {
+    let (words, _) = bytes.as_chunks::<4>();
+    let mut output = String::with_capacity(bytes.len());
+    let mut digits = [0; 10];
+    for (index, &word) in words.iter().enumerate() {
+        if index != 0 {
+            output.push(if index % 2 == 0 { ' ' } else { '/' });
+        }
+        let mut number = u32::from_be_bytes(word);
+        if kind == TypeId::SRATIONAL && (number as i32) < 0 {
+            output.push('-');
+            number = number.wrapping_neg();
+        }
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (number % 10) as u8;
+            number /= 10;
+            if number == 0 {
+                break;
+            }
+        }
+        output.push_str(std::str::from_utf8(&digits[start..]).expect("decimal digits are ASCII"));
+    }
+    output
 }
 
 fn reverse_components(kind: TypeId, bytes: &mut [u8]) {

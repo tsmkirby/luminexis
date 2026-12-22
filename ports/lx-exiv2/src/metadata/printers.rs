@@ -5,6 +5,116 @@
 use super::{ByteOrder, PrintError, TypeId, Value, ValueError};
 use crate::value::text::{format_float, valid_ucs2};
 
+mod pentax;
+
+pub(super) fn print_combined_lookup(args: &str, value: &Value) -> Result<Vec<u8>, PrintError> {
+    let mut args = args.split(',');
+    let table = args.next().expect("generated lookup table name");
+    let mut counts = args.map(|arg| arg.parse::<usize>().expect("generated lookup count"));
+    let count = counts.next().expect("generated lookup width");
+    let min_extra = counts.next().expect("generated minimum extra components");
+    let max_extra = counts.next().unwrap_or(min_extra);
+    if value.count() != count && !(count + min_extra..=count + max_extra).contains(&value.count()) {
+        return Ok(value.to_string()?.into_owned());
+    }
+    let mut number = 0;
+    for index in 0..count {
+        let Ok(byte) = u8::try_from(value.to_int64(index)?.value) else {
+            return Ok(value.to_string()?.into_owned());
+        };
+        number = (number << 8) | i64::from(byte);
+    }
+    let labels = super::exif_tables::enum_labels(table)
+        .ok_or(PrintError::UnsupportedPrinter("EXV_PRINT_COMBITAG"))?;
+    Ok(labels.iter().find(|(code, _)| *code == number).map_or_else(
+        || format!("Unknown (0x{number:0width$x})", width = count * 2).into_bytes(),
+        |(_, label)| label.as_bytes().to_vec(),
+    ))
+}
+
+pub(super) fn print_numeric_lookup(
+    operator: &str,
+    labels: &[(i64, &str)],
+    value: &Value,
+) -> Result<Vec<u8>, PrintError> {
+    let text = match operator {
+        "EXV_PRINT_TAG_NO_ERROR" => {
+            let number = value.to_int64(0)?.value;
+            labels
+                .iter()
+                .find(|(code, _)| *code == number)
+                .map_or_else(|| number.to_string(), |(_, label)| (*label).to_owned())
+        }
+        "EXV_PRINT_TAG_BITMASK" => {
+            let number = i64::from(value.to_uint32(0)?.value);
+            if let (0, Some((0, label))) = (number, labels.first()) {
+                return Ok(label.as_bytes().to_vec());
+            }
+            labels
+                .iter()
+                .filter(|(mask, _)| number & mask != 0)
+                .map(|(_, label)| *label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+        "EXV_PRINT_TAG_BITLIST_ALL_LE" => {
+            use std::fmt::Write;
+
+            let max_bit = labels.last().map_or(-1, |(bit, _)| *bit);
+            let mut output = String::new();
+            let mut any_nonzero = false;
+            let mut any_label = false;
+            for index in 0..value.count() {
+                let byte = value.to_uint32(index)?.value;
+                any_nonzero |= byte != 0;
+                for bit in 0..8 {
+                    if byte & (1 << bit) == 0 {
+                        continue;
+                    }
+                    let position = (index * 8 + bit) as i64;
+                    if position > max_bit {
+                        write!(output, ", [{position}]").unwrap();
+                    } else if let Some((_, label)) = labels.iter().find(|(n, _)| *n == position) {
+                        if any_label {
+                            output.push_str(", ");
+                        }
+                        output.push_str(label);
+                        any_label = true;
+                    }
+                }
+            }
+            if !any_nonzero {
+                output.push_str("None");
+            }
+            output
+        }
+        _ => unreachable!("unrecognised numeric lookup"),
+    };
+    Ok(text.into_bytes())
+}
+
+pub(super) fn print_string_lookup(
+    count: usize,
+    labels: &[(&str, &str)],
+    value: &Value,
+) -> Result<Vec<u8>, PrintError> {
+    let mut text = Vec::new();
+    if value.count() < count {
+        text.extend_from_slice(&value.to_string()?);
+    } else {
+        for index in 0..count {
+            if index != 0 {
+                text.push(b' ');
+            }
+            text.extend_from_slice(&value.to_string_at(index)?.value);
+        }
+        if let Some((_, label)) = labels.iter().find(|(key, _)| key.as_bytes() == text) {
+            return Ok(label.as_bytes().to_vec());
+        }
+    }
+    Ok([b"(".as_slice(), &text, b")"].concat())
+}
+
 impl From<ValueError> for PrintError {
     fn from(error: ValueError) -> Self {
         Self::Value(error)
@@ -12,6 +122,9 @@ impl From<ValueError> for PrintError {
 }
 
 pub(super) fn print(printer: &'static str, value: &Value) -> Result<Vec<u8>, PrintError> {
+    if let Some(name) = printer.strip_prefix("PentaxMakerNote::") {
+        return pentax::print(name, value);
+    }
     let fallback = || Ok([b"(".as_slice(), &value.to_string()?, b")"].concat());
     let ratio = |index| Ok::<_, ValueError>(value.to_rational(index)?.value);
     let float = |index| Ok::<_, ValueError>(value.to_float(index)?.value);
@@ -19,6 +132,20 @@ pub(super) fn print(printer: &'static str, value: &Value) -> Result<Vec<u8>, Pri
     let fmt = |value: f32, precision| format_float(f64::from(value), precision);
 
     let printed = match printer {
+        "CanonMakerNote::printCs0x0002" if value.type_id() == TypeId::SHORT => match int(0)? {
+            0 => "Off".to_owned(),
+            timer => format!("{} s", format_float(timer as f64 / 10.0, 6)),
+        },
+        "CanonMakerNote::printCs0x0002" => return Ok(value.to_string()?.into_owned()),
+        "Nikon1MakerNote::print0x0007" | "Nikon3MakerNote::print0x0007" => {
+            let focus = value.to_string()?;
+            match focus.as_ref() {
+                b"AF-C  " => "Continuous autofocus".to_owned(),
+                b"AF-S  " => "Single autofocus".to_owned(),
+                b"AF-A  " => "Automatic".to_owned(),
+                _ => return fallback(),
+            }
+        }
         "print0x8298" => {
             let raw = value.to_string()?;
             let Some(end) = raw.iter().position(|&b| b == 0) else {

@@ -417,6 +417,25 @@ impl ExifDatum {
 }
 
 fn print_common<'a>(printer: &'static str, value: &'a Value) -> Result<Cow<'a, [u8]>, PrintError> {
+    if let Some((operator, table)) = printer.strip_suffix(')').and_then(|s| s.split_once('(')) {
+        match operator {
+            "EXV_PRINT_COMBITAG" | "EXV_PRINT_COMBITAG_MULTI" => {
+                return printers::print_combined_lookup(table, value).map(Cow::Owned);
+            }
+            "EXV_PRINT_TAG_NO_ERROR" | "EXV_PRINT_TAG_BITMASK" | "EXV_PRINT_TAG_BITLIST_ALL_LE" => {
+                let labels = exif_tables::enum_labels(table)
+                    .ok_or(PrintError::UnsupportedPrinter(printer))?;
+                return printers::print_numeric_lookup(operator, labels, value).map(Cow::Owned);
+            }
+            "EXV_PRINT_STRING_TAG_1" | "EXV_PRINT_STRING_TAG_2" | "EXV_PRINT_STRING_TAG_4" => {
+                let labels = exif_tables::string_labels(table)
+                    .ok_or(PrintError::UnsupportedPrinter(printer))?;
+                let count = usize::from(operator.as_bytes()[operator.len() - 1] - b'0');
+                return printers::print_string_lookup(count, labels, value).map(Cow::Owned);
+            }
+            _ => {}
+        }
+    }
     let table = printer
         .strip_prefix("EXV_PRINT_TAG(")
         .and_then(|table| table.strip_suffix(')'))

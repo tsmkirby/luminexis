@@ -106,6 +106,7 @@ fn render(
 ) -> Result<()> {
     let render: Box<dyn Fn(&Settings) -> Result<_>>;
     let started = Instant::now();
+    let mut export_metadata = Metadata::default();
     if native {
         let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
         let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
@@ -114,6 +115,7 @@ fn render(
         if !history.import_issues().is_empty() {
             return Err(format!("invalid export history {:?}", history.import_issues()).into());
         }
+        export_metadata.history_xmp = Some(lx_history::write_export_xmp(&history));
         render = Box::new(move |settings| {
             render_native_export(&raw, &history, lx_grade::GradeV1::default(), settings)
         });
@@ -196,7 +198,7 @@ fn render(
                 &frame,
                 &icc,
                 &settings,
-                &Metadata::default(),
+                &export_metadata,
                 source,
                 1,
                 &cancelled,
@@ -229,7 +231,7 @@ fn render(
         &frame,
         &icc,
         &settings,
-        &Metadata::default(),
+        &export_metadata,
         source,
         1,
         &cancelled,

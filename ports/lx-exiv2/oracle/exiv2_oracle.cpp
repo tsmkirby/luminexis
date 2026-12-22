@@ -90,7 +90,7 @@ static void dump_tiff(const char* path) {
   dump_data('E', exif, order, &exif);
 }
 
-static void replace_tiff(const char* path, const char* key, const char* text) {
+static void replace_tiff(const char* path, const char* key, const char* text, bool rebuild) {
   std::ifstream input(path, std::ios::binary);
   if (!input) throw std::runtime_error("could not open TIFF write fixture");
   std::vector<Exiv2::byte> bytes{std::istreambuf_iterator<char>(input), {}};
@@ -101,10 +101,14 @@ static void replace_tiff(const char* path, const char* key, const char* text) {
   const auto order = Exiv2::TiffParser::decode(exif, iptc, xmp, bytes.data(), bytes.size());
   if (exif[key].setValue(text) != 0) throw std::runtime_error("invalid replacement text");
   Exiv2::MemIo scratch;
-  if (Exiv2::TiffParser::encode(scratch, bytes.data(), bytes.size(), order, exif, iptc, xmp) !=
-      Exiv2::wmNonIntrusive) throw std::runtime_error("fixture required the intrusive TIFF encoder");
+  const auto method = Exiv2::TiffParser::encode(scratch, bytes.data(), bytes.size(), order, exif, iptc, xmp);
+  if (method != (rebuild ? Exiv2::wmIntrusive : Exiv2::wmNonIntrusive))
+    throw std::runtime_error("unexpected TIFF write method");
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
-  output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  if (rebuild)
+    output.write(reinterpret_cast<const char*>(scratch.mmap()), scratch.size());
+  else
+    output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   if (!output) throw std::runtime_error("could not write TIFF fixture copy");
 }
 
@@ -425,7 +429,9 @@ int main(int argc, char** argv) {
     } else if (argc == 3 && std::string_view(argv[1]) == "tiff") {
       dump_tiff(argv[2]);
     } else if (argc == 5 && std::string_view(argv[1]) == "replace-tiff") {
-      replace_tiff(argv[2], argv[3], argv[4]);
+      replace_tiff(argv[2], argv[3], argv[4], false);
+    } else if (argc == 5 && std::string_view(argv[1]) == "rebuild-tiff") {
+      replace_tiff(argv[2], argv[3], argv[4], true);
     } else if (argc == 3 && std::string_view(argv[1]) == "trace") {
       stream_trace(argv[2]);
     } else if (argc == 5 && std::string_view(argv[1]) == "transfer") {

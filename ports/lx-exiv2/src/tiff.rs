@@ -9,6 +9,11 @@ use crate::value::{ByteOrder, TypeId, Value, ValueError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+mod maker;
+mod writer;
+
+pub mod image;
+
 // Numeric IFD identifiers from include/exiv2/tags.hpp.
 const IMAGE: u32 = 1;
 const THUMBNAIL: u32 = 2;
@@ -18,6 +23,7 @@ const GPS: u32 = 6;
 const INTEROP: u32 = 7;
 const SUB_IMAGE: u32 = 9;
 const SUB_THUMB: u32 = 18;
+const PANASONIC_RAW: u32 = 19;
 
 #[derive(Debug)]
 pub struct TiffEntry {
@@ -27,6 +33,9 @@ pub struct TiffEntry {
     pub tiff_type: u16,
     pub datum: ExifDatum,
     pub subdirectories: Vec<TiffDirectory>,
+    has_maker_directory: bool,
+    array_elements: Vec<ExifDatum>,
+    derived: Vec<ExifDatum>,
 }
 
 #[derive(Debug)]
@@ -39,15 +48,33 @@ pub struct TiffDirectory {
 }
 
 impl TiffDirectory {
-    fn visit<'a>(&'a self, visit: &mut impl FnMut(&'a ExifDatum)) {
+    fn visit<'a>(
+        &'a self,
+        maker_metadata: &mut Option<&'a [ExifDatum; 2]>,
+        visit: &mut impl FnMut(&'a ExifDatum),
+    ) {
         for entry in &self.entries {
-            visit(&entry.datum);
+            if entry.array_elements.is_empty() {
+                visit(&entry.datum);
+            } else {
+                for datum in &entry.array_elements {
+                    visit(datum);
+                }
+            }
+            if let Some(metadata) = maker_metadata.take_if(|_| entry.has_maker_directory) {
+                for datum in metadata {
+                    visit(datum);
+                }
+            }
+            for datum in &entry.derived {
+                visit(datum);
+            }
             for child in &entry.subdirectories {
-                child.visit(visit);
+                child.visit(maker_metadata, visit);
             }
         }
         if let Some(next) = &self.next {
-            next.visit(visit);
+            next.visit(maker_metadata, visit);
         }
     }
 
@@ -69,12 +96,13 @@ pub struct TiffTree {
     pub order: ByteOrder,
     pub magic: u16,
     pub root: Option<TiffDirectory>,
+    maker_metadata: Option<[ExifDatum; 2]>,
 }
 
 impl TiffTree {
     pub fn visit_exif<'a>(&'a self, mut visit: impl FnMut(&'a ExifDatum)) {
         if let Some(root) = &self.root {
-            root.visit(&mut visit);
+            root.visit(&mut self.maker_metadata.as_ref(), &mut visit);
         }
     }
 }
@@ -105,14 +133,25 @@ impl std::error::Error for TiffError {}
 pub struct TiffParser;
 
 impl TiffParser {
+    /// Rebuilds a classic metadata-only TIFF tree to replace an existing value.
+    /// Image data and other external structures require their own relocation rules.
+    pub fn rebuild_value(bytes: &[u8], key: ExifKey, value: &Value) -> Result<Vec<u8>, TiffError> {
+        writer::rebuild(bytes, key, value)
+    }
+
     /// Reads a classic TIFF tree rooted in IFD0. Special entries retain the
     /// original value bytes and structural pointers in the resulting graph.
     pub fn decode(bytes: &[u8]) -> Result<TiffTree, TiffError> {
+        Self::decode_root(bytes, IMAGE)
+    }
+
+    fn decode_root(bytes: &[u8], group: u32) -> Result<TiffTree, TiffError> {
         if bytes.is_empty() {
             return Ok(TiffTree {
                 order: ByteOrder::Little,
                 magic: 42,
                 root: None,
+                maker_metadata: None,
             });
         }
         let header = bytes.get(..8).ok_or(TiffError::InvalidHeader)?;
@@ -124,18 +163,27 @@ impl TiffParser {
         let mut reader = Reader {
             bytes,
             order,
+            base: 0,
+            make: None,
+            arrays_seen: BTreeSet::new(),
+            maker_metadata: None,
             visited: BTreeSet::new(),
             indices: BTreeMap::new(),
         };
         let magic = reader.short(&header[2..4]);
         let offset = reader.long(&header[4..8]) as usize;
-        if !matches!(magic, 42 | 444 | 17234) || offset >= bytes.len() {
+        if !(matches!(magic, 42 | 444 | 0x4352 | 0x4f52 | 0x5352)
+            || (group == PANASONIC_RAW && magic == 85))
+            || offset >= bytes.len()
+        {
             return Err(TiffError::InvalidHeader);
         }
+        let root = reader.directory(group, offset)?;
         Ok(TiffTree {
             order,
             magic,
-            root: reader.directory(IMAGE, offset)?,
+            root,
+            maker_metadata: reader.maker_metadata,
         })
     }
 
@@ -180,6 +228,7 @@ impl TiffParser {
             || replacement.type_id() != target.datum.type_id()
             || replacement.type_id().0 > u32::from(u16::MAX)
             || !replacement.data_area().is_empty()
+            || key.group().ifd_name == "Makernote"
             || is_structural_tag(key.group().id, key.tag())
             || bytes.get(value_range.clone()).is_none()
         {
@@ -237,6 +286,10 @@ impl TiffParser {
 struct Reader<'a> {
     bytes: &'a [u8],
     order: ByteOrder,
+    base: usize,
+    make: Option<Vec<u8>>,
+    arrays_seen: BTreeSet<(u32, u16)>,
+    maker_metadata: Option<[ExifDatum; 2]>,
     visited: BTreeSet<usize>,
     indices: BTreeMap<u32, i32>,
 }
@@ -326,24 +379,27 @@ impl Reader<'_> {
         let value_offset = if length <= 4 {
             offset + 8
         } else {
-            self.long(&record[8..12]) as usize
+            self.base.saturating_add(self.long(&record[8..12]) as usize)
         };
         let input = value_offset
             .checked_add(length)
             .and_then(|end| self.bytes.get(value_offset..end))
             .unwrap_or_default();
         let value = Value::from_bytes(kind, input, self.order).map_err(TiffError::Value)?;
+        if matches!(ifd, IMAGE | PANASONIC_RAW) && tag == 0x010f && self.make.is_none() {
+            self.make = Some(value.to_string().map_err(TiffError::Value)?.into_owned());
+        }
 
         let index = self.indices.entry(ifd).or_default();
         *index += 1;
         key.set_index(*index);
 
         let mut subdirectories = Vec::new();
-        if let Some(first) = sub_ifd(ifd, tag) {
+        if let Some(first) = sub_ifd(ifd, tag).or_else(|| maker::sub_ifd(group.name, tag)) {
             if matches!(kind, TypeId::LONG | TypeId::SLONG | TypeId::IFD) {
                 let limit = if ifd == THUMBNAIL { 1 } else { 9 };
                 for (index, pointer) in input.as_chunks::<4>().0.iter().enumerate() {
-                    let target = self.long(pointer) as usize;
+                    let target = self.base.saturating_add(self.long(pointer) as usize);
                     if index == limit || target > self.bytes.len() {
                         break;
                     }
@@ -353,6 +409,38 @@ impl Reader<'_> {
                 }
             }
         }
+        let mut has_maker_directory = false;
+        if matches!((ifd, tag), (IMAGE, 0xc634) | (PHOTO, 0x927c)) {
+            if let Some(layout) = self
+                .make
+                .as_deref()
+                .and_then(|make| maker::layout(make, tag, input, value_offset, self.order))
+            {
+                if layout.offset > self.bytes.len() {
+                    return Err(TiffError::InvalidHeader);
+                }
+                has_maker_directory = true;
+                self.maker_metadata = Some(layout.metadata(value_offset)?);
+                let parent_order = std::mem::replace(&mut self.order, layout.order);
+                let parent_base = std::mem::replace(&mut self.base, layout.base);
+                let child = self.directory(layout.ifd, layout.offset);
+                self.order = parent_order;
+                self.base = parent_base;
+                subdirectories.extend(child?);
+            }
+        }
+        let array_elements = if let Some(layout) =
+            maker::array_layout(ifd, tag).filter(|_| self.arrays_seen.insert((ifd, tag)))
+        {
+            layout.decode(input, self.order, &mut self.indices)?
+        } else {
+            Vec::new()
+        };
+        let derived = if group.name == "Canon" && tag == 0x0026 && kind == TypeId::SHORT {
+            maker::canon_af_info(input, self.order)?
+        } else {
+            Vec::new()
+        };
         Ok(Some(TiffEntry {
             entry_offset: offset,
             value_offset,
@@ -360,6 +448,9 @@ impl Reader<'_> {
             tiff_type,
             datum: ExifDatum::new(key, Some(value)),
             subdirectories,
+            has_maker_directory,
+            array_elements,
+            derived,
         }))
     }
 }
@@ -367,8 +458,8 @@ impl Reader<'_> {
 fn sub_ifd(ifd: u32, tag: u16) -> Option<u32> {
     match (ifd, tag) {
         (IMAGE, 0x014a) => Some(SUB_IMAGE),
-        (IMAGE, 0x8769) => Some(PHOTO),
-        (IMAGE, 0x8825) => Some(GPS),
+        (IMAGE | PANASONIC_RAW, 0x8769) => Some(PHOTO),
+        (IMAGE | PANASONIC_RAW, 0x8825) => Some(GPS),
         (THUMBNAIL, 0x014a) => Some(SUB_THUMB),
         (PHOTO, 0xa005) => Some(INTEROP),
         _ => None,

@@ -124,6 +124,7 @@ fn camera_exif_respects_metadata_modes() {
                 bytes: b"Camera maker\0".to_vec(),
             },
         )]),
+        interop: Ifd::new(),
         photo: Ifd::from([
             (
                 0x829a,
@@ -206,10 +207,11 @@ fn camera_exif_respects_metadata_modes() {
             packet.windows(12).any(|bytes| bytes == b"Camera maker"),
             mode == MetadataMode::All
         );
-        assert!(
-            !packet
+        assert_eq!(
+            packet
                 .windows(18)
-                .any(|bytes| bytes == b"Private maker note")
+                .any(|bytes| bytes == b"Private maker note"),
+            mode == MetadataMode::All
         );
         assert!(
             !packet
@@ -225,19 +227,51 @@ fn catalogue_gps_replaces_and_can_remove_camera_gps() {
     use exif::{Exif, Ifd, Value};
     let folder = scratch();
     let source = folder.path().join("source.tif");
-    fs::write(&source, Exif {
-        image: Ifd::from([(0x010f, Value { kind: 2, bytes: b"Maker\0".to_vec() })]),
-        photo: Ifd::new(),
-        gps: Ifd::from([(1, Value { kind: 2, bytes: b"N\0".to_vec() })]),
-    }.packet(true)).unwrap();
+    fs::write(
+        &source,
+        Exif {
+            image: Ifd::from([(
+                0x010f,
+                Value {
+                    kind: 2,
+                    bytes: b"Maker\0".to_vec(),
+                },
+            )]),
+            photo: Ifd::new(),
+            gps: Ifd::from([(
+                1,
+                Value {
+                    kind: 2,
+                    bytes: b"N\0".to_vec(),
+                },
+            )]),
+            interop: Ifd::new(),
+        }
+        .packet(true),
+    )
+    .unwrap();
     let before = hash(&source);
-    let mut metadata = Metadata { gps: Some((-12.5, 45.25)), gps_override: true, ..Default::default() };
+    let mut metadata = Metadata {
+        gps: Some((-12.5, 45.25)),
+        gps_override: true,
+        ..Default::default()
+    };
     let mut settings = Settings::default();
-    let export = |settings: &Settings, metadata: &Metadata| Exif::from_source(&source, settings, metadata, 1, 1).unwrap().gps;
+    let export = |settings: &Settings, metadata: &Metadata| {
+        Exif::from_source(&source, settings, metadata, 1, 1)
+            .unwrap()
+            .gps
+    };
     let gps = export(&settings, &metadata);
     assert_eq!(gps[&1].bytes, b"S\0");
     assert_eq!(gps[&3].bytes, b"E\0");
-    assert_eq!(gps[&2].bytes, [12u32, 1, 30, 1, 0, 1_000_000].into_iter().flat_map(u32::to_ne_bytes).collect::<Vec<_>>());
+    assert_eq!(
+        gps[&2].bytes,
+        [12u32, 1, 30, 1, 0, 1_000_000]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>()
+    );
     settings.strip_gps = true;
     assert!(export(&settings, &metadata).is_empty());
     settings.strip_gps = false;

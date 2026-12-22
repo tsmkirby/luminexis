@@ -283,8 +283,11 @@ fn main() -> io::Result<()> {
         "datasets" => datasets(),
         "values" => value_trace(),
         "replay-values" => replay_values(),
-        "tiff" => dump_tiff(&args[2]),
-        "replace-tiff" => replace_tiff(&args[2], &args[3], &args[4]),
+        "tiff" => dump_exif(&args[2], false),
+        "image-exif" => dump_exif(&args[2], true),
+        "replace-tiff" | "rebuild-tiff" => {
+            replace_tiff(&args[2], &args[3], &args[4], args[1] == "rebuild-tiff")
+        }
         "metadata-tables" => metadata_tables(),
         "metadata-groups" => metadata_groups(),
         "time" => time_memory(),
@@ -294,7 +297,7 @@ fn main() -> io::Result<()> {
     }
 }
 
-fn replace_tiff(path: &str, key: &str, text: &str) -> io::Result<()> {
+fn replace_tiff(path: &str, key: &str, text: &str, rebuild: bool) -> io::Result<()> {
     use lx_exiv2::metadata::{ExifKey, MetadataKey};
     use lx_exiv2::tiff::TiffParser;
     use lx_exiv2::value::Value;
@@ -303,44 +306,62 @@ fn replace_tiff(path: &str, key: &str, text: &str) -> io::Result<()> {
     let mut bytes = std::fs::read(path)?;
     let mut value = Value::new(key.default_type());
     value.read_text(text.as_bytes()).map_err(io::Error::other)?;
-    TiffParser::replace_value(&mut bytes, key, &value).map_err(io::Error::other)?;
+    if rebuild {
+        bytes = TiffParser::rebuild_value(&bytes, key, &value).map_err(io::Error::other)?;
+    } else {
+        TiffParser::replace_value(&mut bytes, key, &value).map_err(io::Error::other)?;
+    }
     std::fs::write(path, bytes)
 }
 
-fn dump_tiff(path: &str) -> io::Result<()> {
-    use lx_exiv2::metadata::ExifDatum;
-    use lx_exiv2::tiff::TiffParser;
+fn dump_exif(path: &str, image: bool) -> io::Result<()> {
+    use lx_exiv2::metadata::{ExifDatum, PrintError};
+    use lx_exiv2::tiff::{image::decode_exif, TiffParser};
     use lx_exiv2::value::ByteOrder;
 
     let bytes = std::fs::read(path)?;
     let mut output = BufWriter::new(io::stdout().lock());
-    let Ok(tree) = TiffParser::decode(&bytes) else {
-        // The fixture gate uses this sentinel for an invalid TIFF header.
-        // The precise DLL error text is checked in the runner.
-        return writeln!(output, "INVALID");
+    let mut records = Vec::new();
+    let parsed_image;
+    let tree;
+    let order = if image {
+        let Ok(parsed) = decode_exif(&bytes) else {
+            return writeln!(output, "INVALID");
+        };
+        parsed_image = parsed;
+        parsed_image.visit_exif(|datum: &ExifDatum| records.push(datum));
+        parsed_image.order
+    } else {
+        let Ok(parsed) = TiffParser::decode(&bytes) else {
+            return writeln!(output, "INVALID");
+        };
+        tree = parsed;
+        tree.visit_exif(|datum: &ExifDatum| records.push(datum));
+        tree.order
     };
-    let order = match tree.order {
+    let order_code = match order {
         ByteOrder::Little => 1,
         ByteOrder::Big => 2,
         ByteOrder::Invalid => 0,
     };
-    writeln!(output, "TIFF\t{order}")?;
-    let mut records = Vec::new();
-    tree.visit_exif(|datum: &ExifDatum| records.push(datum));
+    writeln!(output, "TIFF\t{order_code}")?;
     for datum in records {
+        let printed = match datum.print() {
+            Ok(text) => Some(text),
+            Err(PrintError::UnsupportedPrinter(_)) if image => None,
+            Err(error) => return Err(io::Error::other(format!("{error:?}"))),
+        };
         write!(output, "E\t")?;
         hex(&mut output, datum.key().to_string().as_bytes())?;
         write!(output, "\t{}\t{}\t", datum.type_id().0, datum.count())?;
-        hex(&mut output, &datum.copy(tree.order))?;
+        hex(&mut output, &datum.copy(order))?;
         write!(output, "\t")?;
         hex(&mut output, &datum.to_string().map_err(io::Error::other)?)?;
         write!(output, "\t")?;
-        hex(
-            &mut output,
-            &datum
-                .print()
-                .map_err(|e| io::Error::other(format!("{e:?}")))?,
-        )?;
+        match printed {
+            Some(text) => hex(&mut output, &text)?,
+            None => write!(output, "-")?,
+        }
         writeln!(output)?;
     }
     output.flush()

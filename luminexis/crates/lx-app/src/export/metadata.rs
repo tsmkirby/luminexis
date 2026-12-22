@@ -1,7 +1,7 @@
 use super::{MetadataMode, Result, Settings};
 use chrono::{DateTime, Utc};
 use lx_library::{Flag, PhotoMetadata};
-use std::{fmt::Write, path::Path};
+use std::{fmt::Write, fs, path::Path};
 
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
@@ -15,6 +15,7 @@ pub struct Metadata {
     pub gps: Option<(f64, f64)>,
     pub gps_override: bool,
     pub people: Vec<String>,
+    pub history_xmp: Option<String>,
 }
 
 impl Metadata {
@@ -35,7 +36,11 @@ impl Metadata {
             creator: preferences.creator.clone(),
             copyright: preferences.copyright.clone(),
             contact: preferences.contact.clone(),
-            gps: photo.file.metadata.gps.map(|gps| (gps.latitude(), gps.longitude())),
+            gps: photo
+                .file
+                .metadata
+                .gps
+                .map(|gps| (gps.latitude(), gps.longitude())),
             gps_override: photo.gps_override,
             ..Self::default()
         })
@@ -49,6 +54,27 @@ impl Metadata {
     pub(crate) fn xmp(&self, settings: &Settings, source: &Path) -> Option<String> {
         if settings.metadata == MetadataMode::None {
             return None;
+        }
+        if settings.metadata == MetadataMode::All {
+            let mut sidecar_path = source.as_os_str().to_os_string();
+            sidecar_path.push(".xmp");
+            let sidecar = self
+                .history_xmp
+                .clone()
+                .filter(|packet| packet.contains("<x:xmpmeta") || packet.contains("<rdf:RDF"))
+                .or_else(|| {
+                    fs::read_to_string(&sidecar_path).ok().filter(|packet| {
+                        packet.contains("<x:xmpmeta") || packet.contains("<rdf:RDF")
+                    })
+                });
+            let embedded = lx_exiv2::read::xmp_packet(source)
+                .ok()
+                .flatten()
+                .flatten()
+                .filter(|packet| packet.contains("<x:xmpmeta") || packet.contains("<rdf:RDF"));
+            if let Some(packet) = merge_xmp(embedded, sidecar, source, self.rating) {
+                return Some(packet);
+            }
         }
         let mut xmp = String::from(concat!(
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
@@ -217,6 +243,68 @@ fn list<'a>(xmp: &mut String, key: &str, kind: &str, values: impl IntoIterator<I
         value(xmp, "rdf:li", text);
     }
     let _ = write!(xmp, "</rdf:{kind}></{key}>");
+}
+
+fn merge_xmp(
+    embedded: Option<String>,
+    sidecar: Option<String>,
+    source: &Path,
+    rating: Option<i8>,
+) -> Option<String> {
+    let packet = match (embedded, sidecar) {
+        (Some(embedded), Some(sidecar)) => {
+            let source_inner = rdf_inner(&embedded)?;
+            let sidecar_inner = rdf_inner(&sidecar)?;
+            format!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{source_inner}{sidecar_inner}</rdf:RDF></x:xmpmeta>"
+            )
+        }
+        (Some(embedded), None) => embedded,
+        (None, Some(sidecar)) => sidecar,
+        (None, None) => return None,
+    };
+    let packet = if packet.contains("darktable:iop_order_version") {
+        packet
+    } else {
+        packet.replacen(
+            "</rdf:RDF>",
+            "<rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" darktable:iop_order_version=\"4\" darktable:auto_presets_applied=\"1\"><darktable:masks_history><rdf:Seq/></darktable:masks_history></rdf:Description></rdf:RDF>",
+            1,
+        )
+    };
+    let packet = if packet.contains("xmp:Rating") {
+        packet
+    } else {
+        let rating = rating.unwrap_or(1);
+        packet.replacen(
+            "</rdf:RDF>",
+            &format!(
+                "<rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmp:Rating=\"{rating}\"/> </rdf:RDF>"
+            ),
+            1,
+        )
+    };
+    if packet.contains("xmpMM:DerivedFrom") || packet.contains("DerivedFrom>") {
+        Some(packet)
+    } else if let Some(name) = source.file_name() {
+        let derived = xml(&name.to_string_lossy());
+        Some(packet.replacen(
+            "</rdf:RDF>",
+            &format!(
+                "<rdf:Description rdf:about=\"\" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\"><xmpMM:DerivedFrom>{derived}</xmpMM:DerivedFrom></rdf:Description></rdf:RDF>"
+            ),
+            1,
+        ))
+    } else {
+        Some(packet)
+    }
+}
+
+fn rdf_inner(packet: &str) -> Option<&str> {
+    let start = packet.find("<rdf:RDF")?;
+    let start = packet[start..].find('>')? + start + 1;
+    let end = packet.rfind("</rdf:RDF>")?;
+    (start <= end).then_some(&packet[start..end])
 }
 
 fn coordinate(degrees: f64, positive: char, negative: char) -> String {
