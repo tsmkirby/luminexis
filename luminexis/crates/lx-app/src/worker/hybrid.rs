@@ -210,6 +210,7 @@ struct MappedKey {
     writes: Vec<lx_semantic::NativeWrite>,
     modules: Vec<&'static str>,
     presence: [f64; lx_semantic::presence::IDS.len()],
+    geometry: lx_semantic::geometry::Edit,
 }
 
 impl MappedKey {
@@ -220,6 +221,7 @@ impl MappedKey {
             writes: state.compose_all(),
             modules: state.required_modules(),
             presence: lx_semantic::presence::IDS.map(|id| state.get(id)),
+            geometry: state.geometry(),
         }
     }
 }
@@ -1184,6 +1186,12 @@ mod tests {
             state.set(id, 0.0);
             assert!(initial == MappedKey::new(&state, (1600, 1600)));
         }
+        let mut geometry = state.geometry();
+        geometry.set_crop([0.1, 0.1, 0.9, 0.9]);
+        state.set_geometry(geometry);
+        assert!(initial != MappedKey::new(&state, (1600, 1600)));
+        state.set_geometry(lx_semantic::geometry::Edit::default());
+        assert!(initial == MappedKey::new(&state, (1600, 1600)));
     }
 
     #[test]
