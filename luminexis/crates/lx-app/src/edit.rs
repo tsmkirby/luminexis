@@ -91,6 +91,11 @@ impl<T: Clone> History<T> {
         self.nodes[self.cursor].id
     }
 
+    pub(crate) fn restore_stored(&mut self, id: i64) -> bool {
+        self.nodes.iter().position(|node| node.id == id)
+            .is_some_and(|index| self.restore(index).is_some())
+    }
+
     pub(crate) fn stored_step(&self, index: usize) -> lx_library::EditStep<Arc<T>> {
         let node = &self.nodes[index];
         lx_library::EditStep {

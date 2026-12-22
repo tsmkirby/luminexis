@@ -1,4 +1,5 @@
 use super::{CmdOutcome, Controller, MainWindow, v2::model};
+use super::edit_sync::Command as SettingsCommand;
 use crate::{AppMenuGroup, AppMenuItem, ExportState, LibraryState, MenuGate, MenuLabelParts, MenuState, SlideshowState};
 use slint::{ComponentHandle, SharedString};
 use std::rc::Rc;
@@ -19,6 +20,8 @@ enum Action {
     Zoom(f32),
     ZoomStep(f32),
     NavigatorSize(i32),
+    NavigatorMode(i32),
+    Transfer(SettingsCommand),
     Focus,
     ResetPanels,
     Settings,
@@ -69,6 +72,8 @@ const MENUS: &[(&str, &[Entry])] = &[
     ("&Edit", &[
         item("&Undo", "Ctrl+Z / [", MenuGate::Undo, Undo),
         item("&Redo", "Ctrl+Y / Ctrl+Shift+Z / ]", MenuGate::Redo, Redo),
+        item("&Copy Settings", "Ctrl+Shift+C", MenuGate::PhotoSettings, Transfer(SettingsCommand::Copy)),
+        item("&Paste Settings", "Ctrl+Shift+V", MenuGate::PhotoSettings, Transfer(SettingsCommand::Paste)),
     ]),
     ("&Library", &[
         item("&Filters", "F", Library, Filter),
@@ -80,12 +85,16 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Undo Removal", "", Removal, UndoRemoval),
     ]),
     ("&Develop", &[
+        item("&Sync Settings", "Ctrl+Shift+S", MenuGate::PhotoSettings, Transfer(SettingsCommand::Sync)),
+        item("&Auto Sync", "", MenuGate::PhotoSettings, Transfer(SettingsCommand::Auto)),
         item("&Before / After Split", "Y", Image, Stage(0)),
         item("&Rendering Comparison", "R", Image, Stage(3)),
         item("&Clipping Indicators", "J", Image, Stage(1)),
         item("&Range Overlay", "Q", Image, Stage(4)),
     ]),
     ("Ph&oto", &[
+        item("Paste Pre&vious", "Ctrl+Alt+V", MenuGate::PhotoSettings, Transfer(SettingsCommand::Previous)),
+        item("Reset Settings", "", MenuGate::PhotoSettings, Transfer(SettingsCommand::Reset)),
         item("Open in &Develop", "Enter", Selection, OpenPhoto),
         item("Clear Rating (&0 Stars)", "0", Selection, LibraryKey("0")),
         item("Rate &1 Star", "1", Selection, LibraryKey("1")),
@@ -120,6 +129,10 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("Zoom &In", "Ctrl+= / Ctrl++", MenuGate::Zoom, ZoomStep(1.25)),
         item("Zoom &Out", "Ctrl+-", MenuGate::Zoom, ZoomStep(0.8)),
         item("Focus Mode (Toggle &Panels)", "F", Develop, Focus),
+        item("Show / Hide &Navigator", "Ctrl+Alt+N", Develop, NavigatorMode(-1)),
+        item("Navigator &Auto", "", Develop, NavigatorMode(0)),
+        item("&Show Navigator", "", Develop, NavigatorMode(1)),
+        item("&Hide Navigator", "", Develop, NavigatorMode(2)),
         LIBRARY,
         DEVELOP,
     ]),
@@ -249,8 +262,8 @@ impl Controller {
                 if quick { export.invoke_quick_export(scope); }
                 else { export.invoke_open(scope); }
             }
-            Undo if ui.get_library_mode() => library.invoke_key("[".into()),
-            Redo if ui.get_library_mode() => library.invoke_key("]".into()),
+            Undo if ui.get_library_mode() => { if !self.batch_history(true, true) { library.invoke_key("[".into()); } }
+            Redo if ui.get_library_mode() => { if !self.batch_history(false, true) { library.invoke_key("]".into()); } }
             Undo => ui.invoke_undo(),
             Redo => ui.invoke_redo(),
             LibraryKey(key) => library.invoke_key(key.into()),
@@ -266,6 +279,8 @@ impl Controller {
             Zoom(level) => ui.invoke_menu_zoom(level),
             ZoomStep(scale) => ui.invoke_menu_zoom_step(scale),
             NavigatorSize(size) => ui.invoke_navigator_size_selected(size),
+            NavigatorMode(mode) => self.set_navigator_mode(&ui, mode),
+            Transfer(command) => self.settings_command(command),
             Focus => ui.set_focus_mode(!ui.get_focus_mode()),
             ResetPanels => ui.invoke_reset_panel_order(),
             Settings => ui.set_settings_open(!ui.get_settings_open()),

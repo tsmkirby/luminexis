@@ -33,6 +33,15 @@ pub(super) struct Loupe {
 }
 
 impl Controller {
+    pub(super) fn set_navigator_mode(&self, ui: &MainWindow, mode: i32) {
+        let mode = if mode == -1 { if ui.get_navigator_active() { 2 } else { 1 } } else { mode };
+        ui.set_navigator_mode(mode);
+        let path = self.touch_sample_path.with_file_name("navigator-mode");
+        if let Err(error) = settings::save_size(&path, mode as u32) {
+            ui.set_settings_message(format!("Navigator settings: {error}").into());
+        }
+    }
+
     pub(super) fn set_loupe_prefetch(&self, enabled: bool) {
         self.loupe.borrow_mut().skip_prefetch = !enabled;
     }
@@ -61,6 +70,7 @@ impl Controller {
 
         let path = self.touch_sample_path.with_file_name("navigator-size");
         ui.set_navigator_size(settings::load_navigator(&path) as i32);
+        ui.set_navigator_mode(settings::load_navigator_mode(&self.touch_sample_path.with_file_name("navigator-mode")) as i32);
         let weak = ui.as_weak();
         ui.on_navigator_size_selected(move |size| {
             if !settings::NAVIGATOR_SIZES.contains(&(size as u32)) {

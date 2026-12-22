@@ -20,6 +20,15 @@ and "EV" appears only where a native field is physically in EV (exposure, tone e
 
 ## Controls
 
+### Copying and syncing photos
+
+- **Copy Settings** (Ctrl+Shift+C) saves the active photo’s committed settings in the app clipboard. Choose the groups in the dialog, then use **Paste Settings** (Ctrl+Shift+V) on a photo or selection. **Paste Previous** (Ctrl+Alt+V) uses the previous photo in the current workspace and the default groups.
+- **Sync Settings** (Ctrl+Shift+S) uses the active photo as the source and applies the checked groups to the rest of the selection. In Develop, Ctrl-click filmstrip photos to add or remove targets and Shift-click to select a range. Library supports its existing select-all and range commands. **Auto Sync** applies changes from subsequent committed edits in the enabled groups. Other values on the target photos are kept. Enable or disable it from the Develop menu or command bar.
+- Light contains exposure, highlights, shadows, whites and blacks. Tone / Presence contains contrast, vibrance and saturation. Colour includes white balance, mixer and grading. Detail and Optics currently transfer capture sharpening and defringe respectively. Rendering character includes the map and its controls. Masks / Local layers replaces the layer stack when selected and starts unchecked. Effects and Crop and geometry are disabled until those settings have an editable catalogue representation.
+- Exposure is absolute. The source’s final exposure uses the source’s baseline and slider value, regardless of the target’s prior exposure or capture compensation. White balance is absolute as well. Fixed presets keep the same illuminant. As Shot and Auto carry the source illuminant and its Temp/Tint values. The target’s own camera white balance is retained for Reset or choosing a preset again.
+- **Reset Settings** restores each selected photo’s own original catalogue edit state. Each transfer or reset adds one history step per changed photo. Undo or redo the batch as a single operation in the current session. The individual histories, including the transferred settings, are saved in the catalogue and used by export.
+- In Develop, **View → Show / Hide Navigator** (Ctrl+Alt+N) overrides the current visibility. **Show Navigator** includes Fit view, **Hide Navigator** keeps it hidden when zoomed, and **Navigator Auto** shows it only beyond Fit. The app remembers the choice.
+
 | ID | Label | Display range | Neutral | Units | Step / fine / strip | Scope |
 |---|---|---|---|---|---|---|
 | `basic.temp` | Temp | -100..100 | 0 | mired shift, + = warmer image | 1 / 0.1 / 10 | global |

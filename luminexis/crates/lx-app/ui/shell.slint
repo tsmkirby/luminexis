@@ -7,7 +7,7 @@ export struct RiverNode {
     depth: int, cross: float, parent-depth: int, parent-cross: float,
     has-parent: bool, active: bool, branch: bool, current: bool, pinned: bool, label: string,
 }
-export struct RollPhoto { title: string, image: image, current: bool }
+export struct RollPhoto { title: string, image: image, current: bool, selected: bool }
 
 export component Pill inherits Rectangle {
     in property <string> label;
@@ -754,7 +754,7 @@ export component River inherits Rectangle {
     callback hover(int);
     callback nearest(float, float, float, float) -> int;
     callback restore(int);
-    callback select-photo(int);
+    callback select-photo(int, bool, bool);
     callback visible-photos(int, int);
 
     Text { x: 14px; y: root.vertical ? 10px : 19px; text: "Edit river"; color: Tokens.text; font-weight: 600; }
@@ -776,18 +776,25 @@ export component River inherits Rectangle {
                 width: parent.content-width; height: parent.height; spacing: 5px;
                 for item[n] in root.photos: Rectangle {
                 width: 48px; height: 32px; clip: true;
-                border-radius: Tokens.radius; border-width: 1px;
-                border-color: item.current || photo-focus.has-focus ? Tokens.text-dim : Tokens.border-strong;
+                border-radius: Tokens.radius;
+                border-color: item.current ? Tokens.text : item.selected || photo-focus.has-focus ? Tokens.text-dim : Tokens.border-strong;
+                border-width: item.current || item.selected ? 2px : 1px;
                 background: Tokens.bg-panel;
                 accessible-role: button; accessible-label: item.title;
-                Image { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; source: item.image; image-fit: cover; }
+                Image { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; source: item.image; image-fit: cover; }
                 photo-focus := FocusScope {
                     key-pressed(e) => {
-                        if (e.text == Key.Return || e.text == " ") { root.select-photo(n); return accept; }
+                        if (e.text == Key.Return || e.text == " ") { root.select-photo(n, e.modifiers.shift, e.modifiers.control); return accept; }
                         reject
                     }
                 }
-                    TouchArea { clicked => { photo-focus.focus(); root.select-photo(n); } }
+                    TouchArea {
+                        pointer-event(e) => {
+                            if e.kind == PointerEventKind.up && e.button == PointerEventButton.left && self.has-hover {
+                                photo-focus.focus(); root.select-photo(n, e.modifiers.shift, e.modifiers.control);
+                            }
+                        }
+                    }
                 }
             }
         }

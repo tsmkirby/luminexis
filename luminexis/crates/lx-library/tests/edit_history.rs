@@ -46,6 +46,31 @@ fn edited(catalogue: &Catalogue) -> Vec<PhotoId> {
 mod test_support;
 
 #[test]
+fn selection_history_writes_are_atomic_on_a_stale_revision() {
+    let temp = test_support::scratch("history-batch-");
+    let (mut catalogue, first, original) = setup(temp.path());
+    let mut second_file = original.clone();
+    second_file.path.set_file_name("second.nef");
+    fs::copy(&original.path, &second_file.path).unwrap();
+    let second = catalogue.import_records(second_file.path.parent().unwrap(), &[second_file.clone()]).unwrap()[0];
+    let steps = [step(0, None, b"root"), step(1, Some(0), b"synced")];
+    let mut writes = [
+        EditWrite { photo: Some((first, &original.path)), source: None, revision: 0, cursor: 1, steps: &steps },
+        EditWrite { photo: Some((second, &second_file.path)), source: None, revision: 1, cursor: 1, steps: &steps },
+    ];
+    assert!(catalogue.save_edits(&writes).unwrap_err().to_string().contains("changed in another session"));
+    assert!(load(&catalogue, first).steps.is_empty());
+    assert!(load(&catalogue, second).steps.is_empty());
+    writes[1].revision = 0;
+    assert_eq!(catalogue.save_edits(&writes).unwrap(), [first, second]);
+    for id in [first, second] {
+        let saved = load(&catalogue, id);
+        assert_eq!(saved.cursor, 1);
+        assert_eq!(saved.steps[1].state, "synced");
+    }
+}
+
+#[test]
 fn migration_from_empty_v3_and_future_version_read_only() {
     let temp = test_support::scratch("edit_history-");
     let db_path = temp.path().join("catalogue.sqlite3");

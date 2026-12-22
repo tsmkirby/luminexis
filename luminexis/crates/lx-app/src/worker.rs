@@ -63,6 +63,16 @@ fn render_saved_frame(
     crate::export::render_export(engine, id, state.live_grade(), settings)
 }
 
+// Prepare destination-specific defaults through the Native document path.
+pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("webp")) {
+        let mut history = lx_history::History::load(Default::default(), Default::default())
+            .map_err(|error| error.to_string())?;
+        return Applier::prepare_history(&mut history).map(|(_, root)| root);
+    }
+    native::Document::open(path).map(|document| document.baseline)
+}
+
 fn render_local_full(engine: &Engine, id: ImageId, state: &SemanticState) -> Result<ImageF32, String> {
     let render = || engine.render(id, RenderSize::Full).map_err(|error| error.to_string());
     let sharpen = sharpen::Edit::new(state);
@@ -330,7 +340,9 @@ struct Applier {
     loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 4] = ["toneequal", "colorbalancergb", "colorequal", "shadhi"];
+const ADDED_MODULES: [&str; 6] = [
+    "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
+];
 
 trait EditHistory {
     fn module_rows(&self) -> Result<Vec<(String, bool)>, String>;
