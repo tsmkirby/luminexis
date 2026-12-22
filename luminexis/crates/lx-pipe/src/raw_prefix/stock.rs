@@ -207,6 +207,7 @@ fn render(
         .filter(|color| Some(&color.instance) == color_target.as_ref())
         .map(|color| (color.roi, color.pixels.clone()));
     let resume = color.is_some();
+    let color_cached = resume;
     let (input, mut dimensions) = match presence_cached {
         Some(entry) => (None, entry.dimensions),
         None => {
@@ -408,7 +409,15 @@ fn render(
             },
         )?;
         let roi = camera.roi;
-        let pixels = if raster {
+        let cached_colorin = if presence.is_none() && !color_cached {
+            cache.as_deref().and_then(|cache| cache.cached_colorin(history, fit_key).ok().flatten())
+        } else {
+            None
+        };
+        let pixels = if let Some(frame) = cached_colorin {
+            in_lab = frame.in_lab;
+            frame.image.data
+        } else if raster {
             camera.pixels
         } else {
             let lab = colorin_lab(source, history, &camera)?;
@@ -429,6 +438,48 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
+    if presence.is_none() {
+        if let Some(frame) = cache.as_deref().and_then(|cache| {
+            cache.cached_colorin(history, fit_key).ok().flatten()
+        }) {
+            width = frame.image.w as usize;
+            height = frame.image.h as usize;
+            samples = width * height;
+        }
+    }
+    if presence.is_none() && !color_cached {
+        if let Some(cache) = cache.as_mut() {
+            if cache.cached_colorin(history, fit_key)?.is_none() {
+                let image = ImageF32::new(width as u32, height as u32, 4, pixels.clone())
+                    .map_err(|error| error.to_string())?;
+                cache.store_colorin(history, fit_key, image, in_lab)?;
+            }
+        }
+    }
+    let mut resume_stage = None;
+    if presence.is_none() {
+        if let Some(cache) = cache.as_deref() {
+            for instance in history.order().entries() {
+                if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
+                    continue;
+                }
+                if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
+                    continue;
+                }
+                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                if let Some(frame) = cache.cached_stage(hash) {
+                    resume_stage = Some((instance.clone(), frame));
+                }
+            }
+        }
+    }
+    if let Some((_, frame)) = &resume_stage {
+        pixels = frame.image.data.clone();
+        in_lab = frame.in_lab;
+        width = frame.image.w as usize;
+        height = frame.image.h as usize;
+        samples = width * height;
+    }
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -438,6 +489,10 @@ fn render(
         .skip_while(|instance| instance.operation != first)
         .skip(usize::from(!raster))
         .skip_while(|instance| resume && Some(*instance) != color_target.as_ref())
+        .skip_while(|instance| {
+            resume_stage.as_ref().is_some_and(|(last, _)| *instance != last)
+        })
+        .skip(usize::from(resume_stage.is_some()))
     {
         let state = history.effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
@@ -511,6 +566,14 @@ fn render(
             // Unity finalscale still requests RGB, even when the preceding
             // module (such as shadhi) produced Lab.
             observe(operation, &pixels);
+            if presence.is_none() {
+                if let Some(cache) = cache.as_mut() {
+                    let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                    let image = ImageF32::new(width as u32, height as u32, 4, pixels.clone())
+                        .map_err(|error| error.to_string())?;
+                    cache.store_stage(hash, image, in_lab);
+                }
+            }
             continue;
         }
         output.resize(pixels.len(), 0.0);
@@ -733,6 +796,14 @@ fn render(
         }
         std::mem::swap(&mut pixels, &mut output);
         observe(operation, &pixels);
+        if presence.is_none() {
+            if let Some(cache) = cache.as_mut() {
+                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                let image = ImageF32::new(width as u32, height as u32, 4, pixels.clone())
+                    .map_err(|error| error.to_string())?;
+                cache.store_stage(hash, image, in_lab);
+            }
+        }
     }
     Err("missing native colorout".into())
 }

@@ -9,9 +9,9 @@ use crate::gpu::{GpuPipe, NativeOptions, Stage};
 use crate::sharpening::{Output, Sharpening};
 
 use super::{
-    RawPixels, RawSource, color, commit_exposure, commit_rawprepare, commit_temperature,
+    RawPixels, RawSource, cache_hash, color, commit_exposure, commit_rawprepare, commit_temperature,
     edit_params, geometry::{self, Geometry}, highlights, late_white_balance, rawprepare,
-    require_unblended, stock, word,
+    require_unblended, stock, through_camera, through_crop, word,
 };
 
 /// History eligibility derived from the GPU plan, not a module-name allowlist.
@@ -112,6 +112,7 @@ pub struct NativeGpuSourceCache {
     full: Option<(FitKey, Arc<ImageF32>)>,
     mosaic: Option<wgpu::Buffer>,
     mosaic_uploads: u64,
+    camera_renders: u64,
 }
 
 #[derive(PartialEq)]
@@ -158,6 +159,10 @@ impl<'a> NativeGpuSession<'a> {
         display: NativeGpuDisplay,
     ) -> Result<Arc<ImageF32>, String> {
         self.cache.render(self.pipe, self.source, history, fit, None, false, display)
+    }
+
+    pub fn camera_renders(&self) -> u64 {
+        self.cache.camera_renders()
     }
 }
 
@@ -248,6 +253,7 @@ impl NativeGpuSourceCache {
                 if uploaded && self.mosaic.is_some() {
                     self.mosaic_uploads += 1;
                 }
+                self.camera_renders = pipe.native_camera_renders();
                 self.full = Some((key, image.clone()));
                 return Ok(image);
             }
@@ -260,6 +266,7 @@ impl NativeGpuSourceCache {
             if uploaded && self.mosaic.is_some() {
                 self.mosaic_uploads += 1;
             }
+            self.camera_renders = pipe.native_camera_renders();
             return result.map(Arc::new);
         };
         let order = history.order();
@@ -288,12 +295,17 @@ impl NativeGpuSourceCache {
         if uploaded && self.mosaic.is_some() {
             self.mosaic_uploads += 1;
         }
+        self.camera_renders = pipe.native_camera_renders();
         self.fit = Some((key, image.clone()));
         Ok(image)
     }
 
     pub fn mosaic_uploads(&self) -> u64 {
         self.mosaic_uploads
+    }
+
+    pub fn camera_renders(&self) -> u64 {
+        self.camera_renders
     }
 
     /// Lab export on this source, reusing the resident mosaic upload.
@@ -576,20 +588,31 @@ fn prepare_gpu_with_mosaic(
         gamma: Default::default(),
     };
 
-    pipe.reset_native_history_controls();
-    pipe.upload_native_raw_samples(
-        pixels,
-        &raw,
-        &call,
-        &rawprepare::Ctx::plain(),
-        &wb,
-        &hl,
-        &hl_context,
-        demosaic::processed_maximum(&hl_context.processed_maximum),
-        options,
-        mosaic,
-    )
-    .map_err(map_error)?;
+    let camera_key = cache_hash(history, fit, through_camera)?;
+    let prefix_key = cache_hash(history, fit, through_crop)?;
+    let reuse = mosaic.as_ref().and_then(|buffer| buffer.as_ref()).is_some()
+        && pipe.native_source_ready()
+        && pipe.native_camera_key() == camera_key;
+    if reuse {
+        pipe.reset_native_optional_controls();
+        pipe.set_native_options(options).map_err(map_error)?;
+    } else {
+        pipe.reset_native_history_controls();
+        pipe.upload_native_raw_samples(
+            pixels,
+            &raw,
+            &call,
+            &rawprepare::Ctx::plain(),
+            &wb,
+            &hl,
+            &hl_context,
+            demosaic::processed_maximum(&hl_context.processed_maximum),
+            options,
+            mosaic,
+        )
+        .map_err(map_error)?;
+    }
+    pipe.set_native_cache_keys(camera_key, prefix_key);
     let _ = pipe.set_native_denoiseprofile(None);
     let _ = pipe.set_native_rotatepixels(None);
     let _ = pipe.set_native_shadhi(None, 1.0, 1.0);
@@ -784,7 +807,7 @@ fn prepare_gpu_with_mosaic(
         ))
         .map_err(map_error)?;
     }
-    if gpu_masks && fit.is_some() && !effective("lens")?.enabled {
+    if fit.is_some() && !effective("lens")?.enabled {
         pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
     pipe.set_native_linear_output(fitting);

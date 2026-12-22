@@ -1,6 +1,7 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
 mod cache;
+mod hash;
 mod color;
 mod edit_params;
 mod geometry;
@@ -10,6 +11,7 @@ mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use cache::StockCache;
+pub use hash::{cache_hash, through_camera, through_crop};
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{
     GpuHistoryEligibility, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache,

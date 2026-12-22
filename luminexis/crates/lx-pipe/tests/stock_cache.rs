@@ -55,6 +55,16 @@ fn stock_cache_matches_uncached_and_survives_exposure() {
         let contrast_cached = render_stock_cached(&mut cache, &source, &history, fit).expect("cached contrast");
         assert_eq!(bits(&contrast_fresh), bits(&contrast_cached));
         assert_eq!(cache.demosaic_renders, 1, "contrast must not rebuild demosaic");
+        let suffix_after_contrast = cache.suffix_renders;
+        history.set_param("colorbalancergb", "contrast", 0.4).ok();
+        let again = render_stock_cached(&mut cache, &source, &history, fit).expect("cached contrast 2");
+        let fresh = render_stock(&source, &history, fit).expect("uncached contrast 2");
+        assert_eq!(bits(&fresh), bits(&again));
+        assert_eq!(cache.demosaic_renders, 1);
+        assert!(
+            cache.suffix_renders > suffix_after_contrast,
+            "a later contrast edit must re-run the changed suffix"
+        );
     }
 
     assert_eq!(before, hash_file(path), "source RAW changed");

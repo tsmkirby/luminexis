@@ -1,0 +1,152 @@
+//! Pixelpipe cache hashes keyed like darktable 5.6.2.
+//!
+//! Each enabled piece contributes `op`, instance, params and blend
+//! (`imageop.c` `dt_iop_commit_params`, piece hash). A cache line for stage N
+//! is the hash of every upstream piece plus the ROI (`pixelpipe_cache.c`
+//! `dt_dev_pixelpipe_cache_hash`). A change to stage N therefore leaves every
+//! earlier cache line valid.
+
+use lx_history::{History, Instance, ModuleDefaults};
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+pub fn mix_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+pub fn mix_u64(hash: u64, value: u64) -> u64 {
+    mix_bytes(hash, &value.to_le_bytes())
+}
+
+pub fn start_hash() -> u64 {
+    FNV_OFFSET
+}
+
+/// Darktable piece hash: operation, instance, params, and blend when present.
+pub fn piece_hash(instance: &Instance, state: &ModuleDefaults) -> u64 {
+    let mut hash = start_hash();
+    hash = mix_bytes(hash, instance.operation.as_bytes());
+    hash = mix_u64(hash, instance.priority as u32 as u64);
+    hash = mix_bytes(hash, &[u8::from(state.enabled)]);
+    if state.enabled {
+        hash = mix_bytes(hash, &state.params);
+        hash = mix_bytes(hash, &state.blend);
+    }
+    hash
+}
+
+/// Cumulative cache hash through `include`, plus optional ROI / Fit bounds.
+pub fn cache_hash(
+    history: &History,
+    roi: Option<[u32; 2]>,
+    include: impl Fn(&str) -> bool,
+) -> Result<u64, String> {
+    let mut hash = start_hash();
+    hash = mix_bytes(hash, format!("{:?}", history.order()).as_bytes());
+    for form in history.active_forms() {
+        hash = mix_bytes(hash, format!("{form:?}").as_bytes());
+    }
+    for instance in history.order().entries() {
+        if !include(&instance.operation) {
+            continue;
+        }
+        let state = history
+            .effective(instance)
+            .map_err(|error| error.to_string())?;
+        hash = mix_u64(hash, piece_hash(instance, &state));
+    }
+    if let Some([width, height]) = roi {
+        hash = mix_u64(hash, u64::from(width));
+        hash = mix_u64(hash, u64::from(height));
+    }
+    Ok(hash)
+}
+
+pub fn through_camera(name: &str) -> bool {
+    matches!(
+        name,
+        "rawprepare"
+            | "temperature"
+            | "highlights"
+            | "demosaic"
+            | "denoiseprofile"
+            | "rotatepixels"
+            | "lens"
+            | "flip"
+    )
+}
+
+pub fn through_crop(name: &str) -> bool {
+    through_camera(name) || matches!(name, "exposure" | "toneequal" | "crop")
+}
+
+pub fn through_stage<'a>(history: &'a History, last: &'a Instance) -> impl Fn(&str) -> bool + 'a {
+    let last_name = last.operation.clone();
+    let last_priority = last.priority;
+    let order: Vec<(String, i32)> = history
+        .order()
+        .entries()
+        .iter()
+        .map(|instance| (instance.operation.clone(), instance.priority))
+        .collect();
+    move |name| {
+        let Some(limit) = order.iter().position(|(op, priority)| {
+            op == &last_name && *priority == last_priority
+        }) else {
+            return false;
+        };
+        order
+            .iter()
+            .position(|(op, _)| op == name)
+            .is_some_and(|index| index <= limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raw_input;
+
+    #[test]
+    fn later_stage_does_not_change_upstream_hash() {
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            r"\..\..\..\bench\work\corpus\d750.nef"
+        ));
+        let source = raw_input::open(path, 1).expect("open D750");
+        let mut history = source.history(Default::default()).expect("history");
+        let camera = cache_hash(&history, Some([100, 80]), through_camera).unwrap();
+        let crop = cache_hash(&history, Some([100, 80]), through_crop).unwrap();
+        if history.get_param("sigmoid", "middle_grey_contrast").is_ok() {
+            history
+                .set_param("sigmoid", "middle_grey_contrast", 1.8)
+                .unwrap();
+        } else {
+            history
+                .set_param("colorbalancergb", "contrast", 0.2)
+                .unwrap();
+        }
+        assert_eq!(
+            cache_hash(&history, Some([100, 80]), through_camera).unwrap(),
+            camera
+        );
+        assert_eq!(
+            cache_hash(&history, Some([100, 80]), through_crop).unwrap(),
+            crop
+        );
+        history.set_param("exposure", "exposure", 1.0).unwrap();
+        assert_eq!(
+            cache_hash(&history, Some([100, 80]), through_camera).unwrap(),
+            camera
+        );
+        assert_ne!(
+            cache_hash(&history, Some([100, 80]), through_crop).unwrap(),
+            crop
+        );
+    }
+}
