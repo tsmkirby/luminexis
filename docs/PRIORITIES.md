@@ -46,7 +46,8 @@ wins.
    and never stop real work to save budget unless the owner says so.
 5. **Use the cheapest capable model:**
    - **DeepSeek** runs suites, corpus checks, benchmarks and verification, and digests logs.
-   - **Grok** fixes, optimises and ports.
+   - **DeepSeek is the default for every job** (fixes, UI, research, audits, runs) (owner, 2026-12-22).
+   - **Grok** only for genuinely hard porting or numerics, or after DeepSeek has tried and failed.
    - **Sol** only when the Cursor models can't do the job.
    - **Claude** (the integrator) writes specs, merges and decides. It does not read raw logs.
 6. **Bounded jobs.**
