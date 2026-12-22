@@ -296,6 +296,7 @@ impl LibraryModel {
         self.refresh()?;
         self.remember_filter()
     }
+    #[cfg(feature = "map-workspace")]
     pub(crate) fn map_selection(&mut self, cell: Option<lx_library::MapCell>) -> Result<()> {
         self.chips.retain(|chip| chip.facet != lx_library::Facet::Location);
         self.chips.extend(cell.map(lx_library::MapCell::chip));
@@ -305,6 +306,7 @@ impl LibraryModel {
         }
         self.remember_filter()
     }
+    #[cfg(feature = "map-workspace")]
     pub(crate) fn set_locations(&mut self, updates: &[(PhotoId, Option<lx_library::Coordinate>)]) -> Result<()> {
         self.catalogue.set_locations(updates)?;
         for &(id, gps) in updates {

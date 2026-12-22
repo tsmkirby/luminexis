@@ -27,6 +27,7 @@ enum Action {
     Focus,
     ResetPanels,
     Settings,
+    About,
     Workspace(i32),
     Slideshow(bool),
     CommandBar,
@@ -150,7 +151,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Slideshow Workspace", "", Always, Slideshow(false)),
         item("&Play Slideshow", "", Always, Slideshow(true)),
     ]),
-    ("&Help", &[COMMAND_BAR]),
+    ("&Help", &[COMMAND_BAR, item("&About LUMINEXIS", "", Always, About)]),
 ];
 
 fn entries() -> impl Iterator<Item = &'static Entry> {
@@ -295,10 +296,13 @@ impl Controller {
             Focus => ui.set_focus_mode(!ui.get_focus_mode()),
             ResetPanels => ui.invoke_reset_panel_order(),
             Settings => ui.set_settings_open(!ui.get_settings_open()),
+            About => ui.invoke_open_about(),
             Workspace(2) => {
+                #[cfg(feature = "map-workspace")]
                 if ui.get_map_mode() { self.close_map(ui.get_library_mode()); }
                 export.invoke_open(if ui.get_library_mode() { 2 } else { 0 });
             }
+            #[cfg(feature = "map-workspace")]
             Workspace(workspace) if ui.get_map_mode() => self.close_map(workspace == 0),
             Workspace(workspace) if ui.get_export_mode() => export.invoke_close(workspace),
             Workspace(workspace) => {

@@ -1,4 +1,5 @@
 import { NavigatorMap } from "navigator.slint";
+import { AboutDialog } from "about.slint";
 import { EditGroupRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
 export { EditGroupRow, EditSyncState }
 import { CropOverlay, GeometryPanel } from "geometry.slint";
@@ -133,17 +134,31 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
+    // Compare the desired logical size against each PNG's physical size.
+    icon: 32px <= 32phx ? @image-url("../assets/brand/icon-32.png") :
+        32px <= 48phx ? @image-url("../assets/brand/icon-48.png") : @image-url("../assets/brand/icon-64.png");
+    in property <string> app-version;
+    in property <string> third-party-notices;
+    out property <string> about-license: "GPL-3.0";
+    out property <image> about-splash: @image-url("../assets/brand/splash.png");
+    out property <bool> about-open: about-dialog.visible;
+    in-out property <bool> about-notices-open;
+    public function open-about() {
+        root.about-notices-open = false;
+        about-dialog.visible = true;
+        about-dialog.focus-dialog();
+    }
     title: ImportState.opened ? "LUMINEXIS - Import" : root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
     in-out property <bool> print-mode;
     in-out property <bool> slideshow-mode;
     in-out property <bool> color-mode;
-    in-out property <bool> map-mode;
+    out property <bool> map-mode: MapState.available && MapState.active;
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
-    property <bool> dark-widgets: EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
+    property <bool> dark-widgets: root.about-open || EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -171,7 +186,7 @@ export component MainWindow inherits Window {
     }
     out property <length> system-menu-height: MenuState.fallback ? 32px : 0px;
     out property <bool> system-menu-alt-available: MenuState.fallback && MenuState.open-index < 0
-        && !SlideshowState.playing && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
+        && !root.about-open && !SlideshowState.playing && !LibraryState.delete-open && !root.gesture-live && !root.panel-dragging;
     if MenuState.fallback && !SlideshowState.playing: SystemMenu {
         x: 0px; y: 0px; width: root.width; height: root.system-menu-height;
         item-enabled(gate) => { root.menu-enabled(gate) }
@@ -180,7 +195,7 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        if SlideshowState.playing || ImportState.opened { return false; }
+        if root.about-open || SlideshowState.playing || ImportState.opened { return false; }
         let library = root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
         let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
@@ -247,7 +262,7 @@ export component MainWindow inherits Window {
     out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
-    out property <bool> zoom-input-active: !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
+    out property <bool> zoom-input-active: !root.about-open && !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
     out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
     out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
     out property <bool> zoomed: root.zoom-level != 0 && !root.compare-open && !root.harmony-previewing && root.river-preview-index < 0 && (root.detail-width == 0 || root.actual-zoom > root.fit-scale + 0.0001);
@@ -1123,7 +1138,7 @@ export component MainWindow inherits Window {
                     export-tab := Tab { y: 9px; height: 30px; label: "Export"; accessible-role: button; accessible-label: "Export"; }
                     TouchArea { clicked => { ExportState.open(0); } }
                 }
-                Rectangle {
+                if MapState.available: Rectangle {
                     width: map-tab.preferred-width + 12px;
                     map-tab := Tab { y: 9px; height: 30px; label: "Map"; accessible-role: button; accessible-label: "Map"; }
                     TouchArea { clicked => { MapState.open(); } }
@@ -2199,6 +2214,15 @@ export component MainWindow inherits Window {
         z: 19; visible: ImportState.opened;
     }
     public function focus-import() { import-window.focus-panel(); }
+    about-dialog := AboutDialog {
+        width: root.width; height: root.height; z: 30; visible: false;
+        splash: root.about-splash;
+        version: root.app-version;
+        license: root.about-license;
+        notices: root.third-party-notices;
+        notices-open <=> root.about-notices-open;
+        close => { self.visible = false; root.focus-keys(); }
+    }
     slideshow-keys := FocusScope {
         x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;
         width: root.width; height: root.height - self.y; z: 20; visible: root.slideshow-mode;

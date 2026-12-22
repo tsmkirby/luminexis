@@ -8,6 +8,7 @@ mod export;
 mod print;
 mod slideshow;
 mod loupe;
+#[cfg(feature = "map-workspace")]
 mod map;
 mod menu;
 mod import;
@@ -101,6 +102,7 @@ pub struct Controller {
     print: RefCell<print::PrintController>,
     slideshow: RefCell<slideshow::Workspace>,
     color: RefCell<color::Workspace>,
+    #[cfg(feature = "map-workspace")]
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
@@ -319,6 +321,7 @@ impl Controller {
             masks: RefCell::default(),
             geometry_drag: Cell::new(None),
             color: RefCell::default(),
+            #[cfg(feature = "map-workspace")]
             map: RefCell::default(),
             inner: RefCell::new(Inner {
                 state: SemanticState::default(),
@@ -440,8 +443,29 @@ impl Controller {
         self.wire_color(ui);
         self.wire_library(ui);
         self.wire_import(ui);
+        #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
+        #[cfg(not(feature = "map-workspace"))]
+        {
+            let c = self.clone();
+            ui.global::<crate::MapState>().on_open(move || {
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.global::<crate::MapState>().set_active(false);
+                    if ui.get_slideshow_mode() {
+                        ui.global::<crate::SlideshowState>().invoke_close();
+                    }
+                    ui.set_print_mode(false);
+                    ui.set_color_mode(false);
+                    ui.global::<crate::ExportState>().invoke_close(0);
+                    if !ui.get_library_mode() {
+                        c.toggle_library();
+                    }
+                }
+            });
+        }
         self.wire_menu(ui);
+        ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_third_party_notices(include_str!("../../../../docs/THIRD_PARTY.md").into());
         self.wire_edit_sync(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
@@ -1077,7 +1101,8 @@ impl Controller {
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_import();
-        any |= self.pump_map();
+        #[cfg(feature = "map-workspace")]
+        { any |= self.pump_map(); }
         any |= self.pump_export();
         any |= self.pump_print();
         any |= self.pump_slideshow();

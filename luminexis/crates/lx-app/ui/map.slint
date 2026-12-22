@@ -3,6 +3,8 @@ import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
 
 export global MapState {
+    in property <bool> available;
+    in property <bool> active;
     in-out property <image> frame;
     in-out property <image> drag-preview;
     in-out property <bool> drag-preview-ready;
