@@ -488,7 +488,7 @@ fn live_wheel_presentation_baseline() {
         let info = h.ctrl.last_frame_info();
         eprintln!("Live wheel {:?} {:?}: frame ready {frame_ready:?}, software presentation {:?}, breakdown {info:?}", info.path, h.ctrl.last_frame_px(), start.elapsed());
         if std::env::var("LX_GRADE_BENCH_GPU").as_deref() == Ok("1") {
-            assert_eq!(info.path, lx_app::worker::RenderPath::Gpu);
+            assert!(info.gpu);
             assert_eq!(info.prefix_uploads, uploads);
         }
     }
@@ -519,7 +519,7 @@ fn live_wheel_gpu_presentation() {
         let ready = start.elapsed();
         let paint = h.repaint_timed().unwrap();
         let info = h.ctrl.last_frame_info();
-        assert_eq!(info.path, lx_app::worker::RenderPath::Gpu);
+        assert!(info.gpu);
         assert_eq!(info.readback_bytes, 0);
         assert_eq!(info.prefix_uploads, uploads);
         eprintln!("Live wheel GPU {:?}: ready {ready:?}, presented {:?}, {paint:?}, {info:?}", h.ctrl.last_frame_px(), start.elapsed());
@@ -784,7 +784,7 @@ fn live_wheel_gpu_advice_verification() {
     h.ui.invoke_grade_drag(0, 0.01, 0.0);
     h.ui.invoke_grade_finish(true);
     h.wait(WAIT, |h| h.ctrl.settled() && h.ctrl.live_instruments_current()).unwrap();
-    assert_eq!(h.ctrl.last_frame_info().path, lx_app::worker::RenderPath::Gpu);
+    assert!(h.ctrl.last_frame_info().gpu);
     assert_eq!(h.ctrl.last_frame_info().readback_bytes, 0);
     let baseline = gpu_canvas_pixels(&h);
     let before = analyze_harmony(&wheel_of_pixels(&baseline), None);

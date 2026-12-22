@@ -298,24 +298,15 @@ fn ppg_finish(x:i32,y:i32,w:i32,h:i32,center:i32,shared_seeds:bool) {
     output[u32(y*w+x)]=vec4<f32>(max(rgb,vec3<f32>(0.0)),0.0);
 }
 
-@compute @workgroup_size(16,16)
-fn border(@builtin(global_invocation_id) id:vec3<u32>, @builtin(local_invocation_index) lid:u32) {
-    lane=lid;
-    let x=i32(id.x); let y=i32(id.y); let w=i32(p.width); let h=i32(p.height);
-    if (x>=w || y>=h || (w>=20 && h>=20 && inside(x,y,w,h,9))) { return; }
-    ppg_finish(x,y,w,h,0,false);
-}
-
-@compute @workgroup_size(16,16)
-fn ppg_render(
-    @builtin(workgroup_id) group:vec3<u32>,
-    @builtin(local_invocation_id) local:vec3<u32>,
-    @builtin(local_invocation_index) lid:u32
-) {
+fn ppg_tile(group: vec3<u32>, local: vec3<u32>, lid: u32, border_only: bool) {
     lane=lid;
     let origin=vec2<i32>(group.xy*16u);
     let w=i32(p.width); let h=i32(p.height);
-    // Share the green reconstruction with adjacent output sites, including the halo.
+    let has_interior=border_only && w>=20 && h>=20;
+    if (has_interior && inside(origin.x,origin.y,w,h,9) && inside(origin.x+15,origin.y+15,w,h,9)) {
+        return;
+    }
+    // Share green reconstruction, including the halo used by border pixels.
     for (var i=lid; i<324u; i+=256u) {
         let at=origin+vec2<i32>(i32(i%18u)-1,i32(i/18u)-1);
         if (inside(at.x,at.y,w,h,0)) {
@@ -324,7 +315,25 @@ fn ppg_render(
     }
     workgroupBarrier();
     let at=origin+vec2<i32>(local.xy);
-    if (inside(at.x,at.y,w,h,0)) {
+    if (inside(at.x,at.y,w,h,0) && !(has_interior && inside(at.x,at.y,w,h,9))) {
         ppg_finish(at.x,at.y,w,h,i32((local.y+1u)*18u+local.x+1u),true);
     }
+}
+
+@compute @workgroup_size(16,16)
+fn border(
+    @builtin(workgroup_id) group:vec3<u32>,
+    @builtin(local_invocation_id) local:vec3<u32>,
+    @builtin(local_invocation_index) lid:u32
+) {
+    ppg_tile(group,local,lid,true);
+}
+
+@compute @workgroup_size(16,16)
+fn ppg_render(
+    @builtin(workgroup_id) group:vec3<u32>,
+    @builtin(local_invocation_id) local:vec3<u32>,
+    @builtin(local_invocation_index) lid:u32
+) {
+    ppg_tile(group,local,lid,false);
 }

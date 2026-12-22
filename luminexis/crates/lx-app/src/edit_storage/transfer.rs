@@ -57,13 +57,6 @@ struct Prepared {
     steps: Vec<EditStep<Vec<u8>>>,
 }
 
-fn photo_id(catalogue: &Catalogue, path: &Path) -> Result<Option<PhotoId>> {
-    match catalogue.photo_id_at(path)? {
-        Some(id) => Ok(Some(id)),
-        None => catalogue.photo_id_at(&std::fs::canonicalize(path)?),
-    }
-}
-
 fn read(
     catalogue: &Catalogue,
     photo: Option<PhotoId>,
@@ -85,7 +78,8 @@ impl SettingsSource {
         match self {
             Self::Snapshot(state) => Ok(state),
             Self::Photo(path) => {
-                let (_, history) = read(catalogue, photo_id(catalogue, &path)?)?;
+                let (id, _) = resolve_photo(catalogue, &path)?;
+                let (_, history) = read(catalogue, id)?;
                 match history {
                     Some(history) => Ok(history.current()),
                     None => Ok(crate::worker::native_edit_root(&path)?),
@@ -143,15 +137,11 @@ pub(super) fn run(
         if active.is_some() && binding.is_none_or(|binding| binding.store != result.store) {
             return Err("Reopen the active photo before applying settings".into());
         }
-        let photo = photo_id(catalogue, &path)?;
+        let (photo, photo_path) = resolve_photo(catalogue, &path)?;
         let (revision, history) = read(catalogue, photo)?;
         if binding.is_some_and(|binding| binding.revision != revision) {
             return Err("Edit history changed in another session. Reopen the active photo.".into());
         }
-        let photo_path = match photo {
-            Some(id) => catalogue.photo(id)?.ok_or("Photo was removed")?.file.path,
-            None => std::fs::canonicalize(&path)?,
-        };
         let mut history = match history {
             Some(history) => history,
             None if matches!(action, BatchAction::Reset) => continue,

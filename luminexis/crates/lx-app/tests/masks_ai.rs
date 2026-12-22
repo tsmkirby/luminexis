@@ -5,9 +5,9 @@ use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 #[test]
 fn subject_mask_uses_an_installed_model_at_full_resolution() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/p615-ai-test");
-    fs::create_dir_all(&root).unwrap();
     let Some(input) = std::env::var_os("LX_MASK_AI_TEST_INPUT") else {
+        let root = lx_app::data_dir().join("p615-ai-test");
+        fs::create_dir_all(&root).unwrap();
         let scratch = tempfile::tempdir_in(root).unwrap();
         let photo = scratch.path().join("subject.png");
         image::RgbImage::from_fn(384, 256, |x, y| {
@@ -21,6 +21,8 @@ fn subject_mask_uses_an_installed_model_at_full_resolution() {
         .save(&photo)
         .unwrap();
         let hash = hash_file(&photo).unwrap();
+        // Both children reopen the same photo. Isolate their catalogues even
+        // when the parent suite supplies an explicit library store.
         let consent = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -30,21 +32,27 @@ fn subject_mask_uses_an_installed_model_at_full_resolution() {
             .env("LX_MASK_AI_TEST_INPUT", &photo)
             .env("LX_MASK_AI_TEST_CONSENT", "1")
             .env("LX_DATA", scratch.path().join("consent-app"))
+            .env("LX_LIBRARY_STORE", scratch.path().join("consent-catalogue"))
             .env("XDG_CACHE_HOME", scratch.path().join("empty-cache"))
             .env_remove("LX_MASK_MODELS")
             .status()
             .unwrap();
         assert!(consent.success());
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut inference = Command::new(std::env::current_exe().unwrap());
+        inference
             .args(["--exact", "subject_mask_uses_an_installed_model_at_full_resolution", "--nocapture"])
             .env("LX_MASK_AI_TEST_INPUT", &photo)
             .env("LX_DATA", scratch.path().join("app"))
+            .env("LX_LIBRARY_STORE", scratch.path().join("inference-catalogue"));
+        #[cfg(windows)]
+        inference
             .env("LX_MASK_MODELS", std::env::var_os("LX_MASK_MODELS").unwrap_or_else(|| "C:/Dev/LUMINEXIS_data/models".into()))
             .env("LUMINEXIS_ORT_DYLIB", std::env::var_os("LUMINEXIS_ORT_DYLIB").unwrap_or_else(|| {
                 "C:/Dev/LUMINEXIS_data/runtime/onnxruntime-1.28.0-cpu-windows-x64/onnxruntime.dll".into()
-            }))
-            .status()
-            .unwrap();
+            }));
+        #[cfg(not(windows))]
+        std::env::var_os("LX_MASK_MODELS").expect("LX_MASK_MODELS must point to the installed test model store");
+        let status = inference.status().unwrap();
         assert_eq!(hash_file(&photo).unwrap(), hash);
         assert!(status.success());
         return;

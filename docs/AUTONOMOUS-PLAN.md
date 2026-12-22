@@ -122,14 +122,15 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   not both. A comparison with real photos comes first (P5-36).
 - **Apply edits to other photos** (Lightroom-style copy/paste and sync of settings across library photos) and a
   **Show/Hide Navigator toggle**: approved (P6-19).
-- **Color workspace:** bring back moodboards and automatic matching, the 3D colour space, and colour cards (P6-20).
+- **Color workspace:** bring back moodboards and automatic matching, the 3D colour space, and colour cards - **in the future**
+  (owner: not now; the spec is kept for later).
   **Looks** go into Develop in some form, possibly as part of the planned rendering profiles (later).
 - **Screenshots:** Color, Slideshow, menu bar, Sharpening panel and the others are good as scaffolding for further UI/UX
   refinement. **Print does not meet the innovation bar:** redesign its UX (P6-21, after Import lands). Masks panel
   screenshots are now in `C:\Dev\LUMINEXIS_data\review\masks-panel-p615` (for review).
 - **AI:** push subject (BiRefNet), depth (DA3) and people (SAM 3) masks onto the GPU (P5-31 part 5).
 - **LibRaw:** stop here; the remaining maker-note long tail is not needed.
-- **Slideshow:** add video and GIF export (P6-22).
+- **Slideshow:** video and GIF export - **in the future** (owner: not now; the spec is kept for later).
 - Still open: crop and perspective, heal and clone overlap choices.
 
 ## Waiting for the owner
@@ -150,3 +151,26 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - **Release build timing.**
 - **Any jump in scope or new dependency.**
 - **Full lcms2 port:** only after the app is complete (owner decision).
+
+## Job queue (2026-12-21, at most 2 agent jobs at once, owner rule)
+
+Stopped mid-run to cut machine load. Each worktree keeps its work so far, and each job resumes with a "continue" prompt,
+in this order:
+1. P7-05 part 11: read-only safety (running).
+2. P6-23: crop and geometry (test-build blocker).
+3. P6-18: Import window.
+4. P6-26: mask groups, thumbnails, Shift+W/Esc.
+5. P6-19: edit copy/paste/sync, plus the Navigator toggle.
+6. P6-24: heal, clone and AI Remove/Heal.
+7. P6-25: the Effects panel.
+8. P5-34: Presence.
+9. P4-97 part 3: exiv2 makernotes.
+10. P5-31 part 5: AI masks on the GPU.
+
+Inserted after 7 (Effects): **P5-37 chromatic aberration**, exact ports of darktable `cacorrect` and `cacorrectrgb`,
+with GPU twins and a Lightroom-style "Remove chromatic aberration" checkbox in Optics (owner decision).
+
+Brand (owner approved C3-final, 2026-12-21; assets in docs/brand): queued small job **P6-27**. It wires the window
+icon and the Windows exe icon resource (luminexis.ico; check the offline cargo cache for a resource crate first), uses
+the splash card in the About box and the first-run welcome, and adds the GitHub social preview image to the release
+checklist. macOS .icns comes later, from icon-macos-1024.

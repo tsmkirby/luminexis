@@ -231,11 +231,7 @@ fn open(
         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Catalogue::open(&store)?),
     };
-    let canonical = std::fs::canonicalize(path)?;
-    let (photo, path) = match catalogue.photo_id_at(path)? {
-        Some(id) => (Some(id), path.to_owned()),
-        None => (catalogue.photo_id_at(&canonical)?, canonical),
-    };
+    let (photo, path) = resolve_photo(catalogue, path)?;
     let read_only = catalogue.read_only_message();
     let saved = match photo {
         Some(id) => match load_history(catalogue, id) {
@@ -280,6 +276,23 @@ fn open(
         warning,
         writable,
     })
+}
+
+fn resolve_photo(catalogue: &Catalogue, path: &Path) -> lx_library::Result<(Option<PhotoId>, PathBuf)> {
+    if let Some(id) = catalogue.photo_id_at(path)? {
+        return Ok((Some(id), path.to_owned()));
+    }
+    // On Windows canonicalize adds a verbatim prefix. Imported records can
+    // already have an absolute path without that prefix or mixed separators.
+    #[cfg(windows)]
+    {
+        let absolute = std::path::absolute(path)?;
+        if let Some(id) = catalogue.photo_id_at(&absolute)? {
+            return Ok((Some(id), absolute));
+        }
+    }
+    let canonical = std::fs::canonicalize(path)?;
+    Ok((catalogue.photo_id_at(&canonical)?, canonical))
 }
 
 fn encode(step: Step, bytes: &[u8]) -> EditStep<&[u8]> {

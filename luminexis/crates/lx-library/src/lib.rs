@@ -10,6 +10,7 @@ mod culling;
 mod edit_history;
 mod filter_index;
 mod geography;
+mod import;
 mod metadata;
 mod removal;
 mod saved_filters;
@@ -21,6 +22,7 @@ pub use culling::*;
 pub use edit_history::*;
 pub use filter_index::*;
 pub use geography::*;
+pub use import::*;
 pub use metadata::*;
 pub use removal::*;
 pub use saved_filters::*;
@@ -309,6 +311,10 @@ fn root_id(db: &Connection, root: &Path) -> Result<i64> {
     Ok(db.query_row("SELECT id FROM roots WHERE path=?", [path], |r| r.get(0))?)
 }
 fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
+    upsert_photo(db, root, f, true)
+}
+
+fn upsert_photo(db: &Connection, root: i64, f: &FileRecord, read_sidecar: bool) -> Result<PhotoId> {
     let m = &f.metadata;
     let existing: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM photos WHERE path=?)",
@@ -356,7 +362,7 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
         ],
         |r| r.get(0),
     )?;
-    if !existing {
+    if !existing && read_sidecar {
         if let Some(xmp) = ImportedXmp::sidecar(&f.path)? {
             xmp.apply(db, id)?;
         }

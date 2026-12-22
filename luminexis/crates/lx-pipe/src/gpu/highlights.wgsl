@@ -374,7 +374,7 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
 const COMPACT_TILES: u32 = 8u;
 const COMPACT_SITES: u32 = 1024u;
 var<workgroup> compact_offsets: array<u32, 32>;
-var<workgroup> compact_count: u32;
+var<workgroup> compact_next: vec2<u32>;
 fn compact_blocks() -> u32 {
     return (tiles_per_band() + COMPACT_TILES - 1u) / COMPACT_TILES;
 }
@@ -445,34 +445,48 @@ fn reduce_compacted(band: u32, color: u32, lid: u32) {
     }
     let tpb = tiles_per_band();
     let end_tile = select(min(tpb, params.pad_u + params.clear_span), tpb, params.clear_span == 8192u);
-    for (var tile = params.pad_u; tile < end_tile; tile += COMPACT_TILES) {
-        let index = compact_index(band, color, tile / COMPACT_TILES);
-        if lid == 0u { compact_count = partials[compact_count_index(index)]; }
-        let n = min(workgroupUniformLoad(&compact_count), COMPACT_SITES);
-        if n != 0u {
-            let base = compact_base(index);
-            for (var j = lid; j < n; j += 32u) {
-                let value = atomicLoad(&mask[base + j]);
-                if params.pad0 == 0.0 {
-                    reduce_values[j] = bitcast<f32>(value);
-                } else {
-                    reduce_values[j] = bitcast<f32>(atomicLoad(&mask[params.clear_n + value]));
-                    reduce_samples[j] = src[(value / params.width) * params.stride + value % params.width];
-                }
+    var tile = params.pad_u;
+    loop {
+        if lid == 0u {
+            // Skip empty blocks without a workgroup barrier per block.
+            // The next populated block retains its original sensor position.
+            var next = tile;
+            var count = 0u;
+            while next < end_tile {
+                let index = compact_index(band, color, next / COMPACT_TILES);
+                count = partials[compact_count_index(index)];
+                if count != 0u { break; }
+                next += COMPACT_TILES;
             }
-            workgroupBarrier();
-            if lid == 0u {
-                if params.pad0 == 0.0 {
-                    for (var j = 0u; j < n; j++) { sum += reduce_values[j]; }
-                } else {
-                    for (var j = 0u; j < n; j++) {
-                        sum = hsub(hadd(reduce_samples[j], sum), reduce_values[j]);
-                    }
-                }
-                count += n;
-            }
-            workgroupBarrier();
+            compact_next = vec2(next, min(count, COMPACT_SITES));
         }
+        let block = workgroupUniformLoad(&compact_next);
+        if block.x >= end_tile { break; }
+        let n = block.y;
+        let index = compact_index(band, color, block.x / COMPACT_TILES);
+        let base = compact_base(index);
+        for (var j = lid; j < n; j += 32u) {
+            let value = atomicLoad(&mask[base + j]);
+            if params.pad0 == 0.0 {
+                reduce_values[j] = bitcast<f32>(value);
+            } else {
+                reduce_values[j] = bitcast<f32>(atomicLoad(&mask[params.clear_n + value]));
+                reduce_samples[j] = src[(value / params.width) * params.stride + value % params.width];
+            }
+        }
+        workgroupBarrier();
+        if lid == 0u {
+            if params.pad0 == 0.0 {
+                for (var j = 0u; j < n; j++) { sum += reduce_values[j]; }
+            } else {
+                for (var j = 0u; j < n; j++) {
+                    sum = hsub(hadd(reduce_samples[j], sum), reduce_values[j]);
+                }
+            }
+            count += n;
+        }
+        workgroupBarrier();
+        tile = block.x + COMPACT_TILES;
     }
     if lid == 0u {
         partials[header + color] = bitcast<u32>(sum);
@@ -777,6 +791,11 @@ fn dilate(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(32, 1, 1)
 fn reduce(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     reduce_band(wgid.x, wgid.y, lid.x);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn reduce_native_compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    reduce_compacted(wgid.x, wgid.y, lid.x);
 }
 
 @compute @workgroup_size(32, 1, 1)

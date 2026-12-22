@@ -18,6 +18,13 @@ use std::{
 #[path = "../../../test-support/mod.rs"]
 mod test_support;
 
+fn run_isolated() -> bool {
+    // The Native renderer supports editing these self-contained JPEG fixtures.
+    test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE", "native");
+    })
+}
+
 fn command(scene: &Headless, text: &str) {
     assert!(
         matches!(scene.ctrl.run_command(text), CmdOutcome::Applied(_)),
@@ -123,7 +130,7 @@ fn settle(scene: &mut Headless) {
 
 #[test]
 fn copy_groups_from_develop_and_paste_with_shortcuts() {
-    if test_support::run_isolated() {
+    if run_isolated() {
         return;
     }
     let sources = lx_app::data_dir().join("sources");
@@ -247,7 +254,7 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
         assert_eq!(scene.ctrl.state().get(ControlId::Exposure), 1.4);
         return;
     }
-    if test_support::run_isolated() {
+    if run_isolated() {
         return;
     }
     let sources = data.join("sources");
@@ -413,6 +420,12 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
     export.invoke_close(0);
     command(&scene, "Undo");
     settle(&mut scene);
+    for &id in &ids {
+        let h = history(&catalogue, id);
+        assert_eq!(h.cursor, 2);
+        let current = h.steps.iter().find(|step| step.id == h.cursor).unwrap();
+        assert_eq!(current.state.get(ControlId::Exposure), 1.4);
+    }
     drop(ui);
     drop(scene);
     let status = std::process::Command::new(std::env::current_exe().unwrap())

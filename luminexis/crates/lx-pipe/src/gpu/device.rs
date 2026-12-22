@@ -21,14 +21,23 @@ impl Core {
         pollster::block_on(Self::open())
     }
 
+    pub fn headless_vulkan() -> Result<Self, GpuError> {
+        pollster::block_on(Self::open_with(wgpu::Backends::VULKAN, false))
+    }
+
     pub(super) async fn open() -> Result<Self, GpuError> {
-        quiet_crashes_if_requested();
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
         let backends = if warp {
             wgpu::Backends::DX12
         } else {
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
         };
+        Self::open_with(backends, warp).await
+    }
+
+    async fn open_with(backends: wgpu::Backends, warp: bool) -> Result<Self, GpuError> {
+        let start = std::time::Instant::now();
+        quiet_crashes_if_requested();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags: (if warp { wgpu::InstanceFlags::VALIDATION } else { wgpu::InstanceFlags::default() })
@@ -53,6 +62,7 @@ impl Core {
             features |= wgpu::Features::SHADER_F64;
         }
         let limits = adapter.limits();
+        let adapter_time = start.elapsed();
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -65,6 +75,9 @@ impl Core {
             )
             .await
             .map_err(|err| GpuError::Message(err.to_string()))?;
+        if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+            eprintln!("native device adapter={adapter_time:?} request={:?}", start.elapsed() - adapter_time);
+        }
         Ok(Self::from_device(device, queue, info))
     }
 
@@ -89,16 +102,6 @@ impl Core {
             "[lx-pipe gpu] {} {:?} backend={:?} timestamps={timestamps} shader_f64={shader_f64} period_ns={timestamp_period}",
             info.name, info.device_type, info.backend
         );
-        let pipeline_cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| {
-            // SAFETY: The cache starts empty and receives data only from this device.
-            unsafe {
-                device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                    label: Some("lx-pipe"),
-                    data: None,
-                    fallback: true,
-                })
-            }
-        });
         Self {
             device: Arc::new(device),
             queue: Arc::new(queue),

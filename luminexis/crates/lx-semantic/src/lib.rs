@@ -454,6 +454,9 @@ impl SemanticState {
         for id in ALL {
             self.reset(id);
         }
+        for id in sharpening::Control::ALL {
+            self.set_sharpening(id, id.default_value());
+        }
         for id in mixer::IDS {
             self.set_mixer(id, 0.0);
         }

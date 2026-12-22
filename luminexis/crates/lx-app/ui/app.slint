@@ -3,6 +3,8 @@ import { EditGroupRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
 export { EditGroupRow, EditSyncState }
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
+import { ImportWindow, ImportState, ImportTile, ImportSourceRow } from "import.slint";
+export { ImportState, ImportTile, ImportSourceRow }
 import { ExportSpace, ExportState, ExportRow } from "export.slint";
 export { ExportState, ExportRow }
 import { PrintSpace, PrintState } from "print.slint";
@@ -130,7 +132,7 @@ component RenderingRow inherits CtlRow {
 }
 
 export component MainWindow inherits Window {
-    title: root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
+    title: ImportState.opened ? "LUMINEXIS - Import" : root.slideshow-mode ? "LUMINEXIS - Slideshow" : root.print-mode ? "LUMINEXIS - Print" : root.map-mode ? "LUMINEXIS - Map" : root.export-mode ? "LUMINEXIS - Export" : root.color-mode ? "LUMINEXIS - Color" : root.library-mode ? "LUMINEXIS - Library" : "LUMINEXIS - Develop";
     in-out property <bool> library-mode;
     in-out property <bool> export-mode;
     in-out property <bool> print-mode;
@@ -140,7 +142,7 @@ export component MainWindow inherits Window {
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
-    property <bool> dark-widgets: EditSyncState.open || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
+    property <bool> dark-widgets: EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
@@ -177,7 +179,7 @@ export component MainWindow inherits Window {
     in property <bool> edit-can-undo;
     in property <bool> edit-can-redo;
     public pure function menu-enabled(gate: MenuGate) -> bool {
-        if SlideshowState.playing { return false; }
+        if SlideshowState.playing || ImportState.opened { return false; }
         let library = root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
         let culling = library && !LibraryState.importing;
         let develop = !root.library-mode && !root.export-mode && !root.color-mode && !root.map-mode && !root.print-mode;
@@ -2056,6 +2058,13 @@ export component MainWindow inherits Window {
                     }
                 }
                 Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }
+                Text { text: "Advanced"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Text { text: "Render engine"; color: Tokens.text; vertical-alignment: center; }
+                    Pill { label: "Bridge"; selected: true; enabled: false; }
+                    Pill { label: "Native"; enabled: false; }
+                }
                 if root.settings-message != "": Text {
                     text: root.settings-message; color: Tokens.text; wrap: word-wrap;
                 }
@@ -2111,6 +2120,11 @@ export component MainWindow inherits Window {
             }
         }
     }
+    import-window := ImportWindow {
+        y: root.system-menu-height; width: root.width; height: root.height - self.y;
+        z: 19; visible: ImportState.opened;
+    }
+    public function focus-import() { import-window.focus-panel(); }
     slideshow-keys := FocusScope {
         x: 0px; y: SlideshowState.playing ? 0px : root.system-menu-height;
         width: root.width; height: root.height - self.y; z: 20; visible: root.slideshow-mode;
