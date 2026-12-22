@@ -1081,6 +1081,7 @@ impl Controller {
             match msg {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
+                Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
                 Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history, prefetch_full } => {
                     self.set_loupe_prefetch(prefetch_full);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
@@ -1289,6 +1290,9 @@ impl Controller {
         }
         self.refresh_canvas();
         self.show_mask_overlay();
+        if settled {
+            self.request_mask_thumbnails();
+        }
         self.inner.borrow_mut().last_frame_info.image_handoff_ms = handoff_start.elapsed().as_secs_f64() * 1e3;
         let ms = input.map(|t| t.elapsed().as_secs_f64() * 1e3);
         if let Some(ms) = ms {

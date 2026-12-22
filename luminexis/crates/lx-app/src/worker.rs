@@ -21,6 +21,7 @@ use std::time::Instant;
 
 mod hybrid;
 mod mask_fit;
+mod mask_thumbnails;
 mod sharpen;
 mod harmony;
 mod mixer;
@@ -29,6 +30,7 @@ mod native_gpu;
 pub use mixer::Request as MixerAutoReq;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
+pub use mask_thumbnails::{MaskThumbnails, Thumbnail as MaskThumbnail};
 pub mod pipeline_probe;
 #[cfg(test)]
 mod native_coverage;
@@ -139,6 +141,7 @@ pub enum Req {
     Before,
     Loupe { token: u64, state: Box<SemanticState> },
     MaskAi { token: u64, kind: AiKind, point: Option<[f32; 2]>, consent: Option<String> },
+    MaskThumbnails { revision: u64, frame: Arc<PhotoFrame>, layers: Vec<lx_semantic::masks::Layer> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
     MixerAuto(Box<MixerAutoReq>),
@@ -216,6 +219,7 @@ pub enum Msg {
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
+    MaskThumbnails { revision: u64, thumbnails: MaskThumbnails },
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
@@ -248,7 +252,8 @@ pub struct Worker {
 
 impl Worker {
     pub fn spawn(paths: Paths) -> Self {
-        Self::spawn_with_engine(paths, "bridge")
+        let engine = std::env::var("LX_PIPELINE");
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or("bridge"))
     }
 
     /// Select the experimental renderer only for the offscreen app harness.
@@ -756,6 +761,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
     let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
+    let mut mask_thumbnails = mask_thumbnails::Thumbnails::default();
     let (detail_source, detail_cache) = channel::<(ImageId, SemanticState, Arc<ImageF32>)>();
     let mut pending: Vec<Req> = Vec::new();
     loop {
@@ -777,6 +783,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
         if !cancelled.is_empty() {
             let _ = tx.send(Msg::Cancelled(cancelled));
         }
+        let mut thumbnail_request = None;
         for r in batch {
             for (id, state, source) in detail_cache.try_iter() {
                 if image == Some(id) {
@@ -785,6 +792,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
             }
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
+                Req::MaskThumbnails { revision, frame, layers } => {
+                    thumbnail_request = Some((revision, frame, layers));
+                }
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = detail_job.take() { let _ = job.join(); }
@@ -1354,6 +1364,10 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     });
                 }
             }
+        }
+        if let Some((revision, frame, layers)) = thumbnail_request {
+            let thumbnails = mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut);
+            let _ = tx.send(Msg::MaskThumbnails { revision, thumbnails });
         }
     }
 }

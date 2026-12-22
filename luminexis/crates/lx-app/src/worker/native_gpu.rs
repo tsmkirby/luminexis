@@ -12,11 +12,11 @@ pub(super) struct PreparedGpu {
 
 impl PreparedGpu {
     pub fn open(cache_dir: PathBuf, prewarm: bool, use_cache: bool) -> Result<Self, String> {
-        Self::open_with(cache_dir, prewarm, use_cache, Core::headless)
+        Self::open_with(cache_dir, prewarm, use_cache, false, Core::headless)
     }
 
     fn open_with(
-        cache_dir: PathBuf, prewarm: bool, use_cache: bool,
+        cache_dir: PathBuf, prewarm: bool, use_cache: bool, develop: bool,
         open_core: fn() -> Result<Core, lx_pipe::gpu::GpuError>,
     ) -> Result<Self, String> {
         let started = Instant::now();
@@ -32,7 +32,9 @@ impl PreparedGpu {
         let cache_setup = started.elapsed().saturating_sub(device);
         let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
         let pipe_setup = started.elapsed() - device - cache_setup;
-        let prewarm = prewarm.then(|| pipe.start_native_bayer_prewarm()).flatten();
+        let prewarm = prewarm.then(|| {
+            if develop { pipe.start_native_develop_prewarm() } else { pipe.start_native_bayer_prewarm() }
+        }).flatten();
         if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
             eprintln!("native startup device={device:?} cache={cache_setup:?} pipe setup={pipe_setup:?} total={:?}", started.elapsed());
         }
@@ -44,7 +46,7 @@ impl PreparedGpu {
     }
 
     pub fn start_vulkan(cache_dir: PathBuf) -> JoinHandle<Result<Self, String>> {
-        thread::spawn(move || Self::open_with(cache_dir, true, true, Core::headless_vulkan))
+        thread::spawn(move || Self::open_with(cache_dir, true, true, true, Core::headless_vulkan))
     }
 }
 
