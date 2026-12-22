@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Derived from darktable amaze.cc, Copyright (C) 2011-2024 darktable developers.
-// The CPU port defines the scratch aliases and single-worker tile order.
+// The CPU port defines the scratch aliases and 32-worker static tile order.
 
 struct Params {
-    width: i32, height: i32, filters: u32, clip: f32, left: i32, top: i32, phase: i32,
+    width: i32, height: i32, filters: u32, clip: f32, left: i32, top: i32, phase: i32, worker: i32,
 }
 @group(0) @binding(0) var<storage, read> raw: array<f32>;
 @group(0) @binding(1) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> scratch: array<u32>;
-@group(0) @binding(3) var<storage, read> p: Params;
+@group(0) @binding(3) var<storage, read> param_table: array<Params>;
+var<private> p: Params;
 
 const ts = 160;
 const samples = ts * ts;
@@ -76,10 +77,12 @@ fn color(row: i32, col: i32) -> i32 {
     return i32((p.filters >> u32(4 * (row & 7) + 2 * (col & 1))) & 3u);
 }
 fn rb(row: i32, col: i32) -> bool { return color(row, col) != 1; }
-fn at(plane: i32, i: i32) -> f32 { return bitcast<f32>(scratch[plane * samples + i]); }
-fn put(plane: i32, i: i32, value: f32) { scratch[plane * samples + i] = bitcast<u32>(value); }
-fn flag(plane: i32, j: i32) -> u32 { return scratch[plane * samples + j]; }
-fn set_flag(plane: i32, j: i32, value: u32) { scratch[plane * samples + j] = value; }
+const scratch_words = 23 * samples + 5 + samples / 2;
+fn scratch_index(plane: i32, i: i32) -> i32 { return p.worker * scratch_words + plane * samples + i; }
+fn at(plane: i32, i: i32) -> f32 { return bitcast<f32>(scratch[scratch_index(plane, i)]); }
+fn put(plane: i32, i: i32, value: f32) { scratch[scratch_index(plane, i)] = bitcast<u32>(value); }
+fn flag(plane: i32, j: i32) -> u32 { return scratch[scratch_index(plane, j)]; }
+fn set_flag(plane: i32, j: i32, value: u32) { scratch[scratch_index(plane, j)] = value; }
 fn byte(word: u32, j: i32) -> u32 { return (word >> u32(8 * j)) & 255u; }
 
 fn fill_rect(y1: i32, y2: i32, x1: i32, x2: i32, corner: bool) {
@@ -376,6 +379,7 @@ fn previous_weight(plane: i32, row: i32, first: i32, j: i32) -> f32 {
 @compute @workgroup_size(16, 10)
 fn tile(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32,
         @builtin(workgroup_id) group: vec3<u32>) {
+    p = param_table[group.z];
     lane = lid;
     let col_lane = i32(lid);
     let rows = min(ts, p.height + 16 - p.top);

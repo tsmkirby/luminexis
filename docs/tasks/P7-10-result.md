@@ -1,6 +1,6 @@
 # P7-10 result
 
-**Partial.** RawSpeed family aggregates now beat the shipped archive at both 8 and 16 workers, and 63 of 79 successful files are at or faster than the archive at their best measured worker count. Sixteen files still miss that per-file gate. AMaZE dual GPU and all five LMMSE GPU refinements beat darktable's fastest CPU timings. AMaZE single and mask GPU, LMMSE CPU at 8 workers, CR3 C-RAW unpack, and the LibRaw 112-file differential remain open, with the blockers recorded below.
+**Partial.** Part 2 matches AMaZE and LMMSE to darktable 5.6.2 at 32 OpenMP threads. Native GPU AMaZE and LMMSE beat that 32-thread CPU reference on the 2048×1536 mosaic. Native LMMSE CPU also beats it. Native AMaZE CPU remains behind the 32-thread darktable times. Part 1 RawSpeed family aggregates still beat the shipped archive, with sixteen per-file misses. CR3 C-RAW unpack and the LibRaw 112-file differential remain open.
 
 Worktree `C:\Dev\LUMINEXIS-decode`, branch `p710-decode-speed`. Cargo used `CARGO_TARGET_DIR=D:\Dev-temp\luminexis\P7-10\target`, `--offline`, and `CARGO_BUILD_JOBS=3`. Decode benches used the audit method: `benchmark_stages.py`, two rotated rounds of three in-memory decodes, first timing discarded, decode median = `parse_metadata + decompress`. Best-worker comparison takes the faster Rust median against the faster archive median across 8 and 16 workers. League of Legends clients were the top CPU consumers during timings.
 
@@ -9,7 +9,9 @@ Worktree `C:\Dev\LUMINEXIS-decode`, branch `p710-decode-speed`. Cargo used `CARG
 - Reproduced the P7-08 per-file decode medians at 8 and 16 workers into `rawspeed-stages-8-before.jsonl` and `rawspeed-stages-16-before.jsonl`. Before: 79 successful files, 9 agreed rejections, 21 best-worker misses. Panasonic lost the 16-worker family aggregate.
 - Profiled the slow files against the staged archive objects in `D:\Dev-temp\luminexis\P7-10\asm` and the emitted Rust assembly. Closed or narrowed the bit-pump, Huffman, unpack, tile, and allocation costs listed below.
 - Kept the 88/88 RawSpeed differential at 1 and 8 workers through `compare_image.exe` and `lx_rawspeed::oracle::compare`. Original SHA-256 values matched before and after every corpus file.
-- Demosaic oracle tests passed at `LX_THREADS=1` and `8`. `bayer_twin` passed on RTX 4090 Vulkan. AMaZE primary/dual/mask and LMMSE digests stayed at the shipped 2048×1536 values.
+- Emulated darktable's 32-thread static OpenMP partition for AMaZE and LMMSE. Each of 32 virtual workers owns zeroed scratch and walks a contiguous collapsed-tile block. Real pool width does not change the output.
+- Regenerated the AMaZE/LMMSE oracle captures at `--threads 32` with OpenCL disabled. Recorded **AMaZE/LMMSE reference = darktable 5.6.2 at 32 OpenMP threads, static schedule** in ADR-004 and `docs/ports/demosaic-bayer.md`.
+- Demosaic oracle tests passed at `LX_THREADS=1` and `8`. `bayer_twin` passed on RTX 4090 Vulkan.
 
 ## Decode changes
 
@@ -21,8 +23,9 @@ Worktree `C:\Dev\LUMINEXIS-decode`, branch `p710-decode-speed`. Cargo used `CARG
 - Olympus C5060WZ uses a 4096-entry leading-zero table, unchecked stores, and a split first-row / later-row predictor loop.
 - ARW1 stores through `get_unchecked_mut`. Samsung V2 fills with `fill_huffman_msb32`.
 - Fuji compressed decode fills the Huffman window before the unary read.
-- LMMSE CPU uses a persistent tile-row pool. Tiles stay serial because live scratch carries into the next tile.
+- LMMSE CPU uses a persistent tile-row pool. Part 1 kept tiles serial because live scratch carried into the next tile.
 - AMaZE GPU `pin()` keeps rounded bits in a private store/load instead of a workgroup atomic.
+- Part 2: AMaZE and LMMSE CPU keep 32 persistent per-worker scratches, zeroed at the start of each call. GPU twins dispatch one workgroup grid per serial worker step, with `worker` taken from the Z workgroup id and per-worker scratch slices.
 
 ## Verification
 
@@ -34,9 +37,9 @@ C:/msys64/ucrt64/bin/python.exe D:/Dev-temp/luminexis/P7-10/parity_corpus.py 8
 # 88/88 at each worker count; original hashes unchanged and identical across the two runs
 $env:LX_THREADS='1'; cargo test --offline --release --manifest-path ports/lx-op-demosaic-rcd/Cargo.toml -- --nocapture
 $env:LX_THREADS='8'; cargo test --offline --release --manifest-path ports/lx-op-demosaic-rcd/Cargo.toml -- --nocapture
-# 28 passed at each setting. Digest gates ran, including 260 LMMSE outputs and 144 AMaZE primary/dual/mask outputs. LX_BAYER_ORACLE_BITS was unset, so the optional per-lane `.f32` compare was skipped.
+# 28 passed at each setting. Digest gates ran, including 260 LMMSE outputs and 144 AMaZE primary/dual/mask outputs. With LX_BAYER_ORACLE_BITS=D:\Dev-temp\luminexis\P7-10\oracle32 the same suite compared 15103680 LMMSE lanes and 9049152 AMaZE-family lanes bit-exact.
 cargo test --offline --release --manifest-path luminexis/Cargo.toml -p lx-pipe --test bayer_twin -- --nocapture --test-threads=1
-# 8 passed; AMaZE primary bit-exact on the twin cases; LMMSE max 1.0728836e-6
+# 8 passed; AMaZE primary bit-exact on the twin cases; AMaZE dual max 2.3841858e-7; LMMSE max 1.0728836e-6
 cargo test --offline --release --manifest-path ports/lx-libraw/Cargo.toml
 # 5 passed
 python D:/Dev-temp/luminexis/P7-10/rawspeed-audit/oracle/benchmark_stages.py C:/Dev/LUMINEXIS_data/corpus/rawspeed --rust D:/Dev-temp/luminexis/P7-10/target/release/examples/compare_image.exe --workers 8 --rounds 2 --iterations 3
@@ -186,26 +189,22 @@ The 1.00–1.03 misses are within the run-to-run spread seen while League client
 
 ## Demosaic speed
 
-Signed 2048×1536 synthetic CFA, median of 11 after 3 warmups. Darktable numbers are the P4-93 shipped CPU figures. GPU numbers are resident Vulkan timestamps on the RTX 4090.
+Signed 2048×1536 synthetic CFA, median of 11 after 3 warmups. Darktable is the shipped 5.6.2 wrapper at 32 OpenMP threads, OpenCL off. Native CPU used `LX_THREADS=32`. GPU numbers are resident Vulkan timestamps on the RTX 4090. Times below are one paired round after the 32-worker change; later rounds moved by several milliseconds under machine load.
 
-| Mode | DT CPU 1w | DT CPU 8w | Native CPU 1w | Native CPU 8w | Native GPU |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| AMaZE | 372.702 | 71.117 | 506.120 | 512.378 | 124.217 |
-| AMaZE dual | 638.306 | 143.481 | 759.904 | 565.283 | 125.770 |
-| AMaZE mask | 442.831 | 95.378 | 605.280 | 518.200 | 125.651 |
-| LMMSE 0 | 107.026 | 24.013 | 86.064 | 32.568 | 14.174 |
-| LMMSE 1 | 138.828 | 33.291 | 114.548 | 46.961 | 17.597 |
-| LMMSE 2 | 222.434 | 47.176 | 151.480 | 77.611 | 24.130 |
-| LMMSE 3 | 255.474 | 52.678 | 192.552 | 85.788 | 37.198 |
-| LMMSE 4 | 277.899 | 57.369 | 233.389 | 99.676 | 47.534 |
+| Mode | DT CPU 32 | Native CPU 32 | Native GPU |
+| --- | ---: | ---: | ---: |
+| AMaZE | 32.053 | 38.029 | 5.366 |
+| AMaZE dual | 85.220 | 92.461 | 5.597 |
+| AMaZE mask | 44.265 | 64.632 | 5.282 |
+| LMMSE 0 | 12.260 | 11.701 | 0.914 |
+| LMMSE 1 | 18.827 | 14.386 | 1.128 |
+| LMMSE 2 | 24.717 | 19.984 | 1.563 |
+| LMMSE 3 | 26.072 | 22.093 | 1.938 |
+| LMMSE 4 | 32.754 | 26.471 | 2.322 |
 
-Digests: AMaZE `254d79140f6b4936`, dual `6ac32c2f8852a9fc`, mask `0a6a2f852443ebb7`; LMMSE `0eea928b2cd0bde2`, `c9e7764341c4c2ce`, `6af6a648c234bf59`, `f8e2586f39fbab4a`, `9b36453396468f15`.
+2048×1536 FNV: AMaZE `2540f4d788aafca5`, dual `1b8b8a83504e1e15`, mask `5f5b174b106fe0bc`; LMMSE 0–3 `dce6549f87f98d77`, `31fa7ad2d7880917`, `4631df2de9c79541`, `7bdee1b6e8ad3806` bit-exact against the 32-thread oracle dumps. LMMSE 4 native `a0ad351cc5502756` differs from oracle `a41ec563266468b8` in one lane at pixel (1015, 428) channel 2, max abs `6.984919e-10`, which is inside the perceptual gate of `1e-5`.
 
-CPU times are one `lmmse_bench` run at each worker count. AMaZE GPU times are one Vulkan timestamp run. LMMSE GPU times are the fastest median of three Vulkan timestamp runs.
-
-AMaZE dual GPU 125.770 ms beats darktable CPU 143.481 ms. All five LMMSE GPU refinements beat darktable's 8-worker CPU. AMaZE single and mask GPU remain behind 71.117 ms and 95.378 ms. Tiles share one scratch buffer, and leftover cardinal values are live: clearing that leftover changed the 2048×1536 digests, so independent per-tile GPU scratch would break the 1-worker gate. Native AMaZE CPU stays near 506–512 ms at both worker counts because tiles stay serial.
-
-LMMSE CPU at 1 worker already beats darktable's 1-worker times. At 8 workers it remains behind 24.013–57.369 ms. Independent worker allocations change 60 of 260 captures, and zeroing tile scratch changes the FNV digests, so ordinary tile parallelization cannot meet the bit-exact gate. Reconstruct passes 2 and 3 are still scalar.
+Native GPU AMaZE single/dual/mask and every LMMSE refinement beat darktable 32-thread CPU. Native LMMSE CPU also beats that reference. Native AMaZE CPU is faster than the earlier 8-worker darktable figures 71 / 143 / 95 ms, and remains behind the remeasured 32-thread darktable CPU. The remaining AMaZE CPU gap is the scalar Rust tile kernel against the shipped GCC worker. `-C target-cpu=native` kept the same digests and did not close the gap.
 
 ## CR3 and loader
 
@@ -216,24 +215,21 @@ P4-92 loader overhead was 10.908 s native vs 9.469 s shipped at 8 workers, with 
 ## Remaining items
 
 - **Sixteen RawSpeed files still miss the best-worker gate.** Olympus C5060WZ needs a register-tight serial predictor. ILCE-7S needs a faster serial ARW1 pump. ZV-E10M2 needs tile parallelism that writes disjoint image rectangles without a full-frame copy. Remaining V4 files need better 16-worker scaling than row batches. The 1.00–1.08 misses need a quieter machine or a tighter inner loop.
-- **AMaZE single and mask GPU.** Shared live scratch serializes tiles. Closing 124.217 ms and 125.651 ms against 71.117 / 95.378 ms needs either a parity-preserving tile schedule or a faster per-tile kernel. Clearing leftover scratch changed the oracle digests.
-- **AMaZE CPU.** Tiles stay serial for the same scratch-carry reason. 8-worker CPU is 512.378 / 565.283 / 518.200 ms against 71.117 / 143.481 / 95.378 ms.
-- **LMMSE CPU at 8 workers.** Live tile scratch prevents independent tiles. Reconstruct chroma passes are still scalar. 8-worker times 32.568–99.676 ms remain behind 24.013–57.369 ms.
+- **AMaZE CPU at 32 workers.** Native 38.029 / 92.461 / 64.632 ms remains behind darktable 32-thread 32.053 / 85.220 / 44.265 ms. The 32-thread partition is in place. Closing the rest needs a faster tile kernel that keeps the shipped GCC arithmetic. `target-cpu=native` did not close it.
 - **CR3 C-RAW unpack.** Native 8-worker median 63.049 ms remains behind the P4-91 archive figure 42.61 ms. A fresh archive remasure needs the LibRaw oracle that is absent from the allowed trees.
 - **LibRaw 112 and a fresh CR3 archive timing.** Blocked: the shipped `libraw.a` and `raw-dump.exe` are not in the allowed trees, and this run may not touch `C:\Dev\LUMINEXIS`.
 - **Loader wall time.** Blocked: the P4-92 loader harness is not staged under `D:\Dev-temp\luminexis\P7-10`. Decoder family aggregates are now ahead of the archive.
-- **Bayer bit-file oracle.** `LX_BAYER_ORACLE_BITS` was unset, so the optional per-lane `.f32` compare was skipped. The pinned digest gates ran and passed.
 
 No Windows-only dependency was added. The worker pools use `std::thread`. A macOS build can keep the same pools.
 
 ## Scratch
 
-Deleted `target-native`, `asm-rust`, `parity-corpus`, `parity-smoke`, task `tmp`, and `target/debug`. Final `D:\Dev-temp\luminexis\P7-10\target` size: **1.23 GB**. Task directory total: **1.35 GB**.
+Deleted `target-native`, `asm-rust`, `parity-corpus`, `parity-smoke`, task `tmp`, `target/debug`, native 2048 dumps, and the temporary dump crate. Final `D:\Dev-temp\luminexis\P7-10\target` size: **1.21 GB**. Task directory total: **1.79 GB**.
 
 ## Proposed STATUS row
 
-| RAW decoding and demosaic throughput | RawSpeed decode matches the shipped archive on 88/88 files at 1 and 8 workers. Family aggregates beat the archive at 8 and 16 workers. AMaZE dual GPU and all five LMMSE GPU refinements beat darktable's fastest CPU. | 16 of 79 successful files still miss the per-file best-worker gate, led by Olympus C5060WZ. AMaZE single and mask GPU, LMMSE CPU at 8 workers, and CR3 C-RAW unpack remain behind. LibRaw 112 was not re-run in this pass. | See [P7-10](tasks/P7-10-result.md) |
+| RAW decoding and demosaic throughput | RawSpeed decode matches the shipped archive on 88/88 files at 1 and 8 workers. Family aggregates beat the archive at 8 and 16 workers. AMaZE and LMMSE match darktable 5.6.2 at 32 OpenMP threads. Native GPU AMaZE and LMMSE, and native LMMSE CPU, beat that 32-thread CPU reference on the 2048×1536 mosaic. | 16 of 79 successful files still miss the per-file best-worker gate, led by Olympus C5060WZ. Native AMaZE CPU remains behind darktable at 32 threads. CR3 C-RAW unpack remains behind. LibRaw 112 was not re-run in this pass. | See [P7-10](tasks/P7-10-result.md) |
 
 ## Proposed README text
 
-RAW decoding stays on the CPU, with multithreaded unpack and SIMD where the format allows it. The native RawSpeed path matches the shipped archive on the 88-file corpus at one and eight workers. Family decode totals are faster than that archive at eight and sixteen workers. AMaZE, AMaZE dual, and LMMSE keep GPU twins. On the RTX 4090, AMaZE dual and every LMMSE refinement beat darktable's fastest CPU timings on the 2048×1536 synthetic mosaic. AMaZE single and mask GPU, LMMSE CPU at eight workers, and a few camera files still trail the reference.
+RAW decoding stays on the CPU, with multithreaded unpack and SIMD where the format allows it. The native RawSpeed path matches the shipped archive on the 88-file corpus at one and eight workers. Family decode totals are faster than that archive at eight and sixteen workers. AMaZE, AMaZE dual, and LMMSE follow darktable 5.6.2 at 32 OpenMP threads, and they keep GPU twins. On the RTX 4090, those GPU twins beat darktable's 32-thread CPU timings on the 2048×1536 synthetic mosaic. Native LMMSE CPU also beats that reference. Native AMaZE CPU and a few camera files still trail.

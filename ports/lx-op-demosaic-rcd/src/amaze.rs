@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Derived from darktable amaze.cc, Copyright (C) 2011-2024 darktable developers.
 
-//! AMaZE scratch and reconstruction in the shipped single-worker tile order.
+//! AMaZE scratch and reconstruction with 32 virtual workers and a static tile partition.
 
 const TILE: usize = 160;
 const HALO: isize = 16;
@@ -14,6 +14,7 @@ const HALF_TILE: usize = SAMPLES / 2;
 const PADDED_HALF_TILE: usize = HALF_TILE + 32;
 
 use crate::fc;
+use std::sync::{Mutex, OnceLock};
 
 mod reconstruct;
 
@@ -53,6 +54,15 @@ impl TilePrefix {
             horizontal_weight: vec![0.0; SAMPLES],
             nyquist: vec![0; SAMPLES / 2],
         }
+    }
+
+    fn reset(&mut self) {
+        self.cfa.fill(0.0);
+        self.green.fill(0.0);
+        self.gradient_squared.fill(0.0);
+        self.vertical_weight.fill(0.0);
+        self.horizontal_weight.fill(0.0);
+        self.nyquist.fill(0);
     }
 
     fn populate(&mut self, input: &[f32], [width, height]: [isize; 2], [left, top]: [isize; 2]) {
@@ -270,7 +280,78 @@ impl Scratch {
             interpolation: DiagonalInterpolation::new(),
         }
     }
+
+    fn reset(&mut self) {
+        self.tile.reset();
+        self.cardinal.reset();
+        self.green.reset();
+        self.diagonal.reset();
+        self.interpolation.reset();
+    }
 }
+
+fn amaze_scratches() -> &'static [Mutex<Scratch>; crate::omp32::THREADS] {
+    static SCRATCHES: OnceLock<[Mutex<Scratch>; crate::omp32::THREADS]> = OnceLock::new();
+    SCRATCHES.get_or_init(|| std::array::from_fn(|_| Mutex::new(Scratch::new())))
+}
+
+fn amaze_call_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn tile_grid(width: isize, height: isize) -> (Vec<isize>, Vec<isize>) {
+    let tops: Vec<_> = (-HALO..height).step_by(STEP as usize).collect();
+    let lefts: Vec<_> = (-HALO..width).step_by(STEP as usize).collect();
+    (tops, lefts)
+}
+
+fn process_tile(
+    scratch: &mut Scratch,
+    out: *mut f32,
+    out_len: usize,
+    input: &[f32],
+    width: usize,
+    [w, h]: [isize; 2],
+    filters: u32,
+    clip: f32,
+    left: isize,
+    top: isize,
+) {
+    let size = [
+        (h + HALO - top).min(TILE as isize) as usize,
+        (w + HALO - left).min(TILE as isize) as usize,
+    ];
+    let Scratch {
+        tile,
+        cardinal,
+        green,
+        diagonal,
+        interpolation,
+    } = scratch;
+    tile.populate(input, [w, h], [left, top]);
+    cardinal.interpolate(tile, size, filters, clip);
+    cardinal.bound(tile, size, filters, clip);
+    green.cardinal_weights(tile, cardinal, size, filters);
+    green.interpolate(tile, cardinal, size, filters);
+    diagonal.compute(tile, size, filters);
+    interpolation.interpolate(tile, diagonal, size, filters, clip);
+    interpolation.combine(tile, size, filters);
+    reconstruct::diagonal_aliases(tile, cardinal, diagonal, interpolation, size, filters);
+    green.correct(tile, cardinal, interpolation, size, filters, clip);
+    reconstruct::chroma(cardinal, size, filters);
+    reconstruct::output(
+        out, out_len, width, [left, top], size, filters, tile, cardinal, green,
+    );
+}
+
+#[derive(Clone, Copy)]
+#[allow(unsafe_code)]
+struct OutPtr(*mut f32);
+#[allow(unsafe_code)]
+unsafe impl Sync for OutPtr {}
+#[allow(unsafe_code)]
+unsafe impl Send for OutPtr {}
 
 pub(crate) fn demosaic(
     out: &mut [f32],
@@ -281,43 +362,38 @@ pub(crate) fn demosaic(
     clip: f32,
 ) {
     let [w, h] = [width as isize, height as isize];
-    let mut scratch = Scratch::new();
-    for top in (-HALO..h).step_by(STEP as usize) {
-        for left in (-HALO..w).step_by(STEP as usize) {
-            let size = [
-                (h + HALO - top).min(TILE as isize) as usize,
-                (w + HALO - left).min(TILE as isize) as usize,
-            ];
-            let Scratch {
-                tile,
-                cardinal,
-                green,
-                diagonal,
-                interpolation,
-            } = &mut scratch;
-            tile.populate(input, [w, h], [left, top]);
-            cardinal.interpolate(tile, size, filters, clip);
-            cardinal.bound(tile, size, filters, clip);
-            green.cardinal_weights(tile, cardinal, size, filters);
-            green.interpolate(tile, cardinal, size, filters);
-            diagonal.compute(tile, size, filters);
-            interpolation.interpolate(tile, diagonal, size, filters, clip);
-            interpolation.combine(tile, size, filters);
-            reconstruct::diagonal_aliases(tile, cardinal, diagonal, interpolation, size, filters);
-            green.correct(tile, cardinal, interpolation, size, filters, clip);
-            reconstruct::chroma(cardinal, size, filters);
-            reconstruct::output(
-                out,
+    let (tops, lefts) = tile_grid(w, h);
+    let tiles = tops.len() * lefts.len();
+    let nleft = lefts.len();
+    let out_len = out.len();
+    let out_ptr = OutPtr(out.as_mut_ptr());
+    let scratches = amaze_scratches();
+    let _call = amaze_call_lock().lock().unwrap();
+    crate::omp32::run_virtual_workers(|tid| {
+        let range = crate::omp32::static_range(tiles, tid);
+        if range.is_empty() {
+            return;
+        }
+        let mut scratch = scratches[tid].lock().unwrap();
+        scratch.reset();
+        let out_ptr = out_ptr;
+        for index in range {
+            let top = tops[index / nleft];
+            let left = lefts[index % nleft];
+            process_tile(
+                &mut scratch,
+                out_ptr.0,
+                out_len,
+                input,
                 width,
-                [left, top],
-                size,
+                [w, h],
                 filters,
-                tile,
-                cardinal,
-                green,
+                clip,
+                left,
+                top,
             );
         }
-    }
+    });
 }
 
 struct CardinalDifferences {
@@ -341,6 +417,16 @@ impl CardinalDifferences {
             horizontal_fluctuation: vec![0.0; SAMPLES],
             squared_difference: vec![0.0; SAMPLES],
         }
+    }
+
+    fn reset(&mut self) {
+        self.vertical.fill(0.0);
+        self.horizontal.fill(0.0);
+        self.vertical_alternative.fill(0.0);
+        self.horizontal_alternative.fill(0.0);
+        self.vertical_fluctuation.fill(0.0);
+        self.horizontal_fluctuation.fill(0.0);
+        self.squared_difference.fill(0.0);
     }
 
     // amaze.cc:408–511. The optimized worker uses separate division and
@@ -539,6 +625,13 @@ impl DiagonalInterpolation {
         }
     }
 
+    fn reset(&mut self) {
+        self.plus.fill(0.0);
+        self.minus.fill(0.0);
+        self.weight.fill(0.0);
+        self.red_blue.fill(0.0);
+    }
+
     // amaze.cc:914–1031. Opposite-diagonal gradients weight the
     // interpolated red or blue at the other color's photosite.
     fn interpolate(
@@ -654,6 +747,13 @@ impl DiagonalGradients {
         }
     }
 
+    fn reset(&mut self) {
+        self.plus.fill(0.0);
+        self.minus.fill(0.0);
+        self.plus_squared.fill(0.0);
+        self.minus_squared.fill(0.0);
+    }
+
     // amaze.cc:887–911. Each pair shares one slot per plane. The absolute
     // differences belong to the red/blue site and the squared sums to green.
     fn compute(&mut self, tile: &TilePrefix, [rows, cols]: [usize; 2], filters: u32) {
@@ -711,7 +811,7 @@ fn nyquist_score(tile: &TilePrefix, cardinal: &CardinalDifferences, i: usize) ->
 }
 
 #[test]
-fn full_and_dual_match_single_worker_darktable() {
+fn full_and_dual_match_32_thread_darktable() {
     use crate::lmmse::tests::{compare, CASES, PHASES};
     use crate::{method, process, Ctx, Data, ImgFacts, Roi};
 
@@ -795,7 +895,7 @@ fn full_and_dual_match_single_worker_darktable() {
 }
 
 #[test]
-fn small_amaze_matches_zero_padded_shipped_worker() {
+fn small_amaze_matches_zero_padded_32_thread_worker() {
     use crate::lmmse::tests::PHASES;
     use crate::{method, process, Ctx, Data, ImgFacts, Roi};
 
@@ -827,7 +927,7 @@ fn small_amaze_matches_zero_padded_shipped_worker() {
         }
     }
     // Fold the per-case RGBX digests from cref/amaze_small.py with FNV.
-    assert_eq!(combined, 0x909b5e758ada4c2f);
+    assert_eq!(combined, 0xc8a7069736058022);
     println!("{cases} zero-padded shipped AMaZE outputs and {lanes} f32 lanes match");
 }
 

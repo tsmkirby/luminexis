@@ -218,14 +218,18 @@ captures primary AMaZE, its dual blend and mask, and every LMMSE refine value.
   differs with refinement disabled as well as enabled. Across the expanded
   capture set, 30 of 144 AMaZE-family results and 60 of 260 LMMSE results
   differ between one and eight workers. Both implementations
-  reuse their per-thread work planes across tiles. The parity reference for
-  both algorithms is the shipped one-worker result. Rust must match those
-  bits at both one and eight workers. The eight-worker darktable capture is
-  diagnostic evidence and is never used as a Rust reference. For LMMSE,
-  preserve the one-time zero initialization and the row-major tile traversal
-  when translating the reused planes. For example, the full-tile CFA write
-  starts at scratch coordinate (4, 4), but the reconstruction later reads
-  around that rectangle, where untouched scratch values can persist.
+  reuse their per-thread work planes across tiles.
+- **Parity reference (owner, 2026-12-22).** AMaZE/LMMSE reference =
+  darktable 5.6.2 at 32 OpenMP threads, static schedule. See
+  [ADR-004](../adr/ADR-004-amaze-lmmse-32-thread-reference.md). Native CPU
+  and GPU emulate 32 virtual workers with the libgomp static partition of
+  the collapsed tile index, including the measured default `simd:static`
+  split. Each virtual worker zeroes its scratch once and walks its block
+  in order. The real pool width does not change the output. For LMMSE,
+  preserve the one-time zero initialization and the leftover planes inside
+  each virtual worker. For example, the full-tile CFA write starts at
+  scratch coordinate (4, 4), but the reconstruction later reads around
+  that rectangle, where untouched scratch values can persist.
 
 ## Native GPU preview selection
 

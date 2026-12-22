@@ -3,15 +3,24 @@
 
 //! Darktable 5.6.2 LMMSE (iop/demosaicing/lmmse.c).
 //!
-//! The six planes persist between tiles in the shipped single-worker order.
-//! Plane 5 holds the gamma-encoded mosaic. Planes 0 through 4 are reused for RGB and
-//! median corrections after directional estimation.
+//! Each of 32 virtual workers owns six planes, zeroed once, and walks a static
+//! block of collapsed tiles. Plane 5 holds the gamma-encoded mosaic. Planes 0
+//! through 4 are reused for RGB and median corrections after directional estimation.
 //! Loop tails follow the shipped GCC worker's scalar and packed arithmetic.
 
 use crate::{fc, ppg::demosaic_ppg};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+
+thread_local! {
+    static SERIAL_ROWS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn serial_rows() -> bool {
+    SERIAL_ROWS.get() || lx_par::threads() <= 1
+}
 
 const STRIDE: usize = 136;
 const PLANE: usize = STRIDE * STRIDE;
@@ -309,7 +318,7 @@ fn par_tile_rows(start: usize, end: usize, work: impl Fn(usize) + Sync) {
         return;
     }
     let workers = lx_par::threads();
-    if workers <= 1 || end - start < 8 {
+    if serial_rows() || workers <= 1 || end - start < 8 {
         for row in start..end {
             work(row);
         }
@@ -450,7 +459,7 @@ fn difference_rows(
             vertical[i] = difference(STRIDE);
         }
     };
-    if lx_par::threads() <= 1 {
+    if serial_rows() {
         for row in 2..rows - 2 {
             write_row(row, horizontal, vertical);
         }
@@ -495,7 +504,7 @@ fn low_pass_rows(
             low_v[i] = low_pass(vertical, i, STRIDE);
         }
     };
-    if lx_par::threads() <= 1 {
+    if serial_rows() {
         for row in 4..rows - 4 {
             write_row(row, low_h, low_v);
         }
@@ -542,7 +551,7 @@ fn estimate_rows(
             interp[i] = (xh * vv + vh * xv) / (vh + vv);
         }
     };
-    if lx_par::threads() <= 1 {
+    if serial_rows() {
         for row in 4..rows - 4 {
             write_row(row, interp);
         }
@@ -687,7 +696,7 @@ fn median_pass(
                 ]);
             }
         };
-        if lx_par::threads() <= 1 {
+        if serial_rows() {
             for row in 1..rows - 1 {
                 write_row(row, &mut planes[median_plane][row * STRIDE..row * STRIDE + cols]);
             }
@@ -881,6 +890,25 @@ fn refine(
     par_tile_rows(top + 2, bottom - 2, |row| refine_row(row, RefinePass::Opposite));
 }
 
+type LmmseScratch = ([Vec<f32>; 6], Vec<f32>);
+
+fn lmmse_scratches() -> &'static [Mutex<LmmseScratch>; crate::omp32::THREADS] {
+    static SCRATCHES: OnceLock<[Mutex<LmmseScratch>; crate::omp32::THREADS]> = OnceLock::new();
+    SCRATCHES.get_or_init(|| {
+        std::array::from_fn(|_| {
+            Mutex::new((
+                std::array::from_fn(|_| vec![0.0; PLANE]),
+                vec![0.0; PLANE],
+            ))
+        })
+    })
+}
+
+fn lmmse_call_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 pub(crate) fn demosaic(
     output: &mut [f32],
     input: &[f32],
@@ -900,16 +928,31 @@ pub(crate) fn demosaic(
     let packed_input = revscaler.is_normal() && !input[..width * height].iter().any(|value| value.is_nan());
     let tile_rows = 1 + height.saturating_sub(2 * OVERLAP + 1) / STEP;
     let tile_cols = 1 + width.saturating_sub(2 * OVERLAP + 1) / STEP;
+    let tiles = tile_rows * tile_cols;
     let medians = if mode < 2 { mode } else { 3 };
     let refinements = (mode - 2).max(0);
     let kernel = (refinements > 0)
         .then(crate::simd::Kernel::detect)
         .flatten();
-    let mut planes = std::array::from_fn(|_| vec![0.0; PLANE]);
-    let mut differences = vec![0.0; PLANE];
+    let output_ptr = output.as_mut_ptr() as usize;
+    let workers = lmmse_scratches();
+    let _call = lmmse_call_lock().lock().unwrap();
 
-    for tile_row in 0..tile_rows {
-        for tile_col in 0..tile_cols {
+    crate::omp32::run_virtual_workers(|tid| {
+        let range = crate::omp32::static_range(tiles, tid);
+        if range.is_empty() {
+            return;
+        }
+        SERIAL_ROWS.set(true);
+        let mut slot = workers[tid].lock().unwrap();
+        let (planes, differences) = &mut *slot;
+        for plane in planes.iter_mut() {
+            plane.fill(0.0);
+        }
+        differences.fill(0.0);
+        for index in range {
+            let tile_row = index / tile_cols;
+            let tile_col = index % tile_cols;
             let row_start = tile_row * STEP;
             let col_start = tile_col * STEP;
             let rows = (height - row_start).min(INTERIOR) + 2 * BORDER;
@@ -927,9 +970,9 @@ pub(crate) fn demosaic(
                     }
                 }
             });
-            directional(&mut planes, rows, cols, filters, packed_input);
+            directional(planes, rows, cols, filters, packed_input);
             reconstruct(
-                &mut planes,
+                planes,
                 rows,
                 cols,
                 [row_start, col_start],
@@ -948,9 +991,9 @@ pub(crate) fn demosaic(
                 cols - if last_col { 6 } else { 0 },
             ];
             for _ in 0..medians {
-                median_pass(&mut planes, &mut differences, rows, cols, bounds, filters);
+                median_pass(planes, differences, rows, cols, bounds, filters);
             }
-            let ptrs = plane_ptrs(&mut planes);
+            let ptrs = plane_ptrs(planes);
             par_tile_rows(BORDER, rows - BORDER, |row| {
                 #[allow(unsafe_code)]
                 unsafe {
@@ -963,9 +1006,9 @@ pub(crate) fn demosaic(
             });
             for _ in 0..refinements {
                 if let Some(kernel) = kernel {
-                    refine(&mut planes, bounds, filters, |value| kernel.reciprocal(value), Some(kernel));
+                    refine(planes, bounds, filters, |value| kernel.reciprocal(value), Some(kernel));
                 } else {
-                    refine(&mut planes, bounds, filters, refine_reciprocal, None);
+                    refine(planes, bounds, filters, refine_reciprocal, None);
                 }
             }
             let trim = |edge| if edge { BORDER } else { OVERLAP };
@@ -973,8 +1016,7 @@ pub(crate) fn demosaic(
             let row_end = rows - BORDER - trim(last_row);
             let col_begin = BORDER + trim(first_col);
             let col_end = cols - BORDER - trim(last_col);
-            let output_ptr = output.as_mut_ptr() as usize;
-            let ptrs = plane_ptrs(&mut planes);
+            let ptrs = plane_ptrs(planes);
             par_tile_rows(row_begin, row_end, |row| {
                 #[allow(unsafe_code)]
                 unsafe {
@@ -990,7 +1032,8 @@ pub(crate) fn demosaic(
                 }
             });
         }
-    }
+        SERIAL_ROWS.set(false);
+    });
 }
 
 #[cfg(test)]
@@ -1048,7 +1091,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_refinements_match_single_worker_darktable() {
+    fn all_refinements_match_32_thread_darktable() {
         let mut digests = DIGESTS.split_ascii_whitespace();
         let mut lanes = 0;
         for (case, (width, height, scaler, offset, divisor)) in CASES.into_iter().enumerate() {
