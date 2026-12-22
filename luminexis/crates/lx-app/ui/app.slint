@@ -625,6 +625,11 @@ export component MainWindow inherits Window {
     out property <length> amount-marker-y: live-wheel.amount-marker-y;
     out property <length> harmony-x: live-wheel.advice-x;
     out property <length> harmony-y: live-wheel.advice-y;
+    in-out property <int> harmony-chip-probe: 0;
+    out property <length> harmony-chip-x: live-wheel.chip-x;
+    out property <length> harmony-chip-y: live-wheel.chip-y;
+    out property <length> color-chip-x: color-space.chip-x;
+    out property <length> color-chip-y: color-space.chip-y;
     in-out property <bool> grading-open;
     in property <int> amount: 100;
     in property <bool> amount-ready;
@@ -635,6 +640,7 @@ export component MainWindow inherits Window {
     callback zones-change(int, int);
     callback harmony-select(int);
     callback harmony-hover(bool);
+    callback harmony-chip-hover(int);
     callback harmony-apply();
     in property <[GradeHandle]> grade-handles;
     in property <[RiverNode]> river-nodes;
@@ -1725,8 +1731,10 @@ export component MainWindow inherits Window {
                         harmony-advice: root.harmony-advice; harmony-can-apply: root.harmony-can-apply;
                         harmony-stale: root.harmony-stale;
                         harmony-detail: root.harmony-detail;
+                        chip-probe: root.harmony-chip-probe;
                         harmony-select(n) => { root.harmony-select(n); }
                         harmony-hover(hovered) => { root.harmony-hover(hovered); }
+                        harmony-chip-hover(index) => { root.harmony-chip-hover(index); }
                         harmony-apply => { root.harmony-apply(); }
                         drag(n, x, y) => { root.grade-drag(n, x, y); }
                         finish(ok) => { root.grade-finish(ok); }
@@ -2108,15 +2116,18 @@ export component MainWindow inherits Window {
             }
         }
         if root.library-mode && !root.map-mode: LibrarySpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 2; }
-        if root.color-mode: ColorSpace {
-            x: 0px; y: 0px; width: root.width; height: keys.height; z: 3;
+        color-space := ColorSpace {
+            visible: root.color-mode;
+            x: 0px; y: 0px; width: root.width; height: root.color-mode ? keys.height : 0px; z: 3;
             wheel-size: root.color-wheel-size;
             selected: root.harmony-selected;
             advice: root.harmony-advice;
             advice-summary: root.harmony-summary;
             advice-detail: root.harmony-detail;
             can-apply: root.harmony-can-apply && !root.harmony-stale;
+            chip-probe: root.harmony-chip-probe;
             select(index) => { root.harmony-select(index); }
+            hover(index) => { root.harmony-chip-hover(index); }
             apply => { root.harmony-apply(); root.color-mode = false; root.focus-keys(); }
             develop => { root.color-mode = false; root.focus-keys(); }
             library => { root.color-mode = false; root.toggle-library(); }
