@@ -20,7 +20,8 @@ export { ColorState, ColorFrame, ColorSwatch, ColorFit, ColorDelta, ColorSeriesR
 import "fonts/InstrumentSans.ttf";
 import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
-import { Tab, ParamRow } from "widgets.slint";
+import { ParamRow, WorkspaceTabs, WorkspaceTabLayout } from "widgets.slint";
+export { WorkspaceTabLayout }
 import { ScrollView, Palette } from "std-widgets.slint";
 import { MaskParameter, MasksPanel, MaskTreeRow } from "masks.slint";
 export { MaskParameter }
@@ -157,12 +158,12 @@ export component MainWindow inherits Window {
     out property <bool> map-mode: MapState.available && MapState.active;
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
-    out property <length> map-stage-height: root.height - root.system-menu-height - 52px;
+    out property <length> map-stage-height: root.height - root.system-menu-height - 48px;
     property <bool> dark-widgets: root.about-open || EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
-    out property <length> color-tab-x: color-tab.absolute-position.x + color-tab.width / 2;
-    out property <length> color-tab-y: color-tab.absolute-position.y + color-tab.height / 2;
+    out property <length> color-tab-x: develop-tabs.color-center-x;
+    out property <length> color-tab-y: develop-tabs.color-center-y;
     out property <length> color-wheel-size: min(560px, max(240px, root.height - root.system-menu-height - 405px), max(1px, (root.width - 100px) * 0.55));
     out property <length> color-reference-width: max(1px, (root.width - 132px) / 2);
     preferred-width: 1920px;
@@ -1095,7 +1096,7 @@ export component MainWindow inherits Window {
             reject
         }
         top-bar := Rectangle {
-            visible: !root.library-mode;
+            visible: !root.library-mode && !root.color-mode && !root.export-mode && !root.print-mode && !root.map-mode;
             x: 0px; y: 0px; width: root.width;
             height: Tokens.top-h; background: Tokens.bg-bar;
             property <length> command-width: root.width < 1400px ? 170px : 276px;
@@ -1105,57 +1106,18 @@ export component MainWindow inherits Window {
             Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
             HorizontalLayout {
                 x: 0px; y: 0px; width: root.wide ? top-pills.x - 10px : parent.width - parent.controls-width;
-                height: parent.height; padding-left: 18px; padding-right: 10px; spacing: parent.header-gap;
-                Rectangle {
-                    width: 110px;
-                    Rectangle {
-                        x: 0px; y: (parent.height - 14px) / 2; width: 14px; height: 14px; border-radius: 7px;
-                        background: @linear-gradient(35deg, #ff6b6b, #ffd166, #7bd389, #5ec8e5, #7a8cff, #d07bff);
-                        Rectangle { x: 4px; y: 4px; width: 6px; height: 6px; border-radius: 3px; background: Tokens.bg-bar; }
-                    }
-                    Text { x: 21px; text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; }
-                }
-                for label[n] in ["Library", "Develop"]: Rectangle {
-                    width: tab.preferred-width + 12px;
-                    tab := Tab { y: 9px; height: 30px; label: label; active: n == 1; accessible-role: button; accessible-label: label; }
-                    if n == 0: TouchArea { clicked => { root.toggle-library(); } }
-                }
-                Rectangle {
-                    width: color-tab.preferred-width + 12px;
-                    color-tab := Tab { y: 9px; height: 30px; label: "Color"; accessible-role: button; accessible-label: "Color"; }
-                    color-key := FocusScope {
-                        width: parent.width; height: parent.height;
-                        key-pressed(e) => {
-                            if (e.text == Key.Return || e.text == " ") { ColorState.open(); return accept; }
-                            reject
-                        }
-                        Rectangle {
-                            y: 9px; width: color-tab.width; height: color-tab.height;
-                            border-radius: Tokens.radius; border-width: 1px;
-                            border-color: Tokens.focus; visible: color-key.has-focus;
-                        }
-                        TouchArea { width: color-tab.width; height: parent.height; clicked => { ColorState.open(); } }
-                    }
-                }
-                Rectangle {
-                    width: export-tab.preferred-width + 12px;
-                    export-tab := Tab { y: 9px; height: 30px; label: "Export"; accessible-role: button; accessible-label: "Export"; }
-                    TouchArea { clicked => { ExportState.open(0); } }
-                }
-                if MapState.available: Rectangle {
-                    width: map-tab.preferred-width + 12px;
-                    map-tab := Tab { y: 9px; height: 30px; label: "Map"; accessible-role: button; accessible-label: "Map"; }
-                    TouchArea { clicked => { MapState.open(); } }
-                }
-                Rectangle {
-                    width: print-tab.preferred-width + 12px;
-                    print-tab := Tab { y: 9px; height: 30px; label: "Print"; accessible-role: button; accessible-label: "Print"; }
-                    TouchArea { clicked => { PrintState.open(false); } }
-                }
-                Rectangle {
-                    width: slideshow-tab.preferred-width + 12px;
-                    slideshow-tab := Tab { y: 9px; height: 30px; label: "Slideshow"; accessible-role: button; accessible-label: "Slideshow"; }
-                    TouchArea { clicked => { SlideshowState.open(false); } }
+                height: parent.height; padding-right: 10px; spacing: parent.header-gap;
+                develop-tabs := WorkspaceTabs {
+                    active: "Develop";
+                    map-available: MapState.available;
+                    report-layout: top-bar.visible;
+                    library => { root.toggle-library(); }
+                    develop => { }
+                    open-color => { ColorState.open(); }
+                    export-tab => { ExportState.open(0); }
+                    open-map => { MapState.open(); }
+                    open-print => { PrintState.open(false); }
+                    open-slideshow => { SlideshowState.open(false); }
                 }
                 VerticalLayout {
                     min-width: 90px; horizontal-stretch: 1; alignment: center;
@@ -2095,9 +2057,14 @@ export component MainWindow inherits Window {
                 Rectangle { y: 0px; height: 1px; background: Tokens.border; }
             }
         }
-        if root.library-mode && !root.map-mode: LibrarySpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 2; }
+        if root.library-mode && !root.map-mode: LibrarySpace {
+            x: 0px; y: 0px; width: root.width; height: keys.height; z: 2;
+            report-layout: !root.color-mode && !root.export-mode && !root.print-mode && !root.slideshow-mode;
+        }
         if root.color-mode: ColorSpace {
             x: 0px; y: 0px; width: root.width; height: keys.height; z: 3;
+            report-layout: !root.export-mode && !root.print-mode && !root.map-mode && !root.slideshow-mode;
+            map-available: MapState.available;
             wheel-size: root.color-wheel-size;
             selected: root.harmony-selected;
             advice: root.harmony-advice;
@@ -2110,13 +2077,32 @@ export component MainWindow inherits Window {
             library => { root.color-mode = false; root.toggle-library(); }
             export-workspace => { ExportState.open(0); }
             print-workspace => { PrintState.open(root.library-mode); }
+            map-workspace => { MapState.open(); }
+            slideshow-workspace => { SlideshowState.open(false); }
         }
-        if root.export-mode: ExportSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 4; }
+        if root.export-mode: ExportSpace {
+            x: 0px; y: 0px; width: root.width; height: keys.height; z: 4;
+            report-layout: !root.print-mode && !root.slideshow-mode;
+            map-available: MapState.available;
+            map-workspace => { MapState.open(); }
+            slideshow-workspace => { SlideshowState.open(false); }
+        }
         if root.map-mode: MapSpace {
             x: 0px; y: 0px; width: root.width; height: keys.height; z: 4;
             panel-width: root.map-panel-width;
+            report-layout: !root.print-mode && !root.slideshow-mode;
+            color-workspace => { MapState.close(1); ColorState.open(); }
+            export-workspace => { MapState.close(1); ExportState.open(0); }
+            print-workspace => { MapState.close(1); PrintState.open(false); }
+            slideshow-workspace => { MapState.close(1); SlideshowState.open(false); }
         }
-        if root.print-mode: PrintSpace { x: 0px; y: 0px; width: root.width; height: keys.height; z: 5; }
+        if root.print-mode: PrintSpace {
+            x: 0px; y: 0px; width: root.width; height: keys.height; z: 5;
+            report-layout: !root.slideshow-mode;
+            map-available: MapState.available;
+            map-workspace => { MapState.open(); }
+            slideshow-workspace => { SlideshowState.open(false); }
+        }
 
         if root.settings-open: Rectangle {
             x: root.width - self.width - 92px; y: Tokens.top-h;
@@ -2267,7 +2253,23 @@ export component MainWindow inherits Window {
             if e.text == Key.DownArrow { SlideshowState.seconds = max(1, SlideshowState.seconds - 1); }
             return accept;
         }
-        if root.slideshow-mode: SlideshowSpace { width: parent.width; height: parent.height; }
+        if root.slideshow-mode: SlideshowSpace {
+            width: parent.width; height: parent.height;
+            report-layout: !SlideshowState.playing;
+            map-available: MapState.available;
+            library => {
+                SlideshowState.close();
+                if (!root.library-mode) { root.toggle-library(); }
+            }
+            develop => {
+                SlideshowState.close();
+                if (root.library-mode) { root.toggle-library(); }
+            }
+            color-workspace => { SlideshowState.close(); ColorState.open(); }
+            export-workspace => { SlideshowState.close(); ExportState.open(0); }
+            map-workspace => { SlideshowState.close(); MapState.open(); }
+            print-workspace => { SlideshowState.close(); PrintState.open(false); }
+        }
     }
 }
 

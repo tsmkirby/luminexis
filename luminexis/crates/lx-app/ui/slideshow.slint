@@ -1,5 +1,6 @@
 import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export global SlideshowState {
     in-out property <bool> playing;
@@ -32,6 +33,14 @@ component SettingLabel inherits Text {
 }
 
 export component SlideshowSpace inherits Rectangle {
+    in property <bool> report-layout: true;
+    in property <bool> map-available;
+    callback library();
+    callback develop();
+    callback color-workspace();
+    callback export-workspace();
+    callback map-workspace();
+    callback print-workspace();
     background: SlideshowState.playing ? SlideshowState.backdrop : Tokens.bg-app;
     TouchArea { mouse-cursor: SlideshowState.playing ? none : default; }
 
@@ -62,9 +71,26 @@ export component SlideshowSpace inherits Rectangle {
         }
     }
 
+    if !SlideshowState.playing: Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: 48px;
+        background: Tokens.bg-bar;
+        z: 2;
+        WorkspaceTabs {
+            active: "Slideshow";
+            map-available: root.map-available;
+            report-layout: root.report-layout && !SlideshowState.playing;
+            library => { root.library(); }
+            develop => { root.develop(); }
+            open-color => { root.color-workspace(); }
+            export-tab => { root.export-workspace(); }
+            open-map => { root.map-workspace(); }
+            open-print => { root.print-workspace(); }
+            open-slideshow => { }
+        }
+    }
     if !SlideshowState.playing: VerticalLayout {
         x: (parent.width - self.width) / 2;
-        y: max(12px, (parent.height - self.preferred-height) / 2);
+        y: 48px + max(12px, (parent.height - 48px - self.preferred-height) / 2);
         width: min(480px, parent.width - 32px);
         height: self.preferred-height;
         spacing: 16px;

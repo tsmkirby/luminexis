@@ -1,6 +1,7 @@
 import { CheckBox, ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Pill } from "shell.slint";
 import { Tokens } from "tokens.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export global PrintState {
     in-out property <int> paper;
@@ -52,18 +53,28 @@ component NumberField inherits Field {
 }
 
 export component PrintSpace inherits Rectangle {
+    in property <bool> report-layout: true;
+    in property <bool> map-available;
+    callback map-workspace();
+    callback slideshow-workspace();
     background: Tokens.bg-app;
     VerticalLayout {
         Rectangle {
-            height: 50px; background: Tokens.bg-bar;
+            height: 48px; background: Tokens.bg-bar;
             HorizontalLayout {
-                padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 10px; spacing: 12px;
-                Text { text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; width: 132px; }
-                Pill { label: "Library"; activated => { PrintState.close(0); } }
-                Pill { label: "Develop"; activated => { PrintState.close(1); } }
-                Pill { label: "Color"; activated => { PrintState.close(2); } }
-                Pill { label: "Export"; activated => { PrintState.close(3); } }
-                Pill { label: "Print"; selected: true; }
+                padding-right: 24px; spacing: 12px;
+                WorkspaceTabs {
+                    active: "Print";
+                    map-available: root.map-available;
+                    report-layout: root.report-layout;
+                    library => { PrintState.close(0); }
+                    develop => { PrintState.close(1); }
+                    open-color => { PrintState.close(2); }
+                    export-tab => { PrintState.close(3); }
+                    open-map => { root.map-workspace(); }
+                    open-print => { }
+                    open-slideshow => { root.slideshow-workspace(); }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 Caption { text: PrintState.source-label; vertical-alignment: center; }
             }

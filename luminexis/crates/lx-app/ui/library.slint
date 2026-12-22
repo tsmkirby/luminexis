@@ -7,6 +7,7 @@ import { ExportState } from "export.slint";
 import { MapState } from "map.slint";
 import { PrintState } from "print.slint";
 import { SlideshowState } from "slideshow.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export struct LibraryTile {
     index: int, x: float, y: float, count: int, stacked: bool,
@@ -126,6 +127,7 @@ component FilterPill inherits Rectangle {
 }
 
 export component LibrarySpace inherits Rectangle {
+    in property <bool> report-layout: true;
     property <bool> focus-search: LibraryState.focus-search;
     changed focus-search => { if self.focus-search { search-input.focus(); LibraryState.focus-search = false; } }
     background: #0d0f12;
@@ -175,17 +177,21 @@ export component LibrarySpace inherits Rectangle {
         }
     }
     Rectangle {
-        x: 0px; y: 0px; width: root.width; height: 48px; background: #15181d;
+        x: 0px; y: 0px; width: root.width; height: 48px; background: Tokens.bg-bar;
         HorizontalLayout {
-            padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px; spacing: 10px;
-            Text { text: "Library Space"; width: 111px; color: Tokens.text; font-size: 16px; font-weight: 600; vertical-alignment: center; }
-            LibraryButton { label: "Library"; selected: true; key-label: "F2"; }
-            LibraryButton { label: "Develop"; activated => { LibraryState.develop(); } }
-            LibraryButton { label: "Color"; activated => { ColorState.open(); } }
-            if MapState.available: LibraryButton { label: "Map"; activated => { MapState.open(); } }
-            LibraryButton { label: "Export filter"; activated => { ExportState.open(2); } }
-            LibraryButton { label: "Print selection"; activated => { PrintState.open(true); } }
-            LibraryButton { label: "Slideshow"; activated => { SlideshowState.open(false); } }
+            padding-right: 18px; spacing: 10px;
+            WorkspaceTabs {
+                active: "Library";
+                map-available: MapState.available;
+                report-layout: root.report-layout;
+                library => { }
+                develop => { LibraryState.develop(); }
+                open-color => { ColorState.open(); }
+                export-tab => { ExportState.open(2); }
+                open-map => { MapState.open(); }
+                open-print => { PrintState.open(true); }
+                open-slideshow => { SlideshowState.open(false); }
+            }
             Rectangle { width: 14px; }
             for label[i] in ["Time river", "Color constellation", "Decision lanes", "Grid"]: LibraryButton {
                 label: label; key-label: i == 0 ? "R" : i == 1 ? "C" : i == 2 ? "L" : "G";
