@@ -187,9 +187,25 @@ pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) 
 
 pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
     if before.mask_layers != after.mask_layers {
-        return if after.mask_layers.len() > before.mask_layers.len() { "New mask" }
-        else if after.mask_layers.len() < before.mask_layers.len() { "Delete mask" }
-        else { "Edit mask" }.into();
+        if after.mask_layers.len() > before.mask_layers.len() {
+            if let Some(layer) = after.mask_layers.last() {
+                return if layer.group { "New group" }
+                else if layer.parent.is_some() { "Add mask to group" }
+                else { "New mask" }.into();
+            }
+        }
+        if after.mask_layers.len() < before.mask_layers.len() {
+            let ungrouped = before.mask_layers.iter().any(|layer| {
+                layer.group && !after.mask_layers.iter().any(|remaining| remaining.id == layer.id)
+            });
+            return if ungrouped { "Ungroup" } else { "Delete mask" }.into();
+        }
+        if before.mask_layers.iter().zip(&after.mask_layers)
+            .any(|(old, new)| old.id == new.id && old.parent != new.parent)
+        {
+            return "Move mask or group".into();
+        }
+        return "Edit mask".into();
     }
     let defringe = after.defringe();
     if let Some(id) = lx_semantic::defringe::Control::ALL.into_iter()

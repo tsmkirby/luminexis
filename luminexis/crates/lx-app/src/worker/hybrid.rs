@@ -25,6 +25,7 @@ pub struct PhotoFrame {
     source: Option<(Arc<ImageF32>, Option<(Exposure, Sigmoid)>, lx_grade::GradeV1)>,
     sharpening: Option<(sharpen::Edit, f32)>,
     mask_guide: Option<Arc<ImageF32>>,
+    pub(crate) mask_coverage: Option<crate::masks::CoverageCache>,
     mask_layers: Vec<lx_semantic::masks::Layer>,
     pub(crate) brush_overlays: Vec<BrushOverlay>,
 }
@@ -87,6 +88,7 @@ impl PhotoFrame {
             source: None,
             sharpening: None,
             mask_guide: None,
+            mask_coverage: None,
             mask_layers: Vec::new(),
             brush_overlays: Vec::new(),
         }
@@ -100,13 +102,14 @@ impl PhotoFrame {
             source: Some((source, Some((exposure, sigmoid)), grade)),
             sharpening: None,
             mask_guide: None,
+            mask_coverage: None,
             mask_layers: Vec::new(),
             brush_overlays: Vec::new(),
         }
     }
 
     fn mapped(source: Arc<ImageF32>, grade: lx_grade::GradeV1) -> Self {
-        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None, mask_guide: None, mask_layers: Vec::new(), brush_overlays: Vec::new() }
+        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None, mask_guide: None, mask_coverage: None, mask_layers: Vec::new(), brush_overlays: Vec::new() }
     }
 
     fn sharpened(source: Arc<ImageF32>, grade: lx_grade::GradeV1, edit: sharpen::Edit, scale: f32) -> Self {
@@ -410,6 +413,7 @@ impl Hybrid {
             }
             let mut photo = PhotoFrame::bridge(image);
             photo.mask_guide = Some(guide);
+            photo.mask_coverage = (!defringe).then(|| self.mask_coverage.clone());
             let render_ms = start.elapsed().as_secs_f64() * 1e3;
             return Ok(Frame {
                 rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
@@ -570,7 +574,7 @@ impl Hybrid {
         crate::library_viewport::check_shared_device()?;
         let photo = PhotoFrame {
             w: guide.w, h: guide.h, linear: OnceLock::new(), source: None, sharpening: None,
-            mask_guide: Some(guide), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
+            mask_guide: Some(guide), mask_coverage: Some(rendered.coverage), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
         };
         let render_ms = start.elapsed().as_secs_f64() * 1e3;
         Ok(Frame {

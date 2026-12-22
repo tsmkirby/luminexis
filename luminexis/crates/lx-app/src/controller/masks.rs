@@ -2,6 +2,7 @@
 
 use super::{Controller, MainWindow};
 use crate::{MaskParameter, MaskTreeRow};
+use crate::worker::{MaskThumbnail, MaskThumbnails, PhotoFrame};
 use crate::{masks, worker::Req};
 use lx_mask::{Mode, Pos, Shape, Stroke};
 use lx_semantic::{Grade, GradeRange, masks::{AiKind, Component, Layer, Raster, Source, tree_order}};
@@ -27,6 +28,10 @@ pub(super) struct Panel {
     pending: Option<(u64, u64, AiKind)>,
     token: u64,
     overlay_cache: Option<Overlay>,
+    thumbnail_frame: Option<Arc<PhotoFrame>>,
+    thumbnail_layers: Vec<Layer>,
+    thumbnail_planes: Vec<Option<Arc<[f32]>>>,
+    thumbnail_revision: u64,
 }
 
 struct Draft {
@@ -139,15 +144,20 @@ impl Controller {
     }
 
     pub(super) fn reset_masks(&self) {
-        let token = self.masks.borrow().token;
+        let panel = self.masks.borrow();
+        let token = panel.token;
+        let thumbnail_revision = panel.thumbnail_revision.wrapping_add(1);
+        drop(panel);
         *self.masks.borrow_mut() = Panel {
             token,
+            thumbnail_revision,
             ..Panel::default()
         };
         if let Some(ui) = self.ui.upgrade() {
             ui.set_mask_license("".into());
             ui.set_mask_message("".into());
             ui.set_mask_overlay_visible(false);
+            ui.set_mask_thumbnails(ModelRc::default());
         }
         self.show_masks();
     }
@@ -162,6 +172,7 @@ impl Controller {
             .and_then(|id| layers.iter().position(|layer| layer.id == id));
         let layer = selected.and_then(|i| layers.get(i));
         if selected.is_none() {
+            panel.selected = None;
             panel.component = None;
             panel.hovered = None;
             panel.tool = None;
@@ -230,12 +241,12 @@ impl Controller {
                 .then_some(index as i32)
         })).collect();
         let current = layer.and_then(|layer| layer.parent);
-        ui.set_mask_move_target(targets.iter().position(|&index| {
-            layers.get(index as usize).map(|target| target.id) == current
-        }).unwrap_or_default() as i32);
         sync_names(ui.get_mask_targets(), targets.iter().map(|&index| {
             layers.get(index as usize).map_or_else(|| "Top level".into(), |layer| layer.name.as_str().into())
         }), |model| ui.set_mask_targets(model));
+        ui.set_mask_move_target(targets.iter().position(|&index| {
+            layers.get(index as usize).map(|target| target.id) == current
+        }).unwrap_or_default() as i32);
         panel.move_targets = targets;
         let names = layer
             .into_iter()
@@ -285,6 +296,54 @@ impl Controller {
         drop(panel);
         drop(inner);
         self.show_mask_overlay();
+        self.request_mask_thumbnails();
+    }
+
+    pub(super) fn request_mask_thumbnails(&self) {
+        let Some(ui) = self.ui.upgrade().filter(|ui| ui.get_masks_open()) else { return };
+        let inner = self.inner.borrow();
+        if !inner.gate.settled() {
+            return;
+        }
+        let Some(frame) = &inner.last_float else { return };
+        let layers = &inner.state.mask_layers;
+        let mut panel = self.masks.borrow_mut();
+        if panel.thumbnail_frame.as_ref().is_some_and(|old| Arc::ptr_eq(old, frame))
+            && panel.thumbnail_layers.len() == layers.len()
+            && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b))
+        {
+            return;
+        }
+        if !panel.thumbnail_layers.iter().map(|layer| layer.id).eq(layers.iter().map(|layer| layer.id)) {
+            ui.set_mask_thumbnails(ModelRc::default());
+        }
+        panel.thumbnail_frame = Some(frame.clone());
+        panel.thumbnail_layers = layers.clone();
+        panel.thumbnail_planes.clear();
+        panel.thumbnail_revision = panel.thumbnail_revision.wrapping_add(1);
+        if !layers.is_empty() {
+            let _ = self.worker.tx.send(Req::MaskThumbnails {
+                revision: panel.thumbnail_revision,
+                frame: frame.clone(),
+                layers: layers.clone(),
+            });
+        }
+    }
+
+    pub(super) fn receive_mask_thumbnails(&self, revision: u64, thumbnails: MaskThumbnails) {
+        let mut panel = self.masks.borrow_mut();
+        if panel.thumbnail_revision != revision {
+            return;
+        }
+        panel.thumbnail_planes = thumbnails.planes;
+        drop(panel);
+        if let Some(ui) = self.ui.upgrade() {
+            let images = thumbnails.images.into_iter().map(|image| match image {
+                MaskThumbnail::Texture(texture) => Image::try_from(texture).expect("shared mask thumbnail"),
+                MaskThumbnail::Pixels(pixels) => Image::from_rgba8(pixels),
+            }).collect::<Vec<_>>();
+            ui.set_mask_thumbnails(ModelRc::new(VecModel::from(images)));
+        }
     }
 
     pub(super) fn show_mask_overlay(&self) {
@@ -348,14 +407,17 @@ impl Controller {
             ui.set_mask_overlay_visible(true);
             return;
         }
-        let mut coverage = masks::Coverage::new(&image);
+        let cached = panel.thumbnail_frame.as_ref().filter(|previous| Arc::ptr_eq(previous, frame))
+            .filter(|_| panel.thumbnail_layers.len() == layers.len()
+                && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b)))
+            .and_then(|_| panel.thumbnail_planes.get(index)).and_then(Option::as_ref);
         let weights =
-            if let Some(component) = component.and_then(|n| layers[index].components.get(n)) {
-                coverage
-                    .component(&layers[..index], component)
-                    .map(Into::into)
+            if let Some(part) = component.and_then(|n| layers[index].components.get(n)) {
+                masks::Coverage::new(&image).component(&layers[..index], part).map(Into::into)
+            } else if let Some(weights) = cached {
+                Ok(weights.clone())
             } else {
-                coverage.layer(layers, id)
+                masks::Coverage::new(&image).layer(layers, id)
             };
         if let Ok(weights) = weights {
             let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(image.w, image.h);
@@ -389,11 +451,13 @@ impl Controller {
             "toggle" => {
                 if ui.get_masks_open() {
                     self.cancel_mask_drawing();
-                    self.mask_action("scope", -1);
+                    if ui.get_gesture_live() { ui.invoke_canvas_release(false); }
                     ui.set_masks_open(false);
+                    self.mask_action("scope", -1);
                 } else if ui.get_has_image() {
                     ui.set_focus_mode(false);
                     ui.set_masks_open(true);
+                    self.request_mask_thumbnails();
                 }
                 return;
             }
@@ -405,6 +469,7 @@ impl Controller {
                     self.mask_action("scope", -1);
                 } else {
                     ui.set_masks_open(false);
+                    ui.set_mask_overlay_visible(false);
                 }
                 return;
             }

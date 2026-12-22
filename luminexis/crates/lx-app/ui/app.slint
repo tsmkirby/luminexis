@@ -361,7 +361,7 @@ export component MainWindow inherits Window {
     in property <[MaskTreeRow]> mask-tree;
     in property <[image]> mask-thumbnails;
     in property <[string]> mask-targets;
-    in property <int> mask-move-target;
+    in-out property <int> mask-move-target;
     in property <bool> mask-group-selected;
     in property <[string]> mask-components;
     in property <[MaskParameter]> mask-range-parameters;
@@ -1572,7 +1572,7 @@ export component MainWindow inherits Window {
             if root.masks-open: MasksPanel {
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
                 tree: root.mask-tree; components: root.mask-components; thumbnails: root.mask-thumbnails;
-                group-selected: root.mask-group-selected; targets: root.mask-targets; move-target: root.mask-move-target;
+                group-selected: root.mask-group-selected; targets: root.mask-targets; move-target <=> root.mask-move-target;
                 range-parameters: root.mask-range-parameters;
                 adjustment-parameters: root.mask-adjustment-parameters;
                 adjustment-group: root.mask-adjustment-group;

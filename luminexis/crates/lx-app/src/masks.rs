@@ -86,7 +86,7 @@ pub(crate) fn apply(source: &ImageF32, layers: &[Layer]) -> Result<ImageF32, Str
     apply_cached(source, layers, 1.0, &mut CoverageCache::default())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CoverageCache {
     layers: Vec<Layer>,
     combined: HashMap<u64, Arc<[f32]>>,
@@ -111,6 +111,26 @@ impl CoverageCache {
             }
             self.layers = layers.to_vec();
         }
+    }
+
+    pub(crate) fn planes(
+        &mut self,
+        image: &ImageF32,
+        layers: &[Layer],
+        rendered: Option<&Self>,
+    ) -> Vec<Option<Arc<[f32]>>> {
+        self.resize_to(layers);
+        if let Some(rendered) = rendered.filter(|cache| {
+            cache.layers.len() == layers.len()
+                && cache.layers.iter().zip(layers).all(|(a, b)| same_mask(a, b))
+        }) {
+            self.combined.extend(rendered.combined.iter().map(|(&id, plane)| (id, plane.clone())));
+        }
+        let mut coverage = Coverage::new(image);
+        coverage.combined = std::mem::take(&mut self.combined);
+        let planes = layers.iter().map(|layer| coverage.layer(layers, layer.id).ok()).collect();
+        self.combined = coverage.combined;
+        planes
     }
 }
 
@@ -214,6 +234,11 @@ impl<'a> Coverage<'a> {
         }
     }
 
+    pub(crate) fn retain(self, layers: &[Layer], cache: &mut CoverageCache) {
+        cache.resize_to(layers);
+        cache.combined.extend(self.combined);
+    }
+
     pub(crate) fn layer(&mut self, layers: &[Layer], id: u64) -> Result<Arc<[f32]>, String> {
         if let Some(existing) = self.combined.get(&id) {
             return Ok(existing.clone());
@@ -229,12 +254,15 @@ impl<'a> Coverage<'a> {
             for child in layers.iter().filter(|child| child.parent == Some(id) && child.enabled) {
                 planes.push(self.layer(layers, child.id)?);
             }
-            let children = planes.iter().map(|plane| Ok(drawn::GroupChild {
+            let children = planes.iter().enumerate().map(|(index, plane)| Ok(drawn::GroupChild {
                 plane: MaskPlane::new(self.roi, plane).map_err(error)?,
-                state: 1 << 3, // DT_MASKS_STATE_UNION
+                state: u32::from(index > 0) << 3, // DT_MASKS_STATE_UNION after the initial copy
                 opacity: 1.0,
             })).collect::<Result<Vec<_>, String>>()?;
-            drawn::combine_group_roi(self.roi, &mut combined, &children).map_err(error)?;
+            let has_children = drawn::combine_group_roi(self.roi, &mut combined, &children).map_err(error)?;
+            lx_blend::raw::prepare_mask(
+                &mut combined, 100.0 * layer.opacity, layer.invert && has_children,
+            );
             let weights: Arc<[f32]> = combined.into();
             self.combined.insert(id, weights.clone());
             return Ok(weights);

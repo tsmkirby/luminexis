@@ -9,6 +9,10 @@ use lx_semantic::{ControlId, Grade, GradeRange, NativeWrite, SemanticState, mixe
 use std::collections::BTreeMap;
 
 pub(crate) fn needed(layers: &[Layer]) -> bool {
+    needs_extended(layers) || grouped_drawn(layers)
+}
+
+pub(crate) fn needs_extended(layers: &[Layer]) -> bool {
     tree_order(layers).into_iter().any(|(i, _, enabled)| {
         let layer = &layers[i];
         enabled
@@ -16,6 +20,29 @@ pub(crate) fn needed(layers: &[Layer]) -> bool {
             && layer.has_coverage()
             && !layer.adjustments.local.is_empty()
     })
+}
+
+/// Keep the established raster route for groups with coverage darktable cannot
+/// currently represent from a catalogue snapshot.
+fn grouped_drawn(layers: &[Layer]) -> bool {
+    // Keep the same checkpoint when a mask moves between a group and the top level.
+    layers.iter().any(|layer| layer.group) && tree_order(layers).into_iter().any(|(index, _, enabled)| {
+        let layer = &layers[index];
+        enabled
+            && layer.has_coverage()
+            && layer.opacity > 0.0
+            && (layer.adjustments.exposure != 0.0 || layer.adjustments.sharpening > 0.0)
+    }) && layers.iter().all(|layer| {
+        layer.refine == 0.0 && layer.components.iter().enumerate().all(|(index, component)| {
+            (component.mode == Mode::Subtract || (index == 0 && component.mode == Mode::Add))
+                && matches!(component.source, Source::Circle { .. } | Source::Ellipse { .. }
+                    | Source::Path { .. })
+        })
+    })
+}
+
+pub(crate) fn can_register(source: &RawSource, history: &History) -> bool {
+    Registration::new(source, history).is_ok()
 }
 
 pub(crate) fn append(
@@ -250,11 +277,11 @@ impl Forms {
         self.next
     }
 
-    fn push(&mut self, id: i32, kind: u32, count: usize, points: Vec<u8>) {
+    fn push(&mut self, id: i32, kind: u32, name: &str, count: usize, points: Vec<u8>) {
         self.pending.push(StoredForm {
             id,
             kind,
-            name: String::new(),
+            name: name.into(),
             version: 6,
             point_count: count,
             points,
@@ -276,14 +303,17 @@ impl Forms {
             let mut children = Vec::new();
             for child in layers.iter().filter(|child| child.parent == Some(layer.id) && child.enabled && child.opacity > 0.0) {
                 if let Some(form) = self.group(child, layers, reg)? {
-                    let state = 3 | (1 << 3) | (u32::from(child.invert) << 2);
+                    // Darktable seeds the destination with the first child.
+                    // Later UNION operations read the destination in place.
+                    let union = u32::from(!children.is_empty()) << 3;
+                    let state = 3 | union | (u32::from(child.invert) << 2);
                     append_child(&mut children, form, id, state, (child.opacity * 100.0 * 0.01).min(1.0));
                 }
             }
             let count = children.len() / 16;
             let group = (count > 0).then_some(id);
             if count > 0 {
-                self.push(id, 4, count, children);
+                self.push(id, 4, &layer.name, count, children);
             }
             self.groups.insert(layer.id, group);
             return Ok(group);
@@ -335,13 +365,13 @@ impl Forms {
                 };
             append_child(&mut children, child, id, state, opacity);
         }
-        self.push(id, 4, layer.components.len(), children);
+        self.push(id, 4, &layer.name, layer.components.len(), children);
         self.groups.insert(layer.id, Some(id));
         Ok(Some(id))
     }
 
     fn shape(&mut self, source: &Source, reg: &Registration) -> Result<i32, String> {
-        let (kind, count, bytes) = match source {
+        let (kind, name, count, bytes) = match source {
             Source::Circle {
                 center,
                 radius,
@@ -350,6 +380,7 @@ impl Forms {
                 let [x, y] = reg.point(*center);
                 (
                     1,
+                    "Circle",
                     1,
                     floats([x, y, reg.length(*radius), reg.length(*feather)]),
                 )
@@ -376,7 +407,7 @@ impl Forms {
                     reg.length(*feather),
                 ]);
                 bytes.extend(0_u32.to_le_bytes());
-                (32, 1, bytes)
+                (32, "Ellipse", 1, bytes)
             }
             Source::Path { points, feather } if points.len() >= 3 => {
                 let mut bytes = Vec::new();
@@ -386,12 +417,12 @@ impl Forms {
                     bytes.extend(floats([x, y, x, y, x, y, border, border]));
                     bytes.extend(1_u32.to_le_bytes());
                 }
-                (2, points.len(), bytes)
+                (2, "Path", points.len(), bytes)
             }
             _ => return Err("Native adjustments require a circle, ellipse or path mask".into()),
         };
         let id = self.id();
-        self.push(id, kind, count, bytes);
+        self.push(id, kind, name, count, bytes);
         Ok(id)
     }
 }
@@ -409,4 +440,131 @@ fn floats<const N: usize>(values: [f32; N]) -> Vec<u8> {
 
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lx_dtbridge::{Engine, RenderSize};
+    use lx_semantic::masks::Component;
+    use std::{fmt::Write, path::Path, time::Instant};
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut encoded = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            write!(encoded, "{byte:02x}").unwrap();
+        }
+        encoded
+    }
+
+    /// Export the real app-generated instances and forms for the S4 test replay.
+    /// This fixture uses ASCII names and starts from the source defaults.
+    fn grouped_xmp(history: &History) -> String {
+        let order = history.order().entries().iter().map(|id| format!("{},{}", id.operation, id.priority))
+            .collect::<Vec<_>>().join(",");
+        let rows: Vec<_> = history.order().entries().iter().filter(|id| id.priority != 0)
+            .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap()).collect();
+        let mut xml = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:darktable="http://darktable.sf.net/"
+            darktable:xmp_version="5" darktable:iop_order_version="4" darktable:history_end="{}"
+            darktable:iop_order_list="{order}" darktable:auto_presets_applied="0">
+            <darktable:history><rdf:Seq>"#, rows.len(),
+        );
+        for (num, row) in rows.iter().enumerate() {
+            write!(xml, r#"<rdf:li darktable:num="{num}" darktable:operation="{}"
+                darktable:multi_priority="{}" darktable:modversion="{}" darktable:enabled="1"
+                darktable:params="{}" darktable:blendop_version="14" darktable:blendop_params="{}"
+                darktable:multi_name="{}" darktable:multi_name_hand_edited="1"/>"#,
+                row.instance.operation, row.instance.priority, row.version, hex(&row.params),
+                hex(&row.blend), row.instance_name,
+            ).unwrap();
+        }
+        xml.push_str("</rdf:Seq></darktable:history><darktable:masks_history><rdf:Seq>");
+        for form in history.active_forms() {
+            write!(xml, r#"<rdf:li darktable:mask_num="0" darktable:mask_id="{}"
+                darktable:mask_type="{}" darktable:mask_version="{}" darktable:mask_nb="{}"
+                darktable:mask_name="{}" darktable:mask_src="{}" darktable:mask_points="{}"/>"#,
+                form.id, form.kind, form.version, form.point_count, form.name, hex(&form.source), hex(&form.points),
+            ).unwrap();
+        }
+        xml.push_str("</rdf:Seq></darktable:masks_history></rdf:Description></rdf:RDF></x:xmpmeta>");
+        xml
+    }
+
+    #[test]
+    fn three_group_levels_replay_in_darktable() {
+        if crate::test_support::run_isolated() { return; }
+        let directory = crate::test_support::scratch("grouped-oracle-");
+        let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+        let before = lx_library::hash_file(&original).unwrap();
+        let photo = directory.path().join("Grouped replay.rw2");
+        std::fs::copy(&original, &photo).unwrap();
+        let source = lx_pipe::raw_input::open(&photo, lx_par::threads()).unwrap();
+        let mut history = source.history(Default::default()).unwrap();
+        let baseline = history.clone();
+        let mut layers = [Layer::group(1), Layer::group(2), Layer::group(3), Layer::new(4), Layer::new(5)];
+        layers[1].parent = Some(1);
+        layers[2].parent = Some(2);
+        layers[3].parent = Some(3);
+        layers[4].parent = Some(1);
+        for (index, center) in [(3, [0.36, 0.5]), (4, [0.66, 0.58])] {
+            layers[index].components.push(Component::new(Source::Circle { center, radius: 0.16, feather: 0.08 }));
+        }
+        layers[4].opacity = 0.7;
+        for (index, exposure) in [(0, 0.6), (2, 0.4), (3, -0.2)] {
+            layers[index].adjustments.exposure = exposure;
+        }
+        assert!(needed(&layers));
+        append(&source, &mut history, &layers).unwrap();
+        assert_eq!(history.active_forms().iter().filter(|form| form.kind == 4).count(), 5);
+        let names: Vec<_> = history.order().entries().iter()
+            .filter(|id| id.operation == "exposure" && id.priority > 0)
+            .map(|id| history.active_rows().iter().rev().find(|row| &row.instance == id).unwrap().instance_name.as_str())
+            .collect();
+        assert_eq!(names, ["Group 1", "Group 3", "Mask 4"]);
+        let xmp = directory.path().join("grouped.xmp");
+        std::fs::write(&xmp, grouped_xmp(&history)).unwrap();
+        if let Some(output) = std::env::var_os("LX_MASK_GROUPS_ORACLE_XMP") {
+            std::fs::copy(&xmp, output).unwrap();
+        }
+        let engine = Engine::start(crate::default_paths().runtime,
+            directory.path().join("config"), directory.path().join("cache")).unwrap();
+        let id = engine.load(&photo).unwrap();
+        let stock = engine.preview_render(id, RenderSize::Fit(640, 640)).unwrap();
+        let native_stock = lx_pipe::raw_prefix::render_stock(&source, &baseline, Some([640, 640])).unwrap();
+        let hash = |frame: &lx_core::ImageF32| blake3::hash(bytemuck::cast_slice(&frame.data));
+        eprintln!("Stock Fit darktable {}, native {}", hash(&stock), hash(&native_stock));
+        engine.preview_close(id).unwrap();
+        engine.apply_xmp(id, &xmp).unwrap();
+        let mut exact = true;
+        for bounds in [Some([640, 640]), None] {
+            let start = Instant::now();
+            let reference = match bounds {
+                Some([w, h]) => engine.preview_render(id, RenderSize::Fit(w, h)),
+                None => engine.render(id, RenderSize::Full),
+            }.unwrap();
+            let oracle_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            let native = lx_pipe::raw_prefix::render_stock(&source, &history, bounds).unwrap();
+            let native_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!((reference.w, reference.h), (native.w, native.h));
+            eprintln!("Grouped replay {:?}, {} lanes: darktable {:.2} ms {}, native {:.2} ms {}",
+                bounds, native.data.len(), oracle_ms, hash(&reference), native_ms, hash(&native));
+            if hash(&native) != hash(&reference) {
+                let (mismatches, max) = native.data.iter().zip(&reference.data).fold(
+                    (0, 0.0_f32), |(count, max), (a, b)| {
+                        (count + usize::from(a.to_bits() != b.to_bits()), max.max((a - b).abs()))
+                    },
+                );
+                eprintln!("Grouped replay mismatch: {mismatches} lanes, max difference {max}");
+                exact = false;
+            }
+        }
+        assert_eq!(lx_library::hash_file(&original).unwrap(), before);
+        assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+        assert!(exact, "darktable and native histories must replay bit-for-bit");
+    }
 }

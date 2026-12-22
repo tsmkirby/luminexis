@@ -50,7 +50,7 @@ impl Document {
         }
         let grade = sharpen.grade(state);
         let defringe = crate::masks::has_defringe(state);
-        if crate::masks::native::needed(&state.mask_layers) {
+        if self.uses_mask_history(state)? {
             let history = self.masked_history(state)?;
             let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
             if sharpen.active() {
@@ -90,18 +90,21 @@ impl Document {
         } else {
             None
         };
+        let mut coverage = crate::masks::CoverageCache::default();
         if crate::masks::active(&state.mask_layers) {
             let composed = if defringe {
                 crate::masks::apply_cached(&image, &state.mask_layers, scale, &mut Default::default())?
             } else {
-                crate::masks::apply(&image, &state.mask_layers)?
+                crate::masks::apply_cached(&image, &state.mask_layers, 1.0, &mut coverage)?
             };
             let base = std::mem::replace(&mut image, composed);
             if guide.is_none() {
                 guide = Some(Arc::new(base));
             }
         }
-        Ok(PhotoFrame::native(image, guide))
+        let mut frame = PhotoFrame::native(image, guide);
+        frame.mask_coverage = (!defringe && crate::masks::active(&state.mask_layers)).then_some(coverage);
+        Ok(frame)
     }
 
     pub fn frame(
@@ -168,8 +171,11 @@ impl Document {
         if let Some(frame) = hybrid.native_mask_frame(source.clone(), state, q, lut, start)? {
             return Ok(frame);
         }
-        let image = crate::masks::apply(&source, &state.mask_layers)?;
-        let photo = Arc::new(PhotoFrame::native(image, Some(source)));
+        let mut coverage = crate::masks::CoverageCache::default();
+        let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+        let mut photo = PhotoFrame::native(image, Some(source));
+        photo.mask_coverage = Some(coverage);
+        let photo = Arc::new(photo);
         Ok(Self::encode(photo, q, lut, start))
     }
 
@@ -232,13 +238,24 @@ impl Document {
         Ok(history)
     }
 
+    fn uses_mask_history(&mut self, state: &SemanticState) -> Result<bool, String> {
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            return Ok(true);
+        }
+        if !crate::masks::native::needed(&state.mask_layers) {
+            return Ok(false);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        Ok(crate::masks::native::can_register(&self.source, &self.history))
+    }
+
     pub fn export(
         path: &Path, state: Option<&SemanticState>, settings: &crate::export::Settings,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
         let mut doc = Self::open(path)?;
         let baseline = doc.baseline.clone();
         let state = state.unwrap_or(&baseline);
-        let masked = crate::masks::native::needed(&state.mask_layers);
+        let masked = doc.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
         if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
             let photo = doc.render(state, None, true)?;

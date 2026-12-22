@@ -10,7 +10,7 @@ export component MasksPanel inherits Rectangle {
     in property <[MaskTreeRow]> tree;
     in property <[image]> thumbnails;
     in property <[string]> targets;
-    in property <int> move-target;
+    in-out property <int> move-target;
     in property <bool> group-selected;
     in property <[string]> components;
     in property <[MaskParameter]> range-parameters;
@@ -54,8 +54,8 @@ export component MasksPanel inherits Rectangle {
             padding: 12px; spacing: 8px; alignment: start;
             HorizontalLayout {
                 spacing: 5px;
-                Pill { compact: true; label: "○ New mask"; key-label: "⇧M"; enabled: root.ready && root.license == ""; activated => { root.action("new", 0); } }
-                Pill { compact: true; label: "▣ New group"; key-label: "⇧G"; enabled: root.ready && root.license == ""; activated => { root.action("new-group", 0); } }
+                Pill { compact: true; label: "○ New mask"; key-label: "⇧M"; tooltip: "Create a top-level mask · Shift+M"; enabled: root.ready && root.license == ""; activated => { root.action("new", 0); } }
+                Pill { compact: true; label: "□ New group"; key-label: "⇧G"; tooltip: "Create a top-level group · Shift+G"; enabled: root.ready && root.license == ""; activated => { root.action("new-group", 0); } }
             }
             Text { text: "New masks and groups start at the top level."; font-size: 11px; color: Tokens.text-dim; wrap: word-wrap; }
             for row in root.tree: VerticalLayout {
@@ -65,7 +65,7 @@ export component MasksPanel inherits Rectangle {
                     height: 41px;
                     border-radius: 5px; border-width: 1px;
                     border-color: row.index == root.layer ? Tokens.focus : Tokens.border;
-                    background: row.index == root.layer || hit.has-hover ? Tokens.bg-raised : Tokens.bg-panel;
+                    background: row.index == root.layer || row-hit.has-hover ? Tokens.bg-raised : Tokens.bg-panel;
                     accessible-role: button;
                     accessible-label: row.name;
                     accessible-action-default => { root.action("scope", row.index); }
@@ -73,15 +73,15 @@ export component MasksPanel inherits Rectangle {
                         padding: 4px; spacing: 7px;
                         Rectangle {
                             width: 48px; border-radius: 3px; clip: true; background: Tokens.bg-bar;
-                            Image { source: root.thumbnails[row.index]; image-fit: contain; }
+                            Image { source: row.index < root.thumbnails.length ? root.thumbnails[row.index] : @image-url(""); image-fit: contain; }
                         }
                         Text {
-                            text: (row.group ? "▣  " : "○  ") + row.name;
+                            text: (row.group ? "□  " : "○  ") + row.name;
                             color: row.enabled ? Tokens.text : Tokens.text-disabled;
                             vertical-alignment: center; overflow: elide;
                         }
                     }
-                    hit := TouchArea {
+                    row-hit := TouchArea {
                         clicked => { root.action("scope", row.index); }
                         changed has-hover => { root.action(self.has-hover ? "row-enter" : "row-leave", row.index); }
                     }
@@ -89,11 +89,25 @@ export component MasksPanel inherits Rectangle {
                 if row.group && row.index == root.layer: VerticalLayout {
                     padding-left: 8px; spacing: 3px;
                     Pill {
-                        compact: true; label: "↳ Add mask to this group"; key-label: "⇧A";
+                        compact: true; label: "+ Add mask to this group"; key-label: "⇧A";
+                        tooltip: "Create a mask that inherits this group's adjustments · Shift+A";
                         enabled: root.ready && root.license == "";
                         activated => { root.action("add-mask", 0); }
                     }
                     Text { text: "The new mask inherits this group’s adjustments."; font-size: 11px; color: Tokens.text-dim; wrap: word-wrap; }
+                }
+                if !row.group && row.index == root.layer && root.components.length > 0: VerticalLayout {
+                    padding-left: 16px; spacing: 3px;
+                    Text { text: "Components"; color: Tokens.text-dim; font-size: 11px; }
+                    for name[i] in root.components: Rectangle {
+                        height: 26px; border-radius: 4px;
+                        background: i == root.component || component-hit.has-hover ? Tokens.bg-raised : Tokens.bg-bar;
+                        Text { x: 8px; width: parent.width - 16px; text: name; color: Tokens.text; vertical-alignment: center; }
+                        component-hit := TouchArea {
+                            clicked => { root.action("component", i); }
+                            changed has-hover => { root.action("hover", self.has-hover ? i : -1); }
+                        }
+                    }
                 }
             }
             if root.layer >= 0: VerticalLayout {
@@ -106,7 +120,7 @@ export component MasksPanel inherits Rectangle {
                 }
                 Text { text: "Move to group"; color: Tokens.text-dim; font-size: 11px; }
                 ComboBox {
-                    model: root.targets; current-index: root.move-target;
+                    model: root.targets; current-index <=> root.move-target;
                     selected(_) => { root.action("move-target", self.current-index); }
                 }
                 HorizontalLayout {
@@ -145,7 +159,7 @@ export component MasksPanel inherits Rectangle {
                 }
                 if !root.group-selected: VerticalLayout {
                 spacing: 8px;
-                Text { text: "Mask components"; color: Tokens.text; font-weight: 600; }
+                Text { text: "Edit mask coverage"; color: Tokens.text; font-weight: 600; }
                 if root.overlay && root.component >= 0: Button {
                     text: "Show combined mask";
                     clicked => { root.action("component", -1); }
@@ -158,15 +172,6 @@ export component MasksPanel inherits Rectangle {
                             "AI subject", "AI sky", "AI background", "AI people", "AI object", "AI depth range"];
                     }
                     Button { text: "+ Component"; clicked => { root.action("add", kind.current-index); } }
-                }
-                for name[i] in root.components: Rectangle {
-                    height: 26px; border-radius: 4px;
-                    background: i == root.component || hit.has-hover ? Tokens.bg-raised : Tokens.bg-bar;
-                    Text { x: 8px; width: parent.width - 16px; text: name; color: Tokens.text; vertical-alignment: center; }
-                    hit := TouchArea {
-                        clicked => { root.action("component", i); }
-                        changed has-hover => { root.action("hover", self.has-hover ? i : -1); }
-                    }
                 }
                 if root.component >= 0: VerticalLayout {
                     spacing: 6px;
