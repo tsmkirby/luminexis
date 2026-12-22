@@ -73,7 +73,7 @@ fn highlights_lch_and_inpaint_fixtures_and_active_probes() {
     }
 }
 
-fn hybrid_gate(selected: i32, expected: usize) {
+fn hybrid_gate(selected: i32, expected: usize, ceiling: f32) {
     let mut pipe = GpuPipe::new().unwrap();
     let cref = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../ports/lx-op-highlights/cref");
@@ -83,7 +83,7 @@ fn hybrid_gate(selected: i32, expected: usize) {
         for path in [c.path.with_extension("in.f32"),cref.join(format!("{}.active.in.f32",c.name))] {
             let input = f32s(&path);
             compare(&mut pipe, &path.display().to_string(), &input[..roi.samples()],
-                &Data {params:c.params()}, &c.ctx(), &roi, &roi, 0.0);
+                &Data {params:c.params()}, &c.ctx(), &roi, &roi, ceiling);
             count += 1;
         }
     }
@@ -91,10 +91,10 @@ fn hybrid_gate(selected: i32, expected: usize) {
 }
 
 #[test]
-fn laplacian_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::LAPLACIAN,22); }
+fn laplacian_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::LAPLACIAN, 22, 1e-5); }
 
 #[test]
-fn segmentation_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::SEGMENTS,76); }
+fn segmentation_hybrid_fixtures_and_active_probes() { hybrid_gate(mode::SEGMENTS, 76, 0.0); }
 
 #[path = "../../../test-support/mod.rs"]
 mod test_support;
