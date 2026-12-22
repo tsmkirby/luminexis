@@ -813,7 +813,7 @@ impl Hybrid {
                     self.enabled = false;
                     eprintln!("GPU initialization: backend=cpu fallback=no compatible GPU adapter");
                 }
-                Err(err) => return self.stop_gpu(err.to_string()),
+                Err(err) => return self.stop_gpu(crate::errors::readable_gpu(err)),
             }
         }
         Ok(self.enabled)

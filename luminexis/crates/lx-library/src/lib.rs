@@ -110,6 +110,9 @@ impl Catalogue {
         if version == SCHEMA_VERSION {
             return Ok(Self { db, store, newer_version: None });
         }
+        if version > 0 && version < SCHEMA_VERSION {
+            backup_catalogue(&db, &store)?;
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
         if version > SCHEMA_VERSION {
@@ -184,6 +187,10 @@ impl Catalogue {
     }
     pub fn store(&self) -> &Path {
         &self.store
+    }
+    /// Copy the catalogue database and its WAL beside the store, keeping the last five backups.
+    pub fn backup(&self) -> Result<PathBuf> {
+        backup_catalogue(&self.db, &self.store)
     }
     pub fn import_records(&mut self, root: &Path, records: &[FileRecord]) -> Result<Vec<PhotoId>> {
         let tx = self.db.transaction()?;
@@ -302,6 +309,45 @@ impl Catalogue {
             .collect::<rusqlite::Result<_>>()?)
     }
 }
+const BACKUP_KEEP: usize = 5;
+
+fn backup_catalogue(db: &Connection, store: &Path) -> Result<PathBuf> {
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let backup = store.join(format!("catalogue-backup-{stamp}.sqlite3"));
+    let source = store.join("catalogue.sqlite3");
+    fs::copy(&source, &backup)?;
+    let wal = store.join("catalogue.sqlite3-wal");
+    if wal.exists() {
+        fs::copy(&wal, store.join(format!("catalogue-backup-{stamp}.sqlite3-wal")))?;
+    }
+    prune_backups(store)?;
+    Ok(backup)
+}
+
+fn prune_backups(store: &Path) -> Result<()> {
+    let mut backups: Vec<_> = fs::read_dir(store)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("catalogue-backup-") && name.ends_with(".sqlite3"))
+        })
+        .collect();
+    backups.sort();
+    while backups.len() > BACKUP_KEEP {
+        let oldest = backups.remove(0);
+        let wal = PathBuf::from(format!("{}-wal", oldest.display()));
+        let _ = fs::remove_file(&oldest);
+        let _ = fs::remove_file(wal);
+    }
+    Ok(())
+}
+
 fn path_text(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| "Non-Unicode file path".into())
 }

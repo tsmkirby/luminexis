@@ -268,7 +268,7 @@ impl Document {
         match rendered {
             Ok(image) => Ok(Some(Arc::new(PhotoFrame::native_shared(image, None)))),
             Err(error) => {
-                log_cpu_fallback("Vulkan Develop", &error);
+                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
                 Ok(None)
             }
         }
@@ -329,9 +329,9 @@ pub(super) fn log_cpu_fallback(route: &str, reason: &str) {
 pub(super) fn open_source(path: &Path) -> Result<RawSource, String> {
     let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
     if matches!(extension.as_deref(), Some("jpg" | "jpeg" | "png" | "tif" | "tiff" | "webp")) {
-        return open_ldr(path).map_err(|error| error.to_string());
+        return open_ldr(path).map_err(|error| crate::errors::unreadable_file(path, error));
     }
-    raw_input::open(path, lx_par::threads()).map_err(|error| error.to_string())
+    raw_input::open(path, lx_par::threads()).map_err(|error| crate::errors::unreadable_file(path, error))
 }
 
 fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {

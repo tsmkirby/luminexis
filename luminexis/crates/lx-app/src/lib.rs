@@ -2,6 +2,8 @@
 //! pixel algorithms; the Native renderer runs on a worker thread.
 
 mod camera;
+pub mod crash;
+pub mod errors;
 mod color_viewport;
 #[cfg(feature = "map-workspace")]
 mod map;

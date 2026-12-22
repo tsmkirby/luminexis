@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 fn main() -> std::process::ExitCode {
+    lx_app::crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match run(&args) {
         Ok(()) => 0,
@@ -72,6 +73,7 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     worker.prepare_grade();
     let ctrl = Controller::new_started(&ui, paths, worker, Some(data_dir().join("latency.log")));
+    ctrl.show_startup_notices();
     if let Some(first) = raws.first().cloned() {
         ctrl.set_photo_roll(raws);
         ctrl.load(&first);

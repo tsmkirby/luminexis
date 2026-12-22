@@ -27,12 +27,31 @@ impl Core {
 
     pub(super) async fn open() -> Result<Self, GpuError> {
         let warp = std::env::var_os("LX_GPU_ADAPTER").is_some_and(|v| v.eq_ignore_ascii_case("warp"));
-        let backends = if warp {
-            wgpu::Backends::DX12
-        } else {
-            wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN)
-        };
-        Self::open_with(backends, warp).await
+        if warp {
+            return Self::open_with(wgpu::Backends::DX12, true).await;
+        }
+        let requested = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::VULKAN);
+        let mut last = GpuError::NoAdapter;
+        if requested.contains(wgpu::Backends::VULKAN) {
+            match Self::open_with(wgpu::Backends::VULKAN, false).await {
+                Ok(core) => return Ok(core),
+                Err(error) => last = error,
+            }
+        }
+        if requested.contains(wgpu::Backends::DX12) {
+            match Self::open_with(wgpu::Backends::DX12, false).await {
+                Ok(core) => return Ok(core),
+                Err(error) => last = error,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if requested.contains(wgpu::Backends::METAL) {
+            match Self::open_with(wgpu::Backends::METAL, false).await {
+                Ok(core) => return Ok(core),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
 
     async fn open_with(backends: wgpu::Backends, warp: bool) -> Result<Self, GpuError> {
