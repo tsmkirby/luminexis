@@ -124,7 +124,7 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
   **Show/Hide Navigator toggle**: approved (P6-19).
 - **Color workspace:** bring back moodboards and automatic matching, the 3D colour space, and colour cards - **in the future**
   (owner: not now; the spec is kept for later).
-  **Looks** go into Develop in some form, possibly as part of the planned rendering profiles (later).
+  **LUMINEXIS-authored looks** go into Develop as part of the later rendering-profile work.
 - **Screenshots:** Color, Slideshow, menu bar, Sharpening panel and the others are good as scaffolding for further UI/UX
   refinement. **Print does not meet the innovation bar:** redesign its UX (P6-21, after Import lands). Masks panel
   screenshots are now in `C:\Dev\LUMINEXIS_data\review\masks-panel-p615` (for review).
@@ -132,6 +132,12 @@ Running: **P4-96** masks engine part 4 (`masks`); **P5-31** AI engines part 2 (`
 - **LibRaw:** stop here; the remaining maker-note long tail is not needed.
 - **Slideshow:** video and GIF export - **in the future** (owner: not now; the spec is kept for later).
 - Still open: crop and perspective, heal and clone overlap choices.
+
+## Planned after the native/core gates
+
+[Adobe profile import](design/ADOBE-PROFILE-IMPORT.md) is a first-test-build item. Sequence the work as local
+discovery and history, DCP camera colour, LCP optics, then the `.cube` and XMP look renderer. Qualify the supported
+subset in the portable owner build. The broader authored Looks and rendering-profile work follows later.
 
 ## Waiting for the owner
 
