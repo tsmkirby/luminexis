@@ -363,8 +363,30 @@ impl GpuPipe {
         native.linear_fit = fit;
     }
 
+    /// Return floating-point Lab after native finalscale, for export colorout.
+    pub fn read_native_lab(&mut self) -> Result<ImageF32, GpuError> {
+        let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
+        let [w, h] = [frame.width, frame.height];
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        let converted = !frame.lab;
+        let lab = if frame.lab {
+            frame.buf.clone()
+        } else {
+            let lab = self.pooled("native export Lab", bytes);
+            self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
+            lab
+        };
+        let output = super::with_readback(&self.core, &lab, bytes, |mapped| {
+            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
+        });
+        if converted {
+            self.pool.recycle(lab, bytes, IMAGE);
+        }
+        ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
+    }
+
     /// Return floating-point linear Rec.2020 after native finalscale.
-    pub(crate) fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+    pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
         let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
         let [w, h] = [frame.width, frame.height];
         let bytes = u64::from(w) * u64::from(h) * 16;

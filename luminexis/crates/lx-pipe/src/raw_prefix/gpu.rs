@@ -109,6 +109,7 @@ pub struct NativeGpuSession<'a> {
 #[derive(Default)]
 pub struct NativeGpuSourceCache {
     fit: Option<(FitKey, Arc<ImageF32>)>,
+    full: Option<(FitKey, Arc<ImageF32>)>,
     mosaic: Option<wgpu::Buffer>,
     mosaic_uploads: u64,
 }
@@ -219,6 +220,37 @@ impl NativeGpuSourceCache {
         display: NativeGpuDisplay,
     ) -> Result<Arc<ImageF32>, String> {
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
+            if trace.is_none() {
+                let order = history.order();
+                let modules = order
+                    .entries()
+                    .iter()
+                    .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let key = FitKey {
+                    bounds: [0, 0],
+                    order: order.clone(),
+                    modules,
+                    forms: history.active_forms().to_vec(),
+                    gpu_masks,
+                    display,
+                };
+                if let Some((cached_key, image)) = &self.full {
+                    if *cached_key == key {
+                        return Ok(image.clone());
+                    }
+                }
+                pipe.set_native_stage_trace(None);
+                let uploaded = self.mosaic.is_none();
+                let image = Arc::new(render_gpu_with_mosaic(
+                    pipe, source, history, None, Some(&mut self.mosaic), gpu_masks, display,
+                )?);
+                if uploaded && self.mosaic.is_some() {
+                    self.mosaic_uploads += 1;
+                }
+                self.full = Some((key, image.clone()));
+                return Ok(image);
+            }
             pipe.set_native_stage_trace(trace);
             let uploaded = self.mosaic.is_none();
             let result = render_gpu_with_mosaic(
@@ -262,6 +294,24 @@ impl NativeGpuSourceCache {
 
     pub fn mosaic_uploads(&self) -> u64 {
         self.mosaic_uploads
+    }
+
+    /// Lab export on this source, reusing the resident mosaic upload.
+    pub fn render_lab(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<(u32, u32, f32)>,
+    ) -> Result<ImageF32, String> {
+        let uploaded = self.mosaic.is_none();
+        let image = render_gpu_lab_with_mosaic(
+            pipe, source, history, fit, Some(&mut self.mosaic),
+        )?;
+        if uploaded && self.mosaic.is_some() {
+            self.mosaic_uploads += 1;
+        }
+        Ok(image)
     }
 }
 
@@ -319,6 +369,38 @@ pub fn render_gpu_display(
     render_gpu_with_mosaic(pipe, source, history, fit, None, false, display)
 }
 
+/// GPU export graph through the Lab colorout boundary, matching Native Export.
+pub fn render_gpu_lab(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<(u32, u32, f32)>,
+) -> Result<ImageF32, String> {
+    render_gpu_lab_with_mosaic(pipe, source, history, fit, None)
+}
+
+/// Same Lab export graph, reusing a resident mosaic upload when one exists.
+/// `fit` is the exact export size and isotropic scale, not a Develop Fit box.
+pub fn render_gpu_lab_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<(u32, u32, f32)>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
+) -> Result<ImageF32, String> {
+    let prepare = std::time::Instant::now();
+    prepare_gpu_with_mosaic(pipe, source, history, None, mosaic, false, fit)?;
+    apply_native_display(pipe, NativeGpuDisplay::default())?;
+    let commit = prepare.elapsed();
+    let report = pipe.run().map_err(|error| error.to_string())?;
+    let readback = std::time::Instant::now();
+    let result = pipe.read_native_lab().map_err(|error| error.to_string());
+    if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+        eprintln!("native Lab graph commit/upload {commit:?}, run {:?}, stages {:?}, lab/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
+    }
+    result
+}
+
 fn render_gpu_with_mosaic(
     pipe: &mut GpuPipe,
     source: &RawSource,
@@ -329,7 +411,7 @@ fn render_gpu_with_mosaic(
     display: NativeGpuDisplay,
 ) -> Result<ImageF32, String> {
     let prepare = std::time::Instant::now();
-    prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks)?;
+    prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None)?;
     apply_native_display(pipe, display)?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
@@ -349,7 +431,7 @@ pub fn prepare_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<(), String> {
-    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false)
+    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None)
 }
 
 fn prepare_gpu_with_mosaic(
@@ -359,6 +441,7 @@ fn prepare_gpu_with_mosaic(
     fit: Option<[u32; 2]>,
     mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
+    exact: Option<(u32, u32, f32)>,
 ) -> Result<(), String> {
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
@@ -438,9 +521,14 @@ fn prepare_gpu_with_mosaic(
             || geometry.after_crop.height != geometry.after_flip.height);
     // CPU Fit crop demosaics the planned camera window. Bayer export-fit can
     // follow that ROI; X-Trans and rotate still take the full-frame late scale.
-    let planned_crop_fit = fit.is_some() && crop_changes && geometry.rotate.is_none() && input.filters != 9;
-    let late_fit = fit.is_some() && (geometry.rotate.is_some() || (crop_changes && !planned_crop_fit));
-    let output = if late_fit || planned_crop_fit {
+    let fitting = fit.is_some() || exact.is_some();
+    let planned_crop_fit = fitting && crop_changes && geometry.rotate.is_none() && input.filters != 9;
+    let late_fit = fitting && (geometry.rotate.is_some() || (crop_changes && !planned_crop_fit));
+    let output = if let Some((width, height, scale)) = exact {
+        let mut output = demosaic::Roi::new(0, 0, i64::from(width), i64::from(height));
+        output.scale = scale;
+        output
+    } else if late_fit || planned_crop_fit {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
             fit,
@@ -514,7 +602,7 @@ fn prepare_gpu_with_mosaic(
         .map_err(map_error)?;
     if let Some(camera) = planned_camera {
         pipe.set_native_bayer_export_fit(camera).map_err(map_error)?;
-    } else if !late_fit && (fit.is_some() || effective("lens")?.enabled) {
+    } else if !late_fit && (fitting || effective("lens")?.enabled) {
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
     }
@@ -699,7 +787,7 @@ fn prepare_gpu_with_mosaic(
     if gpu_masks && fit.is_some() && !effective("lens")?.enabled {
         pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
-    pipe.set_native_linear_output(fit.is_some());
+    pipe.set_native_linear_output(fitting);
     Ok(())
 }
 

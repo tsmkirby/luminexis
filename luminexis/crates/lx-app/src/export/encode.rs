@@ -74,11 +74,8 @@ pub(super) fn write(
                 icc_profile: icc,
                 ..jpeg_options(quality, subsampling, settings.ppi as u16)
             };
-            let mut rgb = Vec::with_capacity(image.data.len() / 4 * 3);
-            for row in image.data.chunks_exact(image.w as usize * 4) {
-                check_cancelled(cancelled)?;
-                rgb.extend(samples(row).map(u8_sample));
-            }
+            check_cancelled(cancelled)?;
+            let rgb = pack_rgb8(image);
             let jpeg = encode_rgb(&rgb, image.w as usize, image.h as usize, &options)?;
             if let Some(iptc) = &iptc {
                 iptc.write_jpeg(&mut writer, &jpeg)?;
@@ -94,7 +91,9 @@ pub(super) fn write(
             } else {
                 png::BitDepth::Eight
             };
-            let mut encoder = png::Encoder::with_info(&mut writer, info)?.write_header()?;
+            let mut encoder = png::Encoder::with_info(&mut writer, info)?;
+            encoder.set_compression(png::Compression::Fast);
+            let mut encoder = encoder.write_header()?;
             let exif = camera_exif
                 .map(|exif| exif.packet(false))
                 .or_else(|| metadata.exif(settings.metadata));
@@ -123,19 +122,13 @@ pub(super) fn write(
             if let Some(cicp) = cicp {
                 encoder.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp)?;
             }
-            let mut stream = encoder.stream_writer_with_size(8192)?;
-            let mut bytes = Vec::with_capacity(image.w as usize * if sixteen_bit { 6 } else { 3 });
-            for row in image.data.chunks_exact(image.w as usize * 4) {
-                check_cancelled(cancelled)?;
-                bytes.clear();
-                if sixteen_bit {
-                    bytes.extend(samples(row).flat_map(|sample| u16_sample(sample).to_be_bytes()));
-                } else {
-                    bytes.extend(samples(row).map(u8_sample));
-                }
-                stream.write_all(&bytes)?;
-            }
-            stream.finish()?;
+            check_cancelled(cancelled)?;
+            let bytes = if sixteen_bit {
+                pack_rgb16_be(image)
+            } else {
+                pack_rgb8(image)
+            };
+            encoder.write_image_data(&bytes)?;
             encoder.finish()?;
         }
         Format::Tiff { depth, compression } => {
@@ -255,11 +248,8 @@ pub(super) fn write(
                         }
                     }
                     // The TIFF encoder activates compression in write_data.
-                    let mut rgb = Vec::with_capacity(image.data.len() / 4 * 3);
-                    for row in image.data.chunks_exact(image.w as usize * 4) {
-                        check_cancelled(cancelled)?;
-                        rgb.extend(samples(row).map($convert));
-                    }
+                    check_cancelled(cancelled)?;
+                    let rgb = pack_tiff(image, $convert);
                     tiff.write_data(&rgb)?;
                 }};
             }
@@ -368,9 +358,88 @@ fn jpeg_options(quality: u8, subsampling: JpegSubsampling, ppi: u16) -> EncodeOp
     }
 }
 
-fn samples(rgba: &[f32]) -> impl Iterator<Item = f32> + '_ {
-    rgba.chunks_exact(4)
-        .flat_map(|pixel| pixel[..3].iter().copied())
+fn worker_count() -> usize {
+    lx_par::threads().max(1)
+}
+
+fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
+    pack_tiff(image, u8_sample)
+}
+
+fn pack_rgb16_be(image: &ImageF32) -> Vec<u8> {
+    let pixels = image.w as usize * image.h as usize;
+    let mut out = vec![0u8; pixels * 6];
+    pack_rows(image, |row, dest| {
+        for (pixel, chunk) in row.chunks_exact(4).zip(dest.chunks_exact_mut(6)) {
+            chunk[..2].copy_from_slice(&u16_sample(pixel[0]).to_be_bytes());
+            chunk[2..4].copy_from_slice(&u16_sample(pixel[1]).to_be_bytes());
+            chunk[4..].copy_from_slice(&u16_sample(pixel[2]).to_be_bytes());
+        }
+    }, &mut out, 6);
+    out
+}
+
+fn pack_tiff<T: Copy + Send>(image: &ImageF32, convert: impl Fn(f32) -> T + Sync) -> Vec<T> {
+    let pixels = image.w as usize * image.h as usize;
+    let mut out = vec![convert(0.0); pixels * 3];
+    let width = image.w as usize;
+    let height = image.h as usize;
+    let threads = worker_count().min(height.max(1));
+    if threads <= 1 || height < 32 {
+        for (row, dest) in image.data.chunks_exact(width * 4).zip(out.chunks_exact_mut(width * 3)) {
+            for (pixel, sample) in row.chunks_exact(4).zip(dest.chunks_exact_mut(3)) {
+                sample[0] = convert(pixel[0]);
+                sample[1] = convert(pixel[1]);
+                sample[2] = convert(pixel[2]);
+            }
+        }
+        return out;
+    }
+    let rows_per = height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (band, dest) in out.chunks_mut(rows_per * width * 3).enumerate() {
+            let convert = &convert;
+            let data = &image.data;
+            scope.spawn(move || {
+                let y0 = band * rows_per;
+                for (row_i, dest_row) in dest.chunks_exact_mut(width * 3).enumerate() {
+                    let src = &data[(y0 + row_i) * width * 4..][..width * 4];
+                    for (pixel, sample) in src.chunks_exact(4).zip(dest_row.chunks_exact_mut(3)) {
+                        sample[0] = convert(pixel[0]);
+                        sample[1] = convert(pixel[1]);
+                        sample[2] = convert(pixel[2]);
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+fn pack_rows(image: &ImageF32, convert_row: impl Fn(&[f32], &mut [u8]) + Sync, out: &mut [u8], stride: usize) {
+    let width = image.w as usize;
+    let height = image.h as usize;
+    let threads = worker_count().min(height.max(1));
+    if threads <= 1 || height < 32 {
+        for (row, dest) in image.data.chunks_exact(width * 4).zip(out.chunks_exact_mut(width * stride)) {
+            convert_row(row, dest);
+        }
+        return;
+    }
+    let rows_per = height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (band, dest) in out.chunks_mut(rows_per * width * stride).enumerate() {
+            let convert_row = &convert_row;
+            let data = &image.data;
+            scope.spawn(move || {
+                let y0 = band * rows_per;
+                for (row_i, dest_row) in dest.chunks_exact_mut(width * stride).enumerate() {
+                    let src = &data[(y0 + row_i) * width * 4..][..width * 4];
+                    convert_row(src, dest_row);
+                }
+            });
+        }
+    });
 }
 
 fn u8_sample(sample: f32) -> u8 {

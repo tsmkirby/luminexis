@@ -248,4 +248,54 @@ impl GpuPipe {
             }
         })
     }
+
+    /// Record a Lab conversion into an existing graph encoder. The reference
+    /// pipeline must already be built; history USM uses this around the twin.
+    pub(super) fn record_lab_convert(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        from: &wgpu::Buffer,
+        to: &wgpu::Buffer,
+        direction: u32,
+        begin: Option<u32>,
+        end: Option<u32>,
+    ) {
+        let stage = self
+            .native_lab
+            .reference
+            .as_ref()
+            .expect("native Lab reference pipeline");
+        let matrix = if direction != 0 {
+            LIN_REC2020.matrix_out
+        } else {
+            LIN_REC2020.matrix_in
+        };
+        let mut params = LabParams {
+            image: [self.width, self.height, self.stride, direction],
+            band: [0; 4],
+            rows: [matrix[0], matrix[1], matrix[2]],
+        };
+        let rows = (4_000_000 / self.width / 16).max(1) * 16;
+        let bands = self.height.div_ceil(rows);
+        for (index, start) in (0..self.height).step_by(rows as usize).enumerate() {
+            let count = rows.min(self.height - start);
+            let params_buf = param_buffer(&self.core.device, "native Lab matrix", 80);
+            params.band = [start, count, 0, 0];
+            self.core
+                .queue
+                .write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
+            let group = bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf]);
+            let first = index == 0;
+            let last = index + 1 == bands as usize;
+            self.record(
+                encoder,
+                &stage.pipeline,
+                &group,
+                self.width.div_ceil(16),
+                count.div_ceil(16),
+                first.then_some(begin).flatten(),
+                last.then_some(end).flatten(),
+            );
+        }
+    }
 }

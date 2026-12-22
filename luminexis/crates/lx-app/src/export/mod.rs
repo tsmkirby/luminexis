@@ -12,7 +12,8 @@ mod settings;
 mod tests;
 
 pub use metadata::Metadata;
-pub use render::{finish_linear_rec2020, render_native_export, render_native_export_stages};
+pub use render::{finish_linear_rec2020, render_native_export, render_native_export_on, render_native_export_stages};
+pub(crate) use render::with_export_pipe;
 #[cfg(test)]
 pub use render::render_export;
 pub use settings::*;

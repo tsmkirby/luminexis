@@ -14,6 +14,7 @@ pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{
     GpuHistoryEligibility, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache,
     gpu_history_eligibility, mixer_analysis_settings, prepare_gpu, render_gpu, render_gpu_display,
+    render_gpu_lab, render_gpu_lab_with_mosaic,
 };
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,

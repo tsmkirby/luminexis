@@ -291,6 +291,62 @@ impl Document {
         }
     }
 
+    fn try_gpu_export_linear(
+        &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+        if lx_semantic::presence::active(state) {
+            log_cpu_fallback("Export", "Presence stays on the CPU export path");
+            return Ok(None);
+        }
+        if std::env::var("LX_GPU").as_deref() == Ok("off") {
+            log_cpu_fallback("Export", "LX_GPU=off");
+            return Ok(None);
+        }
+        let masked = self.uses_mask_history(state)?;
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
+        let eligibility = raw_prefix::gpu_history_eligibility(&history);
+        if !eligibility.eligible {
+            log_cpu_fallback(
+                "Export",
+                eligibility.reason.as_deref().unwrap_or("history is not GPU-plan eligible"),
+            );
+            return Ok(None);
+        }
+        let display = self.display_controls(state, None);
+        let rendered = if let Some(pipe) = gpu {
+            if masked {
+                self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
+            } else {
+                self.gpu_cache.render_shared_display(pipe, &self.source, &history, None, display)
+            }
+        } else {
+            match crate::export::with_export_pipe(|pipe| {
+                if masked {
+                    self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
+                } else {
+                    self.gpu_cache.render_shared_display(pipe, &self.source, &history, None, display)
+                }
+            }) {
+                Ok(result) => result,
+                Err(error) => {
+                    log_cpu_fallback("Export", &error);
+                    return Ok(None);
+                }
+            }
+        };
+        match rendered {
+            Ok(image) => {
+                eprintln!("Native Export: backend=gpu {}x{}", image.w, image.h);
+                Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
+            }
+            Err(error) => {
+                log_cpu_fallback("Export", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
+    }
+
     pub(super) fn presence_frame(
         &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
         q: RenderReq, lut: &EncodeLut, fit: FitBounds,
@@ -450,19 +506,42 @@ impl Document {
         path: &Path, state: Option<&SemanticState>, settings: &crate::export::Settings,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
         let mut doc = Self::open(path)?;
-        let baseline = doc.baseline.clone();
-        let state = state.unwrap_or(&baseline);
-        let masked = doc.uses_mask_history(state)?;
+        doc.export_opened(state, settings, None)
+    }
+
+    pub(super) fn export_opened(
+        &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
+        gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+    ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        let baseline = self.baseline.clone();
+        // Alt preview is a Develop overlay. Export always writes the image.
+        let exported = state.map(|state| state.clone().with_sharpening_preview(None));
+        let state = exported.as_ref().unwrap_or(&baseline);
+        let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
         if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
-            let photo = doc.render(state, None, true)?;
+            if !crate::masks::has_defringe(state) && !crate::masks::active(&state.mask_layers) {
+                if let Some(photo) = self.try_gpu_export_linear(state, gpu)? {
+                    return crate::export::finish_linear_rec2020(
+                        Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+                    );
+                }
+            } else {
+                log_cpu_fallback("Export", "masks or defringe stay on the CPU export path");
+            }
+            let photo = self.render(state, None, true)?;
             return crate::export::finish_linear_rec2020(
                 Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
             );
         }
-        doc.applier.apply_history(&mut doc.history, state)?;
-        let history = Self::render_history(&doc.source, &doc.history, state, masked)?;
-        crate::export::render_native_export(&doc.source, &history, state.live_grade(), settings)
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, masked)?;
+        match gpu {
+            Some(pipe) => crate::export::render_native_export_on(
+                &self.source, &history, state.live_grade(), settings, pipe, &mut self.gpu_cache,
+            ),
+            None => crate::export::render_native_export(&self.source, &history, state.live_grade(), settings),
+        }
     }
 }
 
