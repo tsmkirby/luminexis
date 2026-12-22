@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output},
 };
 
-pub trait MetadataReader {
+pub trait MetadataReader: Send + Sync {
     fn read(&self, path: &Path) -> Result<PhotoMetadata>;
     fn xmp(&self, _: &Path) -> Result<Option<ImportedXmp>> {
         Ok(None)
@@ -77,6 +77,15 @@ impl Exiv2 {
     pub fn embedded_preview(&self, path: &Path) -> Result<Option<image::DynamicImage>> {
         self.preview_in(path, 1024, &std::env::temp_dir())
     }
+
+    /// The executable path used by the previous scan, kept for identity tests.
+    pub fn read_via_executable(&self, path: &Path) -> Result<PhotoMetadata> {
+        self.read_executable(path)
+    }
+
+    pub fn xmp_via_executable(&self, path: &Path) -> Result<Option<ImportedXmp>> {
+        self.xmp_executable(path)
+    }
     /// Extract only the chosen preview into private catalogue scratch.
     /// Exiv2's preview extraction ignores the stdout flag.
     pub fn import_thumbnail(
@@ -88,6 +97,12 @@ impl Exiv2 {
     ) -> Result<Option<image::DynamicImage>> {
         if crate::import::is_jpeg(path) && jpeg_without_exif(path)?.is_some() {
             return Ok(None);
+        }
+        if let Some(image) = native_preview_image(path, edge, true)? {
+            return Ok(Some(crate::fit_embedded_preview(
+                orient(image, orientation),
+                edge,
+            )));
         }
         let numbers = self.preview_numbers(path, edge, true)?;
         if numbers.is_empty() {
@@ -102,7 +117,10 @@ impl Exiv2 {
                 let mut thumbnail = name.clone();
                 thumbnail.push(format!("-preview{number}.{ext}"));
                 if let Ok(image) = image::open(scratch.path().join(thumbnail)) {
-                    return Ok(Some(orient(image, orientation).thumbnail(edge, edge)));
+                    return Ok(Some(crate::fit_embedded_preview(
+                        orient(image, orientation),
+                        edge,
+                    )));
                 }
             }
         }
@@ -115,6 +133,9 @@ impl Exiv2 {
         edge: u32,
         scratch_dir: &Path,
     ) -> Result<Option<image::DynamicImage>> {
+        if let Some(image) = native_preview_image(path, edge, false)? {
+            return Ok(Some(image));
+        }
         let numbers = self.preview_numbers(path, edge, false)?;
         if numbers.is_empty() {
             return Ok(None);
@@ -168,24 +189,19 @@ impl Exiv2 {
                 let (w, h) = dimensions.split_once('x')?;
                 Some((
                     number.parse().ok()?,
-                    w.parse::<u32>().ok()?.max(h.parse().ok()?),
+                    w.parse::<u32>().ok()?.saturating_mul(h.parse().ok()?),
                     ext,
                 ))
             })
             .collect();
-        // Prefer the smallest preview that fills the requested box, else the largest available.
-        numbers.sort_by_key(|&(n, size, _)| {
-            (
-                size < edge,
-                if size >= edge { size } else { u32::MAX - size },
-                n,
-            )
-        });
+        let _ = edge;
+        // darktable `dt_exif_get_thumbnail` takes the largest preview by pixel count.
+        numbers.sort_by_key(|&(n, size, _)| (std::cmp::Reverse(size), n));
         Ok(numbers)
     }
 }
-impl MetadataReader for Exiv2 {
-    fn xmp(&self, path: &Path) -> Result<Option<ImportedXmp>> {
+impl Exiv2 {
+    fn xmp_executable(&self, path: &Path) -> Result<Option<ImportedXmp>> {
         let out = self.run(&["-pX"], path)?;
         if !out.status.success() || out.stdout.is_empty() {
             return Ok(None);
@@ -193,6 +209,115 @@ impl MetadataReader for Exiv2 {
         Ok(Some(ImportedXmp::parse(&String::from_utf8_lossy(
             &out.stdout,
         ))?))
+    }
+
+    fn read_executable(&self, path: &Path) -> Result<PhotoMetadata> {
+        if crate::import::is_jpeg(path) {
+            if let Some((width, height)) = jpeg_without_exif(path)? {
+                return Ok(PhotoMetadata {
+                    width,
+                    height,
+                    orientation: 1,
+                    ..Default::default()
+                });
+            }
+        }
+        let out = self.run(&["-PEkv"], path)?;
+        finish_metadata(path, parse_metadata(&out.stdout), out.status.success(), &out.stderr)
+    }
+}
+
+fn finish_metadata(
+    path: &Path,
+    mut m: PhotoMetadata,
+    success: bool,
+    stderr: &[u8],
+) -> Result<PhotoMetadata> {
+    if m.width == 0 || m.height == 0 {
+        if let Ok((w, h)) = image::image_dimensions(path) {
+            m.width = w;
+            m.height = h;
+        }
+    }
+    if !success && m.width == 0 {
+        return Err(format!(
+            "Exiv2 could not read {}: {}",
+            path.display(),
+            String::from_utf8_lossy(stderr)
+        )
+        .into());
+    }
+    Ok(m)
+}
+
+fn native_preview_image(path: &Path, edge: u32, tiff: bool) -> Result<Option<image::DynamicImage>> {
+    let Some(previews) = lx_exiv2::read::previews(path)? else {
+        return Ok(None);
+    };
+    let mut chosen: Vec<_> = previews
+        .into_iter()
+        .filter(|preview| preview.mime == "image/jpeg" || (tiff && preview.mime == "image/tiff"))
+        .filter(|preview| !preview.bytes.is_empty())
+        .collect();
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    chosen.sort_by_key(|preview| {
+        std::cmp::Reverse(u64::from(preview.width) * u64::from(preview.height))
+    });
+    for preview in chosen {
+        if preview.mime == "image/jpeg" {
+            if let Ok(image) = decode_jpeg_preview(&preview.bytes, edge) {
+                return Ok(Some(image));
+            }
+        }
+        if let Ok(image) = image::load_from_memory(&preview.bytes) {
+            return Ok(Some(image));
+        }
+    }
+    Ok(None)
+}
+
+fn decode_jpeg_preview(bytes: &[u8], edge: u32) -> Result<image::DynamicImage> {
+    let (width, height) = lx_exiv2::jpeg::dimensions(bytes).unwrap_or((0, 0));
+    let mut denom = 1u32;
+    // Keep at least 4x the output edge so the darktable 4-tap zoom still has
+    // neighbouring samples, while skipping a full-resolution decode.
+    if width > 0 && height > 0 && edge > 0 {
+        for candidate in [8u32, 4, 2] {
+            if width.max(height) / candidate >= edge.saturating_mul(4) {
+                denom = candidate;
+                break;
+            }
+        }
+    }
+    let mut options = lx_jpeg::DecodeOptions::default();
+    options.color_space = lx_jpeg::ColorSpace::Rgb;
+    options.block_smoothing = false;
+    options.scale_num = 1;
+    options.scale_denom = denom;
+    let pixels = lx_jpeg::decode(bytes, options).map_err(|error| error.to_string())?;
+    if pixels.components < 3 {
+        return Err("Preview JPEG is not RGB".into());
+    }
+    let mut rgb = Vec::with_capacity((pixels.width * pixels.height * 3) as usize);
+    for sample in pixels.samples.chunks_exact(pixels.components) {
+        rgb.push(sample[0] as u8);
+        rgb.push(sample[1] as u8);
+        rgb.push(sample[2] as u8);
+    }
+    let image = image::RgbImage::from_raw(pixels.width, pixels.height, rgb)
+        .ok_or("Invalid preview dimensions")?;
+    Ok(image::DynamicImage::ImageRgb8(image))
+}
+
+impl MetadataReader for Exiv2 {
+    fn xmp(&self, path: &Path) -> Result<Option<ImportedXmp>> {
+        match lx_exiv2::read::xmp_packet(path) {
+            Ok(Some(Some(packet))) => Ok(Some(ImportedXmp::parse(&packet)?)),
+            Ok(Some(None)) => Ok(None),
+            _ => self.xmp_executable(path),
+        }
     }
 
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
@@ -206,23 +331,15 @@ impl MetadataReader for Exiv2 {
                 });
             }
         }
-        let out = self.run(&["-PEkv"], path)?;
-        let mut m = parse_metadata(&out.stdout);
-        if m.width == 0 || m.height == 0 {
-            if let Ok((w, h)) = image::image_dimensions(path) {
-                m.width = w;
-                m.height = h;
-            }
+        match lx_exiv2::read::scan_tags(path) {
+            Ok(Some(tags)) => finish_metadata(
+                path,
+                parse_metadata(tags.as_exiv2_lines().as_bytes()),
+                true,
+                &[],
+            ),
+            _ => self.read_executable(path),
         }
-        if !out.status.success() && m.width == 0 {
-            return Err(format!(
-                "Exiv2 could not read {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            )
-            .into());
-        }
-        Ok(m)
     }
 }
 

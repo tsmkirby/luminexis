@@ -4,3 +4,6 @@
 
 pub mod basicio;
 pub mod iptc;
+pub mod jpeg;
+pub mod read;
+pub mod tiff;

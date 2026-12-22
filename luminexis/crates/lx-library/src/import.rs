@@ -239,7 +239,15 @@ impl Catalogue {
             "SELECT hash, camera, capture_us, offset_minutes, orientation FROM photos
              WHERE path=? AND size=? AND mtime_ns=? AND present=1",
         )?;
-        let mut files = Vec::with_capacity(found.len());
+        struct Candidate {
+            path: PathBuf,
+            root: PathBuf,
+            protected_volume: Option<PathBuf>,
+            size: i64,
+            mtime_ns: i64,
+            old: Option<(Vec<u8>, PhotoMetadata)>,
+        }
+        let mut candidates = Vec::with_capacity(found.len());
         for (i, (path, (root, protected_volume))) in found.into_iter().enumerate() {
             if cancelled(cancel) {
                 break;
@@ -247,7 +255,7 @@ impl Catalogue {
             if i % 32 == 0 {
                 progress(i);
             }
-            let result = (|| -> Result<ImportFile> {
+            match (|| -> Result<Candidate> {
                 let stat = fs::metadata(&path)?;
                 let size = i64::try_from(stat.len())?;
                 let mtime_ns = stamp(&stat)?;
@@ -265,30 +273,52 @@ impl Catalogue {
                         ))
                     })
                     .optional()?;
-                let (metadata, imported) = match old {
-                    Some((hash, metadata))
-                        if hash.as_slice() == hash_cancellable(&path, cancel)?.as_bytes() =>
-                    {
-                        (metadata, true)
-                    }
-                    _ => (reader.read(&path)?, false),
-                };
-                Ok(ImportFile {
+                Ok(Candidate {
                     path: path.clone(),
                     root,
                     protected_volume,
                     size,
                     mtime_ns,
+                    old,
+                })
+            })() {
+                Ok(candidate) => candidates.push(candidate),
+                Err(error) if !cancelled(cancel) => preview
+                    .issues
+                    .push(format!("{}: {error}", path.display())),
+                Err(_) => break,
+            }
+        }
+        let mapped = crate::parallel::map(&candidates, Some(cancel), |candidate| {
+            (|| -> Result<ImportFile> {
+                let (metadata, imported) = match &candidate.old {
+                    Some((hash, metadata))
+                        if hash.as_slice()
+                            == hash_cancellable(&candidate.path, cancel)?.as_bytes() =>
+                    {
+                        (metadata.clone(), true)
+                    }
+                    _ => (reader.read(&candidate.path)?, false),
+                };
+                Ok(ImportFile {
+                    path: candidate.path.clone(),
+                    root: candidate.root.clone(),
+                    protected_volume: candidate.protected_volume.clone(),
+                    size: candidate.size,
+                    mtime_ns: candidate.mtime_ns,
                     metadata,
                     imported,
                 })
-            })();
+            })()
+        });
+        let mut files = Vec::with_capacity(mapped.len());
+        for (candidate, result) in candidates.iter().zip(mapped) {
             match result {
-                Ok(file) => files.push(file),
-                Err(error) if !cancelled(cancel) => {
-                    preview.issues.push(format!("{}: {error}", path.display()))
-                }
-                Err(_) => break,
+                Some(Ok(file)) => files.push(file),
+                Some(Err(error)) if !cancelled(cancel) => preview
+                    .issues
+                    .push(format!("{}: {error}", candidate.path.display())),
+                None | Some(Err(_)) => break,
             }
         }
         progress(files.len());

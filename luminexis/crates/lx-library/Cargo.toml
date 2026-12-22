@@ -13,6 +13,8 @@ roxmltree = "0.21.3"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "tiff"] }
 lx-chroma = { path = "../lx-chroma" }
+lx-exiv2 = { path = "../../../ports/lx-exiv2" }
+lx-jpeg = { path = "../../../ports/lx-jpeg" }
 
 tempfile = "3.27"
 
