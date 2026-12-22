@@ -30,6 +30,12 @@ None of this may damage originals, crash, or leave them unable to report problem
 - **Exit:** every suite green under Native, with zero write-mode opens on originals, and the app builds without
   `lx-dtbridge`.
 
+## Core-first gate (owner, 2026-12-21)
+
+Before any new module port: all of the core (RAW decoding and the whole Develop pipeline) is native, on the GPU, and
+at or above darktable's speed. Tracked in `docs/CORE-AUDIT.md`. Phase 2's new modules (perspective, heal and clone,
+Effects, chromatic aberration) wait for this gate.
+
 ## Phase 2: The minimum editor
 
 **Running or done:**

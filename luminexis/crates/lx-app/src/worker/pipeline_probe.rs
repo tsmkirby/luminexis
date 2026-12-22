@@ -17,7 +17,7 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
     }
     let started = Instant::now();
     let timing = std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some();
-    let engine = match backend.unwrap_or("bridge") {
+    let engine = match backend.unwrap_or(super::Worker::DEFAULT_ENGINE) {
         "bridge" => {
             let paths = crate::default_paths();
             Some(
@@ -28,13 +28,24 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         "native" | "native-gpu" => None,
         backend => return Err(format!("unknown LX_PIPELINE backend {backend:?}")),
     };
-    let native_gpu = backend == Some("native-gpu");
+    let native_gpu = backend == Some("native-gpu")
+        && std::env::var("LX_GPU").as_deref() != Ok("off");
     let prewarm = native_gpu && std::env::var_os("LX_PIPELINE_PROBE_PREWARM").is_some();
     let use_cache = std::env::var_os("LX_PIPELINE_PROBE_NO_CACHE").is_none();
     let cache = crate::default_paths().cache;
-    let mut gpu = (native_gpu && !prewarm)
-        .then(|| PreparedGpu::open(cache.clone(), false, use_cache))
-        .transpose()?;
+    let mut fallback = (backend == Some("native-gpu") && !native_gpu)
+        .then(|| "GPU disabled by LX_GPU".to_owned());
+    let mut gpu = if native_gpu && !prewarm {
+        match PreparedGpu::open(cache.clone(), false, use_cache) {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                fallback = Some(error);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut gpu_start = prewarm.then(|| PreparedGpu::start(cache, use_cache));
     let frame_mode = std::env::var("LX_PIPELINE_PROBE_FRAMES").ok();
     let trace = std::env::var_os("LX_PIPELINE_PROBE_STAGES").is_some();
@@ -73,13 +84,22 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                     return Ok(());
                 }
                 if frame_mode.as_deref() == Some("full-first") {
-                    frame_with_start(path, "full", first_start, || engine.render(id, RenderSize::Full));
+                    bridge_frame_with_start(path, "full", first_start, || engine.render(id, RenderSize::Full));
                     return Ok(());
                 }
                 let mut history = BridgeHistory(engine, id);
+                if frame_mode.as_deref() == Some("route-loupe") {
+                    let fit = RenderSize::Fit(256, 256);
+                    engine.preview_render(id, fit).map_err(|error| error.to_string())?;
+                    let (mut applier, baseline) = Applier::prepare_history(&mut history)?;
+                    applier.apply_history(&mut history, &loupe_probe_state(&baseline))?;
+                    engine.preview_render(id, fit).map_err(|error| error.to_string())?;
+                    frame(path, "edited-loupe", || engine.render(id, RenderSize::Full));
+                    return Ok(());
+                }
                 if frame_mode.is_some() {
                     // Record stock reference frames even if settings replay fails.
-                    frame_with_start(path, "fit", first_start, || {
+                    bridge_frame_with_start(path, "fit", first_start, || {
                         engine.preview_render(id, RenderSize::Fit(1600, 1600))
                     });
                     if frame_mode.as_deref() == Some("warm") {
@@ -105,13 +125,11 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
             }),
             None => {
                 let decode_started = Instant::now();
-                let decoded = lx_pipe::raw_input::open(Path::new(path), lx_par::threads());
+                let decoded = super::native::open_source(Path::new(path));
                 if timing {
                     eprintln!("native first decode {path} {:?}", decode_started.elapsed());
                 }
-                decoded
-                .map_err(|e| e.to_string())
-                .and_then(|mut source| {
+                decoded.and_then(|mut source| {
                     if let Some(database) = &lens_database {
                         source.load_lens(Path::new(path), database.clone())?;
                     }
@@ -137,7 +155,11 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             .map_err(|e| e.to_string())?
                     };
                     if let Some(start) = gpu_start.take() {
-                        gpu = Some(start.join().map_err(|_| "native Bayer prewarm panicked")??);
+                        match start.join() {
+                            Ok(Ok(prepared)) => gpu = Some(prepared),
+                            Ok(Err(error)) => fallback = Some(error),
+                            Err(_) => fallback = Some("native Bayer prewarm panicked".to_owned()),
+                        }
                     }
                     let mut native = gpu.as_mut()
                         .map(|gpu| lx_pipe::raw_prefix::NativeGpuSession::new(&mut gpu.pipe, &source));
@@ -148,9 +170,18 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                             let prefix = stage_output.as_ref()
                                 .filter(|_| trace_cases.as_ref().is_none_or(|cases| cases.split(',').any(|selected| selected == case)))
                                 .map(|directory| Path::new(directory).join(format!("{name}-{case}")));
-                            if let Some(session) = &mut native {
-                                return session.render_shared(history, bounds, prefix);
-                            }
+                            let reason = if let Some(session) = &mut native {
+                                match session.render_shared(history, bounds, prefix.clone()) {
+                                    Ok(image) => {
+                                        println!("backend\t{path}\t{case}\tnative-gpu\t");
+                                        return Ok(image);
+                                    }
+                                    Err(error) => Some(error),
+                                }
+                            } else {
+                                fallback.clone()
+                            };
+                            println!("backend\t{path}\t{case}\tnative-cpu\t{}", reason.as_deref().unwrap_or_default());
                             let mut write_error = None;
                             let image = lx_pipe::raw_prefix::render_stages(
                                 &source,
@@ -220,6 +251,16 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) fn loupe_probe_state(baseline: &lx_semantic::SemanticState) -> lx_semantic::SemanticState {
+    let mut edited = baseline.clone();
+    edited.set(ControlId::Exposure, 0.75);
+    edited.set(ControlId::Shadows, 25.0);
+    edited.set(ControlId::Vibrance, 12.0);
+    edited.set_mixer(mixer::IDS[0], 20.0);
+    edited.set_character(RenderingCharacter::AgX);
+    edited
 }
 
 fn replay<H: EditHistory>(
@@ -300,7 +341,18 @@ fn frame<E: std::fmt::Display>(
     size: &str,
     render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
 ) {
-    frame_with_start(path, size, None, render);
+    bridge_frame_with_start(path, size, None, render);
+}
+
+fn bridge_frame_with_start<E: std::fmt::Display>(
+    path: &str,
+    size: &str,
+    startup: Option<Instant>,
+    render: impl FnOnce() -> Result<lx_core::ImageF32, E>,
+) {
+    frame_with_start(path, size, startup, || {
+        render().inspect(|_| println!("backend\t{path}\t{size}\tbridge\t"))
+    });
 }
 
 fn frame_with_start<E: std::fmt::Display, I: Borrow<lx_core::ImageF32>>(

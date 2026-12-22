@@ -202,8 +202,7 @@ pub struct Data {
     pub lmmse_refine: i32,
     pub median_thrs: f32,
     /// `dt_colorspaces_conversion_matrices_rgb(...)` for a four-colour Bayer sensor
-    /// (DM:1447-1458). Not ported: it needs the LCMS camera profile path. All 152 bytes are
-    /// zero when no four-colour sensor is involved, which is every fixture.
+    /// (DM:1447-1458). Supplied from the camera calibration on four-colour sensors.
     pub cam_to_rgb: [[f64; 4]; 3],
     pub dual_thrs: f32,
     pub cs_radius: f32,
@@ -902,13 +901,21 @@ pub fn process(
         basics::passthrough_color(out, src, width, height, filters, &ctx.xtrans);
     } else if is_xtrans {
         return Err(Error::NotPorted("X-Trans demosaicing (xtrans.c / vng.c)"));
-    } else if is_4bayer {
-        return Err(Error::NotPorted("four-color Bayer VNG and camera conversion"));
-    } else if meth == method::VNG4 {
+    } else if meth == method::VNG4 || is_4bayer {
         if width < 5 || height < 5 {
             return Err(Error::NotPorted("VNG4 below 5 pixels"));
         }
-        lx_op_demosaic_xtrans::vng_bayer(out, &src[..width * height], width, height, filters, false);
+        let mosaic = &src[..width * height];
+        if is_4bayer {
+            lx_op_demosaic_xtrans::vng_four_color_bayer(out, mosaic, width, height, filters);
+            lx_par::par_bands_mut(out, width * 4, 8, |_, rows| {
+                for pixel in rows.as_chunks_mut::<4>().0 {
+                    cygm_to_rgb(pixel, &d.cam_to_rgb);
+                }
+            });
+        } else {
+            lx_op_demosaic_xtrans::vng_bayer(out, mosaic, width, height, filters, false);
+        }
     } else if meth == method::RCD {
         // `rcd_demosaic` tiles from the origin of the buffer `process` hands it (rcd.c:154), and
         // darktable hands it the *input ROI*, so a windowed or strip render starts its grid at
@@ -950,6 +957,16 @@ pub fn process(
     }
 
     Ok(Outcome { method: meth, approximate_zoom: false, camera_rgb: true })
+}
+
+/// `dt_colorspaces_cygm_to_rgb` also applies to the pipeline's processed maxima.
+pub fn cygm_to_rgb(pixel: &mut [f32; 4], matrix: &[[f64; 4]; 3]) {
+    let input = *pixel;
+    for (output, row) in pixel.iter_mut().zip(matrix) {
+        *output = row.iter().zip(input).fold(0.0, |sum, (&coefficient, value)| {
+            (f64::from(sum) + coefficient * f64::from(value)) as f32
+        });
+    }
 }
 
 /// The image-level facts `process` reads.

@@ -505,7 +505,8 @@ fn colorbalance_twin_on_fixtures_and_corpus() {
         let cpu = cbr_process(&input, w as usize, h as usize, &params, &profile);
         let gpu = pipe.eval_colorbalance(&input, w, h, &params, &profile).unwrap();
         let stem = meta.file_stem().unwrap().to_string_lossy().to_string();
-        agg.fold(&format!("colorbalance {stem}"), &compare_linear(&cpu, &gpu));
+        let stats = compare_linear(&cpu, &gpu);
+        agg.fold(&format!("colorbalance {stem}"), &stats);
         let dt = read_f32(&sidecar(&meta, "out.f32"));
         vs.fold(&format!("colorbalance vs-dt {stem}"), &compare_linear(&dt, &gpu));
     }
@@ -516,8 +517,8 @@ fn colorbalance_twin_on_fixtures_and_corpus() {
         let gpu = pipe.eval_colorbalance(&image.data, image.w, image.h, &params, &profile).unwrap();
         agg.fold(&format!("colorbalance corpus {name}"), &compare_linear(&cpu, &gpu));
     }
-    p417_ceiling(&agg, "colorbalance", 8.151531219e-4, 3.440380096e-4, 4.442983270e-1, 3.028511405e-1, 1.0e-4, 0.05);
-    p417_ceiling(&vs, "colorbalance vs darktable", 7.352828979e-4, 3.464221954e-4, 3.805935383e-1, 3.028140962e-1, 1.0e-4, 0.05);
+    p417_ceiling(&agg, "colorbalance", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
+    p417_ceiling(&vs, "colorbalance vs darktable", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
 }
 
 #[test]
@@ -629,7 +630,8 @@ fn basecurve_twin_on_fixtures_and_corpus() {
             fusion_count += 1;
             continue;
         }
-        agg.fold(&format!("basecurve {stem}"), &compare_linear(&cpu, &gpu));
+        let stats = compare_linear(&cpu, &gpu);
+        agg.fold(&format!("basecurve {stem}"), &stats);
         if stem != "synthetic__duplicate-node-diagnostic" {
             vs.fold(&format!("basecurve vs-dt {stem}"), &compare_linear(&read_f32(&sidecar(&meta, "out.f32")), &gpu));
         }
@@ -639,7 +641,7 @@ fn basecurve_twin_on_fixtures_and_corpus() {
     // Proposed fusion-only ceiling: the refined GPU quotient still leaves
     // native pow and feature-exp bit quantization errors through the pyramids.
     // Near-zero cancellation makes maximum ULP unsuitable as an absolute gate.
-    assert!(fusion_max <= 2.0e-5, "basecurve fusion ceiling: {fusion_max:.9e}");
+    assert!(fusion_max <= 1.0e-5, "basecurve fusion ceiling: {fusion_max:.9e}");
     let params = BaseParams::default();
     let data = base_commit(&params);
     for (name, image) in corpus_taps() {
@@ -648,8 +650,8 @@ fn basecurve_twin_on_fixtures_and_corpus() {
         let gpu = pipe.eval_basecurve(&image.data, image.w, image.h, &params).unwrap();
         agg.fold(&format!("basecurve corpus {name}"), &compare_linear(&cpu, &gpu));
     }
-    p417_ceiling(&agg, "basecurve", 3.051757812e-4, 7.629394531e-5, 3.693996966e-1, 0.0, 1.0e-5, 0.05);
-    p417_ceiling(&vs, "basecurve vs darktable", 3.051757812e-4, 7.629394531e-5, 3.693996966e-1, 0.0, 1.0e-5, 0.05);
+    p417_ceiling(&agg, "basecurve", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
+    p417_ceiling(&vs, "basecurve vs darktable", 1.0e-5, 1.0e-5, 1.0, 0.1, 0.0, 0.0);
 }
 
 #[test]
@@ -748,8 +750,8 @@ fn colorequal_twin_on_fixtures_and_corpus() {
     eprintln!("[lx-pipe gpu] colorequal native-vs-C LUT max abs sat={:.6e} hue={:.6e} bright={:.6e}", lut_max[0], lut_max[1], lut_max[2]);
     // Measured native-vs-C max abs across the default probe and every fixture.
     assert!(lut_max[0] <= 2.5e-6 && lut_max[1] <= 6.0e-6 && lut_max[2] <= 1.2e-6, "LUT delta {lut_max:?}");
-    p417_ceiling(&agg, "colorequal", 1.099109650e-4, 1.835823059e-5, 3.579503298e-1, 0.0, 2.0e-5, 0.05);
-    p417_ceiling(&vs, "colorequal vs darktable", 1.118183136e-4, 1.835823059e-5, 3.579503298e-1, 0.0, 2.0e-5, 0.05);
+    p417_ceiling(&agg, "colorequal", 6.0e-6, 6.0e-6, 1.0, 0.1, 0.0, 0.0);
+    p417_ceiling(&vs, "colorequal vs darktable", 6.0e-6, 6.0e-6, 1.0, 0.1, 0.0, 0.0);
 }
 
 fn vulkan_precision_pipe() -> GpuPipe {

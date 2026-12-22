@@ -21,6 +21,7 @@ use std::time::Instant;
 
 mod hybrid;
 mod mask_fit;
+mod mask_thumbnails;
 mod sharpen;
 mod harmony;
 mod mixer;
@@ -29,7 +30,10 @@ mod native_gpu;
 pub use mixer::Request as MixerAutoReq;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
+pub use mask_thumbnails::{MaskThumbnails, Thumbnail as MaskThumbnail};
 pub mod pipeline_probe;
+#[cfg(test)]
+mod native_coverage;
 #[cfg(test)]
 use harmony::scaled_target;
 pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
@@ -61,6 +65,11 @@ fn render_saved_frame(
         return crate::export::finish_linear_rec2020(image, settings, None, &Default::default());
     }
     crate::export::render_export(engine, id, state.live_grade(), settings)
+}
+
+// Prepare destination-specific defaults through the Native document path.
+pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, String> {
+    native::Document::open(path).map(|document| document.baseline)
 }
 
 fn native_adjustments(state: &SemanticState) -> bool {
@@ -132,6 +141,7 @@ pub enum Req {
     Before,
     Loupe { token: u64, state: Box<SemanticState> },
     MaskAi { token: u64, kind: AiKind, point: Option<[f32; 2]>, consent: Option<String> },
+    MaskThumbnails { revision: u64, frame: Arc<PhotoFrame>, layers: Vec<lx_semantic::masks::Layer> },
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
     MixerAuto(Box<MixerAutoReq>),
@@ -178,6 +188,12 @@ pub struct FrameInfo {
     /// Prefix qualification attempts, including structural rejections before an export.
     pub prefix_taps: u64,
     pub prefix_uploads: u64,
+    /// CPU stock/prefix completions that rebuilt a cached Fit source.
+    pub prefix_renders: u64,
+    /// RAW prepare/temperature completions retained by the native prefix cache.
+    pub raw_renders: u64,
+    /// Highlight/demosaic completions retained by the native prefix cache.
+    pub demosaic_renders: u64,
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
     pub readback_bytes: u64,
@@ -203,6 +219,7 @@ pub enum Msg {
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
+    MaskThumbnails { revision: u64, thumbnails: MaskThumbnails },
     Frame(Frame),
     Before { fit: FitBounds, frame: Frame },
     Variant { rev: u64, tile: usize, result: Result<VariantFrame, String> },
@@ -228,26 +245,30 @@ pub struct Worker {
     pub strip_rev: Arc<AtomicU64>,
     pub range_rev: Arc<AtomicU64>,
     pub harmony_rev: Arc<AtomicU64>,
+    native: bool,
     fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Worker {
+    pub const DEFAULT_ENGINE: &str = "native";
+
     pub fn spawn(paths: Paths) -> Self {
-        Self::spawn_with_engine(paths, "bridge")
+        let engine = std::env::var("LX_PIPELINE");
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or(Self::DEFAULT_ENGINE))
     }
 
-    /// Select the experimental renderer only for the offscreen app harness.
+    /// Allow tests to select a specific renderer independently of the GUI.
     pub fn spawn_offscreen(paths: Paths) -> Self {
         let engine = std::env::var("LX_TEST_RENDER_ENGINE");
-        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or("bridge"))
+        Self::spawn_with_engine(paths, engine.as_deref().unwrap_or(Self::DEFAULT_ENGINE))
     }
 
     fn spawn_with_engine(paths: Paths, engine: &str) -> Self {
         // Windows DLL directories and PATH are process-wide. Set them before
         // either the engine or the renderer starts loading DLLs in parallel.
-        let prepared = (!matches!(engine, "native" | "native-vulkan"))
-            .then(|| Engine::prepare_runtime(&paths.runtime));
+        let native = matches!(engine, "native" | "native-vulkan");
+        let prepared = (!native).then(|| Engine::prepare_runtime(&paths.runtime));
         let vulkan = engine == "native-vulkan" && std::env::var("LX_GPU").as_deref() != Ok("off");
         let (tx, wrx) = channel();
         let (wtx, rx) = channel();
@@ -263,7 +284,11 @@ impl Worker {
             .name("lx-app-worker".into())
             .spawn(move || run(paths, prepared, vulkan, wrx, wtx, worker_rev, range, advice, worker_fit))
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, harmony_rev, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, native, fit, join: Some(join) }
+    }
+
+    pub(crate) fn is_native(&self) -> bool {
+        self.native
     }
     /// Start preparation after the application's shared device has been installed.
     /// The costly GPU work runs independently of engine initialization and the UI.
@@ -334,7 +359,9 @@ struct Applier {
     loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 4] = ["toneequal", "colorbalancergb", "colorequal", "shadhi"];
+const ADDED_MODULES: [&str; 6] = [
+    "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
+];
 
 trait EditHistory {
     fn module_rows(&self) -> Result<Vec<(String, bool)>, String>;
@@ -731,11 +758,12 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
         if !vulkan {
             mixer.prewarm(&paths.cache);
         }
-        eprintln!("[lx-app] test render engine Native");
+        eprintln!("[lx-app] render engine Native");
     }
     let mut before_fit = None;
     let mut detail_job: Option<thread::JoinHandle<()>> = None;
     let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
+    let mut mask_thumbnails = mask_thumbnails::Thumbnails::default();
     let (detail_source, detail_cache) = channel::<(ImageId, SemanticState, Arc<ImageF32>)>();
     let mut pending: Vec<Req> = Vec::new();
     loop {
@@ -757,6 +785,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
         if !cancelled.is_empty() {
             let _ = tx.send(Msg::Cancelled(cancelled));
         }
+        let mut thumbnail_request = None;
         for r in batch {
             for (id, state, source) in detail_cache.try_iter() {
                 if image == Some(id) {
@@ -765,6 +794,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
             }
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
             match r {
+                Req::MaskThumbnails { revision, frame, layers } => {
+                    thumbnail_request = Some((revision, frame, layers));
+                }
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = detail_job.take() { let _ = job.join(); }
@@ -774,15 +806,9 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                 }
                 Req::LibraryThumbnail { path, edge, reply } if native => {
                     let result = (|| -> lx_library::Result<_> {
-                        use lx_chroma::colour::{linear_rec2020_to_xyz, srgb_encode, xyz_to_linear_srgb};
                         let mut doc = native::Document::open(&path)?;
                         let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
-                        let rgb = frame.data.chunks_exact(4).flat_map(|p| {
-                            xyz_to_linear_srgb(linear_rec2020_to_xyz([p[0], p[1], p[2]]))
-                                .map(|v| (srgb_encode(v.clamp(0., 1.)) * 255. + 0.5) as u8)
-                        }).collect();
-                        let image = image::RgbImage::from_raw(frame.w, frame.h, rgb).ok_or("Invalid rendered frame")?;
-                        Ok(image::DynamicImage::ImageRgb8(image))
+                        lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
                     })();
                     let _ = reply.send(result);
                 }
@@ -1029,8 +1055,8 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                         if let Some(start) = gpu_start.take() {
                             match start.join() {
                                 Ok(Ok(prepared)) => gpu = Some(prepared),
-                                Ok(Err(error)) => eprintln!("Native Vulkan startup: {error}"),
-                                Err(_) => eprintln!("Native Vulkan startup panicked"),
+                                Ok(Err(error)) => native::log_cpu_fallback("Vulkan startup", &error),
+                                Err(_) => native::log_cpu_fallback("Vulkan startup", "GPU preparation panicked"),
                             }
                         }
                         let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
@@ -1208,14 +1234,27 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                             crate::library_viewport::check_shared_device()?;
                             let doc = document.as_mut().ok_or("Open a photo first")?;
-                            if !lx_semantic::presence::active(&state)
+                            if std::env::var("LX_GPU").as_deref() != Ok("off")
                                 && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                                 && !crate::masks::has_defringe(&state)
-                                && !crate::masks::native::needed(&state.mask_layers) {
-                                return hybrid.native_sharpened_full(&state, core, || doc.ungraded(&state, None));
+                                && !native_adjustments(&state)
+                            {
+                                match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None)) {
+                                    Ok(frame) => return Ok(frame),
+                                    Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
+                                }
                             }
+                            let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
+                            let started = Instant::now();
                             let photo = doc.develop_full(gpu.as_mut(), &state)?;
+                            let rendered = started.elapsed();
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
+                            if profile {
+                                eprintln!(
+                                    "Loupe {token} {}x{} render {:?}, upload {:?}",
+                                    photo.w, photo.h, rendered, started.elapsed() - rendered,
+                                );
+                            }
                             Ok((texture, photo))
                         })();
                         let _ = tx.send(Msg::Loupe { token, result });
@@ -1341,6 +1380,10 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                     });
                 }
             }
+        }
+        if let Some((revision, frame, layers)) = thumbnail_request {
+            let thumbnails = mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut);
+            let _ = tx.send(Msg::MaskThumbnails { revision, thumbnails });
         }
     }
 }

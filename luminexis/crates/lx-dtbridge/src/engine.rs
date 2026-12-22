@@ -269,6 +269,15 @@ pub struct PreparedRuntime {
     datadir: String,
 }
 
+// Run the app coverage gate in a separate process with this set. Exit even
+// when a caller would catch a render error or ignore a worker thread panic.
+fn assert_bridge_allowed() {
+    if std::env::var_os("LX_TEST_FORBID_DTBRIDGE").is_some() {
+        eprintln!("Native coverage failure: attempted to use lx-dtbridge::Engine");
+        std::process::exit(86);
+    }
+}
+
 impl Engine {
     /// `runtime_dir` is the staged tree (`bin/`, `lib/darktable`, `share/darktable`).
     /// Imports are copied under `cache_dir` before darktable sees them.
@@ -286,6 +295,7 @@ impl Engine {
     /// Configure the process loader before concurrent subsystem initialization.
     /// No darktable DLL is loaded and no engine thread is started here.
     pub fn prepare_runtime(runtime_dir: impl AsRef<Path>) -> Result<PreparedRuntime, Error> {
+        assert_bridge_allowed();
         let runtime = abs_path(runtime_dir.as_ref());
         let bin = runtime.join("bin");
         let dll = bin.join("dtbridge.dll");
@@ -326,6 +336,7 @@ impl Engine {
         config_dir: impl AsRef<Path>,
         cache_dir: impl AsRef<Path>,
     ) -> Result<Self, Error> {
+        assert_bridge_allowed();
         let config = abs_path(config_dir.as_ref());
         let cache = abs_path(cache_dir.as_ref());
         fs::create_dir_all(&config)?;
@@ -512,6 +523,7 @@ impl Engine {
     /// Enqueue an export in the same FIFO as parameter changes. The
     /// caller can continue independent GPU work while the singleton renders.
     pub fn enqueue_full(&self, id: ImageId) -> Result<Receiver<Result<ImageF32, Error>>, Error> {
+        assert_bridge_allowed();
         let (reply, result) = mpsc::channel();
         self.inner.tx.send(Req::Render {
             id, size: RenderSize::Full, filter: None, reply,
@@ -532,6 +544,7 @@ impl Engine {
     }
 
     fn call<T>(&self, make: impl FnOnce(Sender<Result<T, Error>>) -> Req) -> Result<T, Error> {
+        assert_bridge_allowed();
         let (tx, rx) = mpsc::channel();
         self.inner.tx.send(make(tx)).map_err(|_| Error::Stopped)?;
         rx.recv().map_err(|_| Error::Stopped)?

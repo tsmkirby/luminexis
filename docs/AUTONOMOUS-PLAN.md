@@ -174,3 +174,42 @@ Brand (owner approved C3-final, 2026-12-21; assets in docs/brand): queued small 
 icon and the Windows exe icon resource (luminexis.ico; check the offline cargo cache for a resource crate first), uses
 the splash card in the About box and the first-run welcome, and adds the GitHub social preview image to the release
 checklist. macOS .icns comes later, from icon-macos-1024.
+
+Priority (owner, 2026-12-21): partly built or small items come first. Up to 4 workers.
+- Running:
+  - crop part 4;
+  - mask groups (P6-26);
+  - edit sync and the Navigator toggle (P6-19);
+  - Presence (P5-34).
+- Next small items:
+  - hide Map, plus brand integration (P6-27), as one small job;
+  - then heal and clone, Effects, chromatic aberration, and the Print redesign.
+
+## Core-first gate (owner, 2026-12-21)
+
+There are no new module ports until all of the core (RAW decoding and the whole Develop pipeline, including masks,
+thumbnails and Export) is native, in the Develop GPU graph, and at speed parity with darktable's fastest backend or
+better. The tracking is in `docs/CORE-AUDIT.md` (P7-08, measuring now).
+- **Paused:** ashift/perspective (WIP saved on p623-crop-geometry), heal/clone, Effects, chromatic aberration, and
+  exiv2 makernotes.
+- **Running:**
+  - P7-05 part 13 (bridge-free coverage, then the Native default);
+  - P5-34 part 2 (Presence on the GPU);
+  - P7-08 (core audit);
+  - P6-27 (Map hidden, brand).
+- **Next:** mask groups part 2 (masks are core), then one job per audit gap, in order of user impact.
+
+**Widened the same day (owner):** NO new development of any kind until EVERY completed item has:
+- total parity, except decided divergences;
+- speed at or better than the reference's best;
+- a GPU twin wired into the app.
+
+CPU-by-nature work (RAW bitstream decoding, metadata, file I/O, the catalogue) stays on the CPU.
+- **Also paused:** P6-27 (Map hide, brand), and the crop UI finishing.
+- **Running:**
+  - P7-05 part 13 (bridge-free coverage);
+  - P5-34 part 2 (Presence on the GPU);
+  - P7-08 (completion audit of everything completed);
+  - P6-26 part 2 (mask groups merge, speed and copy/paste).
+
+- Verification note: lx-pipe tests/presence_twin.rs needs P534_ORACLE_DIR=D:\Dev-temp\luminexis\P5-34\target\oracle (darktable OpenCL captures); without it the test panics by design.

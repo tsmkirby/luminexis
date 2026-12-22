@@ -69,6 +69,9 @@ pub(super) fn commit_colorin(
     }
     let matrix_source = if image.ldr && !image.raw_prepare && kind == ProfileKind::Srgb as u32 {
         MatrixSource::Builtin(ProfileKind::Srgb)
+    } else if image.four_bayer && kind == ProfileKind::LinRec2020 as u32 {
+        // The four-plane demosaic already applies the CYGM camera matrix.
+        MatrixSource::Builtin(ProfileKind::LinRec2020)
     } else {
         let matrix = match kind {
             kind if kind == ProfileKind::EmbeddedMatrix as u32 => image

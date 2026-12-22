@@ -1,0 +1,77 @@
+# LUMINEXIS priorities
+
+The official order by which every decision is made, by the owner and by every agent. It was set on 2026-12-22. When
+two pieces of work compete, the higher priority wins. When a rule below conflicts with an older document, this file
+wins.
+
+**The goal is productivity: close real things, fast, and ship them.**
+
+## Priority order
+
+1. **Safety.**
+   - Originals are never modified (read-only, hash-checked).
+   - No data loss, and no crash in the core flow.
+2. **Off the bridge.**
+   - Native is the default renderer.
+   - The app builds and runs with no darktable runtime (WP6).
+   - darktable remains only as a test oracle.
+3. **The core: native, on the GPU, and fast.**
+   - The core is RAW decoding plus the entire Develop pipeline (Fit, slider drags, Loupe, masks, denoise, sharpening,
+     Presence, geometry).
+   - Each item needs perceptual parity with its reference, a GPU twin wired into the app (except CPU-by-nature work:
+     RAW bitstream decoding, metadata, I/O, the catalogue), and speed at or better than darktable's fastest backend.
+   - Tracked in `docs/CORE-AUDIT.md`.
+4. **The other completed items** (thumbnails, Export, Import, Library, Color analysis, sync and history): the same
+   bar as the core. Measure first; fix only what actually misses.
+5. **New modules and features.** Only after 1-4 are closed.
+
+## Decision rules
+
+1. **Visible over invisible.**
+   - Perceptual parity counts as a pass: max abs difference at or below 1e-5 in linear float, or within 1 code value
+     at 16-bit, or ΔE2000 below 0.5 on real photos.
+   - Record the number and move on. Never spend time or budget investigating, re-running or blocking a merge on
+     floating-point rounding.
+2. **Close concrete gaps first, in this order:**
+   1. a crash, or data at risk;
+   2. a file that won't open;
+   3. wrong visible output;
+   4. a visible speed gap.
+
+   Never park a closable functional gap as a "known issue" while working on anything invisible.
+3. **Merge when green, then iterate.**
+   - Work that is correct (perceptually) and passes the suites lands on main the same hour.
+   - Leftovers become the next task. They don't hold the merge back.
+4. **Keep every slot busy.** Up to 4 workers, always loaded with the highest open priority. Never leave a slot idle,
+   and never stop real work to save budget unless the owner says so.
+5. **Use the cheapest capable model:**
+   - **DeepSeek** runs suites, corpus checks, benchmarks and verification, and digests logs.
+   - **Grok** fixes, optimises and ports.
+   - **Sol** only when the Cursor models can't do the job.
+   - **Claude** (the integrator) writes specs, merges and decides. It does not read raw logs.
+6. **Bounded jobs.**
+   - Every job has a clear done condition and a stop condition.
+   - A job that isn't converging writes up its findings and stops. No looping.
+7. **Small, frequent merges; one owner per hot file.** Work that touches the same core file (such as the Develop
+   worker) goes to one job at a time.
+8. **Don't change course mid-job.** Priorities change only on the owner's word. A running job is redirected only when
+   it is working on the wrong priority.
+9. **Decide, don't ask.**
+   - When the next step follows from this list, take it.
+   - Ask the owner only for genuine product decisions, and always with a recommendation.
+10. **Report results, not activity.** Send one line to the owner when something lands on main, plus any decision
+    needed. No long status essays.
+
+## Definition of done
+
+A task is done when:
+- it is merged to main;
+- the suites pass;
+- originals are unchanged;
+- perceptual parity and speed are met (or the remaining gap is a recorded next task);
+- `docs/STATUS.md` and README are updated when user-visible status changed.
+
+## Owner decisions
+
+- 2026-12-22: AMaZE and LMMSE match darktable's multi-threaded result at a fixed 32 OpenMP threads (static schedule), not single-thread.
+- 2026-12-22: Map (hidden) and Print (being redesigned) are excluded from the priority-4 'completed items' gate.

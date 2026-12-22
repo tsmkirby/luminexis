@@ -107,3 +107,40 @@ applies, for example along a backlit branch line or one high-contrast edge, with
   blending, as for every local module.
 - **Global defringe** stays available as well, as in Lightroom's Lens Corrections.
 - **Preview:** like the other local sliders, it previews live at Fit and in the 100% Loupe, where fringes are judged.
+
+## Nested adjustment groups (P6-26)
+
+The Masks panel separates adjustment groups, masks, and the components that build each mask.
+**New mask** (Shift+M) and **New group** (Shift+G) create top-level rows. **Add mask to this group**
+(Shift+A) creates a child of the selected group. **Move to group** can move either a mask or a group,
+including back to the top level. Moving a group preserves its children. Disabling a group disables its
+subtree. **Ungroup** places the direct children in the removed group's parent. The catalogue records
+these operations in one edit step, with stable layer IDs and parent IDs. The stored list stays in creation
+order so raster references continue to reach their sources after moves. Older snapshots without a parent
+or group field open as top-level masks. Shift+W, View → Masks and the command bar toggle the panel.
+Esc cancels drawing, clears the selected scope, then closes the panel on successive presses.
+
+### Darktable representation
+
+1. A drawn mask serializes its shapes and their component operations into a version-6 stored form of
+   type `DT_MASKS_GROUP`. The catalogue adjustment group also becomes a version-6 group form. It refers
+   to its direct child forms. The first child initializes the destination, and later children use
+   `DT_MASKS_STATE_UNION`. The group ROI operation takes the maximum of
+   the child weights after applying each child's inversion and opacity. Nested group forms use the same
+   operation recursively. Disabled children and empty forms are omitted.
+2. An adjusted node emits one darktable module instance per active operation. Its blend record enables
+   drawn masking and refers to that node's stored group form. All operations for the node share its form
+   ID. A group blends once across its union even where members overlap. Each member only blends its own
+   adjustment values. For repeated operations, the base instance runs first and the parent runs before
+   its descendants. Different operations keep darktable's module ordering.
+3. Fit, full-size Develop and Export can construct the same per-instance history through `lx-history`
+   and render it through `lx-pipe`. This currently covers circle, ellipse and path masks supported by
+   the existing registration and component mapping. For exposure and sharpening, the app can also
+   composite other coverage sources at its working-image checkpoint. That route uses the same
+   `lx-blend` group union, then blends each node's own adjustments in tree order. It has no equivalent
+   replayable darktable history for app-specific rasters and component algebra.
+
+The thumbnail worker shares coverage planes from Fit when available. It evaluates missing planes in the
+background, samples them together with the photo into at most 64 × 64 pixels, and dispatches the tint
+on the shared graphics device. The software offscreen presenter uses the same samples and tint. Hovering
+a mask or group row shows its full overlay on the stage.

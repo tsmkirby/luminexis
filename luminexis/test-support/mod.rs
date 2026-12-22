@@ -49,7 +49,8 @@ pub fn run_isolated_with(configure: impl FnOnce(&mut Command)) -> bool {
     }
     let temp = scratch("case-");
     let mut command = Command::new(std::env::current_exe().expect("test executable"));
-    command.args(["--exact", test, "--include-ignored", "--nocapture"])
+    command
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .env("LX_ISOLATED_TEST_CASE", test)
         .env("LX_DATA", temp.path())
         .env("LX_LIBRARY_STORE", temp.path().join("library"));

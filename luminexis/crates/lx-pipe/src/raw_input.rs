@@ -18,6 +18,12 @@ pub enum RawPixels {
     MosaicU16(Vec<u16>),
     MosaicF32(Vec<f32>),
     LinearRgba(Vec<f32>),
+    /// Uncropped, interleaved Foveon sensor values. The stock darktable
+    /// pipeline has no input buffer for this layout.
+    FoveonRgbU16(Vec<[u16; 3]>),
+    /// An import that can supply history even though its RAW loader rejected
+    /// the pixel data.
+    Unavailable(Error),
 }
 
 pub struct RawInput {
@@ -83,6 +89,35 @@ pub fn decode_libraw(path: &Path, workers: usize) -> Result<RawInput> {
     }
 
     decode_cr3(&io::read_file(path)?, workers, |_| ()).map(|(input, ())| input)
+}
+
+fn decode_foveon(bytes: &[u8]) -> Result<RawInput> {
+    use lx_libraw::decoders::x3f::X3f;
+
+    let decoder = X3f::open(bytes)
+        .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
+    let raw = decoder.unpack()
+        .map_err(|error| Error::new(ErrorKind::RawDecoder, error.to_string()))?;
+    let sizes = raw.sizes;
+    Ok(RawInput {
+        pixels: RawPixels::FoveonRgbU16(raw.pixels),
+        width: sizes.raw_width as u32,
+        height: sizes.raw_height as u32,
+        crop: [
+            sizes.left as u32,
+            sizes.top as u32,
+            (sizes.raw_width - sizes.left - sizes.width) as u32,
+            (sizes.raw_height - sizes.top - sizes.height) as u32,
+        ],
+        black: decoder.black as u16,
+        black_separate: [decoder.black as u16; 4],
+        white: decoder.maximum,
+        filters: 0,
+        xtrans: None,
+        white_balance: [1.0; 4],
+        fuji_rotation_pos: 0,
+        pixel_aspect_ratio: 1.0,
+    })
 }
 
 fn decode_cr3<M: Send>(

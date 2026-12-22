@@ -49,6 +49,7 @@ pub struct ColorMaskKernels {
     display_normal_form: wgpu::ComputePipeline,
     tone: wgpu::ComputePipeline,
     exposure: wgpu::ComputePipeline,
+    group: wgpu::ComputePipeline,
     circle: wgpu::ComputePipeline,
     gradient: wgpu::ComputePipeline,
     transformed_shape: wgpu::ComputePipeline,
@@ -182,6 +183,7 @@ impl ColorMaskKernels {
             ),
             tone: pipeline("mask_tone"),
             exposure: pipeline("masked_exposure"),
+            group: pipeline("combine_drawn_group"),
             circle: pipeline("circle_roi"),
             gradient: pipeline("gradient_roi"),
             transformed_shape: precise_pipeline(
@@ -673,6 +675,7 @@ impl ColorMaskKernels {
         coverage: &wgpu::Buffer,
         exposure: lx_op_exposure::Data,
         opacity_percent: f32,
+        invert: bool,
     ) {
         let (black, scale) = lx_op_exposure::black_scale(&exposure);
         dispatch(
@@ -683,9 +686,27 @@ impl ColorMaskKernels {
                 opacity: (opacity_percent * 0.01).clamp(0.0, 1.0),
                 exposure_black: black,
                 exposure_scale: scale,
+                flags: u32::from(invert),
                 ..Params::from(region)
             },
             &[(3, coverage), (6, image)],
+        );
+    }
+
+    pub(super) fn combine_drawn_group(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        extent: [u32; 2],
+        child: &wgpu::Buffer,
+        group: &wgpu::Buffer,
+        state: u32,
+        opacity: f32,
+    ) {
+        dispatch(
+            device, encoder, &self.group,
+            Params { extent, flags: state, opacity, ..Params::default() },
+            &[(3, child), (4, group)],
         );
     }
 
