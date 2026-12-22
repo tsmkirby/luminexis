@@ -30,13 +30,6 @@ pub struct Thumbnail {
 pub trait ThumbnailRenderer: Send + Sync {
     fn render(&self, path: &Path, edge: u32) -> Result<DynamicImage>;
 }
-impl ThumbnailRenderer for lx_dtbridge::Engine {
-    fn render(&self, path: &Path, edge: u32) -> Result<DynamicImage> {
-        let id = self.load(path)?;
-        let frame = self.render(id, lx_dtbridge::RenderSize::Fit(edge, edge))?;
-        preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
-    }
-}
 
 /// Encode a linear Rec.2020 RGBA render for the library thumbnail cache.
 pub fn preview_from_linear_rec2020(width: u32, height: u32, pixels: &[f32]) -> Result<DynamicImage> {

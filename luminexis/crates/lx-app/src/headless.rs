@@ -787,7 +787,7 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
         size.1,
         fresh.len(),
         build,
-        lx_pipe::swap_report(),
+        "native",
         stats(&fresh)
     ))
 }

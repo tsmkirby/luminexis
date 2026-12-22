@@ -1,5 +1,5 @@
 //! LUMINEXIS Develop shell, slice 1 (docs/ui/DEVELOP-UI.md). The UI holds no
-//! pixel algorithms; the darktable engine renders on a worker thread.
+//! pixel algorithms; the Native renderer runs on a worker thread.
 
 mod camera;
 mod color_viewport;

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Rust pixelpipe ops swapped into darktable's process_plain"
+description = "Native GPU editing pipe, RAW input, and prefix rendering"
 
 [features]
 ai-denoise = ["dep:lx-ai"]
@@ -12,7 +12,6 @@ ai-denoise = ["dep:lx-ai"]
 [dependencies]
 lx-ai = { path = "../lx-ai", optional = true }
 lx-grade = { path = "../lx-grade" }
-lx-dtbridge = { path = "../lx-dtbridge" }
 lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
 lx-libraw = { path = "../../../ports/lx-libraw" }
 lx-core = { path = "../lx-core" }

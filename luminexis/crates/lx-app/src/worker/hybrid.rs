@@ -1,18 +1,26 @@
-//! Fit preview routing. The bridge remains authoritative for the split and geometry.
+//! Fit preview routing for Native GPU sharpening, masks, and live grade.
 
-use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, native, render_at_fit, sharpen};
+use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, native, sharpen};
+#[cfg(test)]
+use super::render_at_fit;
 use super::mask_fit::{BrushOverlay, MaskFit};
 use crate::display::EncodeLut;
 use crate::revision::RenderReq;
 use lx_core::ImageF32;
+#[cfg(test)]
 use lx_dtbridge::{Engine, ImageId, ProcessOutcome, RenderSize};
 use lx_op_exposure::Data as Exposure;
 use lx_op_sigmoid::{Data as Sigmoid, Params as SigmoidParams};
-use lx_pipe::gpu::{ErrorStats, GpuPipe, compare_display};
-use lx_semantic::{ControlId, RenderingCharacter, SemanticState, WbPreset};
+use lx_pipe::gpu::GpuPipe;
+#[cfg(test)]
+use lx_pipe::gpu::{ErrorStats, compare_display};
+use lx_semantic::{RenderingCharacter, SemanticState, WbPreset};
+#[cfg(test)]
+use lx_semantic::ControlId;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::{Arc, OnceLock};
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -94,6 +102,7 @@ impl PhotoFrame {
         }
     }
 
+    #[cfg(test)]
     fn gpu(source: Arc<ImageF32>, exposure: Exposure, sigmoid: Sigmoid, grade: lx_grade::GradeV1) -> Self {
         Self {
             w: source.w,
@@ -186,6 +195,7 @@ impl PhotoFrame {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq)]
 struct PrefixKey {
     fit: FitBounds,
@@ -196,6 +206,7 @@ struct PrefixKey {
     flip: Option<i32>,
 }
 
+#[allow(dead_code)]
 struct Prefix {
     key: PrefixKey,
     source: Result<Arc<ImageF32>, String>,
@@ -237,7 +248,9 @@ pub(super) struct Hybrid {
     mask_coverage: crate::masks::CoverageCache,
     defringe_coverage: crate::masks::CoverageCache,
     mask_gpu: Option<MaskFit>,
+    #[allow(dead_code)]
     native_mask_path: std::path::PathBuf,
+    #[allow(dead_code)]
     native_doc: Option<Result<native::Document, String>>,
     mapped: Option<(MappedKey, Arc<ImageF32>)>,
     sharpen_full: Option<(MappedKey, Arc<ImageF32>)>,
@@ -262,6 +275,7 @@ impl Drop for Hybrid {
 }
 
 impl Hybrid {
+    #[cfg(test)]
     pub(super) fn advice_gpu(&mut self) -> Result<Option<std::rc::Rc<lx_pipe::gpu::AnalysisGpu>>, String> {
         if !self.enabled || !self.ensure_pipe()? {
             return Ok(None);
@@ -298,6 +312,7 @@ impl Hybrid {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open_image(&mut self, path: std::path::PathBuf) {
         self.reset_image();
         self.native_mask_path = path;
@@ -322,12 +337,14 @@ impl Hybrid {
         self.uploads = 0;
     }
 
+    #[cfg(test)]
     pub(super) fn native_document(&mut self) -> Result<&mut native::Document, String> {
         self.native_doc
             .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
             .as_mut().map_err(|error| error.clone())
     }
 
+    #[cfg(test)]
     pub(super) fn render_canvas(
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState,
         q: RenderReq, lut: &EncodeLut, fit: FitBounds,
@@ -345,6 +362,7 @@ impl Hybrid {
         result
     }
 
+    #[cfg(test)]
     pub(super) fn render(
         &mut self,
         engine: &Engine,
@@ -590,7 +608,7 @@ impl Hybrid {
             render_ms, hash: 0, photo: Arc::new(photo),
             info: FrameInfo {
                 render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
-                mask_layers_rendered: rendered.rerendered, gpu: true, ..self.info(RenderPath::Bridge, 0)
+                mask_layers_rendered: rendered.rerendered, gpu: true, ..self.info(RenderPath::Native, 0)
             },
         })
     }
@@ -606,6 +624,7 @@ impl Hybrid {
         Ok(frame)
     }
 
+    #[cfg(test)]
     fn full_source(&mut self, engine: &Engine, id: ImageId, state: &SemanticState) -> Result<Arc<ImageF32>, String> {
         let key = MappedKey::new(state, (0, 0));
         if let Some((cached, image)) = &self.sharpen_full {
@@ -627,6 +646,7 @@ impl Hybrid {
         }
     }
 
+    #[cfg(test)]
     fn render_sharpened_fit(
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState,
         q: RenderReq, lut: &EncodeLut, fit: FitBounds, start: Instant,
@@ -689,7 +709,7 @@ impl Hybrid {
                 rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,
                 texture: None, render_ms: 0.0, hash: encoded.hash,
                 photo: Arc::new(photo),
-                info: self.info(RenderPath::Bridge, 0),
+                info: self.info(RenderPath::Native, 0),
             }
         };
         frame.render_ms = start.elapsed().as_secs_f64() * 1e3;
@@ -697,6 +717,7 @@ impl Hybrid {
         Ok(frame)
     }
 
+    #[cfg(test)]
     pub(super) fn render_sharpened_full(
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState, core: lx_pipe::gpu::Core,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
@@ -813,6 +834,7 @@ impl Hybrid {
         }
     }
 
+    #[cfg(test)]
     fn gpu_frame(
         &mut self,
         engine: &Engine,
@@ -903,7 +925,7 @@ impl Hybrid {
             texture_submit_ms,
             readback_ms,
             hash_ms,
-            gpu: true, ..self.info(RenderPath::Bridge, pixels.as_bytes().len() as u64)
+            gpu: true, ..self.info(RenderPath::Native, pixels.as_bytes().len() as u64)
         };
         Ok(Frame {
             rev: q.rev,
@@ -941,6 +963,7 @@ fn display_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Apply native grade to the linear working pixels immediately before colorout.
+#[cfg(test)]
 pub(super) fn render_graded(
     engine: &Engine,
     id: ImageId,
@@ -950,6 +973,7 @@ pub(super) fn render_graded(
     render_graded_with(engine, state, || render_at_fit(engine, id, fit))
 }
 
+#[cfg(test)]
 pub(super) fn render_graded_with(engine: &Engine, state: &SemanticState, render: impl FnOnce() -> Result<ImageF32, String>) -> Result<ImageF32, String> {
     let grade = state.live_grade();
     if grade.is_identity() {
@@ -975,6 +999,7 @@ pub(super) fn render_graded_with(engine: &Engine, state: &SemanticState, render:
     Ok(image)
 }
 
+#[cfg(test)]
 fn enabled_modules(history: &str) -> Vec<&str> {
     let mut seen = Vec::new();
     history
@@ -993,6 +1018,7 @@ fn enabled_modules(history: &str) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(test)]
 fn gpu_eligible(state: &SemanticState, enabled: &[&str]) -> bool {
     state.character() == RenderingCharacter::Sigmoid
         && enabled.contains(&"sigmoid")
@@ -1021,6 +1047,7 @@ fn gpu_eligible(state: &SemanticState, enabled: &[&str]) -> bool {
 
 /// An error in the inner result rejects the GPU path. Failure to restore a
 /// modified module is an outer error because the bridge would render that edit.
+#[cfg(test)]
 fn tap(
     engine: &Engine,
     id: ImageId,
@@ -1045,6 +1072,7 @@ fn tap(
 /// Check that the requested tap is actually in the mapper's working space.
 /// Darktable's export filter stops in *pipe* order, independent of history
 /// order. The mapper boundary also supplies the final Fit orientation.
+#[cfg(test)]
 fn qualify_working(
     engine: &Engine,
     id: ImageId,
@@ -1094,6 +1122,7 @@ fn qualify_working(
 
 /// darktable flips input axes before transposing. Test all D4 permutations
 /// against its actual Fit frame, including when the parameter selects EXIF.
+#[cfg(test)]
 fn matches_orientation(source: &ImageF32, reference: &ImageF32, flip: u32) -> bool {
     let (w, h) = (source.w as usize, source.h as usize);
     let (out_w, out_h) = if flip & 4 == 0 { (w, h) } else { (h, w) };
@@ -1113,6 +1142,7 @@ fn matches_orientation(source: &ImageF32, reference: &ImageF32, flip: u32) -> bo
     })
 }
 
+#[cfg(test)]
 fn exposure_data(engine: &Engine, id: ImageId, enabled: bool) -> Result<Exposure, String> {
     if !enabled {
         return Ok(Exposure::from_committed(0.0, 0.0, 50.0, -4.0, false));
@@ -1137,6 +1167,7 @@ fn exposure_data(engine: &Engine, id: ImageId, enabled: bool) -> Result<Exposure
     ))
 }
 
+#[cfg(test)]
 pub(super) fn sigmoid_data(state: &SemanticState) -> Sigmoid {
     let p = RenderingCharacter::Sigmoid.params();
     let n = |index: usize| state.rendering_value(&p[index]) as f32;
@@ -1158,6 +1189,7 @@ pub(super) fn sigmoid_data(state: &SemanticState) -> Sigmoid {
     })
 }
 
+#[cfg(test)]
 fn passes_display_gate(diff: &ErrorStats) -> bool {
     diff.max_abs <= 1.0 && diff.p999 == 0.0 && diff.de_max_x100 <= 0.5 && diff.de_p999_x100 <= 0.1
 }
