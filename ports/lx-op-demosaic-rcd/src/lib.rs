@@ -24,7 +24,7 @@
 //!
 //! Regular Bayer VNG4, RCD dual and AMaZE dual use the shared VNG and dual-blend implementations
 //! in lx-op-demosaic-xtrans.
-//! LMMSE and AMaZE preserve the shipped one-worker tile order.
+//! LMMSE and AMaZE match darktable 5.6.2 at 32 OpenMP threads with a static schedule.
 //!
 //! Still outside this CPU dispatcher: X-Trans VNG,
 //! Markesteijn and FDC (xtrans.c), capture sharpening (capture.c), `green_equilibration_favg`
@@ -43,6 +43,7 @@
 mod amaze;
 pub mod basics;
 mod lmmse;
+mod omp32;
 pub use lmmse::lmmse_gamma_tables;
 pub mod ppg;
 pub mod preview;

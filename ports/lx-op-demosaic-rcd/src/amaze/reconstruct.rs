@@ -24,6 +24,12 @@ impl GreenReconstruction {
         }
     }
 
+    pub(super) fn reset(&mut self) {
+        self.weight.fill(0.0);
+        self.scores.fill(0.0);
+        self.majority.fill(0);
+    }
+
     // amaze.cc:637–688. GCC uses the sum of the first three taps for
     // the last squared term, and it reassociates the variance denominators.
     pub(super) fn cardinal_weights(
@@ -322,8 +328,10 @@ fn clip_output(value: f32) -> f32 {
     }
 }
 
+#[allow(unsafe_code)]
 pub(super) fn output(
-    out: &mut [f32],
+    out: *mut f32,
+    out_len: usize,
     width: usize,
     [left, top]: [isize; 2],
     [rows, cols]: [usize; 2],
@@ -337,6 +345,7 @@ pub(super) fn output(
         for col in 16..cols - 16 {
             let i = row * TILE + col;
             let dst = ((top + row as isize) as usize * width + (left + col as isize) as usize) * 4;
+            debug_assert!(dst + 4 <= out_len);
             let sample = tile.green[i];
             let red_blue = |plane: &[f32]| {
                 if col & 1 == green_first {
@@ -354,12 +363,17 @@ pub(super) fn output(
                 sample + (horizontal - vertical) * (1.0 / denom)
             };
             let (r, b) = cardinal.vertical_alternative.split_at(HALF_TILE);
-            out[dst..dst + 4].copy_from_slice(&[
+            let pixel = [
                 clip_output(red_blue(r)),
                 clip_output(sample),
                 clip_output(red_blue(b)),
                 0.0,
-            ]);
+            ];
+            // Virtual workers write disjoint tile interiors. Raw stores keep
+            // those writes defined when several workers share the output.
+            unsafe {
+                std::ptr::copy_nonoverlapping(pixel.as_ptr(), out.add(dst), 4);
+            }
         }
     }
 }

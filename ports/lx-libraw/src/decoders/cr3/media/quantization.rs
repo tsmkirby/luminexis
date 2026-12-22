@@ -137,16 +137,15 @@ pub(in crate::decoders::cr3) fn prediction(
     horizontal: i32,
     vertical: i32,
 ) -> i32 {
-    let neighbor = if horizontal < 0 {
-        left.min(top)
-    } else {
-        left.max(top)
-    };
-    if (vertical ^ horizontal) < 0 {
-        neighbor
-    } else {
-        left.wrapping_add(horizontal)
-    }
+    let symbols = [
+        left.wrapping_add(horizontal),
+        left.wrapping_add(horizontal),
+        left,
+        top,
+    ];
+    let index = usize::from(((vertical < 0) ^ (horizontal < 0)) as u8) << 1
+        | usize::from(((left < top) ^ (horizontal < 0)) as u8);
+    symbols[index]
 }
 
 fn decode_qp(bytes: &[u8], width: usize, height: usize) -> Result<Vec<i32>, Error> {

@@ -3,13 +3,24 @@
 
 //! Darktable 5.6.2 LMMSE (iop/demosaicing/lmmse.c).
 //!
-//! The six planes persist between tiles in the shipped single-worker order.
-//! Plane 5 holds the gamma-encoded mosaic. Planes 0 through 4 are reused for RGB and
-//! median corrections after directional estimation.
+//! Each of 32 virtual workers owns six planes, zeroed once, and walks a static
+//! block of collapsed tiles. Plane 5 holds the gamma-encoded mosaic. Planes 0
+//! through 4 are reused for RGB and median corrections after directional estimation.
 //! Loop tails follow the shipped GCC worker's scalar and packed arithmetic.
 
 use crate::{fc, ppg::demosaic_ppg};
-use std::sync::OnceLock;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+
+thread_local! {
+    static SERIAL_ROWS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn serial_rows() -> bool {
+    SERIAL_ROWS.get() || lx_par::threads() <= 1
+}
 
 const STRIDE: usize = 136;
 const PLANE: usize = STRIDE * STRIDE;
@@ -137,7 +148,207 @@ pub(crate) fn median_network<T: Copy>(
     min(max(mid, hi), max(lo, min(mid, hi)))
 }
 
+#[allow(unsafe_code)]
+struct TileJob {
+    work: *const (),
+    call: unsafe fn(*const (), usize),
+    workers: usize,
+}
+
+#[allow(unsafe_code)]
+unsafe impl Send for TileJob {}
+
+struct TileShared {
+    generation: AtomicU64,
+    finished: AtomicUsize,
+    stop: AtomicBool,
+    job: Mutex<Option<TileJob>>,
+    wake: Condvar,
+    parked: Mutex<()>,
+    done: Condvar,
+    done_lock: Mutex<()>,
+}
+
+struct TilePool {
+    workers: usize,
+    shared: Arc<TileShared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl TilePool {
+    fn start(workers: usize) -> Self {
+        let shared = Arc::new(TileShared {
+            generation: AtomicU64::new(0),
+            finished: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            job: Mutex::new(None),
+            wake: Condvar::new(),
+            parked: Mutex::new(()),
+            done: Condvar::new(),
+            done_lock: Mutex::new(()),
+        });
+        let threads = (1..workers)
+            .map(|index| {
+                let shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name(format!("lx-lmmse-{index}"))
+                    .spawn(move || tile_worker_loop(shared, index))
+                    .expect("LMMSE worker")
+            })
+            .collect();
+        Self {
+            workers,
+            shared,
+            threads,
+        }
+    }
+
+    fn run(&self, work: &(dyn Fn(usize) + Sync)) {
+        if self.workers == 1 {
+            work(0);
+            return;
+        }
+        #[allow(unsafe_code)]
+        unsafe fn call(ptr: *const (), index: usize) {
+            let work = &*ptr.cast::<&(dyn Fn(usize) + Sync)>();
+            work(index);
+        }
+        {
+            let mut job = self.shared.job.lock().unwrap();
+            *job = Some(TileJob {
+                work: (&work as *const &(dyn Fn(usize) + Sync)).cast(),
+                call,
+                workers: self.workers,
+            });
+        }
+        self.shared.finished.store(0, Ordering::Relaxed);
+        self.shared.generation.fetch_add(1, Ordering::Release);
+        self.shared.wake.notify_all();
+        work(0);
+        let mut spins = 0u32;
+        while self.shared.finished.load(Ordering::Acquire) + 1 < self.workers {
+            if spins < 1_000_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                let guard = self.shared.done_lock.lock().unwrap();
+                if self.shared.finished.load(Ordering::Acquire) + 1 < self.workers {
+                    drop(self.shared.done.wait(guard).unwrap());
+                }
+                spins = 0;
+            }
+        }
+        *self.shared.job.lock().unwrap() = None;
+    }
+}
+
+impl Drop for TilePool {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.generation.fetch_add(1, Ordering::Release);
+        self.shared.wake.notify_all();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn tile_worker_loop(shared: Arc<TileShared>, index: usize) {
+    let mut seen = 0;
+    loop {
+        let mut spins = 0u32;
+        loop {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let generation = shared.generation.load(Ordering::Acquire);
+            if generation != seen {
+                seen = generation;
+                break;
+            }
+            if spins < 1_000_000 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                let guard = shared.parked.lock().unwrap();
+                if !shared.stop.load(Ordering::Acquire)
+                    && shared.generation.load(Ordering::Acquire) == seen
+                {
+                    drop(shared.wake.wait(guard).unwrap());
+                }
+                spins = 0;
+            }
+        }
+        let job = {
+            let job = shared.job.lock().unwrap();
+            job.as_ref().map(|job| (job.work, job.call, job.workers))
+        };
+        if let Some((work, call, workers)) = job {
+            if index < workers {
+                #[allow(unsafe_code)]
+                unsafe {
+                    call(work, index)
+                };
+            }
+            if shared.finished.fetch_add(1, Ordering::AcqRel) + 2 >= workers {
+                let _guard = shared.done_lock.lock().unwrap();
+                shared.done.notify_one();
+            }
+        }
+    }
+}
+
+fn tile_pool_slot() -> &'static Mutex<TilePool> {
+    static POOL: OnceLock<Mutex<TilePool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(TilePool::start(1)))
+}
+
+fn run_tile_workers(workers: usize, work: impl Fn(usize) + Sync) {
+    let workers = workers.max(1);
+    let mut pool = tile_pool_slot().lock().unwrap();
+    if pool.workers != workers {
+        *pool = TilePool::start(workers);
+    }
+    pool.run(&work);
+}
+
 #[inline]
+fn par_tile_rows(start: usize, end: usize, work: impl Fn(usize) + Sync) {
+    if end <= start {
+        return;
+    }
+    let workers = lx_par::threads();
+    if serial_rows() || workers <= 1 || end - start < 8 {
+        for row in start..end {
+            work(row);
+        }
+        return;
+    }
+    let rows = end - start;
+    let workers = workers.min(rows);
+    run_tile_workers(workers, |index| {
+        let first = start + index * rows / workers;
+        let last = start + (index + 1) * rows / workers;
+        for row in first..last {
+            work(row);
+        }
+    });
+}
+
+fn plane_ptrs(planes: &mut [Vec<f32>; 6]) -> [usize; 6] {
+    std::array::from_fn(|index| planes[index].as_mut_ptr() as usize)
+}
+
+#[allow(unsafe_code)]
+unsafe fn plane_mut(ptrs: [usize; 6], index: usize) -> &'static mut [f32] {
+    std::slice::from_raw_parts_mut(ptrs[index] as *mut f32, PLANE)
+}
+
+#[allow(unsafe_code)]
+unsafe fn plane_ref(ptrs: [usize; 6], index: usize) -> &'static [f32] {
+    std::slice::from_raw_parts(ptrs[index] as *const f32, PLANE)
+}
+
 fn color(filters: u32, row: usize, col: usize) -> usize {
     fc(filters, row as i64, col as i64)
 }
@@ -158,18 +369,53 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
         let pair = !packed && count - wide >= 3 && lane < count / 2 * 2;
         *flags = (packed, pair, lane < wide + 2);
     }
-    for row in 2..rows - 2 {
+    difference_rows(
+        horizontal,
+        vertical,
+        cfa,
+        rows,
+        cols,
+        filters,
+        packed_input,
+        &lowering,
+    );
+    low_pass_rows(horizontal, vertical, low_h, low_v, rows, cols);
+    estimate_rows(horizontal, vertical, low_h, low_v, interp, rows, cols, filters);
+}
+
+fn difference_rows(
+    horizontal: &mut [f32],
+    vertical: &mut [f32],
+    cfa: &[f32],
+    rows: usize,
+    cols: usize,
+    filters: u32,
+    packed_input: bool,
+    lowering: &[(bool, bool, bool); STRIDE],
+) {
+    let write_row = |row: usize, horizontal: &mut [f32], vertical: &mut [f32]| {
         let green_sites = [color(filters, row, 0) == 1, color(filters, row, 1) == 1];
         let base = row * STRIDE;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let start = if packed_input {
             crate::simd::lmmse_difference_row(
-                cfa, [horizontal, vertical], base + 2, base + cols - 2, STRIDE, green_sites[0],
+                cfa,
+                [horizontal, vertical],
+                base + 2,
+                base + cols - 2,
+                STRIDE,
+                green_sites[0],
             ) - base
-        } else { 2 };
+        } else {
+            2
+        };
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let start = { let _ = packed_input; 2 };
-        for (col, &(packed, pair, first_pair)) in lowering.iter().enumerate().take(cols - 2).skip(start)
+        let start = {
+            let _ = packed_input;
+            2
+        };
+        for (col, &(packed, pair, first_pair)) in
+            lowering.iter().enumerate().take(cols - 2).skip(start)
         {
             let i = row * STRIDE + col;
             let center = cfa[i];
@@ -212,9 +458,37 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
             horizontal[i] = difference(1);
             vertical[i] = difference(STRIDE);
         }
+    };
+    if serial_rows() {
+        for row in 2..rows - 2 {
+            write_row(row, horizontal, vertical);
+        }
+        return;
     }
+    let horizontal_ptr = horizontal.as_mut_ptr() as usize;
+    let vertical_ptr = vertical.as_mut_ptr() as usize;
+    par_tile_rows(2, rows - 2, |row| {
+        // Each worker writes a distinct pair of rows and only reads the CFA.
+        #[allow(unsafe_code)]
+        unsafe {
+            write_row(
+                row,
+                std::slice::from_raw_parts_mut(horizontal_ptr as *mut f32, PLANE),
+                std::slice::from_raw_parts_mut(vertical_ptr as *mut f32, PLANE),
+            );
+        }
+    });
+}
 
-    for row in 4..rows - 4 {
+fn low_pass_rows(
+    horizontal: &[f32],
+    vertical: &[f32],
+    low_h: &mut [f32],
+    low_v: &mut [f32],
+    rows: usize,
+    cols: usize,
+) {
+    let write_row = |row: usize, low_h: &mut [f32], low_v: &mut [f32]| {
         let start = row * STRIDE + 4;
         let end = row * STRIDE + cols - 4;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -229,8 +503,38 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
             low_h[i] = low_pass(horizontal, i, 1);
             low_v[i] = low_pass(vertical, i, STRIDE);
         }
+    };
+    if serial_rows() {
+        for row in 4..rows - 4 {
+            write_row(row, low_h, low_v);
+        }
+        return;
     }
-    for row in 4..rows - 4 {
+    let low_h_ptr = low_h.as_mut_ptr() as usize;
+    let low_v_ptr = low_v.as_mut_ptr() as usize;
+    par_tile_rows(4, rows - 4, |row| {
+        #[allow(unsafe_code)]
+        unsafe {
+            write_row(
+                row,
+                std::slice::from_raw_parts_mut(low_h_ptr as *mut f32, PLANE),
+                std::slice::from_raw_parts_mut(low_v_ptr as *mut f32, PLANE),
+            );
+        }
+    });
+}
+
+fn estimate_rows(
+    horizontal: &[f32],
+    vertical: &[f32],
+    low_h: &[f32],
+    low_v: &[f32],
+    interp: &mut [f32],
+    rows: usize,
+    cols: usize,
+    filters: u32,
+) {
+    let write_row = |row: usize, interp: &mut [f32]| {
         let start = row * STRIDE + 4 + (color(filters, row, 4) & 1);
         let end = row * STRIDE + cols - 4;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -246,7 +550,23 @@ fn directional(planes: &mut [Vec<f32>; 6], rows: usize, cols: usize, filters: u3
             let (xv, vv) = estimate(vertical, low_v, i, STRIDE);
             interp[i] = (xh * vv + vh * xv) / (vh + vv);
         }
+    };
+    if serial_rows() {
+        for row in 4..rows - 4 {
+            write_row(row, interp);
+        }
+        return;
     }
+    let interp_ptr = interp.as_mut_ptr() as usize;
+    par_tile_rows(4, rows - 4, |row| {
+        #[allow(unsafe_code)]
+        unsafe {
+            write_row(
+                row,
+                std::slice::from_raw_parts_mut(interp_ptr as *mut f32, PLANE),
+            );
+        }
+    });
 }
 
 fn reconstruct(
@@ -257,105 +577,111 @@ fn reconstruct(
     size: [usize; 2],
     filters: u32,
 ) {
-    for row in 0..rows {
-        for col in 0..cols {
-            let i = row * STRIDE + col;
-            let c = color(filters, row, col);
-            let source_row = origin[0] + row;
-            let source_col = origin[1] + col;
-            let inside = (BORDER..size[0] + BORDER).contains(&source_row)
-                && (BORDER..size[1] + BORDER).contains(&source_col);
-            planes[c][i] = if inside { planes[5][i] } else { 0.0 };
-            if c != 1 {
-                planes[1][i] = if inside {
-                    planes[c][i] + planes[4][i]
-                } else {
-                    0.0
-                };
+    let ptrs = plane_ptrs(planes);
+    par_tile_rows(0, rows, |row| {
+        #[allow(unsafe_code)]
+        unsafe {
+            let cfa = plane_ref(ptrs, 5);
+            let interp = plane_ref(ptrs, 4);
+            for col in 0..cols {
+                let i = row * STRIDE + col;
+                let c = color(filters, row, col);
+                let source_row = origin[0] + row;
+                let source_col = origin[1] + col;
+                let inside = (BORDER..size[0] + BORDER).contains(&source_row)
+                    && (BORDER..size[1] + BORDER).contains(&source_col);
+                let sample = if inside { cfa[i] } else { 0.0 };
+                *plane_mut(ptrs, c).get_unchecked_mut(i) = sample;
+                if c != 1 {
+                    *plane_mut(ptrs, 1).get_unchecked_mut(i) = if inside {
+                        sample + interp[i]
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
-    }
-    for row in 1..rows - 1 {
+    });
+    par_tile_rows(1, rows - 1, |row| {
         let start = 1 + (color(filters, row, 2) & 1);
         let span = cols - start - 1;
         let count = span.div_ceil(2);
         let wide = (span - 1) / 8 * 4;
-        for (lane, col) in (start..cols - 1).step_by(2).enumerate() {
-            let i = row * STRIDE + col;
-            let c = color(filters, row, col + 1);
-            for (channel, step) in [(c, 1), (2 - c, STRIDE)] {
-                let a = i - step;
-                let b = i + step;
-                let delta =
-                    if step == STRIDE || lane < wide || (count % 2 == 1 && lane == count - 1) {
-                        (planes[channel][a] + planes[channel][b]) - (planes[1][a] + planes[1][b])
-                    } else {
-                        (planes[channel][a] - planes[1][a]) + (planes[channel][b] - planes[1][b])
-                    };
-                planes[channel][i] = planes[1][i] + 0.5 * delta;
+        #[allow(unsafe_code)]
+        unsafe {
+            let green = plane_ref(ptrs, 1);
+            for (lane, col) in (start..cols - 1).step_by(2).enumerate() {
+                let i = row * STRIDE + col;
+                let c = color(filters, row, col + 1);
+                for (channel, step) in [(c, 1), (2 - c, STRIDE)] {
+                    let a = i - step;
+                    let b = i + step;
+                    let plane = plane_ref(ptrs, channel);
+                    let delta =
+                        if step == STRIDE || lane < wide || (count % 2 == 1 && lane == count - 1) {
+                            (plane[a] + plane[b]) - (green[a] + green[b])
+                        } else {
+                            (plane[a] - green[a]) + (plane[b] - green[b])
+                        };
+                    *plane_mut(ptrs, channel).get_unchecked_mut(i) = green[i] + 0.5 * delta;
+                }
             }
         }
-    }
-    for row in 1..rows - 1 {
+    });
+    par_tile_rows(1, rows - 1, |row| {
         let start = 1 + (color(filters, row, 1) & 1);
         let span = cols - start - 1;
         let count = span.div_ceil(2);
-        for (lane, col) in (start..cols - 1).step_by(2).enumerate() {
-            let i = row * STRIDE + col;
-            let c = 2 - color(filters, row, col);
-            let [u, l, r, d] = [i - STRIDE, i - 1, i + 1, i + STRIDE];
-            let p = &planes[c];
-            let g = &planes[1];
-            let wide = (span - 1) / 8 * 4;
-            let delta = if lane < wide {
-                (((p[u] + p[l]) - g[u]) - g[r]) + (((p[r] + p[d]) - g[l]) - g[d])
-            } else if count % 2 == 1 && lane == count - 1 {
-                (((p[u] + p[r]) + p[d]) - ((g[r] + g[d]) + (g[u] + g[l]))) + p[l]
-            } else if lane >= wide + 2 {
-                (((p[u] + p[r]) - g[r]) - g[d]) + (p[l] + ((p[d] - g[l]) - g[u]))
-            } else {
-                (((p[u] + p[r]) - g[u]) + p[d]) + (((p[l] - g[l]) - g[r]) - g[d])
-            };
-            planes[c][i] = g[i] + 0.25 * delta;
+        #[allow(unsafe_code)]
+        unsafe {
+            let green = plane_ref(ptrs, 1);
+            for (lane, col) in (start..cols - 1).step_by(2).enumerate() {
+                let i = row * STRIDE + col;
+                let c = 2 - color(filters, row, col);
+                let [u, l, r, d] = [i - STRIDE, i - 1, i + 1, i + STRIDE];
+                let p = plane_ref(ptrs, c);
+                let wide = (span - 1) / 8 * 4;
+                let delta = if lane < wide {
+                    (((p[u] + p[l]) - green[u]) - green[r]) + (((p[r] + p[d]) - green[l]) - green[d])
+                } else if count % 2 == 1 && lane == count - 1 {
+                    (((p[u] + p[r]) + p[d]) - ((green[r] + green[d]) + (green[u] + green[l]))) + p[l]
+                } else if lane >= wide + 2 {
+                    (((p[u] + p[r]) - green[r]) - green[d]) + (p[l] + ((p[d] - green[l]) - green[u]))
+                } else {
+                    (((p[u] + p[r]) - green[u]) + p[d]) + (((p[l] - green[l]) - green[r]) - green[d])
+                };
+                *plane_mut(ptrs, c).get_unchecked_mut(i) = green[i] + 0.25 * delta;
+            }
         }
-    }
+    });
 }
 
 fn median_pass(
     planes: &mut [Vec<f32>; 6],
+    differences: &mut [f32],
     rows: usize,
     cols: usize,
     bounds: [usize; 4],
     filters: u32,
 ) {
-    let [red, green, blue, red_median, blue_median, _] = planes;
     // Adjacent 3-by-3 windows share six color differences. Cache the
-    // subtractions for three rows and keep the shipped median operand order.
-    let mut line_a = [0.0; STRIDE];
-    let mut line_b = [0.0; STRIDE];
-    let mut line_c = [0.0; STRIDE];
-    let mut lines = [&mut line_a, &mut line_b, &mut line_c];
-    for (color, medians) in [(red, red_median), (blue, blue_median)] {
-        let difference_row = |row, dest: &mut [f32]| {
+    // subtractions for every row and keep the shipped median operand order.
+        for color_plane in [0usize, 2] {
+        for row in 0..rows {
             let offset = row * STRIDE;
-            for ((value, color), green) in dest[..cols]
-                .iter_mut()
-                .zip(&color[offset..offset + cols])
-                .zip(&green[offset..offset + cols])
-            {
-                *value = color - green;
+            for col in 0..cols {
+                differences[offset + col] = planes[color_plane][offset + col] - planes[1][offset + col];
             }
-        };
-        difference_row(0, lines[0]);
-        difference_row(1, lines[1]);
-        for row in 1..rows - 1 {
-            difference_row(row + 1, lines[2]);
-            let dest = &mut medians[row * STRIDE..row * STRIDE + cols];
-            let [top, center, bottom] = &lines;
+        }
+        let median_plane = 3 + color_plane / 2;
+        let write_row = |row: usize, dest: &mut [f32]| {
+            let top = &differences[(row - 1) * STRIDE..(row - 1) * STRIDE + cols];
+            let center = &differences[row * STRIDE..row * STRIDE + cols];
+            let bottom = &differences[(row + 1) * STRIDE..(row + 1) * STRIDE + cols];
             #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             let start = 1;
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            let start = crate::simd::lmmse_median_row([&top[..], &center[..], &bottom[..]], dest);
+            let start = crate::simd::lmmse_median_row([top, center, bottom], dest);
             for col in start..cols - 1 {
                 dest[col] = median9([
                     top[col - 1],
@@ -369,25 +695,47 @@ fn median_pass(
                     bottom[col + 1],
                 ]);
             }
-            lines.rotate_left(1);
+        };
+        if serial_rows() {
+            for row in 1..rows - 1 {
+                write_row(row, &mut planes[median_plane][row * STRIDE..row * STRIDE + cols]);
+            }
+        } else {
+            let dest_ptr = planes[median_plane].as_mut_ptr() as usize;
+            par_tile_rows(1, rows - 1, |row| {
+                #[allow(unsafe_code)]
+                unsafe {
+                    write_row(
+                        row,
+                        std::slice::from_raw_parts_mut((dest_ptr as *mut f32).add(row * STRIDE), cols),
+                    );
+                }
+            });
         }
     }
     let [top, bottom, left, right] = bounds;
-    for row in top..bottom - 1 {
-        for col in left..right {
-            let i = row * STRIDE + col;
-            let c = color(filters, row, col);
-            if c == 1 {
-                planes[0][i] = planes[1][i] + planes[3][i];
-                planes[2][i] = planes[1][i] + planes[4][i];
-            } else {
-                let opposite = 2 - c;
-                planes[opposite][i] = planes[1][i] + planes[3 + opposite / 2][i];
-                planes[1][i] =
-                    0.5 * ((planes[0][i] + planes[2][i]) - (planes[3][i] + planes[4][i]));
+    let ptrs = plane_ptrs(planes);
+    par_tile_rows(top, bottom - 1, |row| {
+        #[allow(unsafe_code)]
+        unsafe {
+            for col in left..right {
+                let i = row * STRIDE + col;
+                let c = color(filters, row, col);
+                if c == 1 {
+                    let green = plane_ref(ptrs, 1)[i];
+                    *plane_mut(ptrs, 0).get_unchecked_mut(i) = green + plane_ref(ptrs, 3)[i];
+                    *plane_mut(ptrs, 2).get_unchecked_mut(i) = green + plane_ref(ptrs, 4)[i];
+                } else {
+                    let opposite = 2 - c;
+                    *plane_mut(ptrs, opposite).get_unchecked_mut(i) =
+                        plane_ref(ptrs, 1)[i] + plane_ref(ptrs, 3 + opposite / 2)[i];
+                    *plane_mut(ptrs, 1).get_unchecked_mut(i) = 0.5
+                        * ((plane_ref(ptrs, 0)[i] + plane_ref(ptrs, 2)[i])
+                            - (plane_ref(ptrs, 3)[i] + plane_ref(ptrs, 4)[i]));
+                }
             }
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,52 +829,84 @@ fn refine(
     planes: &mut [Vec<f32>; 6],
     bounds: [usize; 4],
     filters: u32,
-    reciprocal: impl Fn(f32) -> f32 + Copy,
+    reciprocal: impl Fn(f32) -> f32 + Copy + Sync,
     kernel: Option<crate::simd::Kernel>,
 ) {
     let [top, bottom, left, right] = bounds;
-    for row in top + 2..bottom - 2 {
-        let start = left + 2 + (color(filters, row, 2) & 1);
-        let count = right - 2 - start;
-        let c = color(filters, row, start);
-        let done = kernel.map_or(0, |k| {
-            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::Green)
-        });
-        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
-            let i = row * STRIDE + col;
-            let lowering = refine_lowering(lane, count, true);
-            planes[1][i] = planes[c][i] + correction(planes, i, c, 1, c, lowering, reciprocal);
-        }
-    }
-    for row in top + 2..bottom - 2 {
-        let start = left + 2 + (color(filters, row, 3) & 1);
-        let count = right - 2 - start;
-        let c = color(filters, row, start + 1);
-        let done = kernel.map_or(0, |k| {
-            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::ChromaAtGreen)
-        });
-        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
-            let i = row * STRIDE + col;
-            for c in [c, 2 - c] {
-                let lowering = refine_lowering(lane, count, false);
-                planes[c][i] = planes[1][i] - correction(planes, i, 1, c, c, lowering, reciprocal);
+    let planes_ptr = planes.as_mut_ptr() as usize;
+    let refine_row = |row: usize, pass: RefinePass| {
+        #[allow(unsafe_code)]
+        let planes = unsafe { &mut *(planes_ptr as *mut [Vec<f32>; 6]) };
+        match pass {
+            RefinePass::Green => {
+                let start = left + 2 + (color(filters, row, 2) & 1);
+                let count = right - 2 - start;
+                let c = color(filters, row, start);
+                let done = kernel.map_or(0, |k| {
+                    k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, pass)
+                });
+                for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
+                    let i = row * STRIDE + col;
+                    let lowering = refine_lowering(lane, count, true);
+                    planes[1][i] = planes[c][i] + correction(planes, i, c, 1, c, lowering, reciprocal);
+                }
+            }
+            RefinePass::ChromaAtGreen => {
+                let start = left + 2 + (color(filters, row, 3) & 1);
+                let count = right - 2 - start;
+                let c = color(filters, row, start + 1);
+                let done = kernel.map_or(0, |k| {
+                    k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, pass)
+                });
+                for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
+                    let i = row * STRIDE + col;
+                    for c in [c, 2 - c] {
+                        let lowering = refine_lowering(lane, count, false);
+                        planes[c][i] =
+                            planes[1][i] - correction(planes, i, 1, c, c, lowering, reciprocal);
+                    }
+                }
+            }
+            RefinePass::Opposite => {
+                let start = left + 2 + (color(filters, row, 2) & 1);
+                let count = right - 2 - start;
+                let c = color(filters, row, start);
+                let done = kernel.map_or(0, |k| {
+                    k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, pass)
+                });
+                for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
+                    let i = row * STRIDE + col;
+                    let lowering = refine_lowering(lane, count, false);
+                    planes[2 - c][i] =
+                        planes[1][i] - correction(planes, i, c, 1, 2 - c, lowering, reciprocal);
+                }
             }
         }
-    }
-    for row in top + 2..bottom - 2 {
-        let start = left + 2 + (color(filters, row, 2) & 1);
-        let count = right - 2 - start;
-        let c = color(filters, row, start);
-        let done = kernel.map_or(0, |k| {
-            k.lmmse_refine_row(planes, row * STRIDE + start, count, STRIDE, c, RefinePass::Opposite)
-        });
-        for (lane, col) in (start..right - 2).step_by(2).enumerate().skip(done) {
-            let i = row * STRIDE + col;
-            let lowering = refine_lowering(lane, count, false);
-            planes[2 - c][i] =
-                planes[1][i] - correction(planes, i, c, 1, 2 - c, lowering, reciprocal);
-        }
-    }
+    };
+    par_tile_rows(top + 2, bottom - 2, |row| refine_row(row, RefinePass::Green));
+    par_tile_rows(top + 2, bottom - 2, |row| {
+        refine_row(row, RefinePass::ChromaAtGreen)
+    });
+    par_tile_rows(top + 2, bottom - 2, |row| refine_row(row, RefinePass::Opposite));
+}
+
+type LmmseScratch = ([Vec<f32>; 6], Vec<f32>);
+
+fn lmmse_scratches() -> &'static [Mutex<LmmseScratch>; crate::omp32::THREADS] {
+    static SCRATCHES: OnceLock<[Mutex<LmmseScratch>; crate::omp32::THREADS]> = OnceLock::new();
+    SCRATCHES.get_or_init(|| {
+        std::array::from_fn(|_| {
+            Mutex::new((
+                std::array::from_fn(|_| vec![0.0; PLANE]),
+                vec![0.0; PLANE],
+            ))
+        })
+    })
+}
+
+fn lmmse_call_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 pub(crate) fn demosaic(
@@ -548,30 +928,51 @@ pub(crate) fn demosaic(
     let packed_input = revscaler.is_normal() && !input[..width * height].iter().any(|value| value.is_nan());
     let tile_rows = 1 + height.saturating_sub(2 * OVERLAP + 1) / STEP;
     let tile_cols = 1 + width.saturating_sub(2 * OVERLAP + 1) / STEP;
+    let tiles = tile_rows * tile_cols;
     let medians = if mode < 2 { mode } else { 3 };
     let refinements = (mode - 2).max(0);
     let kernel = (refinements > 0)
         .then(crate::simd::Kernel::detect)
         .flatten();
-    let mut planes = std::array::from_fn(|_| vec![0.0; PLANE]);
+    let output_ptr = output.as_mut_ptr() as usize;
+    let workers = lmmse_scratches();
+    let _call = lmmse_call_lock().lock().unwrap();
 
-    for tile_row in 0..tile_rows {
-        for tile_col in 0..tile_cols {
+    crate::omp32::run_virtual_workers(|tid| {
+        let range = crate::omp32::static_range(tiles, tid);
+        if range.is_empty() {
+            return;
+        }
+        SERIAL_ROWS.set(true);
+        let mut slot = workers[tid].lock().unwrap();
+        let (planes, differences) = &mut *slot;
+        for plane in planes.iter_mut() {
+            plane.fill(0.0);
+        }
+        differences.fill(0.0);
+        for index in range {
+            let tile_row = index / tile_cols;
+            let tile_col = index % tile_cols;
             let row_start = tile_row * STEP;
             let col_start = tile_col * STEP;
             let rows = (height - row_start).min(INTERIOR) + 2 * BORDER;
             let cols = (width - col_start).min(INTERIOR) + 2 * BORDER;
 
-            for row in BORDER..rows - BORDER {
+            let cfa_ptr = planes[5].as_mut_ptr() as usize;
+            par_tile_rows(BORDER, rows - BORDER, |row| {
                 let source = (row_start + row - BORDER) * width + col_start;
                 let dest = row * STRIDE + BORDER;
-                for col in 0..cols - 2 * BORDER {
-                    planes[5][dest + col] = gamma(revscaler * input[source + col], &tables.forward);
+                #[allow(unsafe_code)]
+                unsafe {
+                    let cfa = std::slice::from_raw_parts_mut(cfa_ptr as *mut f32, PLANE);
+                    for col in 0..cols - 2 * BORDER {
+                        cfa[dest + col] = gamma(revscaler * input[source + col], &tables.forward);
+                    }
                 }
-            }
-            directional(&mut planes, rows, cols, filters, packed_input);
+            });
+            directional(planes, rows, cols, filters, packed_input);
             reconstruct(
-                &mut planes,
+                planes,
                 rows,
                 cols,
                 [row_start, col_start],
@@ -590,34 +991,49 @@ pub(crate) fn demosaic(
                 cols - if last_col { 6 } else { 0 },
             ];
             for _ in 0..medians {
-                median_pass(&mut planes, rows, cols, bounds, filters);
+                median_pass(planes, differences, rows, cols, bounds, filters);
             }
-            for row in BORDER..rows - BORDER {
-                for col in BORDER..cols - BORDER {
-                    let i = row * STRIDE + col;
-                    planes[color(filters, row, col)][i] = planes[5][i];
+            let ptrs = plane_ptrs(planes);
+            par_tile_rows(BORDER, rows - BORDER, |row| {
+                #[allow(unsafe_code)]
+                unsafe {
+                    for col in BORDER..cols - BORDER {
+                        let i = row * STRIDE + col;
+                        *plane_mut(ptrs, color(filters, row, col)).get_unchecked_mut(i) =
+                            plane_ref(ptrs, 5)[i];
+                    }
                 }
-            }
+            });
             for _ in 0..refinements {
                 if let Some(kernel) = kernel {
-                    refine(&mut planes, bounds, filters, |value| kernel.reciprocal(value), Some(kernel));
+                    refine(planes, bounds, filters, |value| kernel.reciprocal(value), Some(kernel));
                 } else {
-                    refine(&mut planes, bounds, filters, refine_reciprocal, None);
+                    refine(planes, bounds, filters, refine_reciprocal, None);
                 }
             }
             let trim = |edge| if edge { BORDER } else { OVERLAP };
-            for row in BORDER + trim(first_row)..rows - BORDER - trim(last_row) {
-                for col in BORDER + trim(first_col)..cols - BORDER - trim(last_col) {
-                    let i = row * STRIDE + col;
-                    let j = 4 * ((row_start + row - BORDER) * width + col_start + col - BORDER);
-                    for c in 0..3 {
-                        output[j + c] = (scaler * gamma(planes[c][i], &tables.inverse)).max(0.0);
+            let row_begin = BORDER + trim(first_row);
+            let row_end = rows - BORDER - trim(last_row);
+            let col_begin = BORDER + trim(first_col);
+            let col_end = cols - BORDER - trim(last_col);
+            let ptrs = plane_ptrs(planes);
+            par_tile_rows(row_begin, row_end, |row| {
+                #[allow(unsafe_code)]
+                unsafe {
+                    for col in col_begin..col_end {
+                        let i = row * STRIDE + col;
+                        let j = 4 * ((row_start + row - BORDER) * width + col_start + col - BORDER);
+                        let dest = std::slice::from_raw_parts_mut((output_ptr as *mut f32).add(j), 4);
+                        for c in 0..3 {
+                            dest[c] = (scaler * gamma(plane_ref(ptrs, c)[i], &tables.inverse)).max(0.0);
+                        }
+                        dest[3] = 0.0;
                     }
-                    output[j + 3] = 0.0;
                 }
-            }
+            });
         }
-    }
+        SERIAL_ROWS.set(false);
+    });
 }
 
 #[cfg(test)]
@@ -675,7 +1091,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_refinements_match_single_worker_darktable() {
+    fn all_refinements_match_32_thread_darktable() {
         let mut digests = DIGESTS.split_ascii_whitespace();
         let mut lanes = 0;
         for (case, (width, height, scaler, offset, divisor)) in CASES.into_iter().enumerate() {

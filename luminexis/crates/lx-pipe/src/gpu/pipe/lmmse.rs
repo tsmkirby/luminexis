@@ -3,9 +3,26 @@ use super::{
     rcd::{PpgMode, RCP},
 };
 
-const SCRATCH_BYTES: u64 = 6 * 136 * 136 * 4;
+const WORKERS: u32 = 32;
+const SCRATCH_BYTES: u64 = 6 * 136 * 136 * 4 * WORKERS as u64;
 const GAMMA_BYTES: u64 = 65536 * 4;
 const STEP: u32 = 112;
+
+fn static_range(n: usize, tid: usize) -> std::ops::Range<usize> {
+    let threads = WORKERS as usize;
+    if n == 0 || tid >= threads {
+        return 0..0;
+    }
+    let q = n / threads;
+    let r = n % threads;
+    if tid < r {
+        let start = tid * (q + 1);
+        start..start + q + 1
+    } else {
+        let start = r * (q + 1) + (tid - r) * q;
+        start..start + q
+    }
+}
 
 impl GpuPipe {
     pub(super) fn lmmse_buffer(
@@ -65,38 +82,56 @@ impl GpuPipe {
             .chain((0..refinements).flat_map(|_| [10, 11, 12]))
             .chain([13])
             .collect();
-        let positions =
-            (0..rows).flat_map(|row| (0..cols).map(move |col| [col * STEP, row * STEP]));
-        let inv_scaler = scaler.recip().to_bits();
-        let passes: Vec<_> = positions
-            .flat_map(|[col, row]| {
-                let sizes = [(width - col).min(128) + 8, (height - row).min(128) + 8];
-                let groups = [sizes[0].div_ceil(16), sizes[1].div_ceil(8)];
-                phases.iter().map(move |&phase| {
-                    let words = [
-                        width,
-                        height,
-                        filters,
-                        scaler.to_bits(),
-                        inv_scaler,
-                        col,
-                        row,
-                        cols,
-                        rows,
-                        phase,
-                    ];
-                    (groups, words)
-                })
-            })
+        let positions: Vec<_> = (0..rows)
+            .flat_map(|row| (0..cols).map(move |col| [col * STEP, row * STEP]))
             .collect();
+        let inv_scaler = scaler.recip().to_bits();
+        let max_tiles = (0..WORKERS as usize)
+            .map(|tid| static_range(positions.len(), tid).len())
+            .max()
+            .unwrap_or(0);
+        let mut rounds = Vec::new();
+        for step in 0..max_tiles {
+            for &phase in &phases {
+                let mut round = Vec::new();
+                for worker in 0..WORKERS as usize {
+                    let range = static_range(positions.len(), worker);
+                    if step >= range.len() {
+                        continue;
+                    }
+                    let [col, row] = positions[range.start + step];
+                    let sizes = [(width - col).min(128) + 8, (height - row).min(128) + 8];
+                    let groups = [sizes[0].div_ceil(16), sizes[1].div_ceil(8)];
+                    round.push((
+                        groups,
+                        [
+                            width,
+                            height,
+                            filters,
+                            scaler.to_bits(),
+                            inv_scaler,
+                            col,
+                            row,
+                            cols,
+                            rows,
+                            phase,
+                            worker as u32,
+                        ],
+                    ));
+                }
+                if !round.is_empty() {
+                    rounds.push(round);
+                }
+            }
+        }
         self.last_twin_time = border_time
-            + self.record_ordered_bayer_passes(
+            + self.record_worker_bayer_rounds(
                 &stage,
                 src,
                 &output,
                 &work,
                 Some(&tables),
-                &passes,
+                &rounds,
                 32 * phases.len(),
             );
         self.pool.recycle(work, SCRATCH_BYTES, IMAGE);
