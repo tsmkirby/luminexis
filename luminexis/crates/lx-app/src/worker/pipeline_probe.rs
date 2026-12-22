@@ -88,6 +88,15 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
                     return Ok(());
                 }
                 let mut history = BridgeHistory(engine, id);
+                if frame_mode.as_deref() == Some("route-loupe") {
+                    let fit = RenderSize::Fit(256, 256);
+                    engine.preview_render(id, fit).map_err(|error| error.to_string())?;
+                    let (mut applier, baseline) = Applier::prepare_history(&mut history)?;
+                    applier.apply_history(&mut history, &loupe_probe_state(&baseline))?;
+                    engine.preview_render(id, fit).map_err(|error| error.to_string())?;
+                    frame(path, "edited-loupe", || engine.render(id, RenderSize::Full));
+                    return Ok(());
+                }
                 if frame_mode.is_some() {
                     // Record stock reference frames even if settings replay fails.
                     bridge_frame_with_start(path, "fit", first_start, || {
@@ -242,6 +251,16 @@ pub fn run(paths: &[String], backend: Option<&str>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) fn loupe_probe_state(baseline: &lx_semantic::SemanticState) -> lx_semantic::SemanticState {
+    let mut edited = baseline.clone();
+    edited.set(ControlId::Exposure, 0.75);
+    edited.set(ControlId::Shadows, 25.0);
+    edited.set(ControlId::Vibrance, 12.0);
+    edited.set_mixer(mixer::IDS[0], 20.0);
+    edited.set_character(RenderingCharacter::AgX);
+    edited
 }
 
 fn replay<H: EditHistory>(

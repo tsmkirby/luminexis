@@ -1241,8 +1241,17 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                                     Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                                 }
                             }
+                            let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
+                            let started = Instant::now();
                             let photo = doc.develop_full(gpu.as_mut(), &state)?;
+                            let rendered = started.elapsed();
                             let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
+                            if profile {
+                                eprintln!(
+                                    "Loupe {token} {}x{} render {:?}, upload {:?}",
+                                    photo.w, photo.h, rendered, started.elapsed() - rendered,
+                                );
+                            }
                             Ok((texture, photo))
                         })();
                         let _ = tx.send(Msg::Loupe { token, result });

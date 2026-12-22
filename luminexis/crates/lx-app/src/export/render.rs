@@ -64,13 +64,14 @@ pub fn render_native_export_stages(
 ) -> Result<(ImageF32, Vec<u8>)> {
     let (kind, custom_profile, icc) = export_profile(settings)?;
     let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
-    let lab = lx_pipe::raw_prefix::render_export_lab_stages(source, history, |width, height| {
+    let float_tiff = matches!(settings.format, super::Format::Tiff { depth: super::TiffDepth::Float, .. });
+    let lab = lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(source, history, |width, height| {
         let (w, h, scale) = settings
             .size
             .dimensions(width, height, settings.dont_enlarge)
             .map_err(|error| error.to_string())?;
         Ok(Roi::new(0, 0, w as i32, h as i32, scale))
-    }, &mut observe)?;
+    }, float_tiff, &mut observe)?;
     let mut data = vec![0.0; lab.data.len()];
     process_export_colorout(
         &piece,
