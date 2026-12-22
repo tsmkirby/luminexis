@@ -2,6 +2,8 @@
 //! pixel algorithms; the darktable engine renders on a worker thread.
 
 mod camera;
+pub mod crash;
+pub mod errors;
 mod color_viewport;
 mod map;
 pub use map::tiles as map_tiles;

@@ -7,6 +7,7 @@ use std::rc::Rc;
 #[derive(Clone, Copy)]
 enum Action {
     Import,
+    BackupCatalogue,
     Export(bool),
     Undo,
     Redo,
@@ -69,6 +70,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Import…", "", MenuGate::Import, Import),
         item("&Export…", "Ctrl+Shift+E", ExportSelection, Export(false)),
         item("&Quick Export", "Ctrl+Alt+Shift+E", ExportSelection, Export(true)),
+        item("&Back up catalogue now", "", Always, BackupCatalogue),
     ]),
     ("&Edit", &[
         item("&Undo", "Ctrl+Z / [", MenuGate::Undo, Undo),
@@ -259,6 +261,7 @@ impl Controller {
         let export = ui.global::<ExportState>();
         match entry.action {
             Import => self.open_import(),
+            BackupCatalogue => self.backup_catalogue(),
             Export(quick) => {
                 let scope = i32::from(ui.get_library_mode());
                 if quick { export.invoke_quick_export(scope); }

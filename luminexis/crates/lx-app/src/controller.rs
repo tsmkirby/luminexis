@@ -440,6 +440,63 @@ impl Controller {
         self.wire_edit_sync(ui);
         let c = self.clone();
         ui.on_command_preview(move |t| c.preview_command(t.as_str()));
+        let c = self.clone();
+        ui.on_notice_open(move || {
+            if let Err(error) = crate::crash::open_crashes_folder() {
+                c.show_error(&format!("Could not open the crash folder: {error}"));
+            }
+        });
+        let c = self.clone();
+        ui.on_notice_dismiss(move || {
+            crate::crash::dismiss_notice();
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_notice("".into());
+                ui.set_notice_open_folder(false);
+            }
+        });
+    }
+
+    pub fn show_startup_notices(&self) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        if let Some(backend) = crate::library_viewport::render_backend() {
+            ui.set_notice(backend.message.into());
+            ui.set_notice_open_folder(false);
+        }
+        if let Some(crash) = crate::crash::startup_notice() {
+            let current = ui.get_notice();
+            let text = if current.is_empty() {
+                crash
+            } else {
+                format!("{current} {crash}")
+            };
+            ui.set_notice(text.into());
+            ui.set_notice_open_folder(true);
+        }
+    }
+
+    fn backup_catalogue(&self) {
+        let result = (|| -> Result<std::path::PathBuf, String> {
+            self.ensure_library().map_err(|error| error.to_string())?;
+            let library = self.library.borrow();
+            let catalogue = library
+                .as_ref()
+                .ok_or_else(|| "The catalogue is not open".to_string())?;
+            catalogue.model.catalogue.backup().map_err(|error| error.to_string())
+        })();
+        if let Some(ui) = self.ui.upgrade() {
+            match result {
+                Ok(path) => {
+                    let message = format!("Catalogue backed up to {}", path.display());
+                    ui.set_notice(message.clone().into());
+                    ui.global::<crate::LibraryState>().set_message(message.into());
+                }
+                Err(error) => {
+                    let message = format!("Catalogue backup failed: {error}");
+                    ui.set_notice(message.clone().into());
+                    ui.global::<crate::LibraryState>().set_message(message.into());
+                }
+            }
+        }
     }
 
     pub fn load(&self, raw: &Path) {
@@ -559,6 +616,7 @@ impl Controller {
 
     fn log_line(&self, line: &str) {
         eprintln!("{line}");
+        crate::crash::log(line);
         if let Some(f) = self.inner.borrow_mut().log.as_mut() {
             let _ = writeln!(f, "{line}");
         }

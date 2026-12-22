@@ -317,6 +317,17 @@ pub struct ImportReport {
     pub issues: Vec<String>,
 }
 
+fn disk_full_or(error: io::Error, path: &Path) -> io::Error {
+    if error.kind() == io::ErrorKind::StorageFull || matches!(error.raw_os_error(), Some(112 | 39)) {
+        io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!("The disk is full. Import could not copy {}.", path.display()),
+        )
+    } else {
+        error
+    }
+}
+
 fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     if cancelled(cancel) {
         Err(io::Error::other("Import cancelled"))
@@ -336,7 +347,7 @@ fn stream(path: &Path, mut output: impl Write, cancel: &AtomicBool) -> io::Resul
             return Ok(hash.finalize());
         }
         hash.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
+        output.write_all(&buffer[..n]).map_err(|error| disk_full_or(error, path))?;
     }
 }
 
@@ -515,12 +526,14 @@ impl PreparedCopy {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|error| disk_full_or(error, directory.as_path()))?;
         let copied = stream(&file.path, temp.as_file_mut(), cancel)?;
         if copied != expected || hash_cancellable(temp.path(), cancel)? != expected {
             return Err("Copy verification failed".into());
         }
-        temp.as_file().sync_all()?;
+        temp.as_file()
+            .sync_all()
+            .map_err(|error| disk_full_or(error, &path))?;
         Ok(Self {
             path,
             temporary: Some(temp),
@@ -550,7 +563,7 @@ impl PreparedCopy {
                     )
                 }
             }
-            Err(error) => Err(error.error.into()),
+            Err(error) => Err(disk_full_or(error.error, &self.path).into()),
         }
     }
 }

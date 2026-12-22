@@ -1107,7 +1107,7 @@ fn run(paths: Paths, prepared: Option<Result<PreparedRuntime, lx_dtbridge::Error
                             main_state = baseline_state.clone();
                         }
                         let imported = Instant::now();
-                        let id = eng.load(&raw).map_err(|e| e.to_string())?;
+                        let id = eng.load(&raw).map_err(|e| crate::errors::unreadable_file(&raw, e))?;
                         let prepared_at = Instant::now();
                         let (mut prepared, baseline) = Applier::prepare(eng, id)?;
                         let saved_history = saved_history.recv().unwrap_or_else(|_| crate::edit_storage::Opened {

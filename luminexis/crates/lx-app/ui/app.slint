@@ -693,6 +693,10 @@ export component MainWindow inherits Window {
     in property <bool> before-ready;
     in property <string> message;
     in property <string> history-message;
+    in-out property <string> notice;
+    in-out property <bool> notice-open-folder;
+    callback notice-open();
+    callback notice-dismiss();
 
     in property <int> preset-current;
     property <int> preset-focus;
@@ -2107,6 +2111,29 @@ export component MainWindow inherits Window {
                 x: 12px; width: parent.width - 24px; y: 6px; wrap: word-wrap;
                 text: EditSyncState.busy ? "Working…" : EditSyncState.auto-sync && EditSyncState.message != "Auto Sync on" ? "Auto Sync on   " + EditSyncState.message : EditSyncState.message;
                 color: Tokens.text; font-size: 12px;
+            }
+        }
+        if root.notice != "": Rectangle {
+            x: 16px; y: parent.height - self.height - 12px; z: 6;
+            width: min(parent.width - 32px, 640px);
+            height: notice-text.preferred-height + 20px;
+            border-radius: Tokens.radius;
+            background: Tokens.bg-panel;
+            notice-text := Text {
+                x: 12px; y: 8px; width: parent.width - 168px; wrap: word-wrap;
+                text: root.notice; color: Tokens.text; font-size: 12px;
+            }
+            if root.notice-open-folder: Rectangle {
+                x: parent.width - 148px; y: 6px; width: 88px; height: 24px;
+                border-radius: 4px; background: Tokens.bg-raised;
+                Text { text: "Open folder"; color: Tokens.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.notice-open(); } }
+            }
+            Rectangle {
+                x: parent.width - 52px; y: 6px; width: 40px; height: 24px;
+                border-radius: 4px; background: Tokens.bg-raised;
+                Text { text: "Dismiss"; color: Tokens.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.notice-dismiss(); } }
             }
         }
         if root.cmd-open: Rectangle {
