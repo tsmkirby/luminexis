@@ -1,5 +1,6 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
+mod cache;
 mod color;
 mod edit_params;
 mod geometry;
@@ -7,9 +8,13 @@ mod gpu;
 mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
+pub use cache::StockCache;
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{NativeGpuSession, NativeGpuSourceCache, mixer_analysis_settings, prepare_gpu, render_gpu};
-pub use stock::{render_export_lab, render_stages, render_stock, render_with_colorout_input, stock_output};
+pub use stock::{
+    render_export_lab, render_stages, render_stock, render_stock_cached, render_with_colorout_input,
+    stock_output,
+};
 
 use crate::masks::history::{BlendStage, HistoryMasks};
 use lx_blend::rgb_mask::RgbMaskSpace;

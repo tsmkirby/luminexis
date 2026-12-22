@@ -185,6 +185,12 @@ pub struct FrameInfo {
     /// Prefix qualification attempts, including structural rejections before an export.
     pub prefix_taps: u64,
     pub prefix_uploads: u64,
+    /// CPU stock/prefix completions that rebuilt a cached Fit source.
+    pub prefix_renders: u64,
+    /// RAW prepare/temperature completions retained by the native prefix cache.
+    pub raw_renders: u64,
+    /// Highlight/demosaic completions retained by the native prefix cache.
+    pub demosaic_renders: u64,
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
     pub readback_bytes: u64,

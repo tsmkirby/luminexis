@@ -11,6 +11,7 @@ pub(super) struct Document {
     pub baseline: SemanticState,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
+    stock_cache: raw_prefix::StockCache,
 }
 
 impl Document {
@@ -18,13 +19,34 @@ impl Document {
         let source = Arc::new(open_source(path)?);
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
-        Ok(Self { source, history, applier, baseline, mask_base: None, gpu_cache: Default::default() })
+        Ok(Self {
+            source, history, applier, baseline, mask_base: None,
+            gpu_cache: Default::default(), stock_cache: Default::default(),
+        })
+    }
+
+    pub fn cache_counts(&self) -> (u64, u64, u64) {
+        (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
+    }
+
+    fn stamp_cache(&self, mut frame: Frame) -> Frame {
+        let (raw, demosaic, prefix) = self.cache_counts();
+        frame.info.raw_renders = raw;
+        frame.info.demosaic_renders = demosaic;
+        frame.info.prefix_renders = prefix;
+        frame
+    }
+
+    fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        raw_prefix::render_stock_cached(
+            &mut self.stock_cache, &self.source, history, fit.map(|(w, h)| [w, h]),
+        )
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
         self.applier.apply_history(&mut self.history, state)?;
-        let history = self.render_history(state, false)?;
-        raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))
+        let history = self.render_history(state, false)?.into_owned();
+        self.render_cached_stock(&history, fit)
     }
 
     fn extent(&self) -> FitBounds {
@@ -48,8 +70,8 @@ impl Document {
         let defringe = crate::masks::has_defringe(state);
         if crate::masks::native::needed(&state.mask_layers) {
             self.applier.apply_history(&mut self.history, state)?;
-            let history = self.render_history(state, true)?;
-            let mut image = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
+            let history = self.render_history(state, true)?.into_owned();
+            let mut image = self.render_cached_stock(&history, fit)?;
             if sharpen.active() {
                 image = sharpen.develop(&image, self.scale(&image), grade);
             } else if !grade.is_identity() {
@@ -107,7 +129,7 @@ impl Document {
     ) -> Result<Frame, String> {
         let start = Instant::now();
         let photo = Arc::new(self.render(state, Some(fit), false)?);
-        Ok(Self::encode(photo, q, lut, start))
+        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
     }
 
     pub fn fit_readback(
@@ -124,7 +146,7 @@ impl Document {
                 self.ungraded(state, Some(fit))
             })
         {
-            return Ok(frame);
+            return Ok(self.stamp_cache(frame));
         }
         self.frame(state, q, lut, fit)
     }
@@ -141,7 +163,7 @@ impl Document {
                 if let Ok(frame) = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
                     self.ungraded(state, Some(fit))
                 }) {
-                    return Ok(frame);
+                    return Ok(self.stamp_cache(frame));
                 }
                 return self.frame(state, q, lut, fit);
             }
@@ -150,7 +172,7 @@ impl Document {
                 let mut frame = Self::encode(photo, q, lut, start);
                 frame.info.gpu = true;
                 frame.info.readback_bytes = u64::from(frame.px.0) * u64::from(frame.px.1) * 16;
-                return Ok(frame);
+                return Ok(self.stamp_cache(frame));
             }
             return self.frame(state, q, lut, fit);
         }
@@ -168,11 +190,11 @@ impl Document {
             }
         };
         if let Ok(Some(frame)) = hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
-            return Ok(frame);
+            return Ok(self.stamp_cache(frame));
         }
         let image = crate::masks::apply(&source, &state.mask_layers)?;
         let photo = Arc::new(PhotoFrame::native(image, Some(source)));
-        Ok(Self::encode(photo, q, lut, start))
+        Ok(self.stamp_cache(Self::encode(photo, q, lut, start)))
     }
 
     fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
