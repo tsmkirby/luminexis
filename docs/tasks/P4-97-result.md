@@ -1,58 +1,58 @@
-# P4-97 Exiv2 0.28.9 port progress
+﻿# P4-97 Exiv2 0.28.9 port progress
 
-The first local I/O and IPTC implementation is available in [ports/lx-exiv2](../../ports/lx-exiv2). The [port dossier](../ports/exiv2.md) retains the full library scope, including the embedded Adobe XMP Toolkit, remote I/O and shipped video handlers. Its generated source inventory covers 203 files, 441 named type locations and 3,410 header anchors. The anchors are a lexical index. A declaration-by-declaration audit of public aliases, macros, fields and overloads remains open.
+Part 3 extends [lx-exiv2](../../ports/lx-exiv2) with maker-note parsing, an intrusive writer for metadata-only TIFF trees, and native EXIF extraction from selected image containers. The Rust crate has no new dependencies. The [port dossier](../ports/exiv2.md) maps these paths to the pinned source.
 
 ## Implemented
 
-- `BasicIo`, `IoCloser`, borrowed and owned `MemIo`, and binary `FileIo`, including checked reads, seek and EOF state, copy and transfer, and Windows mapped reads and writes. File streams use the system C runtime to preserve UCRT cursor behavior on failed buffered seeks. The Rust API uses wide Windows paths, borrows mapped files for the lifetime of the guard, and uses Rust filesystem rename for file-to-file replacement. Same-path transfer returns an error and a failed replacement can leave the source available for retry. The DLL's narrow-path, raw pointer and destructive failure semantics are outside the verified API. The stream and mapping comparisons ran on Windows. Unix stream behavior remains unverified and non-Windows mappings are pending.
-- Standalone IPTC IIM decoding, canonical encoding and charset detection. The 71 envelope and application dataset definitions include labels, descriptions, repeatability, byte limits, default types and Photoshop names. String, undefined, unsigned-short, date and time values retain the DLL's copied and printed bytes. Malformed input preserves the successfully decoded prefix, with the same numeric parser status.
-- Isolated C++ oracle linked with the MSYS2 UCRT64 import library. The executable reports that it loaded `C:\msys64\ucrt64\bin\libexiv2-28.dll`, version 0.28.9. Both that DLL and darktable's bundled copy match SHA-256 `b967ed5786276b24816a41370f817a49e503131148ddc28a6c7a5c1cfc7bdb94`. The upstream source archive matches the MSYS2 recipe's SHA-256 `700b76b97695b2fab4ef8c79619c68ae57d09e0c130724791cafbd39e0eb4aef`.
+- Source-derived EXIF tag tables include all 124 registered groups. The table generator preserves the source group IDs, shared tables, descriptor order and tag defaults. Printer coverage includes scalar and string lookups, bitmasks, numbered bit lists, Pentax combined values, and selected Canon, Nikon and Pentax functions.
+- The TIFF reader recognizes the Canon, Nikon1/2/3, Olympus/OM, Panasonic, Pentax/Ricoh, Sony1/2, Minolta, Fujifilm, Samsung, Sigma and Casio maker-note directory headers. It applies their offset bases and byte orders, expands 41 fixed binary array layouts, derives Canon AFInfo2 tags and follows mapped vendor child IFDs. PentaxDng entries expand directly from DNGPrivateData.
+- The intrusive TIFF writer rebuilds metadata-only trees for replacements of existing ordinary EXIF tags. It sorts standard entries, relocates external values, aligns them on word boundaries, and updates standard child and next-directory offsets. The existing in-place API remains available for supported size-fitting updates.
+- Native EXIF extraction covers TIFF-based files and selected wrappers, including Canon CR3 CMT1 through CMT4, JPEG, EXV, the RAF preview and secondary TIFF, MRW TTW blocks, and the PanasonicRaw preview merge in RW2 and RWL. The audit compares native extraction from image bytes directly with DLL EXIF records.
+- Full Rational and SRational value text now formats the stored integer components directly in one allocation. Indexed values retain their existing path.
 
 ## Verification
 
 ```powershell
 $env:CARGO_BUILD_JOBS = '4'
+cargo fmt --manifest-path ports/lx-exiv2/Cargo.toml --check
 cargo test --offline --manifest-path ports/lx-exiv2/Cargo.toml
 cargo clippy --offline --manifest-path ports/lx-exiv2/Cargo.toml --all-targets -- -D warnings
-& C:/msys64/ucrt64/bin/python.exe ports/lx-exiv2/oracle/run.py --corpus --timings
-& C:/msys64/ucrt64/bin/python.exe ports/lx-exiv2/oracle/run.py --timings
+& C:/msys64/ucrt64/bin/python.exe -B ports/lx-exiv2/oracle/run.py --native-audit --corpus --timings
 ```
 
-- All five Rust tests passed, including same-process native MemIo and IIM work at one and eight threads. Clippy passed with warnings denied.
-- At each of one and eight process workers the differential runner matched 16 I/O traces with 8,288 operations and eight final file comparisons. It also matched eight transfers across all four memory/file pairings and eight Windows mapping cases, including both mapping modes and the final file bytes.
-- All 71 IIM dataset descriptors matched. At each worker setting, 49 generated IIM fixtures matched 816 ordered records by key, type, count, copied bytes and printed bytes, plus exact re-encoding and charset detection. The decode statuses were 45 successes, one invalid length width, one truncated extended length and two truncated values.
-- The DLL captured 37,766 EXIF, 330 XMP and one IPTC record from 152 recognized files. The full run included four files under `bench/work/corpus` and 184 under `C:/Dev/LUMINEXIS_data/corpus`. The DLL returned `kerFileContainsUnknownImageType` for 36 files, including 23 JSON files, ten X3Fs and three CRWs. The captures and statuses were invariant across one and eight oracle process workers. All 188 files matched their pre-run SHA-256 hashes after the run.
-- The DLL produced eight create outputs and eight modified copies across JPEG, exv, PNG and JP2. Both file bytes and decoded metadata digests, including the full serialized XMP packets, repeated exactly for each format and step. This establishes oracle baselines. Native image reads, whole-file writes and XMP packet generation are unimplemented, so the full image gates remain open.
-- The corpus and generated-image baseline digests are in `D:\Dev-temp\luminexis\P4-97\target\exiv2-oracle\corpus.json` and `fixtures.json`. The runner captures records as ordered tab-separated fields with byte strings hex-encoded. For XMP, the value bytes come from `Value::copy`, because `Xmpdatum::copy` raises `kerFunctionNotSupported`.
+- Five Rust tests passed. Formatting and Clippy with warnings denied passed.
+- The oracle loaded `C:\msys64\ucrt64\bin\libexiv2-28.dll`, version 0.28.9. The installed and shipped darktable 5.6.2 copies matched SHA-256 `b967ed5786276b24816a41370f817a49e503131148ddc28a6c7a5c1cfc7bdb94`.
+- All 622 shared-value fixtures matched at one and eight workers, including raw and indexed text, byte order, conversion status and exact floating-point bits. The four added cases cover extreme Rational and SRational components in both byte orders.
+- At each worker setting, the table gate matched 6,538 EXIF descriptor rows across 124 groups and 1,363 XMP property rows across 47 prefixes. I/O compared 16 traces with 8,288 operations, eight transfers and eight mappings. IIM matched 71 descriptors and 49 fixtures containing 816 ordered records.
+- At each worker setting, eight classic TIFF reader fixtures matched 66 EXIF rows. Four Canon and PentaxDng maker-note fixtures matched 28 EXIF rows. Eight in-place edits matched whole-file bytes and 240 EXIF rows. Two intrusive edits matched whole-file bytes and six EXIF rows. The writes covered both TIFF byte orders and ran on disposable D: copies.
+- The generated-image gate matched repeated DLL create and modify writes across JPEG, EXV, PNG and JP2. Rust shared-value replay matched all 64 extracted EXIF, IPTC and XMP records at each worker setting.
+- A targeted native DNG audit matched all 1,176 keys, types, counts, copied bytes and raw text records. Ten of 11 files matched the full ordered EXIF output, including the Ricoh GR. The Pentax K-r matched 197 of 199 complete records. Its two outstanding printers are `Exif.PentaxDng.LensType` and `Exif.PentaxDng.ShutterCount`. Results were identical with one and eight workers, and all 11 source hashes remained unchanged.
+- After the PanasonicRaw preview merge was added, a focused run of `compare_native_exif` from `oracle/run.py` used the debug probe on all five RW2 and five RWL corpus files. All 1,824 keys, types, counts, copied bytes and raw text records matched at each worker setting. All five RWL files matched their complete ordered output. The five RW2 files account for 91 rows with pending Panasonic printers. All 10 source hashes remained unchanged.
+- The first full native audit reached eight workers and hit the 60-second oracle subprocess limit on the Leaf Credo 40 IIQ. The full rerun uses a 180-second per-file limit and the same byte comparisons.
 
 ## Speed
 
-The release Rust probe and GCC `-O2` oracle compare matched operations on the same host. Seven samples per engine alternate measurement order. The inner loops check their work with a checksum. Timing covers I/O and standalone IIM only.
+The release Rust probe and GCC `-O2` oracle alternate order over seven samples per engine. Output checksums must match.
 
 | Operation | Calls per sample | DLL median | Rust median |
 |---|---:|---:|---:|
-| 4,096-byte MemIo seek and read | 500,000 | 40.52 ns | 28.84 ns |
-| Decode and encode 48 IIM datasets | 10,000 | 110.17 µs | 5.74 µs |
+| 4,096-byte MemIo seek and read | 500,000 | 57.49 ns | 39.48 ns |
+| Decode and encode 48 IIM datasets | 10,000 | 181.62 µs | 11.25 µs |
+| Read, copy, convert and print two Rational components | 100,000 | 317.65 ns | 122.64 ns |
 
-The MemIo median changed direction between runs. Immediately after corpus capture it was 50.92 ns for the DLL and 63.31 ns for Rust. File I/O, full metadata throughput and best-speed parity require further measurement.
-
-## Disk use
-
-Removed the stale probe build folders, GCC scratch and transient image, IIM, mapping and transfer fixtures. The redirected task `target/` holds 53,104,801 bytes (50.64 MiB) of reusable build outputs and compact baseline digests. The pre-existing worktree `target/` on C: measured 640.70 MiB. P4-97 placed its generated build and data outputs on D:.
+The Rational microbenchmark was 2.59× faster than the DLL in this run. Full image metadata throughput and the application speed gate remain open.
 
 ## Remaining work
 
-- **Finish phase 1.** XPath/stdin/data URI staging and RemoteIo/HttpIo/CurlIo still need ports and deterministic request/response fixtures. FileIo still needs the binary mode and failure matrix, including read-only destinations, large-file/stat behavior and platform path differences. Non-Windows mapping requires a platform backend and its own tests.
-- **Finish phase 2.** Build the shared `TypeId`, `Value`, `Key` and `Metadatum` model. IPTC still needs the full typed setters and conversions, diagnostic structure printing, translated descriptions and Photoshop IRB integration. The current codec consumes raw IIM blocks, so it cannot yet supply IPTC through `Image::readMetadata`.
-- **Phase 3, TIFF/EXIF and maker notes.** Port the IFD graph and its endian/offset rules after the common value model. The parser, both writer strategies and all maker-note IDs, tables, value printers and byte transforms still need oracle fixtures per family, including all TIFF-based RAWs and CRW.
-- **Phase 4, Adobe XMP.** Reproduce the pinned XML adapter, RDF tree, namespace registration, aliases, serialization and `Exiv2::XmpParser` integration. Until those exist, even simple XMP updates cannot be compared byte-for-byte in Rust. Include a same-process XMP thread gate after native namespace management exists.
-- **Phases 5 and 6, image dispatch, formats and public API.** ImageFactory and the native format handlers still need implementation and per-format detection and access-mode fixtures. Expand create and modify baselines to all writable formats and add dedicated read fixtures for missing containers, videos and preview sources. EXIF/IPTC/XMP conversions, auxiliary image data, previews and public API reconciliation depend on these codecs.
-- **Phase 7, integrated gates and speed.** Wire the native image API once available. Compare complete Rust metadata captures and whole-file writes against the pinned oracle for the full corpus and generated cases. Repeat the final native and DLL gates at one and eight workers. The isolated operation timings do not establish end-to-end metadata throughput.
+- **Maker-note parity.** Complex layout selectors and camera- and lens-dependent printers still need Rust implementations that can use the entire decoded metadata set, including the Pentax K-r lens lookup. Thumbnail data areas and additional vendor-specific composite fields still require their reader visitors. The Pentax shutter-count transform and protected Nikon and Sony block transforms remain unported.
+- **General TIFF rewriting.** The writer currently accepts a replacement in an existing metadata-only tree. Additions, deletions, image strip and tile relocation, thumbnail data, maker-note relocation, and encoder integration with raw containers still need explicit layout and offset handling.
+- **Full native corpus parity.** The current native audit compares EXIF records. Native XMP packet and RDF decoding, Photoshop IIM integration, remaining raw format roots and container-specific metadata extraction are needed before full read parity can pass.
+- **Remaining library and application integration.** Remote I/O needs protocol backends and fixtures. Metadata conversion, previews, the rest of the public API and bridge-free application dispatch still need their native entry points and end-to-end gates.
 
 ## Proposed STATUS row
 
-| P4-97 | Exiv2 0.28.9 | In progress | Native file and memory I/O and standalone IPTC IIM codec verified against the shipped DLL. Full image metadata, XMP and write parity pending. |
+| P4-97 | Exiv2 0.28.9 | In progress | Native TIFF and maker-note reads, EXIF extraction from selected raw containers, and exact DLL matches for supported in-place and metadata-only TIFF edits. Full native corpus parity remains open. |
 
 ## Proposed README text
 
-The Exiv2 0.28.9 Rust port includes local file and memory I/O and a standalone IPTC IIM codec. The port is verified against darktable 5.6.2's bundled Exiv2 DLL. Native image metadata reading and writing, maker notes, previews and XMP packet compatibility are in progress.
+The Exiv2 0.28.9 Rust port includes local I/O, IPTC IIM, shared metadata values, classic TIFF and vendor maker-note directory decoding, and EXIF extraction from selected camera raw containers. It supports in-place EXIF updates and metadata-only TIFF rewrites for selected tags. Differential tests use the Exiv2 DLL bundled with darktable 5.6.2.

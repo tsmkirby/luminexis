@@ -120,6 +120,7 @@ fn render(
 ) -> Result<()> {
     let render: Box<dyn Fn(&Settings) -> Result<_>>;
     let started = Instant::now();
+    let mut export_metadata = Metadata::default();
     if matches!(renderer, Renderer::Native) {
         let raw = lx_pipe::raw_input::open(source, lx_par::threads())?;
         let imported = lx_history::read_xmp(&fs::read_to_string(xmp)?)?;
@@ -128,6 +129,7 @@ fn render(
         if !history.import_issues().is_empty() {
             return Err(format!("invalid export history {:?}", history.import_issues()).into());
         }
+        export_metadata.history_xmp = Some(lx_history::write_export_xmp(&history));
         let trace = std::env::var_os("LX_EXPORT_TRACE_STAGES").is_some();
         render = Box::new(move |settings| {
             let grade = lx_grade::GradeV1::default();
@@ -221,7 +223,7 @@ fn render(
                 &frame,
                 &icc,
                 &settings,
-                &Metadata::default(),
+                &export_metadata,
                 source,
                 1,
                 &cancelled,
@@ -254,7 +256,7 @@ fn render(
         &frame,
         &icc,
         &settings,
-        &Metadata::default(),
+        &export_metadata,
         source,
         1,
         &cancelled,

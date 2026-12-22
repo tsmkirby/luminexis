@@ -3079,6 +3079,7 @@ dependencies = [
  "lx-cms",
  "lx-core",
  "lx-dtbridge",
+ "lx-exiv2",
  "lx-grade",
  "lx-history",
  "lx-jpeg",

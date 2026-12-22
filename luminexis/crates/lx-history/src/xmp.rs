@@ -1,12 +1,16 @@
-use std::{collections::BTreeMap, io::Read};
+use std::{
+    collections::BTreeMap,
+    fmt::Write as _,
+    io::{Read, Write},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use flate2::read::ZlibDecoder;
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use roxmltree::{Document, Node};
 
 use crate::{
-    HistoryError, Instance, IopOrder, MaskSnapshot, OrderVersion, Result, StoredForm,
-    registry::decode_hex,
+    BLEND_VERSION, History, HistoryError, Instance, IopOrder, MaskSnapshot, OrderVersion, Result,
+    StoredForm, registry::decode_hex,
 };
 
 const DT: &str = "http://darktable.sf.net/";
@@ -211,4 +215,84 @@ pub fn read_xmp(xml: &str) -> Result<ImportedHistory> {
         auto_presets_applied,
         masks_history,
     })
+}
+
+/// Darktable 5.6.2 sidecar packet for the current develop history.
+pub fn write_export_xmp(history: &History) -> String {
+    let mut xml = String::from(concat!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        "<rdf:Description rdf:about=\"\" xmlns:darktable=\"http://darktable.sf.net/\" ",
+    ));
+    let _ = write!(
+        xml,
+        "darktable:xmp_version=\"5\" darktable:raw_params=\"0\" darktable:auto_presets_applied=\"1\" darktable:history_end=\"{}\" darktable:iop_order_version=\"{}\">",
+        history.cursor(),
+        history.order().version() as i32
+    );
+    xml.push_str("<darktable:masks_history><rdf:Seq>");
+    for snapshot in history.mask_snapshots() {
+        let mask_num = snapshot.row;
+        for form in &snapshot.forms {
+            let _ = write!(
+                xml,
+                "<rdf:li darktable:mask_num=\"{mask_num}\" darktable:mask_id=\"{}\" darktable:mask_type=\"{}\" darktable:mask_name=\"{}\" darktable:mask_version=\"{}\" darktable:mask_points=\"{}\" darktable:mask_nb=\"{}\" darktable:mask_src=\"{}\"/>",
+                form.id,
+                form.kind,
+                xml_escape(&form.name),
+                form.version,
+                encode_blob(&form.points),
+                form.point_count,
+                encode_blob(&form.source),
+            );
+        }
+    }
+    xml.push_str("</rdf:Seq></darktable:masks_history><darktable:history><rdf:Seq>");
+    for (num, row) in history.rows().iter().enumerate() {
+        let _ = write!(
+            xml,
+            "<rdf:li darktable:num=\"{num}\" darktable:operation=\"{}\" darktable:enabled=\"{}\" darktable:modversion=\"{}\" darktable:params=\"{}\" darktable:multi_name=\"{}\" darktable:multi_name_hand_edited=\"{}\" darktable:multi_priority=\"{}\" darktable:blendop_version=\"{BLEND_VERSION}\" darktable:blendop_params=\"{}\"/>",
+            xml_escape(&row.instance.operation),
+            i32::from(row.enabled),
+            row.version,
+            encode_blob(&row.params),
+            xml_escape(&row.instance_name),
+            i32::from(row.hand_edited),
+            row.instance.priority,
+            encode_blob(&row.blend),
+        );
+    }
+    xml.push_str("</rdf:Seq></darktable:history></rdf:Description></rdf:RDF></x:xmpmeta>");
+    xml
+}
+
+fn encode_blob(bytes: &[u8]) -> String {
+    if bytes.len() > 100 {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).expect("zlib history blob");
+        let compressed = encoder.finish().expect("zlib history blob");
+        let factor = (bytes.len() / compressed.len().max(1) + 1).min(99);
+        format!("gz{factor:02}{}", STANDARD.encode(compressed))
+    } else {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 15) as usize] as char);
+        }
+        out
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            c => escaped.push(c),
+        }
+    }
+    escaped
 }

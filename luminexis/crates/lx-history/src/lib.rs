@@ -15,8 +15,8 @@ pub use defaults::{
     ChromaticAdaptation, DefaultOverrides, DngGainMap, ImageMetadata, LensMatch, RawBuffer,
     WhiteBalance, resolve_defaults,
 };
-pub use order::{IopOrder, OrderVersion};
 pub use masks::{BlendParams, MaskSnapshot, StoredForm};
+pub use order::{IopOrder, OrderVersion};
 pub use presets::{
     FOR_HDR, FOR_LDR, FOR_MATRIX, FOR_NOT_COLOR, FOR_NOT_MONO, FOR_RAW, Preset, PresetSelection,
     select_presets, shipped_presets, shipped_presets_for,
@@ -24,7 +24,7 @@ pub use presets::{
 pub use registry::{
     BLEND_SIZE, BLEND_VERSION, Module, ModuleDefaults, NumberKind, NumericField, modules,
 };
-pub use xmp::{ImportedHistory, ImportedRow, read_xmp};
+pub use xmp::{ImportedHistory, ImportedRow, read_xmp, write_export_xmp};
 
 pub type Result<T> = std::result::Result<T, HistoryError>;
 
@@ -328,7 +328,10 @@ impl History {
                     .import_issues
                     .push(HistoryError::UnknownModule(input.instance.operation));
             }
-            while mask_snapshots.peek().is_some_and(|snapshot| snapshot.row == index) {
+            while mask_snapshots
+                .peek()
+                .is_some_and(|snapshot| snapshot.row == index)
+            {
                 let mut snapshot = mask_snapshots.next().unwrap();
                 if history.rows.len() > old_len {
                     snapshot.row = old_len;
@@ -403,6 +406,12 @@ impl History {
 
     pub fn rows(&self) -> &[HistoryRow] {
         &self.rows
+    }
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+    pub fn mask_snapshots(&self) -> &[MaskSnapshot] {
+        &self.mask_snapshots
     }
     pub fn active_rows(&self) -> &[HistoryRow] {
         &self.rows[..self.cursor]
@@ -525,7 +534,12 @@ impl History {
         Ok(Instance::new(operation, priority))
     }
 
-    fn append_instance(&mut self, id: Instance, defaults: ModuleDefaults, name: String) -> Result<()> {
+    fn append_instance(
+        &mut self,
+        id: Instance,
+        defaults: ModuleDefaults,
+        name: String,
+    ) -> Result<()> {
         for row in &mut self.rows {
             if let Some(position) = self.order.position(&row.instance) {
                 row.iop_order = position;
@@ -549,7 +563,8 @@ impl History {
         blend: &BlendParams,
         forms: &[StoredForm],
     ) -> Result<Instance> {
-        let module = modules().get(operation)
+        let module = modules()
+            .get(operation)
             .ok_or_else(|| HistoryError::UnknownModule(operation.into()))?;
         if !module.allows_multiple_instances() || module.flags & (1 << 1) == 0 {
             return Err(HistoryError::NoAdditionalInstance(operation.into()));
@@ -576,15 +591,20 @@ impl History {
             }
         }
         if blend.mask_mode & BlendParams::UNIFORM == 0
-            || (drawn && (module.flags & (1 << 10) != 0 || blend.form_id <= 0
-                || !snapshot.iter().any(|form| form.id == blend.form_id)))
+            || (drawn
+                && (module.flags & (1 << 10) != 0
+                    || blend.form_id <= 0
+                    || !snapshot.iter().any(|form| form.id == blend.form_id)))
             || raster != blend.raster_source.is_some()
         {
             return Err(HistoryError::InvalidMaskReference);
         }
         if let Some(source) = &blend.raster_source {
             let base = self.order.position(&Instance::base(operation));
-            let position = self.order.position(source).ok_or(HistoryError::InvalidMaskReference)?;
+            let position = self
+                .order
+                .position(source)
+                .ok_or(HistoryError::InvalidMaskReference)?;
             if !base.is_some_and(|base| position <= base)
                 || !self.effective(source)?.enabled
                 || self.blend_params(source)?.mask_mode & BlendParams::UNIFORM == 0
@@ -629,7 +649,8 @@ impl History {
 
     fn append(&mut self, row: HistoryRow) {
         self.rows.truncate(self.cursor);
-        self.mask_snapshots.retain(|snapshot| snapshot.row < self.cursor);
+        self.mask_snapshots
+            .retain(|snapshot| snapshot.row < self.cursor);
         self.live_writes.remove(&row.instance);
         self.rows.push(row);
         self.cursor = self.rows.len();
@@ -692,9 +713,19 @@ impl History {
     }
 
     /// Append a parameter edit to the selected instance, preserving its blend and name.
-    pub fn set_instance_param(&mut self, instance: &Instance, field: &str, value: f64) -> Result<()> {
-        let mut row = self.active_rows().iter().rev().find(|row| row.instance == *instance)
-            .cloned().ok_or_else(|| HistoryError::MissingHistory(instance.operation.clone()))?;
+    pub fn set_instance_param(
+        &mut self,
+        instance: &Instance,
+        field: &str,
+        value: f64,
+    ) -> Result<()> {
+        let mut row = self
+            .active_rows()
+            .iter()
+            .rev()
+            .find(|row| row.instance == *instance)
+            .cloned()
+            .ok_or_else(|| HistoryError::MissingHistory(instance.operation.clone()))?;
         row.params = self.effective(instance)?.params;
         Self::field(&instance.operation, field)?.write(&mut row.params, value)?;
         self.append(row);

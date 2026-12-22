@@ -140,9 +140,12 @@ impl ThumbnailCache {
         }
     }
     pub fn path_for(&self, request: &ThumbnailRequest) -> PathBuf {
-        self.store.join(request.size.edge().to_string()).join(format!(
-            "{}-{}.jpg", request.file.hash, request.file.metadata.orientation
-        ))
+        self.store
+            .join(request.size.edge().to_string())
+            .join(format!(
+                "{}-{}.jpg",
+                request.file.hash, request.file.metadata.orientation
+            ))
     }
     pub fn generate(&self, request: &ThumbnailRequest) -> Result<Thumbnail> {
         let f = &request.file;

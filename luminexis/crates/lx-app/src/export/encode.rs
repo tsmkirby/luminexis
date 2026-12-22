@@ -1,7 +1,7 @@
 use super::{
     Format, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings,
     TiffCompression, TiffDepth, check_cancelled,
-    exif::{Exif, Ifd},
+    exif::{Exif, INTEROP, Ifd, Value as ExifValue},
     iptc::Iptc,
 };
 use flate2::{Compression as ZlibLevel, write::ZlibEncoder};
@@ -146,10 +146,26 @@ pub(super) fn write(
             };
             let mut encoder = TiffEncoder::new(&mut writer)?.with_compression(compression);
             let (photo, gps) = if let Some(exif) = &camera_exif {
+                let mut photo_ifd = exif.photo.clone();
+                if !exif.interop.is_empty() {
+                    let mut directory = encoder.extra_directory()?;
+                    write_exif_ifd(&mut directory, &exif.interop, false)?;
+                    photo_ifd.insert(
+                        INTEROP,
+                        ExifValue {
+                            kind: 4,
+                            bytes: directory
+                                .finish_with_offsets()?
+                                .offset
+                                .to_ne_bytes()
+                                .to_vec(),
+                        },
+                    );
+                }
                 let mut directory = encoder.extra_directory()?;
                 write_exif_ifd(
                     &mut directory,
-                    &exif.photo,
+                    &photo_ifd,
                     compression == Compression::Uncompressed,
                 )?;
                 let photo = directory.finish_with_offsets()?.offset;
@@ -218,7 +234,15 @@ pub(super) fn write(
                         )?;
                     }
                     if let Some(exif) = &camera_exif {
-                        write_exif_ifd(dir, &exif.image, false)?;
+                        let mut image = exif.image.clone();
+                        for tag in [
+                            0x00fe, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x0111, 0x0112, 0x0115,
+                            0x0116, 0x0117, 0x011a, 0x011b, 0x011c, 0x0128, 0x0214, 0x8769, 0x8825,
+                            0x02bc, 700, 33723,
+                        ] {
+                            image.remove(&tag);
+                        }
+                        write_exif_ifd(dir, &image, false)?;
                         if let Some(photo) = photo {
                             dir.write_tag(Tag::ExifDirectory, photo)?;
                         }

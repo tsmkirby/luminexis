@@ -223,7 +223,12 @@ impl Exiv2 {
             }
         }
         let out = self.run(&["-PEkv"], path)?;
-        finish_metadata(path, parse_metadata(&out.stdout), out.status.success(), &out.stderr)
+        finish_metadata(
+            path,
+            parse_metadata(&out.stdout),
+            out.status.success(),
+            &out.stderr,
+        )
     }
 }
 
@@ -425,20 +430,38 @@ fn parse_metadata(stdout: &[u8]) -> PhotoMetadata {
             .or_else(|| num("Exif.Image.ImageLength"))
             .unwrap_or(0.) as u32,
         orientation: num("Exif.Image.Orientation").unwrap_or(1.) as u8,
-        gps: gps_angle(get("Exif.GPSInfo.GPSLatitude"), get("Exif.GPSInfo.GPSLatitudeRef"), "N", "S")
-            .zip(gps_angle(get("Exif.GPSInfo.GPSLongitude"), get("Exif.GPSInfo.GPSLongitudeRef"), "E", "W"))
-            .and_then(|(lat, lon)| Coordinate::new(lat, lon)),
+        gps: gps_angle(
+            get("Exif.GPSInfo.GPSLatitude"),
+            get("Exif.GPSInfo.GPSLatitudeRef"),
+            "N",
+            "S",
+        )
+        .zip(gps_angle(
+            get("Exif.GPSInfo.GPSLongitude"),
+            get("Exif.GPSInfo.GPSLongitudeRef"),
+            "E",
+            "W",
+        ))
+        .and_then(|(lat, lon)| Coordinate::new(lat, lon)),
     }
 }
 fn gps_angle(value: &str, direction: &str, positive: &str, negative: &str) -> Option<f64> {
-    let sign = if direction == positive { 1. } else if direction == negative { -1. } else { return None };
+    let sign = if direction == positive {
+        1.
+    } else if direction == negative {
+        -1.
+    } else {
+        return None;
+    };
     let mut parts = value.split_whitespace();
     let degrees = rational(parts.next()?)?;
     let minutes = rational(parts.next()?)?;
     let seconds = rational(parts.next()?)?;
-    (parts.next().is_none() && degrees >= 0. && (0.0..60.0).contains(&minutes)
+    (parts.next().is_none()
+        && degrees >= 0.
+        && (0.0..60.0).contains(&minutes)
         && (0.0..60.0).contains(&seconds))
-        .then_some(sign * (degrees + minutes / 60. + seconds / 3600.))
+    .then_some(sign * (degrees + minutes / 60. + seconds / 3600.))
 }
 fn rational(s: &str) -> Option<f64> {
     if let Some((a, b)) = s.split_once('/') {

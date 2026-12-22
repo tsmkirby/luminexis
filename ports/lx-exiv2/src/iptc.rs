@@ -4,6 +4,8 @@
 
 //! IPTC Information Interchange Model datasets and their binary encoding.
 
+use crate::metadata::MetadataKey;
+use crate::value::{ByteOrder, TypeId, Value, ValueError};
 use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
@@ -52,6 +54,13 @@ impl IptcKey {
         datasets()
             .iter()
             .find(|ds| ds.record == self.record && ds.tag == self.tag)
+    }
+}
+
+impl MetadataKey for IptcKey {
+    fn default_type(&self) -> TypeId {
+        self.dataset()
+            .map_or(TypeId::STRING, |dataset| TypeId(dataset.kind as u32))
     }
 }
 
@@ -115,7 +124,7 @@ impl FromStr for IptcKey {
 pub struct IptcDatum {
     key: IptcKey,
     kind: IptcType,
-    bytes: Vec<u8>,
+    value: Value,
 }
 
 impl IptcDatum {
@@ -123,15 +132,9 @@ impl IptcDatum {
         let kind = key
             .dataset()
             .map_or(IptcType::String, |dataset| dataset.kind);
-        let normalized = match kind {
-            IptcType::Date => normalize_date(bytes),
-            IptcType::Time => normalize_time(bytes),
-            IptcType::Short => Some(bytes[..bytes.len() / 2 * 2].to_vec()),
-            IptcType::String | IptcType::Undefined => Some(bytes.to_vec()),
-        };
-        match normalized {
-            Some(bytes) => Self { key, kind, bytes },
-            None => Self::from_string(key, bytes.to_vec()),
+        match Value::from_bytes(TypeId(kind as u32), bytes, ByteOrder::Big) {
+            Ok(value) => Self { key, kind, value },
+            Err(_) => Self::from_string(key, bytes.to_vec()),
         }
     }
 
@@ -139,7 +142,7 @@ impl IptcDatum {
         Self {
             key,
             kind: IptcType::String,
-            bytes,
+            value: Value::from_string_bytes(bytes),
         }
     }
 
@@ -152,62 +155,29 @@ impl IptcDatum {
     }
 
     pub fn count(&self) -> usize {
-        match self.kind {
-            IptcType::Short => self.bytes.len() / 2,
-            _ => self.bytes.len(),
-        }
+        self.value.count()
     }
 
     /// The bytes emitted by Exiv2 value copying in big-endian order.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.value
+            .stored_bytes()
+            .expect("IIM values use byte storage")
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn set_text(&mut self, bytes: &[u8]) -> Result<(), ValueError> {
+        self.value.read_text(bytes)
     }
 
     /// Printed value as bytes, preserving non-UTF-8 IPTC text and embedded NULs.
     pub fn printed(&self) -> Cow<'_, [u8]> {
-        match self.kind {
-            IptcType::String => Cow::Borrowed(&self.bytes),
-            IptcType::Date => Cow::Owned(
-                [
-                    &self.bytes[..4],
-                    b"-",
-                    &self.bytes[4..6],
-                    b"-",
-                    &self.bytes[6..],
-                ]
-                .concat(),
-            ),
-            IptcType::Time => Cow::Owned(
-                [
-                    &self.bytes[..2],
-                    b":",
-                    &self.bytes[2..4],
-                    b":",
-                    &self.bytes[4..9],
-                    b":",
-                    &self.bytes[9..],
-                ]
-                .concat(),
-            ),
-            IptcType::Short => Cow::Owned(
-                self.bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| u16::from_be_bytes(*pair).to_string())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .into_bytes(),
-            ),
-            IptcType::Undefined => Cow::Owned(
-                self.bytes
-                    .iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .into_bytes(),
-            ),
-        }
+        self.value
+            .to_string()
+            .expect("IIM value formatting is infallible")
     }
 }
 
@@ -302,7 +272,7 @@ impl IptcData {
         order.sort_by_key(|entry| entry.key.record);
         let mut bytes = Vec::new();
         for entry in order {
-            let size = entry.bytes.len();
+            let size = entry.as_bytes().len();
             bytes.extend_from_slice(&[MARKER, entry.key.record as u8, entry.key.tag as u8]);
             if size > 32767 {
                 bytes.extend_from_slice(&0x8004u16.to_be_bytes());
@@ -310,7 +280,7 @@ impl IptcData {
             } else {
                 bytes.extend_from_slice(&(size as u16).to_be_bytes());
             }
-            bytes.extend_from_slice(&entry.bytes);
+            bytes.extend_from_slice(entry.as_bytes());
         }
         Ok(bytes)
     }
@@ -356,16 +326,25 @@ fn digits(bytes: &[u8]) -> Option<u8> {
     }
 }
 
-fn normalize_date(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn read_date(date: &mut [u8], bytes: &[u8]) -> Option<()> {
     let (month, day) = match bytes {
         [_, _, _, _, b'-', _, _, b'-', _, _, ..] => (&bytes[5..7], &bytes[8..10]),
         [_, _, _, _, _, _, _, _] => (&bytes[4..6], &bytes[6..8]),
         _ => return None,
     };
-    if !bytes[..4].iter().all(u8::is_ascii_digit) || digits(month)? > 12 || digits(day)? > 31 {
+    if !bytes[..4].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    Some([&bytes[..4], month, day].concat())
+    date[..4].copy_from_slice(&bytes[..4]);
+    let month_number = digits(month)?;
+    date[4..6].copy_from_slice(month);
+    let day_number = digits(day)?;
+    date[6..].copy_from_slice(day);
+    if month_number > 12 || day_number > 31 {
+        date[4..].copy_from_slice(b"0000");
+        return None;
+    }
+    Some(())
 }
 
 // The source uses std::stoi, which accepts a decimal prefix of each field.
@@ -388,7 +367,7 @@ fn stoi(bytes: &[u8]) -> Option<i32> {
         })
 }
 
-fn normalize_time(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn normalize_time(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 2
         || !bytes
             .iter()

@@ -4,6 +4,7 @@
 #include <exiv2/exiv2.hpp>
 
 #include <chrono>
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -31,7 +32,7 @@ static std::string hex(const Exiv2::byte* data, size_t size) {
 
 template <typename Data>
 static void dump_data(char family, const Data& data, Exiv2::ByteOrder order,
-                      const Exiv2::ExifData* context = nullptr) {
+                      const Exiv2::ExifData* context = nullptr, bool model = false) {
   for (const auto& entry : data) {
     std::vector<Exiv2::byte> bytes(entry.size());
     size_t copied = 0;
@@ -46,19 +47,69 @@ static void dump_data(char family, const Data& data, Exiv2::ByteOrder order,
     std::cout << family << '\t' << hex(entry.key()) << '\t' << entry.typeId() << '\t'
               << entry.count() << '\t' << hex(bytes.data(), copied) << '\t'
               << hex(entry.toString()) << '\t' << hex(entry.print(context)) << '\n';
+    if (!model) continue;
+    const auto& value = entry.value();
+    if (dynamic_cast<const Exiv2::CommentValue*>(&value)) {
+      std::cout << "MODEL\t" << Exiv2::comment << '\n';
+    } else if constexpr (std::is_same_v<Data, Exiv2::XmpData>) {
+      std::cout << "MODEL\t" << value.typeId() << '\t'
+                << hex(Exiv2::XmpProperties::ns(entry.groupName()));
+      if (const auto* array = dynamic_cast<const Exiv2::XmpArrayValue*>(&value)) {
+        for (size_t index = 0; index < array->count(); ++index)
+          std::cout << '\t' << hex(array->toString(index));
+      } else if (const auto* alt = dynamic_cast<const Exiv2::LangAltValue*>(&value)) {
+        for (const auto& [lang, item] : alt->value_)
+          std::cout << '\t' << hex("lang=" + lang + " " + item);
+      }
+      std::cout << '\n';
+    }
   }
 }
 
-static void dump_image(const char* path) {
+static void dump_image(const char* path, bool model) {
   auto image = Exiv2::ImageFactory::open(path);
   image->readMetadata();
   const auto order = image->byteOrder();
   std::cout << "IMAGE\t" << static_cast<int>(image->imageType()) << '\t' << order << '\n';
   dump_data('E', image->exifData(), order == Exiv2::invalidByteOrder ? Exiv2::bigEndian : order,
-            &image->exifData());
-  dump_data('I', image->iptcData(), Exiv2::bigEndian);
-  dump_data('X', image->xmpData(), Exiv2::bigEndian);
+            &image->exifData(), model);
+  dump_data('I', image->iptcData(), Exiv2::bigEndian, nullptr, model);
+  dump_data('X', image->xmpData(), Exiv2::bigEndian, nullptr, model);
   std::cout << "PACKET\t" << hex(image->xmpPacket()) << '\n';
+}
+
+static void dump_tiff(const char* path) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) throw std::runtime_error("could not open TIFF fixture");
+  const std::vector<Exiv2::byte> bytes{std::istreambuf_iterator<char>(input), {}};
+  Exiv2::ExifData exif;
+  Exiv2::IptcData iptc;
+  Exiv2::XmpData xmp;
+  const auto order = Exiv2::TiffParser::decode(exif, iptc, xmp, bytes.data(), bytes.size());
+  std::cout << "TIFF\t" << order << '\n';
+  dump_data('E', exif, order, &exif);
+}
+
+static void replace_tiff(const char* path, const char* key, const char* text, bool rebuild) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input) throw std::runtime_error("could not open TIFF write fixture");
+  std::vector<Exiv2::byte> bytes{std::istreambuf_iterator<char>(input), {}};
+  input.close();
+  Exiv2::ExifData exif;
+  Exiv2::IptcData iptc;
+  Exiv2::XmpData xmp;
+  const auto order = Exiv2::TiffParser::decode(exif, iptc, xmp, bytes.data(), bytes.size());
+  if (exif[key].setValue(text) != 0) throw std::runtime_error("invalid replacement text");
+  Exiv2::MemIo scratch;
+  const auto method = Exiv2::TiffParser::encode(scratch, bytes.data(), bytes.size(), order, exif, iptc, xmp);
+  if (method != (rebuild ? Exiv2::wmIntrusive : Exiv2::wmNonIntrusive))
+    throw std::runtime_error("unexpected TIFF write method");
+  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  if (rebuild)
+    output.write(reinterpret_cast<const char*>(scratch.mmap()), scratch.size());
+  else
+    output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  if (!output) throw std::runtime_error("could not write TIFF fixture copy");
 }
 
 static void write_fixture(const char* path, std::string_view operation) {
@@ -212,6 +263,104 @@ static void iptc_datasets() {
   }
 }
 
+static std::string unhex(std::string_view hex_bytes) {
+  std::string bytes;
+  for (size_t offset = 0; offset < hex_bytes.size(); offset += 2)
+    bytes += static_cast<char>(std::stoi(std::string(hex_bytes.substr(offset, 2)), nullptr, 16));
+  return bytes;
+}
+
+template <typename Function>
+static void conversion(const Exiv2::Value& value, Function convert) {
+  std::cout << '\t';
+  try {
+    const auto result = convert();
+    std::cout << result << ':' << value.ok();
+  } catch (const std::out_of_range&) {
+    std::cout << '-';
+  }
+}
+
+static void value_trace() {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    std::istringstream words(line);
+    unsigned id = 0;
+    words >> id;
+    auto type = static_cast<Exiv2::TypeId>(id);
+    const char* name = Exiv2::TypeInfo::typeName(type);
+    auto value = Exiv2::Value::create(type);
+    std::cout << id << '\t' << (name ? name : "") << '\t' << Exiv2::TypeInfo::typeSize(type)
+              << '\t' << Exiv2::TypeInfo::typeId(name ? name : "");
+    std::string operation;
+    while (words >> operation) {
+      const auto input = unhex(std::string_view(operation).substr(1));
+      int status;
+      if (operation[0] == 't') {
+        status = value->read(input);
+      } else if (operation[0] == 'a') {
+        status = value->setDataArea(reinterpret_cast<const Exiv2::byte*>(input.data()), input.size());
+      } else {
+        const auto order = operation[0] == 'l' ? Exiv2::littleEndian : Exiv2::bigEndian;
+        status = value->read(reinterpret_cast<const Exiv2::byte*>(input.data()), input.size(), order);
+      }
+      std::cout << '\t' << status;
+    }
+    std::cout << '\t' << value->typeId() << '\t' << value->count() << '\t' << value->size();
+    const auto area = value->dataArea();
+    std::cout << '\t' << hex(area.c_data(), area.size());
+    for (auto order : {Exiv2::bigEndian, Exiv2::littleEndian}) {
+      std::vector<Exiv2::byte> output(value->size() + 1);
+      const auto size = value->copy(output.data(), order);
+      std::cout << '\t' << hex(output.data(), size);
+    }
+    std::cout << '\t' << hex(value->toString());
+    for (size_t index : {size_t{0}, value->count() ? value->count() - 1 : size_t{0}, value->count()}) {
+      conversion(*value, [&] { return hex(value->toString(index)); });
+      conversion(*value, [&] { return value->toInt64(index); });
+      conversion(*value, [&] { return value->toUint32(index); });
+      conversion(*value, [&] { return std::bit_cast<uint32_t>(value->toFloat(index)); });
+      conversion(*value, [&] {
+        const auto ratio = value->toRational(index);
+        return std::to_string(ratio.first) + "/" + std::to_string(ratio.second);
+      });
+    }
+    std::cout << '\n';
+  }
+}
+
+static void metadata_tables() {
+  std::string family, group;
+  while (std::cin >> family >> group) {
+    if (family == "E") {
+      const auto* tags = Exiv2::ExifTags::tagList(group);
+      const auto* ifd = Exiv2::ExifTags::ifdName(group);
+      if (!tags) throw std::runtime_error("missing EXIF group " + group);
+      for (auto tag = tags; tag->tag_ != 0xffff; ++tag) {
+        const Exiv2::ExifKey key(tag->tag_, group);
+        std::cout << family << '\t' << group << '\t' << ifd << '\t' << tag->tag_ << '\t'
+                  << static_cast<unsigned>(tag->ifdId_) << '\t' << static_cast<unsigned>(tag->sectionId_)
+                  << '\t' << tag->typeId_ << '\t' << tag->count_ << '\t' << hex(tag->name_)
+                  << '\t' << hex(tag->title_) << '\t' << hex(tag->desc_) << '\t' << key.key() << '\n';
+      }
+      const Exiv2::ExifKey unknown(0xffff, group);
+      std::cout << family << '\t' << group << "\tUNKNOWN\t" << unknown.key()
+                << '\t' << unknown.defaultTypeId() << '\t' << Exiv2::ExifTags::defaultCount(unknown) << '\n';
+    } else if (family == "X") {
+      const auto* properties = Exiv2::XmpProperties::propertyList(group);
+      std::cout << family << '\t' << group << '\t' << hex(Exiv2::XmpProperties::ns(group))
+                << '\t' << hex(Exiv2::XmpProperties::nsDesc(group)) << '\n';
+      for (auto item = properties; item && item->name_; ++item) {
+        const Exiv2::XmpKey key(group, item->name_);
+        std::cout << family << '\t' << group << '\t' << hex(item->name_)
+                  << '\t' << hex(item->title_) << '\t' << hex(item->xmpValueType_)
+                  << '\t' << item->typeId_ << '\t' << (item->xmpCategory_ == Exiv2::xmpExternal)
+                  << '\t' << hex(item->desc_) << '\t' << key.key() << '\n';
+      }
+    }
+  }
+}
+
 static void time_memory() {
   const std::vector<Exiv2::byte> source(4096, 173);
   std::vector<Exiv2::byte> output(4096);
@@ -250,6 +399,23 @@ static void time_iptc() {
             << calls << '\t' << checksum << '\n';
 }
 
+static void time_value() {
+  constexpr size_t calls = 100000;
+  const std::vector<Exiv2::byte> source{0x20, 0, 0, 0, 3, 0, 0, 0, 0x24, 0, 0, 0, 2, 0, 0, 0};
+  auto value = Exiv2::Value::create(Exiv2::unsignedRational);
+  std::vector<Exiv2::byte> output(source.size());
+  size_t checksum = 0;
+  const auto start = std::chrono::steady_clock::now();
+  for (size_t i = 0; i < calls; ++i) {
+    value->read(source.data(), source.size(), Exiv2::littleEndian);
+    value->copy(output.data(), Exiv2::bigEndian);
+    checksum += value->toUint32(i % 2) + value->toString().size() + output[i % output.size()];
+  }
+  const auto time = std::chrono::steady_clock::now() - start;
+  std::cout << std::chrono::duration_cast<std::chrono::nanoseconds>(time).count() << '\t'
+            << calls << '\t' << checksum << '\n';
+}
+
 int main(int argc, char** argv) {
   try {
     if (argc == 2 && std::string_view(argv[1]) == "identity") {
@@ -258,8 +424,14 @@ int main(int argc, char** argv) {
       if (!module || !GetModuleFileNameW(module, path, 32768)) return 1;
       std::wcout << path << L'\n';
       std::cout << Exiv2::versionString() << '\n';
-    } else if (argc == 3 && std::string_view(argv[1]) == "dump") {
-      dump_image(argv[2]);
+    } else if (argc == 3 && (std::string_view(argv[1]) == "dump" || std::string_view(argv[1]) == "dump-model")) {
+      dump_image(argv[2], std::string_view(argv[1]) == "dump-model");
+    } else if (argc == 3 && std::string_view(argv[1]) == "tiff") {
+      dump_tiff(argv[2]);
+    } else if (argc == 5 && std::string_view(argv[1]) == "replace-tiff") {
+      replace_tiff(argv[2], argv[3], argv[4], false);
+    } else if (argc == 5 && std::string_view(argv[1]) == "rebuild-tiff") {
+      replace_tiff(argv[2], argv[3], argv[4], true);
     } else if (argc == 3 && std::string_view(argv[1]) == "trace") {
       stream_trace(argv[2]);
     } else if (argc == 5 && std::string_view(argv[1]) == "transfer") {
@@ -272,10 +444,16 @@ int main(int argc, char** argv) {
       iptc_trace(argv[2]);
     } else if (argc == 2 && std::string_view(argv[1]) == "datasets") {
       iptc_datasets();
+    } else if (argc == 2 && std::string_view(argv[1]) == "values") {
+      value_trace();
+    } else if (argc == 2 && std::string_view(argv[1]) == "metadata-tables") {
+      metadata_tables();
     } else if (argc == 2 && std::string_view(argv[1]) == "time") {
       time_memory();
     } else if (argc == 2 && std::string_view(argv[1]) == "time-iptc") {
       time_iptc();
+    } else if (argc == 2 && std::string_view(argv[1]) == "time-value") {
+      time_value();
     } else {
       return 1;
     }

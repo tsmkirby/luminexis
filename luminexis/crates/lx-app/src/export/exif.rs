@@ -1,14 +1,17 @@
-//! Read standard camera EXIF with bounded random access to the original.
+//! Read camera EXIF, including maker notes, for export.
 use super::{Metadata, OutputProfile, Settings};
+use lx_exiv2::tiff::image::decode_exif;
+use lx_exiv2::value::ByteOrder;
 use std::{
     collections::BTreeMap,
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 pub(super) const PHOTO: u16 = 0x8769;
 pub(super) const GPS: u16 = 0x8825;
+pub(super) const INTEROP: u16 = 0xa005;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Order {
@@ -45,6 +48,7 @@ impl Order {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Value {
     pub kind: u16,
     // Values use native order. Rational components are stored as two independent u32s.
@@ -57,6 +61,332 @@ pub(super) struct Exif {
     pub image: Ifd,
     pub photo: Ifd,
     pub gps: Ifd,
+    pub interop: Ifd,
+}
+
+fn skip_image_tag(tag: u16) -> bool {
+    matches!(
+        tag,
+        0x00fe
+            | 0x00ff
+            | 0x0100
+            | 0x0101
+            | 0x0102
+            | 0x0103
+            | 0x0106
+            | 0x0107
+            | 0x010a
+            | 0x0111
+            | 0x0115
+            | 0x0116
+            | 0x0117
+            | 0x011c
+            | 0x0122
+            | 0x0140
+            | 0x0141
+            | 0x0142
+            | 0x0144
+            | 0x0145
+            | 0x014a
+            | 0x8769
+            | 0x013b
+            | 0x02bc
+            | 0x8825
+            | 0x83bb
+            | 0x828d
+            | 0x828e
+            | 0x8649
+            | 0x8824
+            | 0x9211
+            | 0x9212
+            | 0x9215
+            | 0x9216
+            | 0xc612
+            | 0xc613
+            | 0xc614
+            | 0xc61d
+            | 0xc61e
+            | 0xc61f
+            | 0xc620
+            | 0xc621
+            | 0xc622
+            | 0xc623
+            | 0xc624
+            | 0xc625
+            | 0xc626
+            | 0xc627
+            | 0xc628
+            | 0xc629
+            | 0xc62a
+            | 0xc62b
+            | 0xc62c
+            | 0xc62d
+            | 0xc62e
+            | 0xc62f
+            | 0xc630
+            | 0xc631
+            | 0xc632
+            | 0xc633
+            | 0xc634
+            | 0xc635
+            | 0xc65a
+            | 0xc65b
+            | 0xc65c
+            | 0xc65d
+            | 0xc68b
+            | 0xc68c
+            | 0xc68d
+            | 0xc68e
+            | 0xc68f
+            | 0xc690
+            | 0xc691
+            | 0xc692
+            | 0xc693
+            | 0xc6f3
+            | 0xc6f4
+            | 0xc6f5
+            | 0xc6f6
+            | 0xc6f7
+            | 0xc6f8
+            | 0xc6f9
+            | 0xc6fa
+            | 0xc6fb
+            | 0xc6fc
+            | 0xc740
+            | 0xc741
+            | 0xc74e
+            | 0xc761
+    )
+}
+
+fn skip_photo_tag(tag: u16) -> bool {
+    matches!(
+        tag,
+        0x8828
+            | 0x9102
+            | 0x9211
+            | 0x9212
+            | 0x9214
+            | 0x9215
+            | 0x9286
+            | 0xa20c
+            | 0xa217
+            | 0xa302
+            | 0xa40b
+    )
+}
+
+fn from_datum(datum: &lx_exiv2::metadata::ExifDatum) -> Option<Value> {
+    let value = datum.value()?;
+    let kind = u16::try_from(value.type_id().0).ok()?;
+    if tiff_width(kind).is_none() {
+        return None;
+    }
+    let mut bytes = value.copy(ByteOrder::Little).into_owned();
+    if NATIVE != Order::Little {
+        if let Some((_, word)) = tiff_width(kind) {
+            swap_words(&mut bytes, word, Order::Little);
+        }
+    }
+    Some(Value { kind, bytes })
+}
+
+fn decode_export_ifds(bytes: &[u8]) -> Option<(Ifd, Ifd, Ifd, Ifd)> {
+    let decoded = decode_exif(bytes).ok()?;
+    let mut image = Ifd::new();
+    let mut photo = Ifd::new();
+    let mut gps = Ifd::new();
+    let mut interop = Ifd::new();
+    decoded.visit_exif(|datum| {
+        let Some(value) = from_datum(datum) else {
+            return;
+        };
+        let group = datum.key().group().name;
+        let tag = datum.key().tag();
+        match group {
+            "Image" | "Image2" | "Image3" if !skip_image_tag(tag) && !image.contains_key(&tag) => {
+                image.insert(tag, value);
+            }
+            "Photo" if !skip_photo_tag(tag) && !photo.contains_key(&tag) => {
+                photo.insert(tag, value);
+            }
+            "GPSInfo" | "Gps" if !gps.contains_key(&tag) => {
+                gps.insert(tag, value);
+            }
+            "Iop" if !interop.contains_key(&tag) => {
+                interop.insert(tag, value);
+            }
+            "SubImage1" if matches!(tag, 0x7032 | 0x7035 | 0x7037) && !image.contains_key(&tag) => {
+                image.insert(tag, value);
+            }
+            _ => {}
+        }
+    });
+    if let Some(note) = photo.get(&0x927c).cloned() {
+        let make = image.get(&0x010f).map(|value| value.bytes.as_slice());
+        photo.insert(
+            0x927c,
+            Value {
+                kind: note.kind,
+                bytes: compact_maker_note(make, note.bytes),
+            },
+        );
+    }
+    if image.is_empty() && photo.is_empty() && gps.is_empty() {
+        None
+    } else {
+        Some((image, photo, gps, interop))
+    }
+}
+
+/// Drop embedded preview JPEGs from maker notes so the export blob matches
+/// darktable's rewritten MakerNote and still fits in a JPEG APP1 segment.
+fn compact_maker_note(make: Option<&[u8]>, note: Vec<u8>) -> Vec<u8> {
+    if make.is_some_and(|make| make.starts_with(b"NIKON")) {
+        if let Some(stripped) = strip_nikon_preview(&note) {
+            return stripped;
+        }
+    }
+    note
+}
+
+fn strip_nikon_preview(note: &[u8]) -> Option<Vec<u8>> {
+    if note.len() < 18 || !note.starts_with(b"Nikon\0") {
+        return None;
+    }
+    let tiff = 10usize;
+    let order = match note.get(tiff..tiff + 4)? {
+        b"II*\0" => Order::Little,
+        b"MM\0*" => Order::Big,
+        _ => return None,
+    };
+    let ifd =
+        tiff.checked_add(order.u32(note.get(tiff + 4..tiff + 8)?.try_into().ok()?) as usize)?;
+    let preview = nikon_preview_ifd(note, order, tiff, ifd)?;
+    let (jpeg_rel, jpeg_len) = preview_jpeg(note, order, preview)?;
+    let jpeg_abs = tiff.checked_add(jpeg_rel)?;
+    let jpeg_end = jpeg_abs.checked_add(jpeg_len)?;
+    if jpeg_len == 0 || jpeg_end > note.len() {
+        return None;
+    }
+    let mut stripped = Vec::with_capacity(note.len() - jpeg_len);
+    stripped.extend_from_slice(&note[..jpeg_abs]);
+    stripped.extend_from_slice(&note[jpeg_end..]);
+    relocate_nikon_offsets(&mut stripped, order, tiff, ifd, jpeg_rel, jpeg_len)?;
+    drop_preview_jpeg_offset(&mut stripped, order, tiff, ifd)?;
+    Some(stripped)
+}
+
+fn drop_preview_jpeg_offset(note: &mut [u8], order: Order, tiff: usize, ifd: usize) -> Option<()> {
+    let preview = nikon_preview_ifd(note, order, tiff, ifd)?;
+    let count = usize::from(order.u16(note.get(preview..preview + 2)?.try_into().ok()?));
+    let mut kept = Vec::new();
+    for index in 0..count {
+        let entry = preview + 2 + index * 12;
+        let tag = order.u16(note.get(entry..entry + 2)?.try_into().ok()?);
+        if tag != 0x0201 {
+            kept.extend_from_slice(note.get(entry..entry + 12)?);
+        }
+    }
+    let next = note
+        .get(preview + 2 + count * 12..preview + 6 + count * 12)
+        .unwrap_or(&[0, 0, 0, 0]);
+    let mut rewritten = Vec::with_capacity(2 + kept.len() + 4);
+    rewritten.extend_from_slice(&order.encode_u16((kept.len() / 12) as u16));
+    rewritten.extend_from_slice(&kept);
+    rewritten.extend_from_slice(next);
+    note[preview..preview + rewritten.len()].copy_from_slice(&rewritten);
+    Some(())
+}
+
+fn nikon_preview_ifd(note: &[u8], order: Order, tiff: usize, ifd: usize) -> Option<usize> {
+    let count = usize::from(order.u16(note.get(ifd..ifd + 2)?.try_into().ok()?));
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        let tag = order.u16(note.get(entry..entry + 2)?.try_into().ok()?);
+        if tag == 0x0011 {
+            let offset = order.u32(note.get(entry + 8..entry + 12)?.try_into().ok()?) as usize;
+            return tiff.checked_add(offset);
+        }
+    }
+    None
+}
+
+fn preview_jpeg(note: &[u8], order: Order, preview: usize) -> Option<(usize, usize)> {
+    let count = usize::from(order.u16(note.get(preview..preview + 2)?.try_into().ok()?));
+    let mut offset = None;
+    let mut length = None;
+    for index in 0..count {
+        let entry = preview + 2 + index * 12;
+        let tag = order.u16(note.get(entry..entry + 2)?.try_into().ok()?);
+        let value = order.u32(note.get(entry + 8..entry + 12)?.try_into().ok()?) as usize;
+        match tag {
+            0x0201 => offset = Some(value),
+            0x0202 => length = Some(value),
+            _ => {}
+        }
+    }
+    Some((offset?, length?))
+}
+
+fn relocate_nikon_offsets(
+    note: &mut [u8],
+    order: Order,
+    tiff: usize,
+    ifd: usize,
+    jpeg_rel: usize,
+    jpeg_len: usize,
+) -> Option<()> {
+    relocate_ifd_offsets(note, order, tiff, ifd, jpeg_rel, jpeg_len)?;
+    if let Some(preview) = nikon_preview_ifd(note, order, tiff, ifd) {
+        relocate_ifd_offsets(note, order, tiff, preview, jpeg_rel, jpeg_len)?;
+    }
+    Some(())
+}
+
+fn relocate_ifd_offsets(
+    note: &mut [u8],
+    order: Order,
+    tiff: usize,
+    ifd: usize,
+    jpeg_rel: usize,
+    jpeg_len: usize,
+) -> Option<()> {
+    let count = usize::from(order.u16(note.get(ifd..ifd + 2)?.try_into().ok()?));
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        let kind = order.u16(note.get(entry + 2..entry + 4)?.try_into().ok()?);
+        let count = order.u32(note.get(entry + 4..entry + 8)?.try_into().ok()?) as usize;
+        let (width, _) = tiff_width(kind)?;
+        let size = count.checked_mul(width)?;
+        if size > 4 {
+            let field = entry + 8;
+            let offset = order.u32(note.get(field..field + 4)?.try_into().ok()?) as usize;
+            if offset > jpeg_rel {
+                let relocated = offset.checked_sub(jpeg_len)?;
+                note[field..field + 4].copy_from_slice(&encode_u32(relocated as u32, order));
+            }
+        }
+        let tag = order.u16(note.get(entry..entry + 2)?.try_into().ok()?);
+        if tag == 0x0011 {
+            let field = entry + 8;
+            let offset = order.u32(note.get(field..field + 4)?.try_into().ok()?) as usize;
+            if offset > jpeg_rel {
+                let relocated = offset.checked_sub(jpeg_len)?;
+                note[field..field + 4].copy_from_slice(&encode_u32(relocated as u32, order));
+            }
+        }
+    }
+    let next_at = ifd + 2 + count * 12;
+    if next_at + 4 <= note.len() {
+        let next = order.u32(note.get(next_at..next_at + 4)?.try_into().ok()?) as usize;
+        if next > jpeg_rel {
+            let relocated = next.checked_sub(jpeg_len)?;
+            note[next_at..next_at + 4].copy_from_slice(&encode_u32(relocated as u32, order));
+        }
+    }
+    let _ = tiff;
+    Some(())
 }
 
 impl Exif {
@@ -67,22 +397,29 @@ impl Exif {
         w: u32,
         h: u32,
     ) -> Option<Self> {
-        let source = Tiff::open(path).and_then(|(mut reader, root)| {
-            let mut image = reader.ifd(root, image_tag)?;
-            let photo = reader.sub_ifd(&mut image, PHOTO, photo_tag);
-            let gps = if !settings.strip_gps && !metadata.gps_override {
-                reader.sub_ifd(&mut image, GPS, |tag| tag <= 0x001f)
-            } else {
-                Ifd::new()
-            };
-            Some((image, photo, gps))
-        });
-        let (mut image, mut photo, mut gps) = source.unwrap_or_default();
+        let source = fs::read(path)
+            .ok()
+            .and_then(|bytes| decode_export_ifds(&bytes));
+        let (mut image, mut photo, mut gps, interop) = source.unwrap_or_default();
+        if settings.strip_gps
+            || metadata.gps_override
+            || !gps.contains_key(&2)
+            || !gps.contains_key(&4)
+        {
+            gps.clear();
+        }
         if metadata.gps_override && !settings.strip_gps {
             if let Some((lat, lon)) = metadata.gps.and_then(|(lat, lon)| {
-                lx_library::Coordinate::new(lat, lon).map(|point| (point.latitude(), point.longitude()))
+                lx_library::Coordinate::new(lat, lon)
+                    .map(|point| (point.latitude(), point.longitude()))
             }) {
-                gps.insert(0, Value { kind: 1, bytes: vec![2, 3, 0, 0] });
+                gps.insert(
+                    0,
+                    Value {
+                        kind: 1,
+                        bytes: vec![2, 3, 0, 0],
+                    },
+                );
                 gps.insert(1, ascii(if lat < 0. { "S" } else { "N" }));
                 gps.insert(2, gps_angle(lat));
                 gps.insert(3, ascii(if lon < 0. { "W" } else { "E" }));
@@ -90,6 +427,8 @@ impl Exif {
             }
         }
         image.remove(&GPS);
+        image.remove(&PHOTO);
+        photo.remove(&INTEROP);
         if image.is_empty() && photo.is_empty() && gps.is_empty() {
             return None;
         }
@@ -105,13 +444,14 @@ impl Exif {
         if !metadata.creator.is_empty() && metadata.creator.is_ascii() {
             image.insert(0x013b, ascii(&metadata.creator));
         }
+        image.insert(0x00fe, long(1));
         image.insert(0x0112, short(1));
         image.insert(0x0128, short(2));
         for tag in [0x011a, 0x011b] {
             image.insert(
                 tag,
                 Value {
-                    kind: 5,
+                    kind: 10,
                     bytes: [settings.ppi, 1]
                         .into_iter()
                         .flat_map(u32::to_ne_bytes)
@@ -141,6 +481,38 @@ impl Exif {
                 },
             );
         }
+        if let Some(value) = photo.get(&0x9291).cloned() {
+            if value.kind == 2 {
+                let digits: String = value
+                    .bytes
+                    .iter()
+                    .copied()
+                    .take_while(|byte| *byte != 0)
+                    .map(char::from)
+                    .collect();
+                if (1..=2).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    let millis = digits.parse::<u32>().unwrap_or(0) * 10;
+                    photo.insert(0x9291, ascii(&format!("{millis:03}")));
+                }
+            }
+        }
+        if let Some(rating) = metadata.rating {
+            image.insert(
+                0x4746,
+                Value {
+                    kind: 9,
+                    bytes: i32::from(rating).saturating_add(1).to_ne_bytes().to_vec(),
+                },
+            );
+        } else {
+            image.insert(
+                0x4746,
+                Value {
+                    kind: 9,
+                    bytes: 1i32.to_ne_bytes().to_vec(),
+                },
+            );
+        }
         let color_space = if settings.profile == OutputProfile::Srgb {
             1
         } else {
@@ -149,7 +521,12 @@ impl Exif {
         photo.insert(0xa001, short(color_space));
         photo.insert(0xa002, long(w));
         photo.insert(0xa003, long(h));
-        Some(Self { image, photo, gps })
+        Some(Self {
+            image,
+            photo,
+            gps,
+            interop,
+        })
     }
 
     pub fn packet(mut self, big_endian: bool) -> Vec<u8> {
@@ -166,11 +543,24 @@ impl Exif {
         if !self.gps.is_empty() {
             self.image.insert(GPS, long(0));
         }
+        if !self.interop.is_empty() {
+            self.photo.insert(INTEROP, long(0));
+        }
         let photo_field = ifd_field(&self.image, PHOTO);
         write_ifd(&self.image, &mut bytes, order);
         let offset = bytes.len() as u32;
         bytes[photo_field..photo_field + 4].copy_from_slice(&encode_u32(offset, order));
+        let interop_field = if self.interop.is_empty() {
+            None
+        } else {
+            Some(ifd_field(&self.photo, INTEROP))
+        };
         write_ifd(&self.photo, &mut bytes, order);
+        if let Some(field) = interop_field {
+            let offset = bytes.len() as u32;
+            bytes[field..field + 4].copy_from_slice(&encode_u32(offset, order));
+            write_ifd(&self.interop, &mut bytes, order);
+        }
         if !self.gps.is_empty() {
             let field = ifd_field(&self.image, GPS);
             let offset = bytes.len() as u32;
@@ -349,18 +739,6 @@ impl Tiff {
     }
 }
 
-fn image_tag(tag: u16) -> bool {
-    matches!(tag, 0x010f | 0x0110 | 0x0132 | PHOTO | GPS)
-}
-
-fn photo_tag(tag: u16) -> bool {
-    // Standard EXIF values that are independent of the RAW image layout and maker offsets.
-    matches!(tag, 0x829a | 0x829d | 0x8822 | 0x8827 | 0x8830..=0x8835 | 0x9000 |
-        0x9003 | 0x9004 | 0x9010..=0x9012 | 0x9101 | 0x9102 | 0x9201..=0x920a |
-        0x9290..=0x9292 | 0xa000 | 0xa20b | 0xa20e..=0xa210 | 0xa214 | 0xa217 |
-        0xa300 | 0xa301 | 0xa401..=0xa40c | 0xa420 | 0xa430..=0xa435 | 0xa460..=0xa462)
-}
-
 fn tiff_width(kind: u16) -> Option<(usize, usize)> {
     Some(match kind {
         1 | 2 | 6 | 7 => (1, 1),
@@ -388,7 +766,9 @@ fn gps_angle(angle: f64) -> Value {
     Value {
         kind: 5,
         bytes: [degrees, 1, minutes, 1, seconds, 1_000_000]
-            .into_iter().flat_map(u32::to_ne_bytes).collect(),
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect(),
     }
 }
 
