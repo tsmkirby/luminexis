@@ -52,8 +52,12 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", headless::run_bench(&raw_of(1))?);
             Ok(())
         }
+        Some("--bench-fit-drag") => {
+            println!("{}", headless::run_fit_drag_bench(&raw_of(1))?);
+            Ok(())
+        }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
         _ => run_gui(if args.is_empty() { vec![raw_of(0)] } else { args.iter().map(PathBuf::from).collect() }),
