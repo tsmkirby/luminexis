@@ -319,7 +319,7 @@ impl Hybrid {
             return Err(error.clone());
         }
         let start = Instant::now();
-        if crate::masks::native::needed(&state.mask_layers) {
+        if super::native_adjustments(state) {
             let image = self.render_native_masks(state, Some([fit.0, fit.1]))?;
             let encoded = encode_frame(&image, lut);
             let px = (image.w, image.h);

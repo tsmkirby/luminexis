@@ -40,7 +40,7 @@ fn render_saved_frame(
     state: Option<&SemanticState>,
     settings: &crate::export::Settings,
 ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
-    if let Some(state) = state.filter(|state| crate::masks::native::needed(&state.mask_layers)) {
+    if let Some(state) = state.filter(|state| native_adjustments(state)) {
         let source = open_native_masks(&path)?;
         let history = native_mask_history(&source, state)?;
         if sharpen::Edit::new(state).controls.amount != 0.0 {
@@ -67,6 +67,10 @@ fn render_saved_frame(
     crate::export::render_export(engine, id, state.live_grade(), settings)
 }
 
+fn native_adjustments(state: &SemanticState) -> bool {
+    lx_semantic::presence::active(state) || crate::masks::native::needed(&state.mask_layers)
+}
+
 fn open_native_masks(path: &Path) -> Result<lx_pipe::raw_input::RawSource, String> {
     lx_pipe::raw_input::open(path, lx_par::threads())
         .map_err(|error| format!("Native adjustment masks require a supported RAW photo: {error}"))
@@ -79,7 +83,10 @@ fn native_mask_history(
     let mut history = source.history(Default::default()).map_err(|error| error.to_string())?;
     let (mut applier, _) = Applier::prepare_history(&mut history)?;
     applier.apply_history(&mut history, state)?;
-    crate::masks::native::append(source, &mut history, &state.mask_layers)?;
+    if !state.mask_layers.is_empty() {
+        crate::masks::native::append(source, &mut history, &state.mask_layers)?;
+    }
+    crate::masks::native::append_global_presence(&mut history, state)?;
     Ok(history)
 }
 
@@ -794,7 +801,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
                     let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        let img = if crate::masks::native::needed(&state.mask_layers) {
+                        let img = if native_adjustments(&state) {
                             let source = open_native_masks(&path)?;
                             let history = native_mask_history(&source, &state)?;
                             render_native_masks_with(&source, &history, &state, Some([edge, edge]))?
@@ -1071,7 +1078,12 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     // A matching ungraded frame needs no swap or temporary
                     // parameter writes. Queue it before later edits, then
                     // return the Fit worker to the resident grading path.
-                    if !crate::masks::active(&state.mask_layers) && !sharpen::Edit::new(&state).active() && state.live_grade().is_identity() && crate::controller::same_edit(&main_state, &state) {
+                    if !native_adjustments(&state)
+                        && !crate::masks::active(&state.mask_layers)
+                        && !sharpen::Edit::new(&state).active()
+                        && state.live_grade().is_identity()
+                        && crate::controller::same_edit(&main_state, &state)
+                    {
                         let started = Instant::now();
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         if profile {
@@ -1100,7 +1112,7 @@ fn run(paths: Paths, prepared: Result<PreparedRuntime, lx_dtbridge::Error>, rx: 
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
-                        if crate::masks::native::needed(&state.mask_layers) {
+                        if native_adjustments(&state) {
                             let image = hybrid.render_native_masks(&state, None)?;
                             let texture = crate::loupe::upload(&core, &image, &lut)?;
                             return Ok((texture, Arc::new(PhotoFrame::bridge(image))));

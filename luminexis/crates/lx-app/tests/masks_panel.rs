@@ -16,8 +16,10 @@ const WAIT: Duration = Duration::from_secs(60);
 
 #[test]
 fn local_mask_panel_history_overlay_and_export() {
-    let review =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/masks-panel-review");
+    let review = std::env::var_os("LX_TEST_ARTIFACTS").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/masks-panel-review"),
+        |root| std::path::PathBuf::from(root).join("masks-panel-review"),
+    );
     fs::create_dir_all(&review).unwrap();
     let inputs = tempfile::tempdir_in(&review).unwrap();
     let photo = inputs.path().join("Mask fixture.png");

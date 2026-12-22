@@ -5,7 +5,10 @@ use std::{fs, path::PathBuf, process::Command, time::Duration};
 
 #[test]
 fn subject_mask_uses_an_installed_model_at_full_resolution() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/p615-ai-test");
+    let root = std::env::var_os("LX_TEST_ARTIFACTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/p615-ai-test"),
+        |root| PathBuf::from(root).join("p615-ai-test"),
+    );
     fs::create_dir_all(&root).unwrap();
     let Some(input) = std::env::var_os("LX_MASK_AI_TEST_INPUT") else {
         let scratch = tempfile::tempdir_in(root).unwrap();

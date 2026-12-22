@@ -162,7 +162,7 @@ impl SemanticState {
             wb_preset: edit.wb_preset,
             as_shot_xy: edit.as_shot_xy,
             auto_xy: edit.auto_xy,
-            values: [0.0; 10],
+            values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
             rendering: BTreeMap::new(),

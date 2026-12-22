@@ -245,3 +245,22 @@ are symmetric to within about 10%.
 Chroma proxy (mean of max-min of cube-rooted channels, baseline 0.0939), relative change at -100/-50/+50/+100:
 Vibrance -0.82/-0.28/+0.27/+0.70, Saturation -0.94/-0.42/+0.41/+0.83. Saturation is about 1.5x Vibrance at |50| on this image
 (vibrance favours low-chroma pixels). Both strictly monotonic. One image only: order-of-magnitude calibration.
+
+## Presence
+
+In Develop's Light card after Blacks, Texture, Clarity, and Dehaze each run from
+-100 to +100 with a default of 0. The controls use the Light slider gestures
+and are also available in a mask layer's Presence group. A value of 0 adds no
+history instance. For the formulas below, s is the clamped slider value converted to f32 and
+divided by 100 in f32.
+
+- **Texture** uses contrast equalizer (`atrous`) with six uniformly spaced
+  knots. The L curve is 0.5 + 0.20 × s × [0, 0.65, 1, 0, 0, 0] in
+  coarse-to-fine knot order. Sharpness and chroma anchors are 0.5, both noise
+  threshold curves are zero, and Mix is 1. The native Lab L-channel blend keeps
+  chroma from the input. The three finest curve anchors are neutral.
+- **Clarity** uses local contrast (`bilat`) in local-Laplacian mode. Detail is
+  0.75 × s, the midtone range is 0.35, and shadow and highlight controls are
+  0.5.
+- **Dehaze** uses haze removal (`hazeremoval`) with a strength of 0.80 × s,
+  distance 0.50, adaptive radii enabled, and compatibility mode disabled.

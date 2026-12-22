@@ -133,3 +133,12 @@ awspeed\<family>\manifest.json`.
 
 - P7-01 `lx-history` derives settings, ordering, XMP import and parameter migrations from darktable 5.6.2 (GPL-3.0-or-later). Its text data includes operation order tables from `common/iop_order.c`, settings ABI and presets captured from the shipped Windows build, Base Curve patterns from `iop/basecurve.c`, and fallback white balance values from `data/wb_presets.json`. Profiled denoise reuses the native port's pinned `noiseprofiles.json`. The isolated oracle executable and photo captures are local verification artifacts.
 - **Made with Natural Earth.** The offline Map uses public-domain Natural Earth 1:110m, 1:50m and 1:10m land, coastlines, administrative boundaries and populated places. [Natural Earth](https://www.naturalearthdata.com/)
+
+### Presence operator sources
+
+The Rust crates `ports/lx-op-atrous` and `ports/lx-op-hazeremoval` translate
+darktable 5.6.2's contrast equalizer and haze removal (GPL-3.0-or-later).
+The corresponding WGSL in `luminexis/crates/lx-pipe/src/gpu` follows the
+installed OpenCL modules. Source files and numerical differences between the
+CPU and OpenCL algorithms are listed in [the Atrous dossier](ports/atrous.md)
+and [the haze removal dossier](ports/hazeremoval.md).

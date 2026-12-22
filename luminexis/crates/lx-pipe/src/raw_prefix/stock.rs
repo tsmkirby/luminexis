@@ -142,7 +142,7 @@ fn render(
         ).map_err(|error| error.to_string())?)
     };
     let camera_profile = if mask_instances.iter().any(|id| matches!(
-        id.operation.as_str(), "exposure" | "toneequal" | "denoiseprofile"
+        id.operation.as_str(), "exposure" | "toneequal" | "denoiseprofile" | "hazeremoval"
     )) {
         let (piece, _) = super::color::commit_colorin(source, history)?;
         Some(MaskProfile::new(piece.camera_to_lab(), [None; 3]))
@@ -200,9 +200,9 @@ fn render(
         let needs_lab = match operation {
             "finalscale" if fit.is_some() => continue,
             "finalscale" => false,
-            "sharpen" | "shadhi" | "bilat" | "colorout" => true,
+            "sharpen" | "shadhi" | "atrous" | "bilat" | "colorout" => true,
             "channelmixerrgb" | "colorbalancergb" | "colorequal" | "sigmoid" | "agx"
-            | "rgbcurve" | "basecurve" | "filmicrgb" => false,
+            | "rgbcurve" | "basecurve" | "filmicrgb" | "hazeremoval" => false,
             _ => {
                 return Err(format!(
                     "unsupported color stage {operation}[{}]",
@@ -349,6 +349,22 @@ fn render(
                 let params = edit_params::rgbcurve(&state.params)?;
                 output =
                     lx_op_rgbcurve::process(&pixels, width, height, &params, &Default::default());
+            }
+            "atrous" => {
+                let params = lx_op_atrous::Params::from_history(2, &state.params)
+                    .ok_or("invalid atrous parameters")?;
+                lx_op_atrous::process(&pixels, &mut output, &params, lx_op_atrous::Frame {
+                    width, height,
+                    full_width: dimensions.prepared[0] as usize,
+                    full_height: dimensions.prepared[1] as usize,
+                    scale: roi.scale,
+                    input_scale: 1.0,
+                });
+            }
+            "hazeremoval" => {
+                let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
+                    .ok_or("invalid hazeremoval parameters")?;
+                lx_op_hazeremoval::process(&pixels, &mut output, width, height, params, roi.scale, 1.0);
             }
             "bilat" => {
                 let params = edit_params::local_contrast(&state.params)?;

@@ -417,6 +417,7 @@ impl Controller {
                 .collect::<Vec<_>>()
         };
         let mut light = describe(0..8);
+        light.extend(describe(10..ALL.len()));
         if st.wb_preset != lx_semantic::WbPreset::AsShot {
             light.insert(0, st.wb_preset.label().into());
         }

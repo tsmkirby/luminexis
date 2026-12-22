@@ -35,6 +35,7 @@ mod native_lens;
 mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
+mod presence;
 mod soft_proof;
 pub(super) mod filmic;
 mod filmic_recon;
@@ -299,6 +300,7 @@ pub struct GpuPipe {
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
     bilateral_grid: bilateral_grid::Pipelines,
+    presence: presence::Kernels,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
     soft_proof: soft_proof::State,
@@ -454,6 +456,7 @@ impl GpuPipe {
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
             bilateral_grid: Default::default(),
+            presence: Default::default(),
             native_lab: Default::default(),
             local_laplacian: Default::default(),
             soft_proof: Default::default(),
