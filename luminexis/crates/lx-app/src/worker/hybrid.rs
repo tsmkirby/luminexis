@@ -196,7 +196,7 @@ impl PhotoFrame {
 }
 
 #[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct PrefixKey {
     fit: FitBounds,
     temp: f64,
@@ -504,7 +504,7 @@ impl Hybrid {
                 fit,
                 temp: state.get(ControlId::Temp),
                 tint: state.get(ControlId::Tint),
-                preset: state.wb_preset,
+                preset: state.wb_preset.clone(),
                 auto_xy: state.auto_xy,
                 flip,
             };
@@ -520,7 +520,7 @@ impl Hybrid {
                     self.incompatible_split = true;
                     Err("RAW camera-space prefix precedes input colour conversion".into())
                 } else {
-                    tap(engine, id, key, enabled.contains(&"exposure"))?.map(Arc::new)
+                    tap(engine, id, &key, enabled.contains(&"exposure"))?.map(Arc::new)
                 };
                 if let Err(err) = &source {
                     eprintln!(
@@ -529,7 +529,7 @@ impl Hybrid {
                     );
                 }
                 self.prefix = Some(Prefix {
-                    key,
+                    key: key.clone(),
                     source,
                     uploaded: false,
                     checked: false,
@@ -540,7 +540,7 @@ impl Hybrid {
                 if !prefix.uploaded && !prefix.checked {
                     let source = prefix.source.as_ref().expect("tap succeeded");
                     prefix.source =
-                        qualify_working(engine, id, key, source, &enabled)?.map(Arc::new);
+                        qualify_working(engine, id, &key, source, &enabled)?.map(Arc::new);
                     if let Err(err) = &prefix.source {
                         eprintln!("rev={} path=bridge reason={err}", q.rev);
                         // WB edits can change pixel values, but cannot change
@@ -1130,7 +1130,7 @@ fn gpu_plan_module(module: &str) -> bool {
 fn tap(
     engine: &Engine,
     id: ImageId,
-    key: PrefixKey,
+    key: &PrefixKey,
     exposure_enabled: bool,
 ) -> Result<Result<ImageF32, String>, String> {
     let size = RenderSize::Fit(key.fit.0, key.fit.1);
@@ -1155,7 +1155,7 @@ fn tap(
 fn qualify_working(
     engine: &Engine,
     id: ImageId,
-    key: PrefixKey,
+    key: &PrefixKey,
     source: &ImageF32,
     enabled: &[&str],
 ) -> Result<Result<ImageF32, String>, String> {

@@ -4,7 +4,7 @@
 //! (+ optional amount), `more|less <control>`, `reset [control|all|wb]`, WB preset names, else `Search`.
 
 use crate::mixer::{Band, MixerChannel};
-use crate::wb::{PRESETS, WbPreset};
+use crate::wb::{PRESETS, WbMenu, WbPreset};
 use crate::{ControlId, SPECS, spec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,10 +53,47 @@ fn preset_by_words(s: &str) -> Option<WbPreset> {
         "fluorescent" => return Some(WbPreset::F2),
         _ => {}
     }
-    PRESETS.iter().copied().find(|p| {
+    PRESETS.iter().find(|p| {
         let l = p.label().to_ascii_lowercase();
-        l == s || l.split(' ').next() == Some(s) && s.len() >= 2 && p != &WbPreset::AsShot && p != &WbPreset::Auto
+        l == s
+            || l.split(' ').next() == Some(s)
+                && s.len() >= 2
+                && **p != WbPreset::AsShot
+                && **p != WbPreset::Auto
+    }).cloned()
+}
+
+/// A camera preset from the loaded image's menu, matched on its data-file name (`wb_presets.json` lower-cases
+/// nothing but the menu label, so both spellings are accepted). The camera's own row wins over our illuminant
+/// aliases: with a Nikon loaded, "daylight" is the camera's Direct Sunlight, exactly as darktable's menu shows it.
+fn menu_by_words<'a>(s: &str, menu: &'a WbMenu) -> Option<WbPreset> {
+    let s = s.trim_start_matches("wb ").trim_start_matches("white balance ").trim();
+    let wanted = s.trim_start_matches("camera ").trim();
+    menu.choices().iter().find_map(|choice| {
+        let preset = match &choice.preset {
+            WbPreset::Camera(wb) => {
+                let name = wb.name.as_str();
+                (name == wanted || name.replace("direct sunlight", "daylight") == wanted
+                    || wb.label.eq_ignore_ascii_case(wanted))
+                .then(|| choice.preset.clone())
+            }
+            // "camera reference" is only reachable with the explicit prefix, so a bare illuminant name keeps
+            // meaning the illuminant.
+            WbPreset::CameraReference { .. } => (wanted == "reference").then(|| choice.preset.clone()),
+            _ => None,
+        };
+        preset
     })
+}
+
+/// `parse_command`, with the loaded image's camera presets resolved first. The caller passes
+/// `SemanticState::wb_menu`; without a camera menu this is exactly [`parse_command`].
+pub fn parse_command_for(input: &str, menu: &WbMenu) -> Command {
+    let lower = input.trim().to_ascii_lowercase();
+    if let Some(preset) = menu_by_words(&lower, menu) {
+        return Command::Preset(preset);
+    }
+    parse_command(input)
 }
 
 fn band_word(w: &str) -> Option<Band> {

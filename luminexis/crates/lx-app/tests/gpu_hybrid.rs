@@ -4,7 +4,7 @@
 use lx_app::controller::control_index;
 use lx_app::headless::{EXPO, Headless};
 use lx_app::worker::RenderPath;
-use lx_semantic::{ControlId, RenderingCharacter};
+use lx_semantic::{ControlId, RenderingCharacter, WbPreset};
 use lx_semantic::sharpening::Control;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -58,7 +58,7 @@ fn native_previews_survive_exposure_white_balance_undo_and_redo() {
     assert_eq!(h.ui.get_render_state().as_str(), "Rendering");
     let warmer = settle(&mut h);
     assert_ne!(warmer, exposed);
-    h.ctrl.preset_select(5); // D65
+    h.ctrl.preset_select(h.ctrl.state().wb_menu.position(&WbPreset::D65).expect("D65 row"));
     let preset = settle(&mut h);
     assert_ne!(preset, warmer);
 

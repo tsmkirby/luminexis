@@ -154,8 +154,8 @@ fn module_writes(adjustments: &Adjustments) -> BTreeMap<&'static str, Vec<Native
     // The global reference already adapted the working image to D50. Compose
     // the local correction relative to that white, with no camera exposure.
     state.baseline.exposure = 0.0;
-    if let Some(&preset) = lx_semantic::wb::PRESETS.get(value(WB_PRESET) as usize) {
-        state.set_preset(preset);
+    if let Some(preset) = lx_semantic::wb::MASK_PRESETS.get(value(WB_PRESET) as usize) {
+        state.set_preset(preset.clone());
     }
     state.set(ControlId::Exposure, f64::from(adjustments.exposure));
     for spec in lx_semantic::SPECS.iter().filter(|spec| {

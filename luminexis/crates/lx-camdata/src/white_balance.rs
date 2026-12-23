@@ -8,7 +8,15 @@ use crate::CameraIdentity;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Preset {
+    /// Matching key: darktable lower-cases every name with `g_utf8_strdown`
+    /// (`wb_presets.c:246`) and compares those strings.
     pub name: String,
+    /// The name as written in the JSON, for the menu. darktable's own combo
+    /// label is the lower-cased string because it passes `wbp->name` to
+    /// `dt_bauhaus_combobox_add_full` (`temperature.c:800`); the data file's
+    /// spelling is what a photographer reads, so it is kept here.
+    #[serde(skip)]
+    pub label: String,
     #[serde(default)]
     pub tuning: i32,
     pub channels: [f64; 4],
@@ -46,6 +54,69 @@ pub struct FineTuning {
     pub max: i32,
 }
 
+/// One camera preset as darktable's combo shows it: a name, the fine-tune range
+/// darktable offers for it, and the position of the first, zero and last tuning
+/// rows (`temperature.c:772-797`). `min == max` means the preset has no fine
+/// tuning and darktable hides the slider (`temperature.c:1898`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CameraPreset {
+    /// Index into the camera's preset list of the first row of this group.
+    pub first: usize,
+    /// Matching key (lower-cased) and menu label (the JSON spelling).
+    pub name: String,
+    pub label: String,
+    /// `min_ft_pos`, `no_ft_pos`, `max_ft_pos` from `temperature.c:772-796`.
+    pub min_tuning: i32,
+    pub no_tuning: i32,
+    pub max_tuning: i32,
+    /// True when darktable shows the fine-tune slider for this preset.
+    pub fine_tuning: bool,
+}
+
+/// darktable's preset-menu builder, `_generate_preset_combo` (temperature.c:745-810).
+///
+/// The source walks the flat `dt_wb_presets` array in file order, keeps every row
+/// for the camera, and starts a new combo entry whenever the name changes. The
+/// tuning rows of one name are contiguous, so the group is the run of equal names
+/// from its first row (`temperature.c:779-798`). A group whose first row is at
+/// tuning zero has no fine tuning; otherwise the zero row is found inside the run
+/// and the last row holds the largest tuning. darktable caps the list at 50 entries.
+pub fn camera_presets(presets: &[Preset]) -> Vec<CameraPreset> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < presets.len() && out.len() < 50 {
+        let first = index;
+        let name = presets[index].name.as_str();
+        let mut end = first;
+        while end + 1 < presets.len() && presets[end + 1].name == name {
+            end += 1;
+        }
+        let mut no_tuning = first;
+        let mut max_tuning = first;
+        if presets[first].tuning != 0 {
+            for row in first + 1..=end {
+                if presets[row].tuning == 0 {
+                    no_tuning = row;
+                }
+                if presets[row].tuning > presets[max_tuning].tuning {
+                    max_tuning = row;
+                }
+            }
+        }
+        out.push(CameraPreset {
+            first,
+            name: presets[first].name.clone(),
+            label: presets[first].label.clone(),
+            min_tuning: presets[first].tuning,
+            no_tuning: presets[no_tuning].tuning,
+            max_tuning: presets[max_tuning].tuning,
+            fine_tuning: first != max_tuning,
+        });
+        index = end + 1;
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct WhiteBalanceDatabase(HashMap<String, HashMap<String, Vec<Preset>>>);
 
@@ -79,6 +150,7 @@ impl WhiteBalanceDatabase {
             for model in maker.models {
                 let presets = models.entry(model.model).or_default();
                 presets.extend(model.presets.into_iter().map(|mut preset| {
+                    preset.label = preset.name.clone();
                     preset.name = preset.name.to_lowercase();
                     preset
                 }));
@@ -102,6 +174,12 @@ impl WhiteBalanceDatabase {
     /// The first matching row is used by temperature's RGB fallback.
     pub fn first(&self, camera: &CameraIdentity<'_>) -> Option<&Preset> {
         self.presets(camera).first()
+    }
+
+    /// darktable's camera-preset menu for this camera (`temperature.c:745-810`).
+    /// Empty when the camera is not listed in `wb_presets.json`.
+    pub fn camera_menu(&self, camera: &CameraIdentity<'_>) -> Vec<CameraPreset> {
+        camera_presets(self.presets(camera))
     }
 
     fn group(&self, camera: &CameraIdentity<'_>, name: &str) -> Option<&[Preset]> {

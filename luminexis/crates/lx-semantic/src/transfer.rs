@@ -81,7 +81,7 @@ impl SemanticState {
                 .collect();
         }
         wb::compose_wb(
-            self.wb_preset,
+            &self.wb_preset,
             self.get(Temp),
             self.get(Tint),
             self.as_shot_xy,
@@ -129,10 +129,12 @@ impl SemanticState {
                     || old.get(Temp) != source.get(Temp)
                     || old.get(Tint) != source.get(Tint)
             }) {
-                self.wb_preset = source.wb_preset;
+                self.wb_preset = source.wb_preset.clone();
                 self.values[idx(Temp)] = source.get(Temp);
                 self.values[idx(Tint)] = source.get(Tint);
-                self.copied_wb_base = match source.wb_preset {
+                // The target keeps its own loaded temperature params, so pasting a camera preset and then
+                // returning to As Shot restores this photo's coefficients, not the source photo's.
+                self.copied_wb_base = match &source.wb_preset {
                     WbPreset::AsShot | WbPreset::Auto => {
                         let base = source.copied_wb_base.unwrap_or_else(|| {
                             source.wb_preset.xy(source.as_shot_xy, source.auto_xy)
@@ -243,4 +245,94 @@ fn auto_sync_applies_changed_fields_only() {
     assert_eq!(target.get(Highlights), 15.0);
     assert_eq!(target.get(Exposure), 2.0);
     assert_eq!(target.mask_layers.len(), 1);
+}
+
+/// A camera preset travels through copy/paste with its own gains, and returning to As Shot puts the loaded
+/// temperature params back.
+#[test]
+fn camera_preset_survives_copy_paste_and_resets_to_the_loaded_temperature() {
+    use wb::{CameraWb, WbMenu, WbRow, WbTuning};
+
+    let row = WbRow {
+        name: "daylight".into(),
+        label: "Daylight".into(),
+        default_tuning: 0,
+        tunings: vec![
+            WbTuning { tuning: -1, gains: [1.5, 1.0, 2.0, 0.0], xy: (0.3, 0.32) },
+            WbTuning { tuning: 0, gains: [1.868164, 1.0, 1.535156, 0.0], xy: (0.31, 0.33) },
+            WbTuning { tuning: 1, gains: [1.9, 1.0, 1.5, 0.0], xy: (0.315, 0.335) },
+        ],
+    };
+    let menu = WbMenu::from_rows(vec![row], Some([2.0, 1.0, 1.5, 0.0]));
+    let mut source = SemanticState::default();
+    source.wb_menu = menu.clone();
+    let index = menu.choices().iter().position(|choice| choice.label == "Daylight").unwrap();
+    source.set_preset(menu.choice(index).unwrap().preset.clone());
+    // A fine-tune step keeps the row and moves the gains.
+    let tuned = source.tune_preset(1).expect("next tuning");
+    let wb::WbPreset::Camera(wb) = &tuned else { panic!() };
+    assert_eq!(wb.tuning, 1);
+    assert_eq!(wb.gains[0], 1.9);
+    assert_eq!(wb.position, menu.position(&tuned).unwrap() as i32 + 5);
+
+    // The composed writes are the temperature module's coefficients and its combo position.
+    let writes = source.compose();
+    let field = |name: &str| writes.iter().find(|w| w.field == name).map(|w| w.value);
+    assert!(writes.iter().all(|w| w.module == "temperature"), "{writes:?}");
+    assert_eq!(field("red"), Some(1.9));
+    assert_eq!(field("green"), Some(1.0));
+    assert_eq!(field("blue"), Some(1.5));
+    assert_eq!(field("various"), Some(0.0));
+    assert_eq!(field("preset"), Some(f64::from(wb.position)));
+    assert!(source.required_modules().contains(&"temperature"), "{:?}", source.required_modules());
+
+    // Copy/paste into a fresh target carries the preset, and the target keeps its own loaded temperature.
+    let mut target = SemanticState::default();
+    target.temperature_baseline = TemperatureParams { gains: [1.1, 1.0, 1.2, 0.0], preset: 0 };
+    target.transfer_from(&source, Group::Colour.bit(), None);
+    assert_eq!(target.wb_preset, tuned);
+    assert_eq!(target.temperature_baseline.gains, [1.1, 1.0, 1.2, 0.0]);
+    assert_eq!(target.compose(), source.compose());
+
+    // Undo/paste back to As Shot restores the loaded temperature params exactly.
+    let mut applied = Vec::new();
+    target.compose_restoring(&mut applied);
+    target.reset_wb();
+    let restore = target.compose_restoring(&mut applied);
+    let restored = |name: &str| restore.iter().find(|w| w.field == name).map(|w| w.value);
+    assert_eq!(restored("red"), Some(1.1));
+    assert_eq!(restored("blue"), Some(1.2));
+    assert_eq!(restored("preset"), Some(0.0));
+    assert!(restore.iter().all(|w| w.module == "temperature"), "{restore:?}");
+}
+
+/// The stored edit round-trips a camera preset, its menu and the temperature baseline.
+#[test]
+fn stored_edit_round_trips_a_camera_preset() {
+    use wb::{WbMenu, WbRow, WbTuning};
+    let menu = WbMenu::from_rows(
+        vec![WbRow {
+            name: "daylight".into(),
+            label: "Daylight".into(),
+            default_tuning: 0,
+            tunings: vec![
+                WbTuning { tuning: 0, gains: [1.868164, 1.0, 1.535156, 0.0], xy: (0.31, 0.33) },
+                WbTuning { tuning: 1, gains: [1.9, 1.0, 1.5, 0.0], xy: (0.315, 0.335) },
+            ],
+        }],
+        Some([2.0, 1.0, 1.5, 0.0]),
+    );
+    let mut state = SemanticState::default();
+    state.wb_menu = menu;
+    state.temperature_baseline = TemperatureParams { gains: [1.05, 1.0, 1.15, 0.0], preset: 0 };
+    let index = state.wb_menu.choices().iter().position(|c| c.label == "Daylight").unwrap();
+    state.set_preset(state.wb_menu.choice(index).unwrap().preset.clone());
+    state.tune_preset(1).expect("tuning");
+
+    let bytes = state.encode_edit(None).unwrap();
+    let restored = SemanticState::decode_edit(&bytes, None).unwrap();
+    assert_eq!(restored.wb_preset, state.wb_preset);
+    assert_eq!(restored.temperature_baseline, state.temperature_baseline);
+    assert_eq!(restored.wb_menu, state.wb_menu);
+    assert_eq!(restored.compose(), state.compose());
 }
