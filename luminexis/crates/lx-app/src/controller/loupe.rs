@@ -213,6 +213,9 @@ impl Controller {
                 }
                 l.draw = None;
             }
+            Err(error) if error.contains("superseded") => {
+                l.idle_since = None;
+            }
             Err(error) => {
                 eprintln!("Loupe render: {error}");
                 l.failed = Some(state);

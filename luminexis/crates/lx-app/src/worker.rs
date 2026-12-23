@@ -1,7 +1,6 @@
 //! The engine worker owns the selected renderer and its document state.
-//! Rendering runs off the UI thread. Queued renders are coalesced to the newest (cancellation);
-//! an in-flight render cannot be aborted, so its result is dropped by the UI's
-//! `RevisionGate` if a newer frame has already been shown.
+//! Rendering runs off the UI thread. Queued renders are coalesced to the newest.
+//! An in-flight walk gives way between stages when a newer revision arrives.
 
 use crate::display::{encode_rgba8, EncodeLut};
 use crate::photo::{luma, tone_control};
@@ -880,6 +879,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
             pending.push(r);
         }
         let mut batch = std::mem::take(&mut pending);
+        // Fit edits stay ahead of a queued Loupe prefetch or detail request.
+        batch.sort_by_key(|r| !matches!(r, Req::Render(_, _)));
         let renders: Vec<RenderReq> = batch
             .iter()
             .filter_map(|r| if let Req::Render(q, _) = r { Some(*q) } else { None })
@@ -1155,6 +1156,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     }));
                 }
                 Req::Loupe { token, state, view } => {
+                    while let Ok(extra) = rx.try_recv() {
+                        pending.push(extra);
+                    }
+                    if pending.iter().any(|r| matches!(r, Req::Render(_, _))) {
+                        pending.push(Req::Loupe { token, state, view });
+                        continue;
+                    }
+                    lx_pipe::cancel::begin();
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
@@ -1205,6 +1214,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                         continue; // cancelled above
                     }
                     let Some(doc) = document.as_mut() else { continue };
+                    lx_pipe::cancel::begin();
                     doc.fill_resident_linear(gpu.as_mut());
                     let result = (|| {
                         if before_fit.is_some_and(|cached| cached != bounds) {
@@ -1216,6 +1226,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     })();
                     let _ = tx.send(match result {
                         Ok(frame) => { main_state = *state; Msg::Frame(frame) }
+                        Err(error) if error.contains("superseded") => Msg::Cancelled(vec![q.rev]),
                         Err(error) => Msg::RenderFailed { rev: q.rev, error },
                     });
                 }

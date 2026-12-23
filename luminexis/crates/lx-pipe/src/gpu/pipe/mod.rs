@@ -679,6 +679,7 @@ impl GpuPipe {
             return Err(err);
         }
 
+        crate::cancel::check_gpu()?;
         let mut wall = Duration::ZERO;
         let mut stage_gpu = Vec::new();
         let clobber = work.iter().any(|stage| {
@@ -695,6 +696,7 @@ impl GpuPipe {
                 head.insert(0, Stage::Sharpen);
             }
             self.prepare_history_sharpen()?;
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(&head, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -726,6 +728,7 @@ impl GpuPipe {
             if self.twins.live[stages::LIVE_CE] {
                 if !self.native_running && self.sharpening.is_none() { self.park_source(); }
                 self.alloc_ce()?;
+                crate::cancel::check_gpu()?;
                 let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
                 wall += part;
                 stage_gpu.extend(gpu);
@@ -746,6 +749,7 @@ impl GpuPipe {
                     tail = &tail[index + 1..];
                 }
             }
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(tail, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -758,6 +762,7 @@ impl GpuPipe {
             }
             self.alloc_tail()?;
             self.ensure_bound()?;
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(&work, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);

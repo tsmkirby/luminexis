@@ -804,6 +804,7 @@ impl GpuPipe {
         native: &NativeInput,
         checkpoint: Option<&mut Option<(ImageF32, f32)>>,
     ) -> Result<RunReport, GpuError> {
+        crate::cancel::check_gpu()?;
         let started = Instant::now();
         let mut times = Vec::new();
         let demosaic_roi = native.bayer_export_fit.map(|output| {
@@ -861,6 +862,7 @@ impl GpuPipe {
             self.native_suffix_ready = false;
             self.run_native_prefix(native, demosaic_roi, &mut times)?
         };
+        crate::cancel::check_gpu()?;
         if !later_hit {
             self.plan.take();
             self.plan.touch(Stage::ColorIn);
@@ -968,9 +970,12 @@ impl GpuPipe {
         demosaic_roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(u32, u32, f32), GpuError> {
+        crate::cancel::check_gpu()?;
         let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
+        crate::cancel::check_gpu()?;
         self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, times)?;
+        crate::cancel::check_gpu()?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
             let ri = Roi::new(0, 0, w as i32, h as i32, scale);
             let [ow, oh] = native.pre_lens_dimensions().map(|n| (n as f32 * scale) as i32);
@@ -985,7 +990,9 @@ impl GpuPipe {
         };
         let input_roi = demosaic_roi.unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale));
         let output_roi = native.bayer_export_fit.unwrap_or(input_roi);
+        crate::cancel::check_gpu()?;
         let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
+        crate::cancel::check_gpu()?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };

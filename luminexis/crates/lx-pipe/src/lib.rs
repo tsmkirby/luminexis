@@ -2,6 +2,7 @@
 //!
 //! Process-swap adapters for the darktable oracle live in test-only code.
 
+pub mod cancel;
 pub mod defringe;
 pub mod gpu;
 pub mod masks;

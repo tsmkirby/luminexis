@@ -606,6 +606,7 @@ fn render(
         if !state.enabled {
             continue;
         }
+        crate::cancel::check()?;
         let operation = instance.operation.as_str();
         let stage_started = Instant::now();
         let needs_lab = match operation {

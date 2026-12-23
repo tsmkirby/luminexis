@@ -1094,6 +1094,7 @@ impl Controller {
         i.inputs.insert(rev, (origin, st.clone()));
         i.last_sent = Some(st.clone());
         drop(i);
+        lx_pipe::cancel::bump();
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
         if full { self.recompute_mixer_auto(); }
         if let Some(ui) = self.ui.upgrade() {
