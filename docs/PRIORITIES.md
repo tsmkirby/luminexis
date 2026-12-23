@@ -82,3 +82,4 @@ A task is done when:
 - 2026-12-22: CPU first. Builds B and D (and any pipeline work) must match or beat darktable 5.6.2's CPU on the real app path (offscreen) for Fit drags, zoom, zoomed edits and export, BEFORE further GPU work. GPU work resumes only after the CPU gate passes.
 
 - 2026-12-23: Vibrance and Saturation: the owner approved Option 1 in docs/design/overlap/vibrance-saturation.md for both controls (P8-33, queued after P8-32). Lightroom is a guide, not a parity target.
+- 2026-12-23: Control surface: approved per docs/design/overlap/control-surface.md ("Owner decision"). Sharpening unchanged; tone mappers get Basic and Advanced folds; the Colour Calibration panel stays, as the spec has it. Items that were in the original spec and are missing from Develop come first, starting with the Tone Curve.

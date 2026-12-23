@@ -33,6 +33,38 @@ Strength. 14 images in `C:\Dev\LUMINEXIS_data\review\control-surface-p828\`:
 
 ---
 
+## Owner decision (2026-12-23)
+
+The recommendations in this report are approved, with three changes:
+
+- **Sharpening (2.14): no change.** The panel stays as it is: no Auto switches and no capture/output split.
+- **Tone mappers (2.20): two folds.** All four characters stay. **Basic** shows the key controls of the active character.
+  **Advanced** holds all of its controls. P8-23 (branch p823-characters) already built the full set; it is regrouped into
+  the two folds and then merged.
+- **Colour Calibration (2.2) is NOT hidden.** The panel stays, as LUMINEXIS_README.md section 6 specifies: primary hue and
+  saturation, and channel mixing, kept separate from camera characterisation, with clear reset behaviour. It is not
+  darktable's seven-page module.
+
+Several items this report treats as additions were in the original spec from the start (LUMINEXIS_README.md section 6 and
+Phase 1) and are overdue, so they come first. Build order, after the speed work (P8-32) and the new Vibrance and
+Saturation (P8-33):
+
+**Spec items missing from Develop**
+1. Tone Curve: parametric, point and per-channel curves (docs/design/TONE-CURVE.md; the engine is done, the panel is not).
+2. White balance: eyedropper, As Shot and Auto in one row, presets in one menu.
+3. Noise panel.
+4. Lens panel.
+5. Colour Calibration panel.
+6. Straighten and perspective (resumes the paused ashift port), Auto level.
+7. Vignette and grain.
+
+**Approved additions**
+8. Tone: Auto and Midtones.
+9. Tone mappers: the Basic and Advanced folds.
+10. Structure; the colour-wheel gestures; Radius and Threshold for Defringe.
+11. Camera profile list.
+12. Demosaic method and hot pixels.
+
 ## 1. The answer in one page
 
 GreyCard ports darktable's *algorithms* and then throws away almost all of their *controls*. It is not a middle ground
