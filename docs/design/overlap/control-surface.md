@@ -56,14 +56,25 @@ Saturation (P8-33):
 4. Lens panel.
 5. Colour Calibration panel.
 6. Straighten and perspective (resumes the paused ashift port), Auto level.
-7. Vignette and grain.
+7. Vignette (without a Saturation slider) and grain.
 
 **Approved additions**
 8. Tone: Auto and Midtones.
 9. Tone mappers: the Basic and Advanced folds.
 10. Structure; the colour-wheel gestures; Radius and Threshold for Defringe.
 11. Camera profile list.
-12. Demosaic method and hot pixels.
+12. Hot pixels: Off, Normal, Aggressive.
+
+**Control budget (owner, 2026-12-23).** Develop shows at most about **100** controls, not counting what is folded under
+Advanced. For comparison: LUMINEXIS has 75 today, GreyCard 90, Lightroom Classic about 95 sliders, and darktable about 500
+(about 263 in the 28 modules we have ported). To stay within it:
+
+- One panel is open by default: Light, with about 13 controls. The others start collapsed and remember their state.
+- At most about 6 controls are visible per panel. The rest go under an Advanced fold. (The colour mixer's bands are the
+  exception; the colour strip stands in for them.)
+- One control that does the job beats several technical ones.
+- **Cut:** the demosaic method menu (the method stays automatic) and the vignette Saturation slider. The two lens
+  fine-tuning sliders stay, folded.
 
 ## 1. The answer in one page
 
