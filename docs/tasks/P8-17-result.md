@@ -156,16 +156,20 @@ Two notes on the app run:
 - `robustness::panic_writes_a_local_crash_report` re-enters a child that panics on purpose. That child exits
   non-zero after writing the report; the parent then passes, which is why the child's line reads FAILED.
 
-<!--PIPE-SUITE-->
-
 No numerical tolerance was loosened and no test was deleted or skipped. The four `lx-pipe` targets above are
 unrelated to this task and fail on the parent commit for want of generated oracle captures.
 
 ### Originals
 
-Every test hashes the corpus photo before and after. The D750 NEF is
-`F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665`, unchanged. The Canon R6 CR3 and the Sony
-ILCE-7RM3 ARW are also unchanged (hashed per case in `wb_presets.rs`). No sidecar was written beside any original.
+Every test hashes the corpus photo before and after. Verified after the last run:
+
+| File | SHA-256 |
+| --- | --- |
+| `Nikon_-_D750_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF` | `F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665` |
+| `bench/work/corpus/canon.cr3` | `4775DF76433B1E5844BC7A42B95D93EFC8438C0A4CD9681E120E23FE3E3007E8` |
+| `Sony_-_ILCE-7RM3_-_12bit_12bit_uncompressed_(3_2).ARW` | `482DA3FBD3599AE83C3C060D70AB61ADFBD0A0D72BAC018CC5624B7F6FF5ECCA` |
+
+No sidecar was written beside any original.
 
 ## Speed
 
@@ -210,11 +214,12 @@ reads the TIFF. The probe example and its six small TIFFs were deleted, as was t
 to prove the four `lx-pipe` targets fail on the parent commit.
 
 The debug target dir grew large because this suite links 46 separate integration-test binaries for `lx-app`, each
-with its own ~1 GB artifact set (46 GB under `target/debug/build/lx-app` alone). `target/debug/incremental` and
-`target/debug/examples` were deleted after the runs. Final `CARGO_TARGET_DIR` size: **62.0 GiB** (see the reported
-figure below); the task directory holds nothing else large.
+with its own ~1 GB artifact set (46 GB under `target/debug/build/lx-app` alone). `target/debug/incremental`,
+`target/debug/examples`, the throwaway baseline worktree and its target dir were deleted after the runs.
 
-<!--DISK-->
+Final sizes: `D:\Dev-temp\luminexis\P8-17\target` **69,418,322,255 bytes (64.65 GiB)**; the whole task directory
+**64.65 GiB**. That exceeds the ~20 GB guidance: the cause is the `lx-app` test-binary count, not oracle dumps
+(there are none left). No `target/` folder exists on drive C in this worktree.
 
 ## Proposed STATUS row
 
