@@ -2,6 +2,7 @@ import { ComboBox, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
 import { PrintState } from "print.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export struct ExportRow { id: int, name: string, status: string, progress: float, active: bool }
 
@@ -67,19 +68,29 @@ component Field inherits VerticalLayout {
 }
 
 export component ExportSpace inherits Rectangle {
+    in property <bool> report-layout: true;
+    in property <bool> map-available;
+    callback map-workspace();
+    callback slideshow-workspace();
     background: Tokens.bg-app;
     VerticalLayout {
         spacing: 0px;
         Rectangle {
-            height: 50px; background: Tokens.bg-bar;
+            height: 48px; background: Tokens.bg-bar;
             HorizontalLayout {
-                padding-left: 24px; padding-right: 24px; padding-top: 10px; padding-bottom: 10px; spacing: 12px;
-                Text { text: "L U M I N E X I S"; color: Tokens.text; font-size: 11px; font-weight: 600; vertical-alignment: center; width: 132px; }
-                Pill { label: "Library"; activated => { ExportState.close(0); } }
-                Pill { label: "Develop"; activated => { ExportState.close(1); } }
-                Pill { label: "Color"; activated => { ExportState.close(2); } }
-                Pill { label: "Export"; selected: true; }
-                    Pill { label: "Print"; activated => { PrintState.open(ExportState.library-source); } }
+                padding-right: 24px; spacing: 12px;
+                WorkspaceTabs {
+                    active: "Export";
+                    map-available: root.map-available;
+                    report-layout: root.report-layout;
+                    library => { ExportState.close(0); }
+                    develop => { ExportState.close(1); }
+                    open-color => { ExportState.close(2); }
+                    export-tab => { }
+                    open-map => { root.map-workspace(); }
+                    open-print => { PrintState.open(ExportState.library-source); }
+                    open-slideshow => { root.slideshow-workspace(); }
+                }
                 Rectangle { horizontal-stretch: 1; }
                 Caption { text: ExportState.source-label; vertical-alignment: center; }
             }

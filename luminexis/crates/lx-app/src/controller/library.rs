@@ -166,6 +166,9 @@ pub(super) struct LibraryController {
     removal_confirmed: Option<bool>,
     removal_undo: Vec<lx_library::RemovalUndo>,
     filter_edit_pending: Option<std::time::Instant>,
+    tiles: Rc<VecModel<LibraryTile>>,
+    tiles_bound: bool,
+    last_tile_click: Option<(i32, std::time::Instant)>,
 }
 
 impl LibraryController {
@@ -206,6 +209,9 @@ impl LibraryController {
             removal_confirmed: None,
             removal_undo: Vec::new(),
             filter_edit_pending: None,
+            tiles: Rc::new(VecModel::default()),
+            tiles_bound: false,
+            last_tile_click: None,
         })
     }
     fn thumbnail_is_current(&self, id: PhotoId, epoch: u64, hash: blake3::Hash) -> bool {
@@ -642,7 +648,20 @@ impl LibraryController {
             })
             .collect::<Vec<_>>();
         self.submit_viewport(ui, &items, started);
-        state.set_tiles(ModelRc::new(VecModel::from(items)));
+        // Keep one tile model so a selection click updates rows in place.
+        // Replacing the model recreates each tile TouchArea and drops the
+        // second click of a double-click.
+        if self.tiles.row_count() == items.len() {
+            for (index, item) in items.into_iter().enumerate() {
+                self.tiles.set_row_data(index, item);
+            }
+        } else {
+            self.tiles.set_vec(items);
+        }
+        if !self.tiles_bound {
+            state.set_tiles(ModelRc::from(self.tiles.clone()));
+            self.tiles_bound = true;
+        }
         state.set_tributaries(ModelRc::new(VecModel::from(tributaries)));
         state.set_view(match self.model.view {
             View::River => 0,
@@ -718,6 +737,14 @@ impl LibraryController {
         state.set_deck_count(self.model.filtered_deck_count() as i32);
         self.request_pending |= request;
         self.request_visible();
+    }
+    fn note_tile_click(&mut self, index: i32) -> bool {
+        let now = std::time::Instant::now();
+        let doubled = self.last_tile_click.is_some_and(|(previous, at)| {
+            previous == index && now.duration_since(at) <= std::time::Duration::from_millis(500)
+        });
+        self.last_tile_click = if doubled { None } else { Some((index, now)) };
+        doubled
     }
     fn submit_viewport(
         &mut self,
@@ -1088,7 +1115,7 @@ impl Controller {
         let c = self.clone();
         ui.on_toggle_library(move || c.toggle_library());
         let c = self.clone();
-        state.on_develop(move || c.toggle_library());
+        state.on_develop(move || c.open_selected_photo());
         let c = self.clone();
         state.on_key(move |key| {
             c.library_action(|lib| {
@@ -1324,19 +1351,24 @@ impl Controller {
         state.on_select(move |index| {
             c.library_action(|lib| {
                 if let Some(id) = lib.visible.get(index as usize).copied() {
-                    lib.model.select(id);
+                    lib.model.select_pointer(id, false, false);
                 }
                 Ok(())
             })
         });
         let c = self.clone();
         state.on_select_modified(move |index, shift, control| {
+            let mut open = false;
             c.library_action(|lib| {
                 if let Some(id) = lib.visible.get(index as usize).copied() {
-                    lib.model.select_modified(id, shift, control);
+                    lib.model.select_pointer(id, shift, control);
                 }
+                open = !shift && !control && lib.note_tile_click(index);
                 Ok(())
-            })
+            });
+            if open {
+                c.open_selected_photo();
+            }
         });
         let c = self.clone();
         state.on_hover(move |index| {
@@ -1387,47 +1419,81 @@ impl Controller {
             }
         });
         let c = self.clone();
-        state.on_open_photo(move || {
-            if c.inner.borrow().shell.loading() {
-                if let Some(ui) = c.ui.upgrade() {
-                    ui.global::<LibraryState>()
-                        .set_message("Develop is still loading a photo".into());
+        state.on_open_photo(move || c.open_selected_photo());
+    }
+
+    /// Open the Library selection in Develop. Used by the Develop tab, the
+    /// Library Develop button, Enter, double-click, the Workspace menu and F2.
+    pub(super) fn open_selected_photo(&self) {
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        if self.inner.borrow().shell.loading() {
+            let selected = self.library.borrow().as_ref().and_then(|lib| {
+                lib.model.selected().map(|photo| photo.file.path.clone())
+            });
+            let pending = self.pending_photo_path();
+            if selected.is_some() && selected == pending {
+                if ui.get_library_mode() {
+                    self.toggle_library();
                 }
                 return;
             }
-            let data = c.library.borrow_mut().as_mut().and_then(|lib| {
-                let photo = lib.model.selected()?;
-                let path = photo.file.path.clone();
-                let mut ids = lib.model.deck();
-                let selected: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id)).copied().collect();
-                let burst = selected.len() <= 1 && ids.len() > 1;
-                if selected.len() > 1 { ids = selected.clone(); }
-                if ids.is_empty() {
-                    ids.push(photo.id);
-                }
-                let deck = ids
-                    .iter()
-                    .filter_map(|id| lib.model.photos.get(id))
-                    .map(|p| {
-                        (
-                            p.file.path.clone(),
-                            lib.images.get(&p.id).cloned().unwrap_or_default(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                lib.filmstrip = ids;
-                lib.filmstrip_visible = lib.filmstrip.iter().take(4).copied().collect();
-                let selected_paths = selected.iter().filter_map(|id| lib.model.photos.get(id))
-                    .map(|photo| photo.file.path.clone()).collect();
-                Some((path, deck, selected_paths, burst))
-            });
-            if let Some((path, deck, selected, burst)) = data {
-                c.add_library_roll(deck, burst);
-                c.set_roll_selection(selected);
-                c.toggle_library();
-                c.load(&path);
+            ui.global::<LibraryState>()
+                .set_message("Develop is still loading a photo".into());
+            return;
+        }
+        let data = self.library.borrow_mut().as_mut().and_then(|lib| {
+            let photo = lib.model.selected()?;
+            let path = photo.file.path.clone();
+            let mut ids = lib.model.deck();
+            let selected: Vec<_> = lib.model.order.iter().filter(|id| lib.model.selection.contains(**id)).copied().collect();
+            let burst = selected.len() <= 1 && ids.len() > 1;
+            if selected.len() > 1 { ids = selected.clone(); }
+            if ids.is_empty() {
+                ids.push(photo.id);
             }
+            let deck = ids
+                .iter()
+                .filter_map(|id| lib.model.photos.get(id))
+                .map(|p| {
+                    (
+                        p.file.path.clone(),
+                        lib.images.get(&p.id).cloned().unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            lib.filmstrip = ids;
+            lib.filmstrip_visible = lib.filmstrip.iter().take(4).copied().collect();
+            let selected_paths = selected.iter().filter_map(|id| lib.model.photos.get(id))
+                .map(|photo| photo.file.path.clone()).collect();
+            Some((path, deck, selected_paths, burst))
         });
+        if let Some((path, deck, selected, burst)) = data {
+            let already_loaded = {
+                let inner = self.inner.borrow();
+                inner.history.is_some()
+                    && inner.shell.active_path() == Some(path.as_path())
+            };
+            self.add_library_roll(deck, burst);
+            self.set_roll_selection(selected);
+            if ui.get_library_mode() {
+                self.toggle_library();
+            }
+            if !already_loaded {
+                self.load(&path);
+            }
+        } else if ui.get_library_mode() {
+            self.toggle_library();
+        }
+    }
+
+    fn pending_photo_path(&self) -> Option<PathBuf> {
+        self.inner
+            .borrow()
+            .shell
+            .pending_path()
+            .map(Path::to_path_buf)
     }
     fn library_motion(&self, action: impl FnOnce(&mut LibraryModel)) {
         if let (Some(ui), Some(lib)) = (self.ui.upgrade(), self.library.borrow_mut().as_mut()) {

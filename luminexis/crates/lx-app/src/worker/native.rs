@@ -31,6 +31,11 @@ impl Document {
         (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
     }
 
+    /// darktable's white-balance menu for this image: the camera's own presets and its daylight gains.
+    pub fn wb_menu(&self) -> lx_pipe::wb_menu::WbMenuData {
+        lx_pipe::wb_menu::menu(&self.source)
+    }
+
     fn stamp_cache(&self, mut frame: Frame) -> Frame {
         if frame.info.gpu {
             let uploads = self.gpu_cache.mosaic_uploads();

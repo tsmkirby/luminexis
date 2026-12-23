@@ -55,7 +55,7 @@ impl Controller {
     pub(super) fn wire_masks(self: &Rc<Self>, ui: &MainWindow) {
         ui.set_local_defringe(cfg!(feature = "local-defringe"));
         ui.set_mask_wb_presets(ModelRc::new(VecModel::from(
-            lx_semantic::wb::PRESETS.iter().map(|preset| SharedString::from(preset.label()))
+            lx_semantic::wb::MASK_PRESETS.iter().map(|preset| SharedString::from(preset.label()))
                 .collect::<Vec<_>>(),
         )));
         let c = self.clone();

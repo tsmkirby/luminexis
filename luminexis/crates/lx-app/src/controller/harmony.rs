@@ -24,6 +24,11 @@ pub(super) struct HarmonyState {
     samples: std::collections::BTreeMap<i32, Result<VerifiedHarmony, String>>,
     best_observed: Option<(i32, f64)>,
     hovering: bool,
+    card_hover: bool,
+    chip_hover: Option<usize>,
+    hover_slot: Option<usize>,
+    hover_measuring: Option<(u64, i32, usize)>,
+    hover_sample: Option<VerifiedHarmony>,
     dragging: bool,
 }
 
@@ -82,7 +87,8 @@ impl HarmonyState {
         self.measuring = None;
         self.samples.clear();
         self.best_observed = None;
-        self.hovering = false;
+        self.hover_measuring = None;
+        self.hover_sample = None;
     }
 
     fn selected_verified(&self) -> Option<&VerifiedHarmony> {
@@ -96,6 +102,9 @@ impl HarmonyState {
     // During fast drags, present the closest completed real frame while
     // the exact trial is pending. Scores and Apply only use exact matches.
     fn preview_sample(&self) -> Option<&VerifiedHarmony> {
+        if self.chip_hover.is_some() {
+            return self.preview_verified();
+        }
         if let Some(exact) = self.selected_verified() {
             return Some(exact);
         }
@@ -109,12 +118,42 @@ impl HarmonyState {
     }
 
     fn suggestion(&self) -> Option<&VerifiedHarmony> {
-        let slot = if self.selected == 0 {
-            relation_index(self.measurement.as_ref()?.report.best()?.harmony)
+        self.verified_for(self.selected)
+    }
+
+    fn slot_for(&self, index: usize) -> Option<usize> {
+        if index == 0 {
+            Some(relation_index(self.measurement.as_ref()?.report.best()?.harmony))
         } else {
-            self.selected - 1
-        };
+            index.checked_sub(1).filter(|&slot| slot < 6)
+        }
+    }
+
+    fn verified_for(&self, index: usize) -> Option<&VerifiedHarmony> {
+        let slot = self.slot_for(index)?;
         self.verified[slot].as_ref()?.as_ref().ok()?.as_ref()
+    }
+
+    fn preview_index(&self) -> usize {
+        self.chip_hover.unwrap_or(self.selected)
+    }
+
+    fn preview_verified(&self) -> Option<&VerifiedHarmony> {
+        let index = self.preview_index();
+        let verified = self.verified_for(index)?;
+        let amount = self.amount.unwrap_or(100);
+        if amount == 100 {
+            return Some(verified);
+        }
+        if self.chip_hover.is_some() && index != self.selected {
+            if let Some(sample) = self.hover_sample.as_ref().filter(|_| {
+                self.hover_slot == self.slot_for(index)
+            }) {
+                return Some(sample);
+            }
+            return verified.amount_preview(amount).or(Some(verified));
+        }
+        self.selected_verified()
     }
 }
 impl Inner {
@@ -150,9 +189,13 @@ impl Controller {
                     c.worker.harmony_rev.fetch_add(1, Ordering::Relaxed);
                 }
                 inner.shell.harmony.selected = index as usize;
+                let hovering = inner.shell.harmony.hovering;
                 drop(inner);
                 c.show_harmony();
                 c.recompute_mixer_auto();
+                if hovering {
+                    c.present_harmony_preview();
+                }
             }
         });
         let c = self.clone();
@@ -169,10 +212,12 @@ impl Controller {
             }
             drop(inner);
             c.show_harmony();
-            c.hover_harmony(true);
+            c.present_harmony_preview();
         });
         let c = self.clone();
         ui.on_harmony_hover(move |hovered| c.hover_harmony(hovered));
+        let c = self.clone();
+        ui.on_harmony_chip_hover(move |index| c.hover_harmony_chip(index));
         let c = self.clone();
         ui.on_harmony_apply(move || c.apply_harmony());
     }
@@ -378,24 +423,192 @@ impl Controller {
     }
 
     fn hover_harmony(&self, hovered: bool) {
-        self.inner.borrow_mut().shell.harmony.hovering = hovered;
-        if !hovered {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.shell.harmony.card_hover = hovered;
+            inner.shell.harmony.hovering = hovered || inner.shell.harmony.chip_hover.is_some();
+        }
+        if !hovered && self.inner.borrow().shell.harmony.chip_hover.is_none() {
             self.clear_harmony_preview();
             return;
         }
+        self.present_harmony_preview();
+    }
+
+    fn hover_harmony_chip(&self, index: i32) {
+        let next = (0..=6).contains(&index).then_some(index as usize);
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.shell.harmony.chip_hover == next {
+                if next.is_some() {
+                    drop(inner);
+                    self.present_harmony_preview();
+                }
+                return;
+            }
+            if inner.shell.harmony.chip_hover != next {
+                inner.shell.harmony.hover_sample = None;
+                inner.shell.harmony.hover_measuring = None;
+            }
+            inner.shell.harmony.chip_hover = next;
+            inner.shell.harmony.hovering =
+                next.is_some() || inner.shell.harmony.card_hover;
+        }
+        if next.is_none() {
+            if self.inner.borrow().shell.harmony.card_hover {
+                self.present_harmony_preview();
+            } else {
+                self.clear_harmony_preview();
+            }
+            return;
+        }
+        self.ensure_harmony_preview();
+        self.present_harmony_preview();
+    }
+
+    fn ensure_harmony_preview(&self) {
         let mut inner = self.inner.borrow_mut();
         if !inner.can_apply_harmony() {
             return;
+        }
+        let index = inner.shell.harmony.preview_index();
+        let Some(slot) = inner.shell.harmony.slot_for(index) else {
+            return;
+        };
+        inner.shell.harmony.hover_slot = Some(slot);
+        if inner.shell.harmony.verified[slot].is_some() {
+            let amount = inner.shell.harmony.amount.unwrap_or(100);
+            let selected = inner.shell.harmony.selected;
+            if amount != 100
+                && inner.shell.harmony.chip_hover.is_some()
+                && index != selected
+                && inner.shell.harmony.verified_for(index).is_some_and(|verified| {
+                    verified.amount_preview(amount).is_none()
+                })
+                && inner.shell.harmony.hover_sample.is_none()
+                && inner.shell.harmony.hover_measuring.is_none()
+            {
+                let verified = inner.shell.harmony.verified_for(index).unwrap();
+                let relationship = if index == 0 {
+                    inner
+                        .shell
+                        .harmony
+                        .measurement
+                        .as_ref()
+                        .and_then(|measurement| measurement.report.best())
+                        .map(|fit| fit.harmony)
+                } else {
+                    ORDER.get(index - 1).copied()
+                };
+                let Some(relationship) = relationship else {
+                    return;
+                };
+                let state = inner.state.clone();
+                let before = verified.before;
+                let target = verified.at_amount(&state, amount);
+                let skin = (amount <= 100).then(|| verified.skin.clone()).flatten();
+                let rev = self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
+                let request = AmountRequest {
+                    rev,
+                    amount,
+                    relationship,
+                    before,
+                    baseline: state,
+                    target,
+                    skin,
+                };
+                if self.worker.tx.send(Req::Amount(Box::new(request))).is_ok() {
+                    inner.shell.harmony.hover_measuring = Some((rev, amount, slot));
+                }
+            }
+            return;
+        }
+        if inner.shell.harmony.pending.is_some() {
+            return;
+        }
+        let Some(measurement) = inner.shell.harmony.measurement.clone() else {
+            return;
+        };
+        let relationship = if index == 0 {
+            let Some(best) = measurement.report.best() else {
+                return;
+            };
+            best.harmony
+        } else {
+            ORDER[index - 1]
+        };
+        let pixels = inner.shell.live_pixels.clone();
+        let verify_baseline =
+            inner.last_frame_info.gpu && inner.last_frame_info.readback_bytes == 0;
+        let state = inner.state.clone();
+        let rev = self.worker.harmony_rev.fetch_add(1, Ordering::Relaxed) + 1;
+        inner.shell.harmony.pending = Some((rev, slot));
+        let request = HarmonySearch {
+            rev,
+            relationship,
+            baseline: state,
+            measurement,
+            pixels: pixels.expect("analysed live frame"),
+            verify_baseline,
+        };
+        if self.worker.tx.send(Req::Harmony(Box::new(request))).is_err() {
+            inner.shell.harmony.pending = None;
+        }
+    }
+
+    fn present_harmony_preview(&self) {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.shell.harmony.hovering || !inner.can_apply_harmony() {
+            return;
+        }
+        if inner.shell.harmony.chip_hover.is_some()
+            && inner.shell.harmony.preview_verified().is_none()
+        {
+            drop(inner);
+            self.ensure_harmony_preview();
+            return;
+        }
+        if inner.shell.harmony.chip_hover.is_some() {
+            let amount = inner.shell.harmony.amount.unwrap_or(100);
+            let usable = inner.shell.harmony.preview_verified().is_some_and(|verified| {
+                amount != 100
+                    || verified.after - verified.before >= crate::worker::MIN_HARMONY_GAIN
+            });
+            if !usable {
+                drop(inner);
+                if !self.inner.borrow().shell.harmony.card_hover {
+                    self.clear_harmony_preview();
+                }
+                return;
+            }
         }
         let Some(verified) = inner.shell.harmony.preview_sample() else {
             return;
         };
         let image = Image::from_rgba8(verified.pixels.clone());
+        let label = inner.shell.harmony.chip_hover.and_then(|index| {
+            let relationship = if index == 0 {
+                inner.shell.harmony.measurement.as_ref()?.report.best()?.harmony
+            } else {
+                *ORDER.get(index - 1)?
+            };
+            Some(format!(
+                "Previewing: {} advice",
+                relationship_label(relationship)
+            ))
+        });
         if inner.shell.harmony.preview.as_ref() == Some(&image) {
+            drop(inner);
+            if let (Some(ui), Some(label)) = (self.ui.upgrade(), label) {
+                ui.set_harmony_preview_label(label.into());
+            }
             return;
         }
         inner.shell.harmony.preview = Some(image);
         drop(inner);
+        if let (Some(ui), Some(label)) = (self.ui.upgrade(), label) {
+            ui.set_harmony_preview_label(label.into());
+        }
         self.clear_range();
         self.refresh_canvas();
     }
@@ -408,6 +621,19 @@ impl Controller {
     ) {
         let mut inner = self.inner.borrow_mut();
         let h = &mut inner.shell.harmony;
+        if let Some((_, _, slot)) = h.hover_measuring.filter(|(rev_at, amount_at, _)| {
+            *rev_at == rev && *amount_at == amount
+        }) {
+            h.hover_measuring = None;
+            h.hover_slot = Some(slot);
+            h.hover_sample = result.ok();
+            let preview = h.hovering;
+            drop(inner);
+            if preview {
+                self.present_harmony_preview();
+            }
+            return;
+        }
         if h.measuring != Some((rev, amount)) {
             return;
         }
@@ -426,7 +652,7 @@ impl Controller {
         drop(inner);
         self.show_harmony();
         if preview {
-            self.hover_harmony(true);
+            self.present_harmony_preview();
         }
     }
 
@@ -444,8 +670,13 @@ impl Controller {
                 eprintln!("harmony verification failed: {error}");
             }
             harmony.verified[slot] = Some(result);
+            let hovering = harmony.hovering;
             drop(inner);
             self.show_harmony();
+            if hovering {
+                self.ensure_harmony_preview();
+                self.present_harmony_preview();
+            }
         }
     }
 
@@ -457,6 +688,8 @@ impl Controller {
         inner.shell.harmony.pending = None;
         inner.shell.harmony.reset_amount();
         inner.shell.harmony.verified = Default::default();
+        inner.shell.harmony.chip_hover = None;
+        inner.shell.harmony.card_hover = false;
         drop(inner);
         if let Some(ui) = self.ui.upgrade() {
             ui.set_harmony_can_apply(false);

@@ -250,11 +250,18 @@ fn photo_interactions_use_the_full_fit_preview() {
 
     h.ui.invoke_focus_row(PRESET_ROW as i32);
     h.render();
+    // Down from As Shot reaches darktable's second row, "Camera reference".
     special(&h, Key::DownArrow);
     special(&h, Key::Return);
-    assert_eq!(h.ctrl.state().wb_preset, WbPreset::Auto);
+    assert!(matches!(h.ctrl.state().wb_preset, WbPreset::CameraReference { .. }));
     assert_eq!(h.ui.get_preset_current(), 1);
     assert!(!h.ui.get_preset_open());
+    // The camera rows sit between the reference and our illuminants, so Auto is the row after them.
+    let auto = h.ctrl.state().wb_menu.position(&WbPreset::Auto).expect("Auto row");
+    h.ctrl.preset_select(auto);
+    settle(&mut h);
+    assert_eq!(h.ctrl.state().wb_preset, WbPreset::Auto);
+    assert_eq!(h.ui.get_preset_current(), auto as i32);
     assert_eq!(
         h.ctrl.run_command("shadows +15"),
         CmdOutcome::Applied("Shadows: +25 → +40".into())

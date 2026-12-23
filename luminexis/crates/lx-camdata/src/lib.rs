@@ -4,6 +4,7 @@
 mod matrices;
 pub mod profiles;
 mod tables;
+pub mod wb_menu;
 pub mod white_balance;
 
 use std::borrow::Cow;
@@ -16,7 +17,10 @@ pub use matrices::{
     DngCalibration, DngIlluminant, Matrix3, Matrix4, canon_libraw_matrix, daylight_multipliers,
     four_color_camera_to_rgb, libraw_adobe_matrix, rawspeed_matrix,
 };
-pub use white_balance::WhiteBalanceDatabase;
+pub use white_balance::{
+    CameraPreset, FineTuning, Preset, PresetMatch, PresetSource, RecognizedPreset,
+    WhiteBalanceDatabase, camera_presets,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdentitySource {

@@ -122,9 +122,12 @@ Before/after modes:
   engine renders. ChromaScope analysis reads renders.
 - Previews are cancellable, tagged with a revision ID, and drop stale results. The latency budget is p95 ≤ 150 ms from
   slider input to a visible frame at fit size; it is instrumented from day one.
-- **No reduced-resolution previews (owner rule, 2026-12-14).** Every preview frame — during a drag, in the variation strip,
-  on Looks hover, while scrubbing the edit river — renders at the full fit resolution. Speed comes from the engine
-  (persistent preview pipe, caching, GPU), never from rendering smaller and upscaling.
+- **Real renders at display resolution (owner rule, revised 2026-12-22).** Every frame — during a drag, in the variation
+  strip, on Looks hover, while scrubbing the edit river — is a true render at the resolution it is displayed at: the Fit
+  view at the canvas's real pixel size, zoom and the Loupe from the full-resolution image (visible region). Never render
+  smaller and upscale, never show a lower-quality proxy. The earlier "always process the full-resolution image for every
+  view" rule was dropped by the owner because CPU-only machines cannot process 40+ MP photos interactively (darktable's
+  own CPU pipe needs ~0.8 s for 24 MP). Speed comes from the engine (darktable's pixelpipe cache, GPU).
 - Automated work never opens windows on the owner's desktop. UI verification renders offscreen to PNG.
 
 ## Build slices (each one shippable)

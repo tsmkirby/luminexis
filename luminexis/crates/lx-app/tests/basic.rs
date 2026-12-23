@@ -128,7 +128,11 @@ fn basic_controls_bound_through_semantic_layer() {
         assert!((r.step as f64 - s.step).abs() < 1e-6 && r.neutral as f64 == s.neutral && r.units.as_str() == s.units);
     }
     assert_eq!(h.ui.get_basic_changed(), 0);
-    assert_eq!(h.ui.get_preset_labels().row_count(), 12);
+    // darktable's menu for the D750: As Shot, Camera reference, sixteen camera rows, eleven illuminants.
+    let menu = h.ctrl.state().wb_menu.clone();
+    assert_eq!(menu.len(), 1 + 1 + 16 + lx_semantic::wb::PRESETS.len());
+    assert_eq!(h.ui.get_preset_labels().row_count() as usize, menu.len());
+    assert_eq!(h.ui.get_preset_labels().row_data(2).unwrap().as_str(), "Direct Sunlight");
 
     // ---- direction of every control, and neutral = bit-identical to the load
     let mut report = String::new();
@@ -172,12 +176,20 @@ fn basic_controls_bound_through_semantic_layer() {
     eprintln!("DIRECTIONS\n{report}");
 
     // ---- WB presets: a preset changes the render; As Shot restores it exactly
-    h.ctrl.preset_select(5); // D65
+    // The menu is darktable's for this camera: As Shot, Camera reference, the camera's rows, then the
+    // illuminants. Look the row up instead of assuming an index.
+    let menu = h.ctrl.state().wb_menu.clone();
+    assert_eq!(menu.choice(0).map(|c| c.preset.clone()), Some(WbPreset::AsShot));
+    assert!(matches!(menu.choice(1).map(|c| &c.preset), Some(WbPreset::CameraReference { .. })));
+    let d65 = menu.position(&WbPreset::D65).expect("D65 row");
+    let auto = menu.position(&WbPreset::Auto).expect("Auto row");
+    h.ctrl.preset_select(d65);
     settle(&mut h);
     assert_eq!(h.ctrl.state().wb_preset, WbPreset::D65);
     assert_ne!(h.ctrl.last_hash(), loaded_hash, "D65 changed nothing");
     assert!(h.ui.get_preset_changed());
-    h.ctrl.preset_step(-5); // back to As Shot
+    assert_eq!(h.ui.get_preset_current(), d65 as i32);
+    h.ctrl.preset_select(0); // As Shot
     settle(&mut h);
     assert_eq!(h.ctrl.last_hash(), loaded_hash, "As Shot after D65 is not bit-identical to the load");
     assert!(!h.ui.get_preset_changed());
@@ -196,7 +208,7 @@ fn basic_controls_bound_through_semantic_layer() {
         set(&mut h, id, v);
         hashes.push(h.ctrl.last_hash());
     }
-    h.ctrl.preset_select(5);
+    h.ctrl.preset_select(d65);
     settle(&mut h);
     hashes.push(h.ctrl.last_hash());
     assert_eq!(h.ctrl.history_len(), h0 + 6);

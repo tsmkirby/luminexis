@@ -285,13 +285,20 @@ fn verify_harmony_selections(
         for _ in 0..128 {
             h.key_special(slint::platform::Key::Tab, true);
             h.key_special(slint::platform::Key::Tab, false);
-            if h.ui.get_harmony_previewing() { break; }
+            if h.ui.get_harmony_previewing()
+                && h.ui.get_canvas_image().to_rgba8().unwrap().as_slice() == preview.as_slice()
+            {
+                break;
+            }
         }
         assert!(h.ui.get_harmony_previewing(), "advice must preview when focused");
         assert!(same_edit(&h.ctrl.state(), &before_state));
-        h.key_special(slint::platform::Key::Tab, true);
-        h.key_special(slint::platform::Key::Tab, false);
-        h.repaint();
+        loop {
+            h.key_special(slint::platform::Key::Tab, true);
+            h.key_special(slint::platform::Key::Tab, false);
+            h.repaint();
+            if !h.ui.get_harmony_previewing() { break; }
+        }
         assert!(!h.ui.get_harmony_previewing(), "leaving advice focus must restore the photo");
         h.pointer_move(h.ui.get_harmony_x(), h.ui.get_harmony_y());
         h.pointer_down(h.ui.get_harmony_x(), h.ui.get_harmony_y());

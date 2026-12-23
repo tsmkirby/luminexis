@@ -16,10 +16,11 @@ pub mod presence;
 pub mod geometry;
 pub mod wb;
 
-pub use command::{Command, Value, parse_command};
+pub use command::{Command, Value, parse_command, parse_command_for};
 pub use mixer::{Band, MixerChannel, MixerId};
 pub use rendering::{RenderingCharacter, RenderingParam};
-pub use wb::WbPreset;
+pub use wb::{CameraWb, WbChoice, WbMenu, WbPreset, WbRow, WbTuning};
+pub use wb::{TEMP_PRESET_AS_SHOT, TEMP_PRESET_D65};
 use std::collections::BTreeMap;
 
 /// 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
@@ -289,6 +290,22 @@ impl Baseline {
 
 pub mod masks;
 
+/// The temperature module's own params, as darktable stores them (`dt_iop_temperature_params_t` v4).
+///
+/// darktable's camera presets write here rather than into `channelmixerrgb`, so returning to As Shot has to put
+/// these back. They are not in `FIELDS` because no semantic control owns them: the preset does.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TemperatureParams {
+    pub gains: [f64; 4],
+    pub preset: i32,
+}
+
+impl Default for TemperatureParams {
+    fn default() -> Self {
+        Self { gains: [1.0; 4], preset: TEMP_PRESET_AS_SHOT }
+    }
+}
+
 /// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
@@ -309,6 +326,15 @@ pub struct SemanticState {
     /// As-shot illuminant chromaticity, read once per image from the engine (`channelmixerrgb.x/.y` after load).
     /// Needed only when Temp/Tint are non-zero. Defaults to D50 until the caller fills it.
     pub as_shot_xy: (f64, f64),
+    /// The camera's daylight (D65) gains, read from `temperature` after load. This is darktable's "camera
+    /// reference" (`temperature.c:1590-1594`) and the illuminant `channelmixerrgb` adapts away from.
+    pub daylight_gains: [f64; 4],
+    /// The `temperature` module params as loaded, so a camera preset can be undone exactly. darktable's presets
+    /// write these and nothing else (`temperature.c:1835-1913`).
+    pub temperature_baseline: TemperatureParams,
+    /// The preset menu for this image's camera. The caller fills it from `wb_presets.json` and the camera
+    /// matrix at load; the default is the camera-independent part (As Shot and the illuminants).
+    pub wb_menu: WbMenu,
     /// Estimate supplied by an analysis step for the Auto preset; `None` makes Auto behave like As Shot.
     pub auto_xy: Option<(f64, f64)>,
     /// Loaded native values; semantic neutral = these (decisions 4 and 6).
@@ -327,7 +353,9 @@ impl Default for SemanticState {
             geometry: geometry::Edit::default(),
             values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
-            wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850), auto_xy: None,
+            wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850),
+            daylight_gains: [1.0; 4], temperature_baseline: TemperatureParams::default(),
+            wb_menu: WbMenu::default(), auto_xy: None,
             baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, version: 0,
         }
     }
@@ -432,12 +460,23 @@ impl SemanticState {
     pub fn adjust(&mut self, id: ControlId, delta: f64) {
         self.set(id, self.get(id) + delta);
     }
+    /// Select a preset and step through the camera's fine-tune range when the menu row has one, which is what
+    /// darktable's preset slider does (`temperature.c:1808-1913`).
     pub fn set_preset(&mut self, p: WbPreset) {
         if self.wb_preset != p || self.copied_wb_base.is_some() {
             self.wb_preset = p;
             self.copied_wb_base = None;
             self.version += 1;
         }
+    }
+
+    /// Move the fine-tune value of the selected camera preset, keeping its menu row.
+    /// `None` when the selection is not a fine-tunable camera preset at that end of its range.
+    pub fn tune_preset(&mut self, delta: i32) -> Option<WbPreset> {
+        let index = self.wb_menu.position(&self.wb_preset)?;
+        let next = self.wb_menu.choice(index)?.tuned(delta)?;
+        self.set_preset(next.clone());
+        Some(next)
     }
     pub fn set_mixer(&mut self, id: MixerId, value: f64) {
         if !value.is_finite() {
@@ -522,6 +561,15 @@ impl SemanticState {
         }
         if let (Some(x), Some(y)) = (read("channelmixerrgb", "x"), read("channelmixerrgb", "y")) {
             self.as_shot_xy = (x, y);
+        }
+        let gains: Option<[f64; 4]> = ["red", "green", "blue", "various"]
+            .iter()
+            .map(|field| read("temperature", field))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|values| values.try_into().ok());
+        let preset = read("temperature", "preset");
+        if let (Some(gains), Some(preset)) = (gains, preset) {
+            self.temperature_baseline = TemperatureParams { gains, preset: preset as i32 };
         }
     }
 
@@ -623,10 +671,22 @@ impl SemanticState {
         }
         for &(m, f) in applied.iter() {
             if !out.iter().any(|w| w.module == m && w.field == f) {
-                out.push(NativeWrite { module: m, field: f, value: self.baseline.get(m, f) });
+                out.push(NativeWrite { module: m, field: f, value: self.loaded_value(m, f) });
             }
         }
         out
+    }
+
+    /// The value a field had when the image was loaded, for the restore path.
+    fn loaded_value(&self, module: &str, field: &str) -> f64 {
+        match (module, field) {
+            ("temperature", "red") => self.temperature_baseline.gains[0],
+            ("temperature", "green") => self.temperature_baseline.gains[1],
+            ("temperature", "blue") => self.temperature_baseline.gains[2],
+            ("temperature", "various") => self.temperature_baseline.gains[3],
+            ("temperature", "preset") => f64::from(self.temperature_baseline.preset),
+            _ => self.baseline.get(module, field),
+        }
     }
 
     /// Modules that carry a non-neutral contribution and must be enabled (others may be left as they are).
@@ -648,7 +708,16 @@ impl SemanticState {
         if self.copied_exposure_base.is_some() {
             add("exposure");
         }
-        if self.wb_preset != WbPreset::AsShot || self.copied_wb_base.is_some() {
+        if self.wb_preset.is_temperature() || self.copied_wb_base.is_some() {
+            // darktable's camera presets and camera reference run in the temperature module, which must be
+            // enabled for its coefficients to reach the pipe (`temperature.c:718-722`).
+            add("temperature");
+        }
+        let shifted = self.get(Temp) != 0.0 || self.get(Tint) != 0.0;
+        if (self.wb_preset != WbPreset::AsShot && !self.wb_preset.is_temperature())
+            || self.copied_wb_base.is_some()
+            || (self.wb_preset.is_temperature() && shifted)
+        {
             add("channelmixerrgb");
         }
         if self.mixer.iter().any(|v| *v != 0.0) {

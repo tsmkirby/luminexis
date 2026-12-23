@@ -9,8 +9,8 @@ use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
 use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
-use lx_semantic::masks::{AiKind, Raster};
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use lx_semantic::masks::{AiKind, Raster};use slint::{Rgba8Pixel, SharedPixelBuffer};
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -253,7 +253,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -271,8 +271,33 @@ pub enum Msg {
     Failed(String),
 }
 
-pub struct VariantFrame {
-    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+/// Convert the pipeline's plain camera menu into the semantic menu.
+///
+/// The preset rows and the daylight gains come from the decoder (see `lx_pipe::wb_menu`); this is the seam where
+/// they become the semantic preset type.
+pub fn wb_menu_for(data: &lx_pipe::wb_menu::WbMenuData) -> lx_semantic::WbMenu {
+    let rows = data
+        .rows
+        .iter()
+        .map(|row| lx_semantic::WbRow {
+            name: row.name.clone(),
+            label: row.label.clone(),
+            default_tuning: row.default_tuning,
+            tunings: row
+                .tunings
+                .iter()
+                .map(|tuning| lx_semantic::WbTuning {
+                    tuning: tuning.tuning,
+                    gains: tuning.gains,
+                    xy: tuning.xy,
+                })
+                .collect(),
+        })
+        .collect();
+    lx_semantic::WbMenu::from_rows(rows, data.reference)
+}
+
+pub struct VariantFrame {    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub hash: u64,
     pub(crate) photo: Option<Arc<PhotoFrame>>,
 }
@@ -811,7 +836,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
         while let Ok(r) = rx.try_recv() {
             pending.push(r);
         }
-        let batch = std::mem::take(&mut pending);
+        let mut batch = std::mem::take(&mut pending);
         let renders: Vec<RenderReq> = batch
             .iter()
             .filter_map(|r| if let Req::Render(q, _) = r { Some(*q) } else { None })
@@ -819,6 +844,20 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
         let (newest, cancelled) = coalesce(&renders);
         if !cancelled.is_empty() {
             let _ = tx.send(Msg::Cancelled(cancelled));
+        }
+        // Advice searches render several Fit frames. Keep them behind a waiting
+        // Develop frame so a strip, touch or slider release is not stuck behind
+        // harmony verification that started when the histograms finished.
+        if !renders.is_empty() {
+            let mut kept = Vec::with_capacity(batch.len());
+            for r in batch {
+                if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)) {
+                    pending.push(r);
+                } else {
+                    kept.push(r);
+                }
+            }
+            batch = kept;
         }
         let mut thumbnail_request = None;
         for r in batch {
@@ -912,27 +951,54 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                 Req::Harmony(request) => {
                     let mut request = *request;
                     let rev = request.rev;
-                    let current = || harmony_rev.load(Ordering::Relaxed) == rev
-                        && unpack_fit(fit.load(Ordering::Relaxed)) == bounds;
-                    if !current() { continue; }
-                    let result = (|| {
-                        let doc = document.as_mut().ok_or("No photo")?;
-                        if !crate::controller::same_edit(&main_state, &request.baseline) {
-                            return Err("Stale advice".into());
+                    let incoming = RefCell::new(Vec::new());
+                    let interrupted = Cell::new(false);
+                    let current = || {
+                        while let Ok(msg) = rx.try_recv() {
+                            if matches!(msg, Req::Render(_, _)) {
+                                interrupted.set(true);
+                            }
+                            incoming.borrow_mut().push(msg);
                         }
-                        let q = RenderReq { rev, full: true };
-                        if request.verify_baseline {
-                            let actual = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.baseline, q, &lut, bounds)?;
-                            request.measurement = crate::instruments::measure_harmony(&actual.pixels)
-                                .ok_or("could not measure the baseline render")?;
-                            request.pixels = actual.pixels;
-                        }
-                        let source = doc.ungraded(&request.baseline, Some(bounds))?;
-                        harmony::solve(&request, &source, None, &lut, current, |state| {
-                            doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
-                        })
-                    })();
-                    if current() { let _ = tx.send(Msg::Harmony { rev, result }); }
+                        !interrupted.get()
+                            && harmony_rev.load(Ordering::Relaxed) == rev
+                            && unpack_fit(fit.load(Ordering::Relaxed)) == bounds
+                    };
+                    let started = current();
+                    let result = if started {
+                        Some((|| {
+                            let doc = document.as_mut().ok_or("No photo")?;
+                            if !crate::controller::same_edit(&main_state, &request.baseline) {
+                                return Err("Stale advice".into());
+                            }
+                            let q = RenderReq { rev, full: true };
+                            if request.verify_baseline {
+                                if !current() {
+                                    return Err("Superseded advice".into());
+                                }
+                                let actual = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.baseline, q, &lut, bounds)?;
+                                request.measurement = crate::instruments::measure_harmony(&actual.pixels)
+                                    .ok_or("could not measure the baseline render")?;
+                                request.pixels = actual.pixels;
+                            }
+                            if !current() {
+                                return Err("Superseded advice".into());
+                            }
+                            let source = doc.ungraded(&request.baseline, Some(bounds))?;
+                            harmony::solve(&request, &source, None, &lut, &current, |state| {
+                                doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
+                            })
+                        })())
+                    } else {
+                        None
+                    };
+                    let still_current = current();
+                    pending.extend(incoming.into_inner());
+                    if interrupted.get() && harmony_rev.load(Ordering::Relaxed) == rev {
+                        pending.push(Req::Harmony(Box::new(request)));
+                    } else if let (true, Some(result)) = (still_current, result) {
+                        let _ = tx.send(Msg::Harmony { rev, result });
+                    }
                 }
                 Req::Variants { rev, states } => {
                     let Some(doc) = document.as_mut() else { continue };
@@ -999,6 +1065,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 Some((rev, option, measurement))
                             });
                         mixer.use_source(doc.source.clone());
+                        let menu = doc.wb_menu();
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -1008,6 +1075,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             state: Box::new(selected), frame_is_before, fit: bounds, frame,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
+                            menu: Box::new(wb_menu_for(&menu)),
                             early_harmony, saved_history, prefetch_full: true,
                         })
                     })();

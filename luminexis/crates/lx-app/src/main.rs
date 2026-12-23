@@ -55,6 +55,10 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_strip_bench(&raw_of(1))?);
             Ok(())
         }
+        Some("--bench-interaction") => {
+            print!("{}", headless::run_interaction_bench(&raw_of(1))?);
+            Ok(())
+        }
         Some("--bench-latency") => {
             println!("{}", headless::run_bench(&raw_of(1))?);
             Ok(())
@@ -68,7 +72,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-interaction [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
         Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),

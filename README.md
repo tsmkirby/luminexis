@@ -114,7 +114,7 @@ and colour consistency across a shoot.
 ### Fast, and exact
 Every darktable module is first ported **exactly**: its output matches the shipped darktable build bit for bit. Only
 then is it multithreaded and given a GPU version, without changing the result. The goal is to be at least as fast as
-darktable at its best, and usually much faster:
+darktable at its best. Per module, on the GPU:
 
 | Full-resolution 24 MP photo, on the GPU | LUMINEXIS | darktable |
 |---|---:|---:|
@@ -122,10 +122,9 @@ darktable at its best, and usually much faster:
 | Tone equalizer | 5 ms | 78 ms |
 | Demosaic (RCD) | 19 ms | 43 ms |
 | Colour equalizer | 88 ms | 297 ms |
-| From grading-wheel drag to the frame on screen | 3.9 ms | — |
 
-The whole edit can stay on the GPU from the RAW file to the screen, and every preview is a real full-resolution render,
-never a reduced proxy. Detailed numbers for every module are in [`docs/STATUS.md`](docs/STATUS.md).
+These are module timings. Interactive editing in the app is not yet at darktable's speed (see Project status). Every view is a real render at the resolution it is
+shown at (the Fit view at screen size, zoom from the full-resolution image), never a stretched or lower-quality proxy. Detailed numbers for every module are in [`docs/STATUS.md`](docs/STATUS.md).
 
 ### Your photos are safe
 LUMINEXIS never modifies your original files and never writes sidecar files next to them. Edits, versions and the
@@ -153,57 +152,63 @@ Library, and that goes to the Recycle Bin.
 
 ## Project status
 
-LUMINEXIS is in **early development**. There are no packaged builds yet; the first public test build is planned in
-[`docs/ROADMAP-TEST-BUILD.md`](docs/ROADMAP-TEST-BUILD.md).
+LUMINEXIS is in **early development**. There are no packaged builds yet. The first public test build is planned in
+[`docs/ROADMAP-TEST-BUILD.md`](docs/ROADMAP-TEST-BUILD.md), and decisions follow [`docs/PRIORITIES.md`](docs/PRIORITIES.md).
 
 **Working today:**
-- **Processing:** darktable's core processing, ported exactly, with GPU versions:
-  - every Bayer demosaic (RCD, RCD dual, PPG, VNG4, LMMSE, AMaZE and AMaZE dual, photosite passthrough) and every
-    X-Trans mode for Fujifilm;
+- **No darktable at runtime:** the app renders with its own native engine. darktable is used only as the reference that
+  tests compare against.
+- **Processing:** darktable's processing modules, ported exactly, each with a GPU version:
+  - every Bayer demosaic (RCD, RCD dual, PPG, VNG4, LMMSE, AMaZE and AMaZE dual, photosite passthrough), four-colour
+    sensors, and every X-Trans mode for Fujifilm;
   - highlight reconstruction, white balance, and colour input and output;
-  - exposure and the tone mappers;
+  - exposure and the four tone mappers;
   - colour balance, colour equalizer and curves;
   - the tone equalizer, local contrast, and shadows and highlights;
   - lens correction, including the correction data cameras store in their RAW files;
-  - geometry and output scaling.
+  - crop, 90-degree rotation, flip, and output scaling.
 - **Detail:**
-  - **profiled denoise**, faster than darktable's fastest backend;
-  - **AI denoise** for Bayer and X-Trans;
-  - **Lightroom-style sharpening** (Amount 40 by default);
-  - **GreyCard defringe**.
-- **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules. Their Develop speed
-  is being moved to the GPU.
-- **Masks:** brush, gradient, shape, colour, tone-range and AI masks (subject, sky, people, depth and more), combined
-  into layers.
-- **Native pipeline:** darktable's processing runs natively on the CPU and on Vulkan, matching darktable on every
-  reference frame and export comparison. Switching it on by default is the next step.
-- **RAW decoding:** native rawspeed decoding (faster than darktable for every camera family) and a native LibRaw port
-  that reads all 112 reference files exactly.
-- **The Develop interface:** touch editing, the strips, the Live wheel, the Loupe, zoom and pan, and the editing
-  panels.
+  - profiled denoise;
+  - AI denoise for Bayer and X-Trans;
+  - Lightroom-style sharpening (Amount 40 by default);
+  - GreyCard defringe.
+- **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules.
+- **Masks:** brush, gradient, shape, colour, tone-range and AI masks (subject, sky, people, depth and more), in layers and
+  nested groups, with a live thumbnail per mask. AI masks run on the GPU.
+- **RAW decoding:** native rawspeed and LibRaw decoding, both matching their originals exactly and faster than them on
+  every camera family, including Canon CR3.
 - **Library:**
-  - an Import window for folders, files and memory cards, with verified copying;
+  - an Import window for folders, files and memory cards, with verified copying and in-process metadata reading;
   - culling and filters;
   - copy, paste and sync of edits across photos, as in Lightroom.
-- **Workspaces:** Color, Print and Slideshow; Export.
+- **Export:** JPEG, TIFF and PNG rendered on the GPU, carrying the camera's EXIF, maker notes and XMP.
+- **Workspaces:** Color, Print and Slideshow (the Map is hidden for now).
 - **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
   survive restarts.
-- **Originals are never altered:** photos are opened read-only, and nothing is written next to them.
+- **Safety:**
+  - photos are opened read-only, and nothing is written next to them;
+  - a local crash log (never uploaded);
+  - catalogue backups before upgrades;
+  - a GPU fallback to the CPU.
 
 **In progress:**
-- **Crop and geometry:** crop, 90-degree rotation and flip work; straighten and Upright-style perspective (an exact
-  port of darktable's perspective module) are being built.
-- **Mask groups:** groups whose masks inherit the group's adjustments, with a live thumbnail per mask.
-- **Brand in the app:** the new icon, window icon and About screen.
+- **Interactive speed in Develop.** Individual modules are faster than darktable's, but in the app as a whole, adjusting
+  sliders, touch editing and zooming are not yet as fast as darktable. The cause is the code that runs the modules,
+  which was written new instead of ported. Two fixes are being built and will be tested side by side:
+  - a faithful port of darktable's pixelpipe (its caching, invalidation and region handling);
+  - our own pipeline, reworked to operate the way darktable's does.
+- **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
+  relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on).
 
 **Next, for the first test build:**
+- straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;
 - chromatic aberration correction;
 - a redesigned Print workspace;
 - [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md), including DCP camera profiles,
   LCP lens corrections, and supported XMP looks such as Adobe Color and Vintage;
-- robustness work, then a local test build.
+- new Vibrance and Saturation controls.
 
 ## Repository guide
 

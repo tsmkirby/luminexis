@@ -677,7 +677,9 @@ impl GpuPipe {
             matches!(stage, Stage::ColorEqual | Stage::RgbCurve)
         });
         if let Some(at) = work.iter().position(|stage| *stage == Stage::ColorEqual) {
-            self.free_tail();
+            // Keep the tail buffers warm. Colour Equalizer scratch stays allocated
+            // across interactive edits so each frame does not destroy and recreate
+            // five full planes and then poll the device.
             // A colour edit does not list sharpen. Replay it so colorequal still
             // reads the sharpened image, and keep it out of the reported timestamps.
             let mut head = work[..at].to_vec();
@@ -721,7 +723,6 @@ impl GpuPipe {
                 stage_gpu.extend(gpu);
                 let output = &self.images.as_ref().expect("native frame").exposure;
                 self.trace_native_stage("colorequal", output, [self.width, self.height, self.stride, 4])?;
-                self.free_ce();
             }
             self.alloc_tail()?;
             self.ensure_bound()?;
@@ -766,7 +767,7 @@ impl GpuPipe {
         }
         if clobber {
             self.restore_source()?;
-            if self.native_running { self.restore_native_exposure(); } else {
+            if self.native_running { self.restore_native_exposure_queued(); } else {
                 let (part, _) = self.submit(&[Stage::Exposure], &[])?;
                 wall += part;
             }
@@ -1596,6 +1597,7 @@ impl GpuPipe {
         if let Some(buf) = ce.ds_corr { self.destroy_buf(buf, ce.ds_bytes); }
     }
 
+    #[allow(dead_code)]
     fn free_tail(&mut self) {
         let taken = self.images.as_mut().map(|images| {
             (
@@ -1757,7 +1759,6 @@ impl GpuPipe {
     }
 
     fn alloc_ce(&mut self) -> Result<(), GpuError> {
-        self.free_ce();
         let half = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.f32_bytes;
         let stride = super::layout::row_stride(self.width);
         let mut band_rows = 128u32;
@@ -1772,6 +1773,16 @@ impl GpuPipe {
         let par = self.twins.par_sigma;
         let ds_bytes = ds_scratch_bytes(self.width, self.height, hue).max(ds_scratch_bytes(self.width, self.height, par));
         let need_ds = ds_bytes > 0;
+        if self.images.as_ref().and_then(|images| images.ce.as_ref()).is_some_and(|ce| {
+            ce.half_bytes == half
+                && ce.temp_bytes == temp_bytes
+                && ce.hold_bytes == hold_bytes
+                && ce.ds_bytes == ds_bytes
+                && ce.ds_uv.is_some() == need_ds
+        }) {
+            return Ok(());
+        }
+        self.free_ce();
         let uv = self.pooled("ce-uv", half);
         let corr = self.pooled("ce-corr", half);
         let pack = self.pooled("ce-pack", half);

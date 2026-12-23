@@ -1,6 +1,7 @@
 import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 import { Pill } from "shell.slint";
+import { WorkspaceTabs } from "widgets.slint";
 
 export struct ColorSwatch { fill: color, name: string, share: string }
 export struct ColorFit { label: string, score: string, fraction: float, nearest: bool }
@@ -86,30 +87,55 @@ component CompareSide inherits Panel {
 }
 
 export component ColorSpace inherits Rectangle {
+    in property <bool> report-layout: true;
     in property <length> wheel-size;
     in property <int> selected;
     in property <string> advice;
     in property <string> advice-summary;
     in property <string> advice-detail;
     in property <bool> can-apply;
+    in property <int> chip-probe: 0;
+    out property <length> chip-x: chip-probe == 0 ? best-fit-chip.center-x : chip-probe == 1 ? complementary-chip.center-x : chip-probe == 2 ? analogous-chip.center-x : chip-probe == 3 ? split-chip.center-x : chip-probe == 4 ? triadic-chip.center-x : chip-probe == 5 ? tetradic-chip.center-x : square-chip.center-x;
+    out property <length> chip-y: chip-probe == 0 ? best-fit-chip.center-y : chip-probe == 1 ? complementary-chip.center-y : chip-probe == 2 ? analogous-chip.center-y : chip-probe == 3 ? split-chip.center-y : chip-probe == 4 ? triadic-chip.center-y : chip-probe == 5 ? tetradic-chip.center-y : square-chip.center-y;
     callback select(int);
+    callback hover(int);
     callback apply();
     callback develop();
     callback library();
+    in property <bool> map-available;
     callback export-workspace();
     callback print-workspace();
+    callback map-workspace();
+    callback slideshow-workspace();
+    property <int> preview-chip:
+        ColorState.ready && ColorState.page == 0 && (best-fit-chip.hovered || best-fit-chip.focused) ? 0 :
+        ColorState.ready && ColorState.page == 0 && (complementary-chip.hovered || complementary-chip.focused) ? 1 :
+        ColorState.ready && ColorState.page == 0 && (analogous-chip.hovered || analogous-chip.focused) ? 2 :
+        ColorState.ready && ColorState.page == 0 && (split-chip.hovered || split-chip.focused) ? 3 :
+        ColorState.ready && ColorState.page == 0 && (triadic-chip.hovered || triadic-chip.focused) ? 4 :
+        ColorState.ready && ColorState.page == 0 && (tetradic-chip.hovered || tetradic-chip.focused) ? 5 :
+        ColorState.ready && ColorState.page == 0 && (square-chip.hovered || square-chip.focused) ? 6 : -1;
+    changed preview-chip => { root.hover(self.preview-chip); }
     background: Tokens.bg-app;
 
     VerticalLayout {
         Rectangle {
             height: 48px; background: Tokens.bg-bar;
             HorizontalLayout {
-                padding: 10px; padding-left: 16px; padding-right: 16px; spacing: 10px; alignment: start;
-                Pill { label: "Library"; activated => { root.library(); } }
-                Pill { label: "Develop"; activated => { root.develop(); } }
-                Pill { label: "Color"; selected: true; }
-                Pill { label: "Export"; activated => { root.export-workspace(); } }
-                Pill { label: "Print"; activated => { root.print-workspace(); } }
+                padding: 0px; spacing: 10px; alignment: start;
+                WorkspaceTabs {
+                    active: "Color";
+                    map-available: root.map-available;
+                    report-layout: root.report-layout;
+                    library => { root.library(); }
+                    develop => { root.develop(); }
+                    open-color => { }
+                    export-tab => { root.export-workspace(); }
+                    open-map => { root.map-workspace(); }
+                    open-print => { root.print-workspace(); }
+                    open-slideshow => { root.slideshow-workspace(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
         }
         Rectangle { height: 1px; background: Tokens.border; }
@@ -126,8 +152,9 @@ export component ColorSpace inherits Rectangle {
             Heading { text: "Color workspace"; horizontal-alignment: center; }
             Caption { text: ColorState.message; horizontal-alignment: center; }
         }
-        if ColorState.ready && ColorState.page == 0: ScrollView {
-            vertical-stretch: 1;
+        ScrollView {
+            visible: ColorState.ready && ColorState.page == 0;
+            vertical-stretch: ColorState.ready && ColorState.page == 0 ? 1 : 0;
             VerticalLayout {
                 padding-left: 28px; padding-right: 28px; padding-bottom: 20px; spacing: 12px;
                 HorizontalLayout {
@@ -171,13 +198,58 @@ export component ColorSpace inherits Rectangle {
                         Heading { text: "Relationship fit"; }
                         HorizontalLayout {
                             spacing: 6px;
-                            for fit[i] in ColorState.current.fits: VerticalLayout {
+                            VerticalLayout {
                                 horizontal-stretch: 1; spacing: 4px;
-                                Pill { label: fit.label; compact: true; selected: root.selected == i + 1; activated => { root.select(i + 1); } }
-                                Caption { text: fit.score + (fit.nearest ? " · closest" : ""); font-family: Tokens.number-font; }
+                                complementary-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[0].label : "Complementary"; compact: true; selected: root.selected == 1; activated => { root.select(1); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[0].score + (ColorState.current.fits[0].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
                                 Rectangle {
                                     height: 3px; background: Tokens.bg-input;
-                                    Rectangle { x: 0px; width: parent.width * fit.fraction; height: 3px; background: root.selected == i + 1 ? Tokens.focus : Tokens.text-dim; }
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[0].fraction : 0); height: 3px; background: root.selected == 1 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                analogous-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[1].label : "Analogous"; compact: true; selected: root.selected == 2; activated => { root.select(2); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[1].score + (ColorState.current.fits[1].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[1].fraction : 0); height: 3px; background: root.selected == 2 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                split-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[2].label : "Split-complementary"; compact: true; selected: root.selected == 3; activated => { root.select(3); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[2].score + (ColorState.current.fits[2].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[2].fraction : 0); height: 3px; background: root.selected == 3 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                triadic-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[3].label : "Triadic"; compact: true; selected: root.selected == 4; activated => { root.select(4); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[3].score + (ColorState.current.fits[3].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[3].fraction : 0); height: 3px; background: root.selected == 4 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                tetradic-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[4].label : "Tetradic"; compact: true; selected: root.selected == 5; activated => { root.select(5); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[4].score + (ColorState.current.fits[4].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[4].fraction : 0); height: 3px; background: root.selected == 5 ? Tokens.focus : Tokens.text-dim; }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1; spacing: 4px;
+                                square-chip := Pill { label: ColorState.current.fits.length == 6 ? ColorState.current.fits[5].label : "Square"; compact: true; selected: root.selected == 6; activated => { root.select(6); } }
+                                Caption { text: ColorState.current.fits.length == 6 ? ColorState.current.fits[5].score + (ColorState.current.fits[5].nearest ? " · closest" : "") : "—"; font-family: Tokens.number-font; }
+                                Rectangle {
+                                    height: 3px; background: Tokens.bg-input;
+                                    Rectangle { x: 0px; width: parent.width * (ColorState.current.fits.length == 6 ? ColorState.current.fits[5].fraction : 0); height: 3px; background: root.selected == 6 ? Tokens.focus : Tokens.text-dim; }
                                 }
                             }
                         }
@@ -189,7 +261,7 @@ export component ColorSpace inherits Rectangle {
                         HorizontalLayout {
                             spacing: 10px;
                             Heading { text: "Solved advice"; horizontal-stretch: 1; }
-                            Pill { label: "Best fit"; selected: root.selected == 0; activated => { root.select(0); } }
+                            best-fit-chip := Pill { label: "Best fit"; selected: root.selected == 0; activated => { root.select(0); } }
                             Pill { label: "Apply in Develop"; enabled: root.can-apply; activated => { root.apply(); } }
                         }
                         Caption { text: root.advice-summary; }

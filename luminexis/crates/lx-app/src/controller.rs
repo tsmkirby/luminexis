@@ -29,9 +29,8 @@ use crate::revision::{RenderReq, RevisionGate};
 use crate::worker::{Frame, FrameInfo, Msg, Paths, PhotoFrame, Req, Worker};
 use crate::{BandDot, GradeHandle, MainWindow, RowData};
 use lx_core::ImageF32;
-use lx_semantic::wb::PRESETS;
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
-use lx_semantic::{parse_command, spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
+use lx_semantic::{spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -119,6 +118,7 @@ fn neutral_changed(v: f64, default: f64) -> bool {
 pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
     a.wb_preset == b.wb_preset
         && a.baseline == b.baseline
+        && a.temperature_baseline == b.temperature_baseline
         && a.as_shot_xy == b.as_shot_xy
         && a.auto_xy == b.auto_xy
         && a.same_rendering(b)
@@ -360,7 +360,8 @@ impl Controller {
         ui.set_grade_handles(ModelRc::from(grade_handles));
         ui.set_band_dots(ModelRc::from(band_dots));
         ui.set_reduce_motion(v2::reduce_motion());
-        let labels: Vec<SharedString> = PRESETS.iter().map(|p| p.label().into()).collect();
+        // Before a photo is loaded the menu is the camera-independent default; `Msg::Loaded` replaces both.
+        let labels: Vec<SharedString> = lx_semantic::WbMenu::default().labels().into_iter().map(SharedString::from).collect();
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
         c.show_all();
         c.wire(ui);
@@ -570,7 +571,10 @@ impl Controller {
             self.worker.harmony_rev.load(std::sync::atomic::Ordering::Relaxed),
             self.inner.borrow().shell.harmony.initial_selection(),
         ));
-        let _ = self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history, requested: Instant::now() });
+        if self.worker.tx.send(Req::Load { raw: raw.to_path_buf(), initial_harmony, saved_history, requested: Instant::now() }).is_err() {
+            self.cancel_photo_load();
+            self.show_error("The renderer stopped before the photo could load");
+        }
     }
 
     pub fn flush_history(&self) -> Result<(), String> {
@@ -767,14 +771,41 @@ impl Controller {
     }
 
     pub fn preset_select(&self, idx: usize) {
-        let Some(p) = PRESETS.get(idx).copied() else { return };
+        let preset = {
+            let i = self.inner.borrow();
+            i.state.wb_menu.choice(idx).map(|choice| choice.preset.clone())
+        };
+        let Some(p) = preset else { return };
         self.edit(|s| s.set_preset(p));
     }
 
+    /// Step the preset row. A camera preset with a fine-tune range moves through its values first, exactly as
+    /// darktable's preset slider does (`temperature.c:1808-1913`), and falls through to the next menu row at the
+    /// end of the range.
     pub fn preset_step(&self, delta: i32) {
-        let cur = PRESETS.iter().position(|p| *p == self.inner.borrow().state.wb_preset).unwrap_or(0) as i32;
-        let n = PRESETS.len() as i32;
-        self.preset_select((cur + delta).rem_euclid(n) as usize);
+        let mut next = None;
+        {
+            let mut i = self.inner.borrow_mut();
+            let mut state = i.state.clone();
+            if let Some(tuned) = state.tune_preset(delta) {
+                next = Some(tuned);
+                i.state = state;
+            }
+        }
+        if let Some(preset) = next {
+            self.edit(|s| s.set_preset(preset));
+            return;
+        }
+        let index = {
+            let i = self.inner.borrow();
+            let n = i.state.wb_menu.len() as i32;
+            if n == 0 {
+                return;
+            }
+            let current = i.state.wb_menu.position(&i.state.wb_preset).unwrap_or(0) as i32;
+            (current + delta).rem_euclid(n) as usize
+        };
+        self.preset_select(index);
     }
 
     /// Apply a mutation to the state and commit it as one history entry.
@@ -784,6 +815,11 @@ impl Controller {
         }
         f(&mut self.inner.borrow_mut().state);
         self.commit_current();
+    }
+
+    /// The command parser with this image's camera presets resolved first.
+    fn parse_command(&self, text: &str) -> Command {
+        lx_semantic::parse_command_for(text, &self.inner.borrow().state.wb_menu)
     }
 
     /// Command bar: parse with lx-semantic and apply; unknown text focuses the best-matching control.
@@ -807,7 +843,7 @@ impl Controller {
                 "Apply Sigmoid to edit its Advanced controls"
             })
         } else {
-            match parse_command(text) {
+            match self.parse_command(text) {
                 Command::Set { control, value } => {
                     let cur = self.value(control);
                     let target = match value {
@@ -835,7 +871,7 @@ impl Controller {
                     CmdOutcome::Applied(describe_sky(channel, &self.inner.borrow().state, &weights))
                 }
                 Command::Preset(p) => {
-                    self.edit(|s| s.set_preset(p));
+                    self.edit(|s| s.set_preset(p.clone()));
                     CmdOutcome::Applied(format!("White balance: {}", p.label()))
                 }
                 Command::Reset(c) => {
@@ -936,7 +972,7 @@ impl Controller {
             "Type a menu command, such as Settings".into()
         } else if let Some(target) = RenderingTarget::find(text) {
             target.description().into()
-        } else { match parse_command(text) {
+        } else { match self.parse_command(text) {
             Command::Set { control, value } => {
                 let cur = self.value(control);
                 let target = match value { Value::Absolute(v) => v, Value::Relative(d) => cur + d };
@@ -1101,9 +1137,12 @@ impl Controller {
         let preset_changed = st.wb_preset != WbPreset::AsShot;
         changed += preset_changed as i32;
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_preset_text(st.wb_preset.label().into());
+            ui.set_preset_text(st.wb_preset.display().into());
             ui.set_preset_changed(preset_changed);
-            ui.set_preset_current(PRESETS.iter().position(|p| *p == st.wb_preset).unwrap_or(0) as i32);
+            ui.set_preset_labels(ModelRc::new(VecModel::from(
+                st.wb_menu.labels().into_iter().map(SharedString::from).collect::<Vec<_>>(),
+            )));
+            ui.set_preset_current(st.wb_menu.position(&st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
             ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed);
@@ -1151,11 +1190,12 @@ impl Controller {
         let harmony_preview = i.shell.harmony.image();
         let wheel = i.shell.harmony.wheel();
         let harmony_visible = !i.before_held && harmony_preview.is_some();
-        let preview = harmony_preview.or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
+        let preview = harmony_preview.clone().or_else(|| i.shell.river_preview.as_ref().and_then(|p| p.image.clone()));
         let img = if i.before_held { i.before_img.clone().or_else(|| i.live_img.clone()) }
             else { preview.or_else(|| i.live_img.clone()) };
         let before = i.before_img.clone();
         let held = i.before_held;
+        let live = i.live_img.clone();
         drop(i);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(img) = img {
@@ -1163,6 +1203,19 @@ impl Controller {
             }
             ui.set_before_view(held);
             ui.set_harmony_previewing(harmony_visible);
+            if ui.get_color_mode() {
+                let photo = if harmony_visible {
+                    harmony_preview.clone().unwrap_or_default()
+                } else {
+                    live.clone().unwrap_or_default()
+                };
+                let view = ui.global::<crate::ColorState>();
+                let mut current = view.get_current();
+                if current.photo != photo {
+                    current.photo = photo;
+                    view.set_current(current);
+                }
+            }
             if let Some(wheel) = wheel {
                 ui.set_wheel_image(wheel);
             }
@@ -1194,7 +1247,7 @@ impl Controller {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
-                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, early_harmony, saved_history, prefetch_full } => {
+                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, menu, early_harmony, saved_history, prefetch_full } => {
                     self.set_loupe_prefetch(prefetch_full);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -1209,7 +1262,19 @@ impl Controller {
                             i.shell.harmony.set_measurement(&frame.photo, None);
                             i.shell.harmony.initial_pending(None);
                         }
-                        i.state = *state;
+                        let mut state = *state;
+                        // The camera's preset rows and daylight gains are per-image data; a restored edit may
+                        // predate them, so the freshly decoded menu wins.
+                        state.daylight_gains = menu
+                            .choices()
+                            .iter()
+                            .find_map(|choice| match &choice.preset {
+                                WbPreset::CameraReference { gains } => Some(*gains),
+                                _ => None,
+                            })
+                            .unwrap_or(state.daylight_gains);
+                        state.wb_menu = *menu;
+                        i.state = state;
                         i.photo = PhotoControls::default();
                         i.before_held = false;
                         i.last_sent = Some(i.state.clone());
@@ -1301,10 +1366,18 @@ impl Controller {
                     if i.gate.is_latest_pending(rev) {
                         i.last_sent = None; // the same edit can be retried
                         drop(i);
+                        if self.loading_photo() {
+                            self.cancel_photo_load();
+                        }
                         self.show_error(&error);
                     }
                 }
-                Msg::Failed(error) => self.show_error(&error),
+                Msg::Failed(error) => {
+                    if self.loading_photo() {
+                        self.cancel_photo_load();
+                    }
+                    self.show_error(&error);
+                }
             }
         }
         let zoom_was_ready = self.ui.upgrade().is_some_and(|ui| ui.get_zoom_ready());
