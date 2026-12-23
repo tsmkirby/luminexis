@@ -22,6 +22,12 @@ P8-16 adds matched renders for vibrance and saturation across four corpus scenes
 
 P8-29 extends that comparison to RawTherapee 5.13 and ART 1.26.12, rendered through their own command-line renderers on the same four scenes with the same metrics and added to every table. Neither engine is proposed for adoption: RawTherapee's vibrance is inert below Lab chroma 6 (34 % of the portrait) and its "saturation" is an HSV S curve that boosts pale colours hardest and rotates skin hue 3.58°, while ART's vibrance is a constant exponent that never reads the pixel's chroma (lean 1.27) and ART's two saturation sliders are the same operator to ΔE 0.0016. The recommendation is unchanged. [Report](vibrance-saturation.md#what-each-candidate-does), [task result](../../tasks/P8-29-result.md).
 
+**The control surface (P8-28).** [control-surface.md](control-surface.md) compares, module by module, darktable's full
+parameter list, GreyCard's panel, and ours: what a third editor that ports darktable code chooses to reveal. Its answer is
+that GreyCard hides nearly all of darktable's parameters (0 of its 90 tone-mapper parameters are shown, against our
+14) while its whole Develop tab has 90 controls to our 75, and it names the twelve surfaces worth adopting from it. Offscreen
+panel shots are in `C:\Dev\LUMINEXIS_data\review\control-surface-p828\`.
+
 Dehaze and defringe have headless comparison renders from the D750 metallic-component fixture. Chromatic aberration now has matched real-photo render sets, two zoom levels, channel-edge measurements, a ColorChecker control and X-Trans coverage. Crop and perspective, and heal and clone, still await comparative renders.
 
 ## Owner decisions
