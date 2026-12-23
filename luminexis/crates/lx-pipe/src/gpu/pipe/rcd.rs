@@ -61,7 +61,8 @@ impl GpuPipe {
             .chain(self.raw.native_bayer_pipelines().cloned())
             .chain([lab, resize, geometry, self.copy_pipe.pipeline.clone(),
                 self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone()])
-            .chain(self.cmte.bayer_pipelines().into_iter().cloned()).collect();
+            .chain(self.cmte.bayer_pipelines().into_iter().cloned())
+            .chain(self.twins.colorequal_pipelines()).collect();
         let masks = drawn_masks.then(|| (self.grouped_mask_kernels.clone(), self.core.device.clone()));
         Some(std::thread::spawn(move || {
             let start = std::time::Instant::now();

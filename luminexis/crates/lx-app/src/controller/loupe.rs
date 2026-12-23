@@ -354,6 +354,7 @@ impl Controller {
                         wanted_view
                     };
                     l.pending = Some((token, state.clone(), request_view));
+                    lx_pipe::cancel::bump();
                     let _ = self.worker.tx.send(Req::Loupe {
                         token,
                         state: Box::new(state),
@@ -447,6 +448,7 @@ impl Controller {
                 l.serial += 1;
                 let token = l.serial;
                 l.pending = Some((token, state.clone(), None));
+                lx_pipe::cancel::bump();
                 let _ = self.worker.tx.send(Req::Loupe {
                     token,
                     state: Box::new(state.clone()),
@@ -490,6 +492,7 @@ impl Controller {
                             wanted_view
                         };
                         l.pending = Some((token, state.clone(), request_view));
+                        lx_pipe::cancel::bump();
                         let _ = self.worker.tx.send(Req::Loupe {
                             token,
                             state: Box::new(state),

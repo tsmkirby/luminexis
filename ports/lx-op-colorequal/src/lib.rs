@@ -16,6 +16,7 @@ mod crt;
 mod filter;
 mod gauss;
 mod lut;
+mod parbuf;
 mod ucs;
 
 pub use ucs::build_gamut_lut;
@@ -203,15 +204,23 @@ pub fn process(
     let mut lscharr = vec![0.0f32; npixels];
     let mut saturation = vec![0.0f32; npixels];
 
-    for k in 0..npixels {
-        let pix = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2]];
-        let xyz = ucs::dot_matrix(pix, &input_m);
-        let xyy = ucs::xyz_to_xyy(xyz);
-        saturation[k] = ucs::saturation_of(&pix);
-        let uv_k = ucs::xyy_to_uv(xyy);
-        uv[2 * k] = uv_k[0];
-        uv[2 * k + 1] = uv_k[1];
-        lscharr[k] = ucs::y_to_l(xyy[2]);
+    {
+        let sat_sync = parbuf::SyncBuf::from_mut(&mut saturation);
+        let uv_sync = parbuf::SyncBuf::from_mut(&mut uv);
+        let l_sync = parbuf::SyncBuf::from_mut(&mut lscharr);
+        lx_par::par_index(npixels, 1_024, |k| {
+            let pix = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2]];
+            let xyz = ucs::dot_matrix(pix, &input_m);
+            let xyy = ucs::xyz_to_xyy(xyz);
+            let uv_k = ucs::xyy_to_uv(xyy);
+            // SAFETY: each pixel index is written by one worker.
+            unsafe {
+                sat_sync.write()[k] = ucs::saturation_of(&pix);
+                uv_sync.write()[2 * k] = uv_k[0];
+                uv_sync.write()[2 * k + 1] = uv_k[1];
+                l_sync.write()[k] = ucs::y_to_l(xyy[2]);
+            }
+        });
     }
     gauss::mean_blur(&mut saturation, width, height, 1, sat_sigma);
 
@@ -220,32 +229,44 @@ pub fn process(
     }
 
     let scharr_ok = width >= 3 && height >= 3;
-    for row in 0..height {
-        for col in 0..width {
-            let k = (row as usize) * (width as usize) + col as usize;
-            let (hsb, chroma) = ucs::luv_to_hsb(lscharr[k], white, [uv[2 * k], uv[2 * k + 1]], data.use_filter);
-            output[k * 4] = hsb[0];
-            output[k * 4 + 1] = hsb[1];
-            output[k * 4 + 2] = hsb[2];
-            if data.use_filter && scharr_ok {
-                let vrow = crt::gmin_i(height - 2, crt::gmax_i(1, row));
-                let vcol = crt::gmin_i(width - 2, crt::gmax_i(1, col));
-                let kk = (vrow as usize) * (width as usize) + vcol as usize;
-                let g = ucs::scharr(&saturation, kk, width);
-                lscharr[k] = gradient_amp * crt::sqrf(crt::gmax(0.0, g - 0.02));
+    let wu = width as usize;
+    {
+        let out_sync = parbuf::SyncBuf::from_mut(output);
+        let l_sync = parbuf::SyncBuf::from_mut(&mut lscharr);
+        let corr_sync = parbuf::SyncBuf::from_mut(&mut corrections);
+        let b_sync = parbuf::SyncBuf::from_mut(&mut b_corrections);
+        lx_par::par_index(npixels, 1_024, |k| {
+            let row = (k / wu) as i32;
+            let col = (k % wu) as i32;
+            // SAFETY: this worker reads its own L sample before overwriting it
+            // with the Scharr gradient. Other workers own other indices.
+            let l = unsafe { l_sync.read()[k] };
+            let (hsb, chroma) = ucs::luv_to_hsb(l, white, [uv[2 * k], uv[2 * k + 1]], data.use_filter);
+            unsafe {
+                let out = out_sync.write();
+                out[k * 4] = hsb[0];
+                out[k * 4 + 1] = hsb[1];
+                out[k * 4 + 2] = hsb[2];
+                out[k * 4 + 3] = input[k * 4 + 3];
+                if data.use_filter && scharr_ok {
+                    let vrow = crt::gmin_i(height - 2, crt::gmax_i(1, row));
+                    let vcol = crt::gmin_i(width - 2, crt::gmax_i(1, col));
+                    let kk = (vrow as usize) * wu + vcol as usize;
+                    let g = ucs::scharr(&saturation, kk, width);
+                    l_sync.write()[k] = gradient_amp * crt::sqrf(crt::gmax(0.0, g - 0.02));
+                }
+                if chroma > crt::NORM_MIN {
+                    let hue = hsb[0];
+                    corr_sync.write()[2 * k] = ucs::lookup(&data.lut_hue, hue);
+                    corr_sync.write()[2 * k + 1] = ucs::lookup(&data.lut_saturation, hue);
+                    b_sync.write()[k] = hsb[1] * (ucs::lookup(&data.lut_brightness, hue) - 1.0);
+                } else {
+                    corr_sync.write()[2 * k] = 0.0;
+                    corr_sync.write()[2 * k + 1] = 1.0;
+                    b_sync.write()[k] = 0.0;
+                }
             }
-            if chroma > crt::NORM_MIN {
-                let hue = hsb[0];
-                corrections[2 * k] = ucs::lookup(&data.lut_hue, hue);
-                corrections[2 * k + 1] = ucs::lookup(&data.lut_saturation, hue);
-                b_corrections[k] = hsb[1] * (ucs::lookup(&data.lut_brightness, hue) - 1.0);
-            } else {
-                corrections[2 * k] = 0.0;
-                corrections[2 * k + 1] = 1.0;
-                b_corrections[k] = 0.0;
-            }
-            output[k * 4 + 3] = input[k * 4 + 3];
-        }
+        });
     }
 
     if data.use_filter && !run_fast {

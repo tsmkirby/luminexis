@@ -46,10 +46,17 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
     let [a0, a1, a2, a3, b1, b2, coefp, coefn] = params(sigma);
     let mut temp = vec![0.0f32; n];
 
+    // Columns are independent. Each column keeps the serial IIR order.
+    let buf_sync = crate::parbuf::SyncBuf::from_mut(buf);
+    let temp_sync = crate::parbuf::SyncBuf::from_mut(&mut temp);
+
     // The four-channel vector recurrence and lane zero of the general loop
     // pair each forward term with its feedback term; other general lanes
     // group input and feedback sums separately (gaussian.gimple:2?2339, 2909?3680).
-    for i in 0..wu {
+    lx_par::par_index(wu, 16, |i| {
+        // SAFETY: vertical pass reads buf and writes a disjoint column of temp.
+        let buf = unsafe { buf_sync.read() };
+        let temp = unsafe { temp_sync.write() };
         let mut xp = [0.0f32; 4];
         let mut yb = [0.0f32; 4];
         let mut yp = [0.0f32; 4];
@@ -100,9 +107,12 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
                 temp[offset + k] += yc;
             }
         }
-    }
+    });
 
-    for j in 0..hu {
+    lx_par::par_index(hu, 8, |j| {
+        // SAFETY: horizontal pass reads temp and writes a disjoint row of buf.
+        let temp = unsafe { temp_sync.read() };
+        let buf = unsafe { buf_sync.write() };
         let mut xp = [0.0f32; 4];
         let mut yb = [0.0f32; 4];
         let mut yp = [0.0f32; 4];
@@ -154,5 +164,5 @@ pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) 
                 buf[offset + k] += yc;
             }
         }
-    }
+    });
 }

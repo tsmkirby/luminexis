@@ -13,9 +13,9 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod hybrid;
 mod geometry;
@@ -868,6 +868,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
     let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
     let mut mask_thumbnails = mask_thumbnails::Thumbnails::default();
     let mut pending: Vec<Req> = Vec::new();
+    // Advice searches stay off the worker until Fit has been idle, so the first
+    // colour-touch, zoom or Loupe is not stuck behind a post-load solve.
+    const ADVICE_IDLE: Duration = Duration::from_millis(180);
+    let mut last_edit = Instant::now();
     loop {
         if pending.is_empty() {
             match rx.recv() {
@@ -877,6 +881,15 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
         }
         while let Ok(r) = rx.try_recv() {
             pending.push(r);
+        }
+        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)));
+        if advice_only && last_edit.elapsed() < ADVICE_IDLE {
+            match rx.recv_timeout(ADVICE_IDLE.saturating_sub(last_edit.elapsed())) {
+                Ok(r) => pending.push(r),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
         }
         let mut batch = std::mem::take(&mut pending);
         // Fit edits stay ahead of a queued Loupe prefetch or detail request.
@@ -998,13 +1011,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     let _ = tx.send(Msg::Amount { rev, amount, result });
                 }
                 Req::Harmony(request) => {
+                    lx_pipe::cancel::begin();
                     let mut request = *request;
                     let rev = request.rev;
                     let incoming = RefCell::new(Vec::new());
                     let interrupted = Cell::new(false);
                     let current = || {
                         while let Ok(msg) = rx.try_recv() {
-                            if matches!(msg, Req::Render(_, _)) {
+                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. }) {
                                 interrupted.set(true);
                             }
                             incoming.borrow_mut().push(msg);
@@ -1034,6 +1048,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                                 return Err("Superseded advice".into());
                             }
                             let source = doc.ungraded(&request.baseline, Some(bounds))?;
+                            if !current() {
+                                return Err("Superseded advice".into());
+                            }
                             harmony::solve(&request, &source, None, &lut, &current, |state| {
                                 doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
                             })
@@ -1130,6 +1147,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                         })
                     })();
                     let _ = tx.send(result.unwrap_or_else(Msg::LoadFailed));
+                    last_edit = Instant::now();
                     if let Some(request) = early_request { pending.push(Req::Harmony(Box::new(request))); }
                 }
                 Req::Before => {
@@ -1156,6 +1174,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     }));
                 }
                 Req::Loupe { token, state, view } => {
+                    last_edit = Instant::now();
                     while let Ok(extra) = rx.try_recv() {
                         pending.push(extra);
                     }
@@ -1210,6 +1229,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     }
                 }
                 Req::Render(q, state) => {
+                    last_edit = Instant::now();
                     if Some(q) != newest {
                         continue; // cancelled above
                     }
