@@ -544,7 +544,11 @@ impl Document {
                 Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
             }
             Err(error) => {
-                log_cpu_fallback("Export", &crate::errors::readable_gpu(&error));
+                let reason = crate::errors::readable_gpu(&error);
+                if reason.contains("superseded") {
+                    return Err("superseded".into());
+                }
+                log_cpu_fallback("Export", &reason);
                 Ok(None)
             }
         }
@@ -651,7 +655,11 @@ impl Document {
         ) {
             Ok((w, h)) => Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, tx)))),
             Err(error) => {
-                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
+                let reason = crate::errors::readable_gpu(&error);
+                if reason.contains("superseded") {
+                    return Err("superseded".into());
+                }
+                log_cpu_fallback("Vulkan Develop", &reason);
                 Ok(None)
             }
         }
@@ -698,7 +706,11 @@ impl Document {
                 }
             }
             Err(error) => {
-                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
+                let reason = crate::errors::readable_gpu(&error);
+                if reason.contains("superseded") {
+                    return Err("superseded".into());
+                }
+                log_cpu_fallback("Vulkan Develop", &reason);
                 Ok(None)
             }
         }
@@ -749,15 +761,30 @@ impl Document {
         let state = exported.as_ref().unwrap_or(&baseline);
         let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
-        if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
-            if !crate::masks::has_defringe(state) && !crate::masks::active(&state.mask_layers) {
-                if let Some(photo) = self.try_gpu_export_linear(state, gpu)? {
+        let overlay = !crate::masks::native::needed(&state.mask_layers)
+            && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
+        if sharpened || crate::masks::has_defringe(state) || overlay {
+            if !crate::masks::has_defringe(state) {
+                if overlay {
+                    let mut global = state.clone();
+                    global.mask_layers.clear();
+                    if let Some(photo) = self.try_gpu_export_linear(&global, gpu)? {
+                        let source = photo.linear();
+                        let mut coverage = crate::masks::CoverageCache::default();
+                        let image = crate::masks::apply_cached(
+                            &source, &state.mask_layers, 1.0, &mut coverage,
+                        )?;
+                        return crate::export::finish_linear_rec2020(
+                            image, settings, None, &Default::default(),
+                        );
+                    }
+                } else if let Some(photo) = self.try_gpu_export_linear(state, gpu)? {
                     return crate::export::finish_linear_rec2020(
                         Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
                     );
                 }
             } else {
-                log_cpu_fallback("Export", "masks or defringe stay on the CPU export path");
+                log_cpu_fallback("Export", "defringe stays on the CPU export path");
             }
             let photo = self.render(state, None, true)?;
             return crate::export::finish_linear_rec2020(

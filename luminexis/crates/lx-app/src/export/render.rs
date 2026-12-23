@@ -500,7 +500,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        transform.apply_in_place_serial(&mut image.data)?;
+        let mut converted = vec![0.0; image.data.len()];
+        transform.apply(&image.data, &mut converted)?;
+        image.data = converted;
     } else {
         let transform = Transform::new(
             &input,
@@ -510,7 +512,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        transform.apply_in_place_serial(&mut image.data)?;
+        let mut converted = vec![0.0; image.data.len()];
+        transform.apply(&image.data, &mut converted)?;
+        image.data = converted;
     }
     check_cancelled(cancelled)?;
     Ok((image, icc))

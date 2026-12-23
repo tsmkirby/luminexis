@@ -157,6 +157,7 @@ fn run(
             check_cancelled(&job.cancelled)?;
             status(Status::Rendering);
             let (reply, receive) = mpsc::channel();
+            lx_pipe::cancel::bump();
             render
                 .send(Req::ExportFrame {
                     path: path.clone(),

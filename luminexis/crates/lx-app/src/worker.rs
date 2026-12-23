@@ -44,6 +44,26 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
     native::Document::open(path).map(|document| document.baseline)
 }
 
+/// Library tiles render on the thumbnail thread so a filmstrip refresh cannot
+/// stall Develop or Export on the engine worker.
+pub(crate) fn library_thumbnail(
+    path: &std::path::Path, edge: u32,
+) -> lx_library::Result<image::DynamicImage> {
+    let mut doc = native::Document::open(path)?;
+    let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
+    lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
+}
+
+pub(crate) fn edited_thumbnail(
+    path: &std::path::Path, edge: u32, state: &SemanticState,
+) -> lx_library::Result<image::RgbaImage> {
+    let mut doc = native::Document::open(path)?;
+    let lut = EncodeLut::new();
+    let frame = doc.frame(state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
+    image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
+        .ok_or_else(|| "Invalid edited thumbnail".into())
+}
+
 fn native_adjustments(state: &SemanticState) -> bool {
     state.geometry().changes_pixels()
         || lx_semantic::presence::active(state)
@@ -893,7 +913,12 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
         }
         let mut batch = std::mem::take(&mut pending);
         // Fit edits stay ahead of a queued Loupe prefetch or detail request.
-        batch.sort_by_key(|r| !matches!(r, Req::Render(_, _)));
+        batch.sort_by_key(|r| match r {
+            Req::ExportFrame { .. } => 0,
+            Req::Render(_, _) => 1,
+            Req::LibraryThumbnail { .. } | Req::EditedThumbnail { .. } => 3,
+            _ => 2,
+        });
         let renders: Vec<RenderReq> = batch
             .iter()
             .filter_map(|r| if let Req::Render(q, _) = r { Some(*q) } else { None })
@@ -905,7 +930,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
         // Advice searches render several Fit frames. Keep them behind a waiting
         // Develop frame so a strip, touch or slider release is not stuck behind
         // harmony verification that started when the histograms finished.
-        if !renders.is_empty() {
+        let export_waiting = batch.iter().any(|r| matches!(r, Req::ExportFrame { .. }));
+        if !renders.is_empty() || export_waiting {
             let mut kept = Vec::with_capacity(batch.len());
             for r in batch {
                 if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)) {
@@ -930,23 +956,13 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     return;
                 }
                 Req::LibraryThumbnail { path, edge, reply } => {
-                    let result = (|| -> lx_library::Result<_> {
-                        let mut doc = native::Document::open(&path)?;
-                        let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
-                        lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
-                    })();
-                    let _ = reply.send(result);
+                    let _ = reply.send(library_thumbnail(&path, edge));
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
-                    let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        let mut doc = native::Document::open(&path)?;
-                        let frame = doc.frame(&state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
-                        image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
-                            .ok_or_else(|| "Invalid edited thumbnail".into())
-                    })();
-                    let _ = reply.send(result);
+                    let _ = reply.send(edited_thumbnail(&path, edge, &state));
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
+                    lx_pipe::cancel::begin();
                     let result = if loaded_path.as_ref() == Some(&path) {
                         if let Some(doc) = document.as_mut() {
                             doc.export_opened(
@@ -1018,7 +1034,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     let interrupted = Cell::new(false);
                     let current = || {
                         while let Ok(msg) = rx.try_recv() {
-                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. }) {
+                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. } | Req::ExportFrame { .. }) {
                                 interrupted.set(true);
                             }
                             incoming.borrow_mut().push(msg);
@@ -1178,7 +1194,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     while let Ok(extra) = rx.try_recv() {
                         pending.push(extra);
                     }
-                    if pending.iter().any(|r| matches!(r, Req::Render(_, _))) {
+                    if pending.iter().any(|r| matches!(r, Req::Render(_, _) | Req::ExportFrame { .. })) {
                         pending.push(Req::Loupe { token, state, view });
                         continue;
                     }
