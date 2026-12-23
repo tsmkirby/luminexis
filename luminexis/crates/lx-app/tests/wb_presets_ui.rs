@@ -211,7 +211,7 @@ fn daylight_preset_selects_and_matches_darktable_on_three_cameras() {
 }
 
 /// Export the photo through the same composed state Export uses: the semantic writes applied to a history, then
-/// `render_native_export` with full-resolution settings.
+/// `render_native_export` with a bounded size so the test does not hold a full-resolution float buffer.
 fn export_with(path: &Path, state: &lx_semantic::SemanticState) -> lx_core::ImageF32 {
     let source = lx_pipe::raw_input::open(path, 1).expect("open");
     let mut history = source.history(Default::default()).expect("history");
@@ -224,7 +224,8 @@ fn export_with(path: &Path, state: &lx_semantic::SemanticState) -> lx_core::Imag
             history.set_enabled(module, true).unwrap();
         }
     }
-    let settings = lx_app::export::Settings::default();
+    let mut settings = lx_app::export::Settings::default();
+    settings.size = lx_app::export::Size::Fit(1200, 1200);
     let grade = lx_grade::GradeV1::default();
     lx_app::export::render_native_export(&source, &history, grade, &settings)
         .expect("native export")

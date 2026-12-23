@@ -29,7 +29,6 @@ use crate::revision::{RenderReq, RevisionGate};
 use crate::worker::{Frame, FrameInfo, Msg, Paths, PhotoFrame, Req, Worker};
 use crate::{BandDot, GradeHandle, MainWindow, RowData};
 use lx_core::ImageF32;
-use lx_semantic::wb::MASK_PRESETS;
 use lx_semantic::mixer::{self, Band, MixerChannel, MixerId};
 use lx_semantic::{spec, Command, ControlId, SemanticState, Value, WbPreset, ALL};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
