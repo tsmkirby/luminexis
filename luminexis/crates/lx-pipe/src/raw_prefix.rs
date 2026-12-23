@@ -34,6 +34,7 @@ use lx_op_rawprepare as rawprepare;
 use lx_op_temperature as temperature;
 
 use crate::raw_input::{RawPixels, RawSource};
+use std::sync::Arc;
 
 #[cfg(windows)]
 #[link(name = "ucrt")]
@@ -61,7 +62,8 @@ pub struct RawPrefix {
     pub xtrans: Option<[[u8; 6]; 6]>,
     pub temperature: Option<temperature::Data>,
     pub processed_maximum: [f32; 4],
-    pub pixels: Vec<f32>,
+    /// Shared so a RAW-prefix cache hit does not copy the mosaic.
+    pub pixels: Arc<Vec<f32>>,
 }
 
 impl RawPrefix {
@@ -135,7 +137,7 @@ impl RawPrefix {
         }
         self.width = width;
         self.height = height;
-        self.pixels = output;
+        self.pixels = Arc::new(output);
         Ok(true)
     }
 }
@@ -161,7 +163,7 @@ pub fn process(
         xtrans: input.xtrans,
         temperature: None,
         processed_maximum: [1.0; 4],
-        pixels: Vec::new(),
+        pixels: Arc::new(Vec::new()),
     };
     // Stop before highlights. Any other enabled operation in this prefix must
     // be handled explicitly to preserve the input to the temperature stage.
@@ -195,12 +197,12 @@ pub fn process(
 
 fn materialize(source: &RawSource, frame: &mut RawPrefix) -> Result<(), String> {
     if frame.pixels.is_empty() {
-        frame.pixels = match &source.input.pixels {
+        frame.pixels = Arc::new(match &source.input.pixels {
             RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => samples.clone(),
             RawPixels::MosaicU16(_) => return Err("uint16 input requires rawprepare".into()),
             RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
             RawPixels::Unavailable(error) => return Err(error.to_string()),
-        };
+        });
         if frame.pixels.len() != frame.width as usize * frame.height as usize * frame.channels {
             return Err("incomplete packed RAW input".into());
         }
@@ -249,7 +251,7 @@ fn prepare(
         );
         cfa.as_flattened_mut().copy_from_slice(&shifted);
     }
-    frame.pixels = output;
+    frame.pixels = Arc::new(output);
     Ok(())
 }
 
@@ -327,7 +329,7 @@ fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), St
         *maximum *= coefficient;
     }
     frame.temperature = Some(data);
-    frame.pixels = output;
+    frame.pixels = Arc::new(output);
     Ok(())
 }
 

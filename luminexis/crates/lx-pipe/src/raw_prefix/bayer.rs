@@ -104,7 +104,7 @@ pub(super) fn camera_rgb_roi(
                 && roi_out.width == i64::from(input.width) && roi_out.height == i64::from(input.height)
             {
                 return Ok(CameraRgb {
-                    roi: roi_out, pixels: Arc::new(input.pixels), processed_maximum: input.processed_maximum,
+                    roi: roi_out, pixels: input.pixels, processed_maximum: input.processed_maximum,
                 });
             }
             let ri = lx_op_finalscale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
@@ -292,8 +292,8 @@ fn linear_camera_rgb(
         let width = sensor.width as usize * 4;
         // Fit and Finalscale can request smaller input when the target's
         // shorter edge rounds down. Opposed uses that exact rectangle.
-        input.pixels = input.pixels.chunks_exact(stride).take(sensor.height as usize)
-            .flat_map(|row| row[..width].iter().copied()).collect();
+        input.pixels = Arc::new(input.pixels.chunks_exact(stride).take(sensor.height as usize)
+            .flat_map(|row| row[..width].iter().copied()).collect());
         input.width = sensor.width as u32;
         input.height = sensor.height as u32;
     }
@@ -336,10 +336,16 @@ fn linear_camera_rgb(
                 &roi, &input.pixels, &roi, &mut pixels,
             ).map(|_| ())
         }.map_err(|error| error.to_string())?;
-        input.pixels = pixels;
+        input.pixels = Arc::new(pixels);
         observe(&input);
     } else if output.scale != 1.0 {
         return Err("scaled linear RAW requires opposed highlights".into());
     }
-    resize_camera_rgb(input.pixels, sensor, output, interpolation, input.processed_maximum)
+    resize_camera_rgb(
+        Arc::try_unwrap(input.pixels).unwrap_or_else(|shared| shared.as_ref().clone()),
+        sensor,
+        output,
+        interpolation,
+        input.processed_maximum,
+    )
 }

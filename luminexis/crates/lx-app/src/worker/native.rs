@@ -3,6 +3,7 @@ use lx_history::History;
 use lx_pipe::{raw_input::{self, RawSource}, raw_prefix};
 use std::borrow::Cow;
 use std::path::Path;
+use std::time::Instant;
 
 pub(super) struct Document {
     pub source: Arc<RawSource>,
@@ -60,8 +61,25 @@ impl Document {
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
         self.applier.apply_history(&mut self.history, state)?;
-        let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
-        self.render_cached_stock(&history, fit)
+        let started = Instant::now();
+        // Borrow the applied history on the common Fit path. Cloning it on every
+        // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
+        let image = if !lx_semantic::presence::active(state) && !state.geometry().changes_pixels() {
+            raw_prefix::render_stock_cached(
+                &mut self.stock_cache, &self.source, &self.history, fit.map(|(w, h)| [w, h]),
+            )?
+        } else {
+            let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
+            self.render_cached_stock(&history, fit)?
+        };
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-app gap stock {} {:.2} ms",
+                fit.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "full".into()),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(image)
     }
 
     fn extent(&self) -> FitBounds {
@@ -294,7 +312,16 @@ impl Document {
     }
 
     fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
+        let encode_started = Instant::now();
         let encoded = encode_frame(&photo.linear(), lut);
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-app gap encode+hash {}x{} {:.2} ms",
+                photo.w,
+                photo.h,
+                encode_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
         let render_ms = start.elapsed().as_secs_f64() * 1000.0;
         Frame {
             rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,

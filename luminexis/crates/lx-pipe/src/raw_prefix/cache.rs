@@ -25,7 +25,7 @@ pub struct StageFrame {
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
-    raw: Option<(u64, RawPrefix)>,
+    raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
     colorin: Option<StageFrame>,
     stages: HashMap<u64, StageFrame>,
@@ -43,21 +43,33 @@ impl StockCache {
         history: &History,
         fit: Option<[u32; 2]>,
     ) -> Result<Option<ImageF32>, String> {
+        Ok(self.cached_stock_shared(history, fit)?.map(|image| image.as_ref().clone()))
+    }
+
+    pub fn cached_stock_shared(
+        &self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+    ) -> Result<Option<Arc<ImageF32>>, String> {
         let key = stock_key(history, fit)?;
         Ok(self
             .stock
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, image)| image.as_ref().clone()))
+            .map(|(_, image)| Arc::clone(image)))
     }
 
     pub fn cached_raw(&self, history: &History) -> Result<Option<RawPrefix>, String> {
+        Ok(self.cached_raw_shared(history)?.map(|frame| frame.as_ref().clone()))
+    }
+
+    pub fn cached_raw_shared(&self, history: &History) -> Result<Option<Arc<RawPrefix>>, String> {
         let key = raw_key(history)?;
         Ok(self
             .raw
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, frame)| frame.clone()))
+            .map(|(_, frame)| Arc::clone(frame)))
     }
 
     pub fn cached_camera(
@@ -91,6 +103,10 @@ impl StockCache {
     }
 
     pub fn store_raw(&mut self, history: &History, frame: RawPrefix) -> Result<(), String> {
+        self.store_raw_shared(history, Arc::new(frame))
+    }
+
+    pub fn store_raw_shared(&mut self, history: &History, frame: Arc<RawPrefix>) -> Result<(), String> {
         self.raw = Some((raw_key(history)?, frame));
         self.raw_renders += 1;
         self.camera = None;
@@ -176,7 +192,16 @@ impl StockCache {
         fit: Option<[u32; 2]>,
         image: ImageF32,
     ) -> Result<(), String> {
-        self.stock = Some((stock_key(history, fit)?, Arc::new(image)));
+        self.store_stock_shared(history, fit, Arc::new(image))
+    }
+
+    pub fn store_stock_shared(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        image: Arc<ImageF32>,
+    ) -> Result<(), String> {
+        self.stock = Some((stock_key(history, fit)?, image));
         self.prefix_renders += 1;
         Ok(())
     }
