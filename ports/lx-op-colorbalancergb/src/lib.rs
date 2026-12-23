@@ -272,6 +272,12 @@ struct Pipe<'a> {
     /// Copied once per `process` so the pixel loop indexes a fixed 512-bin ring
     /// instead of chasing the committed `Vec`.
     gamut: [f32; LUT_ELEM],
+    /// Default Develop drags leave vibrance at 0 and, off the contrast slider,
+    /// leave contrast and midtone Y at 1. Those `powf` calls are identities on
+    /// this CRT (`powf(x, 1) == x`, `powf(x, 0) == 1` for finite `x > 0`).
+    vibrance_idle: bool,
+    contrast_one: bool,
+    midtones_y_one: bool,
 }
 
 struct Front {
@@ -294,6 +300,9 @@ fn pipe_from<'a>(committed: &'a Committed, profile: &WorkProfile) -> Pipe<'a> {
         hue_r11: committed.hue_angle.cos(),
         l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
         gamut,
+        vibrance_idle: committed.vibrance == 0.0,
+        contrast_one: committed.contrast == 1.0,
+        midtones_y_one: committed.midtones_y == 1.0,
     }
 }
 
@@ -324,7 +333,11 @@ fn pixel_front(px: Pix, pipe: &Pipe<'_>) -> Front {
 
     let chroma_boost = d.chroma_global
         + ((opacities[0] * d.chroma[0] + opacities[2] * d.chroma[2]) + opacities[1] * d.chroma[1]);
-    let vibrance = d.vibrance * (1.0 - ych[1].powf(d.vibrance.abs()));
+    let vibrance = if pipe.vibrance_idle {
+        0.0
+    } else {
+        d.vibrance * (1.0 - ych[1].powf(d.vibrance.abs()))
+    };
     let chroma_factor = maxf(1.0 + (vibrance + chroma_boost), 0.0);
     ych[1] *= chroma_factor;
     gamut_check_yrg(&mut ych);
@@ -355,8 +368,10 @@ fn pixel_front(px: Pix, pipe: &Pipe<'_>) -> Front {
 
     lms = grading_rgb_to_lms(rgb);
     yrg = lms_to_yrg(lms);
-    yrg[0] = maxf(yrg[0] / d.white_fulcrum, 0.0).powf(d.midtones_y) * d.white_fulcrum;
-    yrg[0] = d.grey_fulcrum * (yrg[0] / d.grey_fulcrum).powf(d.contrast);
+    let y_mid = maxf(yrg[0] / d.white_fulcrum, 0.0);
+    yrg[0] = if pipe.midtones_y_one { y_mid } else { y_mid.powf(d.midtones_y) } * d.white_fulcrum;
+    let y_contrast = yrg[0] / d.grey_fulcrum;
+    yrg[0] = d.grey_fulcrum * if pipe.contrast_one { y_contrast } else { y_contrast.powf(d.contrast) };
     lms = yrg_to_lms(yrg);
     Front { xyz: lms_to_xyz(lms), opacities }
 }
