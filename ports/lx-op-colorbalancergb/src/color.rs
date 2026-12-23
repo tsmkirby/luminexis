@@ -93,6 +93,7 @@ pub fn lms_to_xyz(lms: Pix) -> Pix {
     apply_transposed(lms, LMS_2006_D65_TO_XYZ_D65_TRANS)
 }
 
+#[inline]
 pub fn lms_to_yrg(lms: Pix) -> Pix {
     let y = 0.68990272 * lms[0] + 0.34832189 * lms[1];
     let a = lms[0] + lms[1] + lms[2];
@@ -106,6 +107,7 @@ pub fn lms_to_yrg(lms: Pix) -> Pix {
     [y, rgb[0], rgb[1], 0.0]
 }
 
+#[inline]
 pub fn yrg_to_lms(yrg: Pix) -> Pix {
     let y = yrg[0];
     let r = yrg[1];
@@ -123,6 +125,7 @@ pub fn yrg_to_lms(yrg: Pix) -> Pix {
     out
 }
 
+#[inline]
 pub fn yrg_to_ych(yrg: Pix) -> Pix {
     let y = yrg[0];
     let r = yrg[1] - D65_R;
@@ -133,6 +136,7 @@ pub fn yrg_to_ych(yrg: Pix) -> Pix {
     [y, c, cos_h, sin_h]
 }
 
+#[inline]
 pub fn ych_to_yrg(ych: Pix) -> Pix {
     let r = ych[1] * ych[2] + D65_R;
     let g = ych[1] * ych[3] + D65_G;
@@ -148,6 +152,7 @@ pub fn ych_to_grading_rgb(ych: Pix) -> Pix {
 }
 
 /// `gamut_check_Yrg`: clip chroma in place at constant Y and hue.
+#[inline]
 pub fn gamut_check_yrg(ych: &mut Pix) {
     let mut max_c = ych[1];
     let cos_h = ych[2];
@@ -205,6 +210,7 @@ const JZ_MI_TRANS: Mat = [
     [0.0, 0.0, 0.0, 0.0],
 ];
 
+#[inline]
 pub fn xyz_to_jzazbz(xyz_d65: Pix) -> Pix {
     let mut xyz = [0.0; 4];
     xyz[0] = JZ_B * xyz_d65[0] - (JZ_B - 1.0) * xyz_d65[2];
@@ -220,6 +226,7 @@ pub fn xyz_to_jzazbz(xyz_d65: Pix) -> Pix {
     jz
 }
 
+#[inline]
 pub fn jzazbz_to_xyz(jz: Pix) -> Pix {
     let n_inv = 1.0 / JZ_N;
     let p_inv = 1.0 / JZ_P;
@@ -254,6 +261,7 @@ pub fn jzazbz_to_xyz(jz: Pix) -> Pix {
     xyz
 }
 
+#[inline]
 pub fn d65_xyz_to_xyy(sxyz: Pix) -> Pix {
     let mut xyz = sxyz;
     clipneg(&mut xyz);
@@ -265,6 +273,7 @@ pub fn d65_xyz_to_xyy(sxyz: Pix) -> Pix {
     xyy
 }
 
+#[inline]
 fn xyy_to_xyz(xyy: Pix, xy_sum: f32) -> Pix {
     let bad = xyy[1] == 0.0;
     let mut xyz = [0.0; 4];
@@ -277,15 +286,18 @@ fn xyy_to_xyz(xyy: Pix, xy_sum: f32) -> Pix {
 const UCS_L_STAR_RANGE: f32 = 2.098883786377;
 const UCS_L_STAR_UPPER: f32 = 2.09885;
 
+#[inline]
 pub fn y_to_dt_ucs_l_star(y: f32) -> f32 {
     let y_hat = y.powf(0.631651345306265);
     UCS_L_STAR_RANGE * y_hat / (y_hat + 1.12426773749357)
 }
 
+#[inline]
 pub fn dt_ucs_l_star_to_y(l_star: f32) -> f32 {
     (1.12426773749357 * l_star / (UCS_L_STAR_RANGE - l_star)).powf(1.5831518565279648)
 }
 
+#[inline]
 pub fn xyy_to_dt_ucs_uv(xyy: Pix) -> [f32; 2] {
     const X_FACTORS: Pix = [-0.783941002840055, 0.745273540913283, 0.318707282433486, 0.0];
     const Y_FACTORS: Pix = [0.277512987809202, -0.205375866083878, 2.16743692732158, 0.0];
@@ -311,6 +323,7 @@ pub fn xyy_to_dt_ucs_uv(xyy: Pix) -> [f32; 2] {
 
 // Shipped process GIMPLE 6174-6201 keeps the white reciprocal in
 // both chroma and brightness, before rounding the latter at L*.
+#[inline]
 pub fn xyy_to_dt_ucs_hcb(xyy: Pix, l_white: f32) -> Pix {
     let uv = xyy_to_dt_ucs_uv(xyy);
     let l_star = y_to_dt_ucs_l_star(xyy[2]);
@@ -322,6 +335,7 @@ pub fn xyy_to_dt_ucs_hcb(xyy: Pix, l_white: f32) -> Pix {
     [uv[1].atan2(uv[0]), chroma, brightness, 0.0]
 }
 
+#[inline]
 pub fn dt_ucs_jch_to_xyz(jch: Pix, l_white: f32) -> Pix {
     let l_star = clampf(jch[0] * l_white, 0.0, UCS_L_STAR_UPPER);
     let m = if l_star != 0.0 {
@@ -353,6 +367,7 @@ pub fn dt_ucs_jch_to_xyz(jch: Pix, l_white: f32) -> Pix {
     xyy_to_xyz([xyd[0] / div, xyd[1] / div, dt_ucs_l_star_to_y(l_star), 0.0], (xyd[0] + xyd[1]) / div)
 }
 
+#[inline]
 pub fn dt_ucs_jch_to_hsb(jch: Pix) -> Pix {
     let mut hsb = [0.0; 4];
     hsb[2] = jch[0] * (jch[1].powf(1.33654221029386) + 1.0);
@@ -361,6 +376,7 @@ pub fn dt_ucs_jch_to_hsb(jch: Pix) -> Pix {
     hsb
 }
 
+#[inline]
 pub fn dt_ucs_hsb_to_jch(hsb: Pix) -> Pix {
     let mut jch = [0.0; 4];
     jch[2] = hsb[0];
@@ -369,6 +385,7 @@ pub fn dt_ucs_hsb_to_jch(hsb: Pix) -> Pix {
     jch
 }
 
+#[inline]
 pub fn dt_ucs_hcb_to_jch(hcb: Pix) -> Pix {
     let mut jch = [0.0; 4];
     jch[2] = hcb[0];
@@ -498,6 +515,7 @@ pub fn jzazbz_build_gamut_lut(input_matrix: Mat) -> Vec<f32> {
 }
 
 /// `lookup_gamut`. `floor`/`ceil` are the C double functions.
+#[inline]
 pub fn lookup_gamut(lut: &[f32], hue: f32) -> f32 {
     let x_test = (hue + M_PI_F) * 81.4873275756836;
     let x_prev = (x_test as f64).floor() as f32;
@@ -513,6 +531,7 @@ pub fn lookup_gamut(lut: &[f32], hue: f32) -> f32 {
 }
 
 /// `soft_clip`.
+#[inline]
 pub fn soft_clip(x: f32, soft_threshold: f32, hard_threshold: f32) -> f32 {
     let norm = hard_threshold - soft_threshold;
     if x > soft_threshold {

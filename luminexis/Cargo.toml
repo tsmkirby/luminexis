@@ -8,4 +8,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
 
+# Colour-balance RGB is the large-Fit CPU hotspot. One codegen unit lets the
+# per-pixel UCS/Jz path inline across the crate without changing the maths.
+[profile.release.package.lx-op-colorbalancergb]
+codegen-units = 1
+
 

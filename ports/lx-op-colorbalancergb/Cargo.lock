@@ -38,6 +38,7 @@ name = "lx-op-colorbalancergb"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "rayon",
 ]
 
 [[package]]

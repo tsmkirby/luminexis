@@ -14,6 +14,7 @@
 
 pub use lx_par::threads as kernel_threads;
 
+use rayon::prelude::*;
 use std::time::Instant;
 
 mod color;
@@ -178,6 +179,7 @@ const ANGLE_SHIFT: f32 = -30.0;
 const MASK_GAMMA: f32 = 0.4101205819200422;
 
 /// `opacity_masks`. Returns `(output, output_comp)`.
+#[inline]
 pub fn opacity_masks(
     x: f32,
     shadows_weight: f32,
@@ -267,6 +269,9 @@ struct Pipe<'a> {
     hue_r10: f32,
     hue_r11: f32,
     l_white: f32,
+    /// Copied once per `process` so the pixel loop indexes a fixed 512-bin ring
+    /// instead of chasing the committed `Vec`.
+    gamut: [f32; LUT_ELEM],
 }
 
 struct Front {
@@ -276,6 +281,9 @@ struct Front {
 
 fn pipe_from<'a>(committed: &'a Committed, profile: &WorkProfile) -> Pipe<'a> {
     let (input_t, output_t) = pipe_matrices(profile.matrix_in, profile.matrix_out);
+    let mut gamut = [0.0; LUT_ELEM];
+    let n = committed.gamut_lut.len().min(LUT_ELEM);
+    gamut[..n].copy_from_slice(&committed.gamut_lut[..n]);
     Pipe {
         d: committed,
         input_t,
@@ -285,14 +293,15 @@ fn pipe_from<'a>(committed: &'a Committed, profile: &WorkProfile) -> Pipe<'a> {
         hue_r10: committed.hue_angle.sin(),
         hue_r11: committed.hue_angle.cos(),
         l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
+        gamut,
     }
 }
 
 /// Scene-referred grade, through the Y fulcrum contrast. Returns D65 XYZ and the luma masks.
-#[inline]
-fn pixel_front(px: &[f32], pipe: &Pipe<'_>) -> Front {
+#[inline(always)]
+fn pixel_front(px: Pix, pipe: &Pipe<'_>) -> Front {
     let d = pipe.d;
-    let mut rgb = [px[0], px[1], px[2], px[3]];
+    let mut rgb = px;
     clipneg(&mut rgb);
 
     let mut lms = apply_transposed(rgb, pipe.input_t);
@@ -352,7 +361,7 @@ fn pixel_front(px: &[f32], pipe: &Pipe<'_>) -> Front {
     Front { xyz: lms_to_xyz(lms), opacities }
 }
 
-#[inline]
+#[inline(always)]
 fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
     let d = pipe.d;
     if d.saturation_formula == SaturationFormula::JzAzBz {
@@ -372,7 +381,7 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         jc[0] = maxf(so0 * cos_t + so1 * (-sin_t), 0.0);
         jc[1] = maxf(so0 * sin_t + so1 * cos_t, 0.0);
 
-        let out_max_sat_h = lookup_gamut(&d.gamut_lut, h);
+        let out_max_sat_h = lookup_gamut(&pipe.gamut, h);
         let sat = if jc[0] > 0.0 {
             soft_clip(jc[1] / jc[0], 0.8 * out_max_sat_h, out_max_sat_h)
         } else {
@@ -429,7 +438,7 @@ fn pixel_perceptual(mut xyz_d65: Pix, opacities: Pix, pipe: &Pipe<'_>) -> Pix {
         hcb[2] = maxf((-sin_t) * p_prime + cos_t * w_prime, 0.0);
         let mut jch = dt_ucs_hcb_to_jch(hcb);
 
-        let max_colorfulness = lookup_gamut(&d.gamut_lut, jch[2]);
+        let max_colorfulness = lookup_gamut(&pipe.gamut, jch[2]);
         let max_chroma = ((1.0 / pipe.l_white) * 15.93299388885498)
             * ((jch[0] * pipe.l_white).powf(0.6523997524738018)
                 * max_colorfulness.powf(0.6007556915283203));
@@ -450,19 +459,72 @@ fn pixel_project(xyz_d65: Pix, pipe: &Pipe<'_>) -> [f32; 4] {
 }
 
 #[inline(always)]
-fn process_pixel(px: &[f32], pipe: &Pipe<'_>) -> [f32; 4] {
+fn process_pixel(px: Pix, pipe: &Pipe<'_>) -> Pix {
     let front = pixel_front(px, pipe);
     let xyz = pixel_perceptual(front.xyz, front.opacities, pipe);
     pixel_project(xyz, pipe)
 }
 
-fn render_pixels(input: &[f32], out: &mut [f32], pipe: &Pipe<'_>) {
-    lx_par::par_bands_mut(out, 4, 1_024, |i0, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let s = (i0 + i) * 4;
-            dst.copy_from_slice(&process_pixel(&input[s..s + 4], pipe));
+#[inline(always)]
+fn load_pixel(src: &[f32]) -> Pix {
+    [src[0], src[1], src[2], src[3]]
+}
+
+#[inline(always)]
+fn store_pixel(dst: &mut [f32], px: Pix) {
+    dst[0] = px[0];
+    dst[1] = px[1];
+    dst[2] = px[2];
+    dst[3] = px[3];
+}
+
+fn render_row(src: &[f32], dst: &mut [f32], pipe: &Pipe<'_>) {
+    let mut src_px = src.chunks_exact(4);
+    let mut dst_px = dst.chunks_exact_mut(4);
+    // Two pixels per step keeps the next RGBA load in flight while the current
+    // pixel runs the UCS/Jz maths. Each pixel still uses the same scalar path.
+    while let (Some(s0), Some(d0)) = (src_px.next(), dst_px.next()) {
+        match (src_px.next(), dst_px.next()) {
+            (Some(s1), Some(d1)) => {
+                store_pixel(d0, process_pixel(load_pixel(s0), pipe));
+                store_pixel(d1, process_pixel(load_pixel(s1), pipe));
+            }
+            _ => store_pixel(d0, process_pixel(load_pixel(s0), pipe)),
         }
-    });
+    }
+}
+
+fn render_span(src: &[f32], dst: &mut [f32], row: usize, pipe: &Pipe<'_>) {
+    let rows = src.len() / row;
+    for y in 0..rows {
+        let start = y * row;
+        render_row(&src[start..start + row], &mut dst[start..start + row], pipe);
+    }
+    let tail = rows * row;
+    if tail < src.len() {
+        render_row(&src[tail..], &mut dst[tail..], pipe);
+    }
+}
+
+fn render_pixels(input: &[f32], out: &mut [f32], width: usize, pipe: &Pipe<'_>) {
+    let row = width.saturating_mul(4);
+    if row == 0 || out.is_empty() {
+        return;
+    }
+    let height = out.len() / row;
+    // `lx_par::threads` also builds the shared pool at `LX_THREADS`.
+    let workers = lx_par::threads();
+    if workers <= 1 || height <= 1 {
+        render_span(input, out, row, pipe);
+        return;
+    }
+    // Sixteen row groups per worker. UCS cost varies by pixel, so the old
+    // four-bands-per-worker split left a straggler on large Fit frames.
+    let rows_per = (height / (workers * 16)).max(1);
+    let chunk = rows_per * row;
+    out.par_chunks_mut(chunk)
+        .zip(input.par_chunks(chunk))
+        .for_each(|(dst, src)| render_span(src, dst, row, pipe));
 }
 
 /// Per-pixel CPU `process`. `input` is tightly packed RGBA f32, length `w * h * 4`.
@@ -491,7 +553,7 @@ pub fn process_into(
     assert_eq!(out.len(), input.len(), "RGBA output length must equal input");
     let committed = commit_params(params, profile);
     let pipe = pipe_from(&committed, profile);
-    render_pixels(input, out, &pipe);
+    render_pixels(input, out, w, &pipe);
 }
 
 /// One-thread stage times for the bench. Not the shipped `process` path:
@@ -520,7 +582,7 @@ pub fn profile_stages(input: &[f32], w: usize, h: usize, params: &Params, profil
         fronts.clear();
         let t = Instant::now();
         for px in chunk.chunks_exact(4) {
-            fronts.push(pixel_front(px, &pipe));
+            fronts.push(pixel_front(load_pixel(px), &pipe));
         }
         yrg += t.elapsed().as_secs_f64();
         xyzs.clear();
