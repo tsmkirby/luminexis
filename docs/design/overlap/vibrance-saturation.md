@@ -1038,7 +1038,7 @@ inside a cell because of its value term, so the **excess** is `sqrt(max(err^2 - 
 `bench/p830_floor.py`. Both are quoted, because the raw number is what a photographer sees and the excess is what the
 design can address.
 
-#### Vibrance, +60
+### Vibrance, +60
 
 | Candidate | gain error (log2) | as a factor | excess | dE from Lightroom (portrait) |
 |---|---:|---:|---:|---:|
@@ -1053,7 +1053,7 @@ design can address.
 | RawTherapee vibrance, no skin protection | 0.318 | 1.25 | 0.147 | 2.30 |
 | darktable vibrance (deprecated) | 0.440 | 1.36 | 0.348 | 1.80 |
 
-#### Vibrance, -60
+### Vibrance, -60
 
 | Candidate | gain error (log2) | as a factor | excess |
 |---|---:|---:|---:|
@@ -1092,7 +1092,7 @@ pale end (its C = 6 floor) rising to 0.69 at the rich end, a lean of 0.00, the e
 So the earlier report's claim that the designs "get the lean right" holds only in the positive direction, and only in
 sign: their magnitude is 3-5x the reference's at negative amounts.
 
-#### Saturation, +60
+### Saturation, +60
 
 | Candidate | gain error (log2) | as a factor | excess | dE from Lightroom (portrait) |
 |---|---:|---:|---:|---:|
@@ -1106,7 +1106,7 @@ sign: their magnitude is 3-5x the reference's at negative amounts.
 | darktable color balance RGB saturation | 0.124 | 1.09 | 0.057 | 0.79 |
 | RawTherapee Exposure saturation | 0.462 | 1.38 | 0.446 | 3.79 |
 
-#### Saturation, -60
+### Saturation, -60
 
 | Candidate | gain error (log2) | as a factor | excess |
 |---|---:|---:|---:|
@@ -1133,7 +1133,7 @@ Lightroom's clamp in the middle of the range and they under-reach by about 6 %.
 RawTherapee's Exposure-tab saturation is last by a wide margin (0.462, dE 3.79) for the reason the earlier report gave:
 it is an HSV S curve, not a chroma scale.
 
-#### Skin behaviour, against the reference
+### Skin behaviour, against the reference
 
 Gain given to ChromaScope-gated skin pixels, divided by the gain the reference gives them, on the portrait:
 
@@ -1165,7 +1165,7 @@ Three things the earlier report could not see:
   against 0.366). The designs, GreyCard and darktable all protect at -60 too, which is why their skin ratio there is
   1.7-2.3 instead of 1.0.
 
-#### Clipping, against the reference
+### Clipping, against the reference
 
 Newly clipped pixels at +60, share of frame. The reference's own figure is the target:
 
@@ -1193,7 +1193,7 @@ So clipping should be scored as a distance too, not as a race to zero. ART's sat
 clipping matches Lightroom's (5.78 % against 5.77 %) because it is the same operator; the designs' near-zero clipping is
 a real behavioural difference, visible as their flat rather than compressed rich colours.
 
-#### Hue shift, against the reference
+### Hue shift, against the reference
 
 Median |OKLCh hue change| at +60, degrees:
 
@@ -1225,7 +1225,7 @@ from the output clip"**, not zero. Against that: design B (0.00) and RawTherapee
 shows is the price of its compression. ART's saturation matches the reference's hue drift to 0.01-0.04 degrees at every
 scene, again because it is the same operator.
 
-#### Ranked by closeness to Lightroom
+### Ranked by closeness to Lightroom
 
 One ordering, from the two per-sign tables and the dE agreement, taking the control each candidate is:
 
@@ -1242,7 +1242,7 @@ One ordering, from the two per-sign tables and the dE agreement, taking the cont
 | 9 | Vibrance | **RawTherapee vibrance** | 0.308 at +60, 0.963 at -60; the C = 6 floor and the hand-tuned table |
 | 10 | Saturation | **RawTherapee Exposure saturation** | 0.462; an HSV S curve, not a chroma scale |
 
-#### How robust is that order?
+### How robust is that order?
 
 Two checks, both recorded.
 
@@ -1261,6 +1261,7 @@ and every candidate's error falls below 0.2. That is a property of the scene, no
 scenes and 0.11-0.20 on the other two, so a candidate cannot reach zero however well designed. design B's 0.126 on the
 portrait is *below* the floor there, which means its own error partly cancels the reference's value variation rather
 than tracking it - a caution against reading the ranking as more than it is.
+
 ## Revised recommendation
 
 The earlier report's three options were ranked against metrics of its own choosing. Re-ranked against the Lightroom
@@ -1292,7 +1293,7 @@ portrait with Vibrance and 5.8 % with Saturation; it moves skin by 15 % at +60 a
 gain with the pixel's *value*, which no candidate does. The designs were tuned to "no clipping" and "skin at 1.0", both
 of which are stricter than the reference. If the goal is to match Lightroom, they should be relaxed towards it.
 
-#### Option 1 (recommended): a matched pair - Lightroom's law, not Lightroom's table
+### Option 1 (recommended): a matched pair - Lightroom's law, not Lightroom's table
 
 Two controls with one law each:
 
@@ -1316,7 +1317,7 @@ error is the value term and the reference's own variation). The realistic target
 The cost is the same as before: it is not a darktable port, so it needs its own quality evidence, and it changes the
 look of every existing edit that uses these two sliders.
 
-#### Option 2: ART's pair, adopted as-is
+### Option 2: ART's pair, adopted as-is
 
 ART's Saturation is already the reference (dE 0.02). Its Vibrance is not: 0.295 at +60 and 1.017 at -60, because its
 exponent is a constant that never reads the pixel. So adopting "ART's pair" means adopting its saturation and
@@ -1328,7 +1329,7 @@ This is the lowest-risk route if the owner wants a shipped GPL operator rather t
 recording that **ART's saturation is the one thing in this report that needs no further work**: it is Lightroom's
 operator, it is 3 lines, and it is GPL-3.0-or-later.
 
-#### Option 3: GreyCard's vibrance with its calibration fixed
+### Option 3: GreyCard's vibrance with its calibration fixed
 
 GreyCard's vibrance is 0.166 at +60 - at the floor, i.e. as close as a value-blind control can get - and 0.376 at -60,
 the best of any vibrance. Its skin behaviour (1.18 against the reference's 1.149) is the closest of any candidate. Its
@@ -1340,7 +1341,7 @@ roughly Option 1's numbers while carrying GreyCard's `protect` term, which is me
 lowest-effort route to a *matched* pair and the one that needs the least new evidence, because GreyCard's operator is
 already in the product.
 
-#### Not recommended: RawTherapee's vibrance, ART's vibrance, darktable's vibrance
+### Not recommended: RawTherapee's vibrance, ART's vibrance, darktable's vibrance
 
 - **RawTherapee's vibrance** is 0.308 at +60 and 0.963 at -60. Its floor at Lab C = 6 (`ipvibrance.cc:226`) means it
   does nothing to 34 % of the portrait and 56 % of the muted wood, which is a hole where a vibrance is supposed to
@@ -1354,7 +1355,7 @@ already in the product.
 - **darktable's deprecated `vibrance`** remains inverted (0.440 at +60, and it is the only candidate whose error is
   larger than the reference's own variation at both signs) and remains deprecated by darktable itself.
 
-#### What the owner should decide
+### What the owner should decide
 
 Three questions, in the order they matter:
 
