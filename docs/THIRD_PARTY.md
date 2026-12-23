@@ -144,3 +144,15 @@ The corresponding WGSL in `luminexis/crates/lx-pipe/src/gpu` follows the
 installed OpenCL modules. Source files and numerical differences between the
 CPU and OpenCL algorithms are listed in [the Atrous dossier](ports/atrous.md)
 and [the haze removal dossier](ports/hazeremoval.md).
+
+## Research-only reference sources (P8-29)
+
+RawTherapee 5.13 and ART 1.26.12 (both GPL-3.0-or-later) were read as specifications and run as oracles for the
+vibrance/saturation comparison in [docs/design/overlap/vibrance-saturation.md](design/overlap/vibrance-saturation.md).
+Neither is adopted, so **no code, data or asset from either is copied into LUMINEXIS**; the citations are file:line
+references for a decision, not a port. Both source trees live in `spikes/` and are gitignored; the portable Windows
+builds used as render oracles are not committed and are not shipped. Release URLs, versions and SHA-256 are recorded in
+[SOURCING.md](SOURCING.md#read-only-reference-sources-fetched-for-research-not-shipped).
+
+If either is ever adopted, the same rule as darktable applies: the source is the specification, the port is written
+against it with attribution here, and the oracle is the shipped binary.

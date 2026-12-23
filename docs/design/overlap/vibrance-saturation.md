@@ -1,9 +1,17 @@
-﻿# Vibrance and saturation: darktable, GreyCard, and two OKLCh designs
+﻿# Vibrance and saturation: darktable, GreyCard, RawTherapee, ART, and two OKLCh designs
 
 The owner's report is that Vibrance and Saturation behave nearly the same and that neither gives the Lightroom
 behaviour wanted. This report measures that claim on four corpus photographs, evaluates every candidate found in
-darktable, GreyCard and ChromaScope, adds two OKLCh designs, and proposes three options. It changes no prior owner
-decision and authorises no implementation.
+darktable, GreyCard, RawTherapee and ART plus ChromaScope, adds two OKLCh designs, and proposes three options. It
+changes no prior owner decision and authorises no implementation.
+
+The first edition (P8-16) covered darktable, GreyCard and the designs. This edition adds RawTherapee 5.13 and ART
+1.26.12 (owner, 2026-12-22: "we need to examine what RawTherapee and ART use for Saturation and Vibrance first"),
+rendered through their own command-line renderers on the same four scenes and measured with the same code. Their rows
+appear in every table. The headline finding does not change, and the two new engines add a third shape of failure
+worth recording: RawTherapee's vibrance is the steepest of any shipped control, but it is steep in the *wrong
+variable*, and ART's vibrance is the weakest of any shipped control, because its exponent is a constant that has
+almost nothing to do with the colour's chroma.
 
 ## The measurement that decides it
 
@@ -14,8 +22,9 @@ OKLCh chroma gain at +60, binned by the pixel's baseline chroma, and the "lean" 
 richest bin's.
 
 A control that is really a saturation has a flat profile (lean near 1.0). A control that is really a vibrance has a
-steep one (lean 1.4 or more). All numbers below are from `bench/p816_profile.py`; the raw data is in
-`D:\Dev-temp\luminexis\P8-16\review\chroma-profile.json`.
+steep one (lean 1.4 or more). All numbers below are from `bench/p816_profile.py` and `bench/p829_measure.py`; the raw
+data is in `D:\Dev-temp\luminexis\P8-16\review\chroma-profile.json` and
+`D:\Dev-temp\luminexis\P8-29\review\chroma-profile.json`, merged into one file by `bench/p829_measure.py merge`.
 
 ### The owner's complaint, quantified
 
@@ -62,10 +71,18 @@ decide the number). Off-skin is the honest view of the chroma law:
 | darktable velvia | 1.703 1.651 1.488 1.368 1.169 1.062 | 1.60 | 3.88 | 1.45° | 1.38 % |
 | GreyCard vibrance | 1.571 1.546 1.497 1.460 1.384 1.274 | 1.23 | 2.54 | 0.09° | 3.44 % |
 | GreyCard saturation | 1.600 1.600 1.600 1.600 1.558 1.312 | 1.22 | 4.22 | 0.13° | 4.60 % |
+| RawTherapee vibrance | 1.000 1.711 1.771 1.731 1.596 1.495 | **0.67** | 1.45 | 0.08° | 5.43 % |
+| RawTherapee vibrance, protect skin tones off | 1.000 1.713 1.771 1.731 1.596 1.495 | 0.67 | 4.30 | 0.25° | 5.51 % |
+| RawTherapee vibrance, pastels only (unlinked) | 1.000 1.707 1.769 1.713 1.333 1.075 | 0.93 | 1.45 | 0.08° | 3.58 % |
+| RawTherapee Exposure-tab saturation | 2.383 2.257 1.916 1.696 1.372 1.203 | 1.98 | 6.85 | 3.58° | 6.31 % |
+| RawTherapee Lab chromaticity | 1.605 1.610 1.631 1.618 1.538 1.450 | 1.11 | 4.10 | 0.24° | 5.77 % |
+| ART vibrance | 1.372 1.274 1.148 1.125 1.092 1.077 | 1.27 | 2.38 | 0.40° | 2.99 % |
+| ART saturation | 1.581 1.570 1.529 1.492 1.408 1.329 | 1.19 | 4.06 | 1.65° | 5.78 % |
+| ART colour-correction saturation | 1.581 1.570 1.529 1.492 1.408 1.329 | 1.19 | 4.06 | 1.65° | 5.78 % |
 | **design A, ChromaScope skin gate** | 1.542 1.490 1.394 1.321 1.192 1.032 | **1.49** | **0.94** | 0.03° | 0.29 % |
 | **design B, gamut-aware roll-off** | 1.506 1.464 1.370 1.294 1.163 1.021 | **1.48** | **1.09** | 0.04° | **0.00 %** |
 
-Three things stand out.
+Six things stand out.
 
 - **GreyCard's vibrance is not much better than darktable's.** Its lean is 1.23, and its profile is essentially flat
   across the first four bins (1.571, 1.546, 1.497, 1.460) before falling. `greycard-edit/src/color.rs:65` measures
@@ -83,6 +100,33 @@ Three things stand out.
   it is a saturated-colour emphasiser that also darkens them (`ls = 1 - amount * sw * 0.25`). That is what its own
   description says ("saturate and reduce the lightness of the most saturated pixels", `vibrance.c:93-95`), and it is
   why it must not be used as a vibrance.
+- **RawTherapee's vibrance has the strongest chroma law above its floor of any shipped control, but its measured lean is
+  *below* 1.0 - 0.67 on the portrait, 0.54 on the lantern - because it does nothing at all to the palest colour.** The
+  first bin sits at exactly 1.000, and the source says why: `if (Chprov > 6.f)` (`ipvibrance.cc:226`) gates the whole
+  chroma law, and `Chprov` is Lab chroma in the 0-180 scale, so everything below C = 6 is passed through untouched.
+  That is 34.1 % of the portrait and 56.0 % of the muted wood. Above the floor it is genuinely steep and hue-modulated
+  (1.711 → 1.495 on the portrait, 1.781 → 1.618 on the muted wood), steeper than darktable's 1.539 → 1.304 - but it
+  cannot give a near-neutral colour the boost a vibrance exists for, and it never moves a grey at all. It is a *steep
+  step*, not a lean: a vibrance has to be a continuous function of chroma, and this one has a hole where the palest
+  colours live. Darktable's velvia (lean 1.60) remains the steepest *continuous* shipped profile.
+- **RawTherapee's Exposure-tab saturation is not a saturation.** Its lean is 1.98 on the portrait and 2.17 on the
+  landscape: it boosts pale colours *more* than rich ones, because it is an HSV S curve
+  (`s = intp(sat/100, 1 - (1-s)^4, s)`, `improcfun.cc:2739`) whose `(1-s)^4` term vanishes as s rises. Its skin hue
+  drift of 3.58° is the largest of any candidate here, and it adds 6.31 % of clipping on the portrait. So the
+  RawTherapee pair is separated by a wide margin (ΔE 4.90 on the portrait, the widest gap in this report) for the wrong
+  reason: the "saturation" is a strong low-saturation booster and the "vibrance" is a high-saturation booster.
+- **ART's vibrance is the weakest shipped control** - lean 1.27 on the portrait, 1.07 on the muted wood - and the cause
+  is one line: `const float vibrance = 1.f - params->saturation.vibrance / 1000.f` (`ipsaturation.cc:51`). The exponent
+  is a *constant* per slider position (0.94 at +60), not a function of the pixel's chroma. The only thing that makes it
+  lean at all is `apply_vibrance`'s `powf(|x|, vib)` on the per-channel deviation from luminance
+  (`ipsaturation.cc:30-39`), and a power slightly below 1 on a small deviation is close to a flat scale. Its saturation
+  is a plain luminance-preserving scale (`ipsaturation.cc:77-79`), and measured against its own vibrance the pair is
+  ΔE 1.69 apart on the portrait but only 0.91 on the lantern.
+- **ART's two saturations are the same operator.** `Saturation/Vibrance`'s saturation slider and `Colour Correction`'s
+  in-saturation agree to **ΔE 0.0016** on the portrait (p95 0.0023, 0.00 % of pixels above ΔE 1), which confirms the
+  source reading: `Colour Correction` scales YUV u,v (`ipcolorcorrection.cc:581-585`) and `Saturation/Vibrance` scales
+  the luminance-relative RGB deviation (`ipsaturation.cc:77-79`), and for a single global amount in the working space
+  the two are the same transform. It is one operator exposed twice, not two designs.
 
 ### Skin
 
@@ -97,6 +141,12 @@ S 0.27 after the pipeline. At +60 the candidates do this to those pixels:
 | darktable velvia | 3.88 | 1.45° | 2.42° |
 | GreyCard vibrance | 2.54 | 0.09° | 0.58° |
 | GreyCard saturation | 4.22 | 0.13° | 0.96° |
+| RawTherapee vibrance | 1.45 | 0.08° | 0.32° |
+| RawTherapee vibrance, protect skin tones off | 4.30 | 0.25° | 0.66° |
+| RawTherapee Exposure-tab saturation | 6.85 | 3.58° | 5.16° |
+| RawTherapee Lab chromaticity | 4.10 | 0.24° | 0.64° |
+| ART vibrance | 2.38 | 0.40° | 1.58° |
+| ART saturation (both tools) | 4.06 | 1.65° | 3.59° |
 | design A (ChromaScope gate) | **0.94** | **0.03°** | **0.22°** |
 | design B (OKLCh hue window) | **1.09** | **0.04°** | **0.22°** |
 
@@ -105,6 +155,20 @@ skin ΔE is the lowest of the existing engines at 2.54. It is still 2.7× the de
 factor of two and only for vibrance; its saturation has no protection at all and moves skin by ΔE 4.22. Both designs
 cut the skin move by a factor of three or more, and neither touches the hue materially: 0.03-0.04° median and 0.22° at
 the 95th percentile, against darktable's 0.93-1.45° median and 2.3-2.4° at p95.
+
+RawTherapee's `Protect skin-tones` is the second-best skin rule measured here and the most effective switch of any
+engine: with it on, skin moves ΔE 1.45 and its hue 0.08°; with it off, ΔE 4.30 and 0.25°. It is `Color::SkinSat`
+(`color.cc:3283-3357`), a two-dimensional lookup in **Lab** hue (in radians) and chroma with a lightness-dependent
+table: `satreduc` is set to 0.3 on the skin line, 0.4 in a wider window and 0.6 in a wider one still, and the value
+multiplies `chmod` (`ipvibrance.cc:229-231, 528`). Off the skin lines it is 1.0, i.e. no effect. Two caveats: it is a
+*multiplicative* reduction of the boost rather than a floor on the result, so it does not stop the control from
+acting on skin, only weakens it by 40-70 %; and it is a hard table, so the transition from 0.3 to 0.4 to 0.6 is
+discontinuous in hue and lightness. Its hue drift is nevertheless the lowest of any shipped engine (0.08°) because,
+like GreyCard and the designs, RawTherapee scales chroma rather than rebuilding a and b.
+
+ART has no skin rule at all. `ipsaturation.cc` contains no hue test, so the whole frame including skin is scaled by
+the same luminance-preserving amount; its 2.38 on vibrance is simply the small size of its boost, not protection, which
+is why its saturation - the same operator with a bigger amount - moves skin by 4.06 and its hue by 1.65°.
 
 ### Gamut clipping
 
@@ -118,6 +182,12 @@ Newly clipped pixels (clipped in the candidate but not in the baseline), as a sh
 | colour equalizer saturation | 3.69 % | 2.49 % | 0.18 % | 7.64 % |
 | GreyCard vibrance | 3.44 % | 3.02 % | 0.22 % | 3.52 % |
 | GreyCard saturation | **4.60 %** | **3.76 %** | **0.27 %** | 0.49 % |
+| RawTherapee vibrance | 5.43 % | 3.82 % | 0.29 % | 6.87 % |
+| RawTherapee vibrance, pastels only | 3.58 % | 1.26 % | 0.11 % | 0.02 % |
+| RawTherapee Exposure-tab saturation | 6.31 % | 3.86 % | 0.12 % | 4.77 % |
+| RawTherapee Lab chromaticity | 5.77 % | 4.33 % | 0.38 % | **8.07 %** |
+| ART vibrance | 2.99 % | 2.70 % | 0.21 % | 5.13 % |
+| ART saturation (both tools) | 5.78 % | 5.53 % | **0.41 %** | 8.18 % |
 | design A vibrance | 0.29 % | 0.08 % | 0.00 % | 0.01 % |
 | design A saturation | 0.33 % | 0.12 % | 0.01 % | 0.02 % |
 | design B vibrance | **0.00 %** | **0.00 %** | **0.00 %** | **0.00 %** |
@@ -128,8 +198,21 @@ blob, losing the fold detail (visible in `saturated-plus.jpg`, tile 07) - it mov
 clipped set than into it, because it flattens an already-clipped highlight into a larger clipped area. Design B adds
 0.00 % of newly clipped pixels on three of the four scenes and 0.17 % on the portrait, because it rolls chroma off
 against the sRGB ceiling at the pixel's own lightness and hue instead of scaling past it. Darktable's colour equalizer
-is the worst of the existing engines on the lantern at 7.64 %, because with all eight nodes at one value it is a plain
-flat scale with a gamut guard that acts on saturation relative to brightness rather than on channel values.
+is the worst of the *darktable* engines on the lantern at 7.64 %, because with all eight nodes at one value it is a
+plain flat scale with a gamut guard that acts on saturation relative to brightness rather than on channel values.
+
+The two new engines clip more than any previous candidate. RawTherapee's vibrance adds 5.43 % on the portrait and
+6.87 % on the lantern, and its Exposure-tab saturation 6.31 % on the portrait. Both do carry a gamut guard: the
+vibrance loops `Chprov *= 0.98` until the pixel's linear sRGB is non-negative (`ipvibrance.cc:610-652`), and the
+Exposure saturation works in HSV, where saturation cannot leave [0, 1]. Neither guard helps, for the same reason
+GreyCard's does not: they bound the *chroma* the operator sets, not the *channels* the result lands on. RawTherapee's
+vibrance guard only refuses negative channels, so a pixel whose red channel reaches 1.0 is left clipped; and HSV
+saturation cannot clip by construction but the HSV round trip re-encodes the hue, which is why it has the largest hue
+drift of any candidate. RawTherapee's pastel-only variant adds only 0.02 % on the lantern, because at 60 on the pastel
+slider with the saturated slider at zero the high-chroma paper is untouched.
+
+ART's clipping is also high (5.78 % portrait, 8.18 % lantern) and for the simplest reason: `max(l + saturation * rl,
+noise)` (`ipsaturation.cc:77-79`) clamps only the floor. There is no ceiling at all.
 
 ### The gap between the two controls
 
@@ -140,6 +223,9 @@ photographer can tell the two sliders apart:
 |---|---:|---:|---:|---:|
 | darktable color balance RGB | 0.36 | 0.42 | 0.23 | 0.47 |
 | GreyCard | 0.74 | 0.51 | 0.38 | 0.80 |
+| RawTherapee vibrance vs Exposure saturation | **4.90** | **6.67** | **4.85** | **3.43** |
+| RawTherapee vibrance vs Lab chromaticity | 1.61 | 0.93 | 1.47 | 1.53 |
+| ART saturation/vibrance | 1.69 | 2.38 | 1.13 | 0.91 |
 | design A | **1.57** | **1.05** | 0.49 | 0.43 |
 | design B | **1.57** | **1.23** | **0.80** | **0.60** |
 
@@ -149,6 +235,18 @@ portrait and the landscape. On the muted scene and the lantern the designs' gap 
 scenes have almost no low-chroma colour for a vibrance to work on: a vibrance and a saturation *must* agree where
 everything is already rich or already grey. That is a property of the scene, not of the control - the gain profiles
 above show the designs still have the steep, correct shape there.
+
+RawTherapee's gap is by far the widest in the report - ΔE 4.90 on the portrait against the designs' 1.57 - and that is
+not a recommendation. The two controls are far apart because they are far apart in *kind*: the vibrance is a chroma
+boost above a hard floor of C = 6 that ignores everything paler, and the "saturation" is an HSV S curve that boosts
+pale colour hardest and rotates hue by 3.58°. Two controls can be distinguishable and both still be wrong. ART's gap
+sits at the designs' level on the portrait and the landscape (1.69, 2.38) and falls to 0.91 on the lantern, where its
+vibrance has almost no headroom to act on.
+
+The `Lab chromaticity` row is the fairer comparison for RawTherapee, because it is the same *shape* of operator as the
+vibrance (a chroma scale in Lab) rather than a hue-rotating HSV curve. Against that, the pair is 1.61/0.93/1.47/1.53 -
+again at the designs' level, and with a flat profile (lean 1.11) rather than a steep one, so it is the vibrance that is
+doing the leaning, not the chroma control.
 
 ## What each candidate does
 
@@ -177,11 +275,11 @@ colorbalancergb slider (`:57-59`). GPL-3.0-or-later. Not usable as a vibrance; k
 
 `src/iop/velvia.c:41-45` (parameters), `:167-196` (math). Scene-referred RGB, not perceptual: it computes a
 saturation-like `psat` from max/min and mid-point in the *encoded* RGB values, weights by mid-tone bias, then applies
-`chan + saturation * (chan - 0.5 * othersum)` and clamps to [0, 1]. Lean 1.60 - the steepest of the existing engines -
-because `pweight` falls with `1.5 * psat`. But it is a *look*: it shifts skin hue by 1.45° (the largest drift of any
-candidate at +60; next is `colorbalancergb` vibrance at 1.20°), it clips 1.38 % on the portrait, and its own name and
-documentation frame it as film emulation, not a neutral control. It also has no negative direction (strength 0-100).
-GPL-3.0-or-later.
+`chan + saturation * (chan - 0.5 * othersum)` and clamps to [0, 1]. Lean 1.60 - the steepest *continuous* profile of any
+shipped engine, because `pweight` falls with `1.5 * psat`. But it is a *look*: it shifts skin hue by 1.45° (against
+1.20° for `colorbalancergb` vibrance, and the 3.58° of RawTherapee's HSV saturation), it clips 1.38 % on the portrait,
+and its own name and documentation frame it as film emulation, not a neutral control. It also has no negative direction
+(strength 0-100). GPL-3.0-or-later.
 
 ### darktable colour equalizer, saturation
 
@@ -210,8 +308,168 @@ picture. GPL-3.0-or-later.
 
 Its two weaknesses are measured above: `ROOM_CHROMA = 0.3` is three times the chroma a real photograph reaches, so the
 lean is only 1.23; and the flat saturation has no gamut guard, so it clips 4.60 % on the portrait and flattens the
-lantern. Its skin protection is the best of the existing engines (skin ΔE 2.54), and its hue drift is very low (0.09°)
-because it scales `a` and `b` by a common factor rather than rebuilding them.
+lantern. Its skin protection is the best of the *darktable-and-GreyCard* engines (skin ΔE 2.54), and its hue drift is
+very low (0.09°) because it scales `a` and `b` by a common factor rather than rebuilding them.
+
+### RawTherapee Vibrance
+
+`spikes/rawtherapee-5.13/rtengine/ipvibrance.cc` (the whole operator), `rtengine/procparams.h:403-417` (parameters),
+`rtgui/tools/vibrance.cc` (the panel), `rtengine/color.cc:3283-3357` (`SkinSat`).
+
+**Colour space.** Lab, after the tone curve and the Lab curve tool (`simpleprocess.cc:1567` runs `ipf.vibrance` on the
+Lab image; `dcrop.cc:1373` in the editor path). `Chprov` is Lab chroma in the 0-180 scale
+(`sqrt(a² + b²) / 327.68`, `ipvibrance.cc:201`), and `HH` is Lab hue in radians (`xatan2f(b, a)`, `:199`). Nothing here
+is perceptual-uniform: Lab chroma at fixed hue is roughly linear in saturation, so a scale is a scale, but the
+lightness of the boost varies with hue because the response table is keyed on `LL` and `HH`.
+
+**The curve maths.** Two sliders, *Pastel tones* and *Saturated tones*, each -100..+100 (`rtgui/tools/vibrance.cc:45-51`).
+They are linked by default (`PastSatTog`, `procparams.cc:1529`), so the panel writes one value to both. A double threshold
+(`PSThreshold`, default `0;75`) splits the chroma axis into a pastel region below `limitpastelsatur`, a saturated region
+above it, and four interpolated knots on each side (`p00 = 0.07`, `p0..p2`, `s0..s2`, `ipvibrance.cc:101-131`). For a
+pixel the code picks a linear segment `chmod = pa * saturation + pb` (`:482-529`) from a hue- and lightness-dependent
+table of per-knot gains (`sathue[0..4]`, `sathue2[0..3]`, `:239-475`), multiplies it by the skin factor, then applies
+
+```c
+if (saturation <= limitpastelsatur) { chmod = LIM(chmod, -0.93f, 2.f);  Chprov *= 1.0f + chmod; }
+else                                { chmod = LIM(chmod, -0.93f, 1.8f); Chprov *= 1.0f + chmod; }
+Chprov = max(Chprov, 6.f);
+```
+
+(`ipvibrance.cc:545-554`). So the pastel side can reach ×3.0 and the saturated side ×2.8, and both can reach ×0.07. The
+whole block is inside `if (Chprov > 6.f)` (`:226`), which is the hard floor measured above.
+
+**The response table** is the distinctive part and it is not documented in the manual. For four lightness bands
+(`LL < 20`, `< 50`, `< 80`, else) and five hue regions (`HH < -1.5`, `< -0.7`, `< 0`, `<= 1.4`, `<= 2.1`, else) it sets
+a monotone decreasing gain per knot, from a peak of 1.6 (green at `LL < 20`, blue-purple at `LL < 20`, green at
+`LL 50-80`, green-yellow at `LL >= 80`) down to 0.2 (`sathue[4]`, the palest knot at `LL >= 80`). The comment above it
+states the intent: "I try to take into account: Munsell response (human vision) and Gamut..(less response for red)"
+(`:240-241`). This is a hand-built approximation of Munsell chroma scaling, tuned by eye over years, and it is why the
+profile is not monotone in the bin sense - the hue mix inside each chroma bin decides the gain.
+
+**Skin protection.** `Protect skin-tones` (default *off* in `VibranceParams`, `procparams.cc:1527`, but on in the panel
+checkbox, `rtgui/tools/vibrance.cc:60-61`) calls `Color::SkinSat(LL, HH, CC, satreduc)` (`ipvibrance.cc:229-231`), which
+sets `satreduc` to 1.0, 0.6, 0.4 or 0.3 from a seven-band lightness × hue × chroma table (`color.cc:3283-3357`), and
+`chmod *= satreduc` (`ipvibrance.cc:528`). For skin (`satreduc != 1`) the per-hue table is bypassed and all knots are set
+to 1.0 (`:234-237`), so on protected skin the control is a plain chroma scale at 30 % of the nominal amount.
+
+**Avoid colour shift.** `AvoidColorShift` (default on, `procparams.cc:1528`) applies the Munsell Lch correction inside the
+gamut loop (`ipvibrance.cc:612-623`, `Color::AllMunsellLch`), which is what keeps the hue drift at 0.08° - the lowest of
+any shipped engine.
+
+**Gamut handling.** A `do/while` that reduces `Chprov *= 0.98` while any linear sRGB channel is negative, and (when
+highlight reconstruction is off) while max > 1 and min <= 1 (`ipvibrance.cc:610-652`). There is no soft roll-off and no
+ceiling at the pixel's own lightness, which is why it still adds 5.43 % of clipping on the portrait.
+
+**The skin-tones curve.** A separate diagonal curve, `H = f(H)` over Lab hue from -0.05 to 1.60 rad
+(`ipvibrance.cc:134-140`), blended 50/50 with the original hue (`xx = 0.5`, `:136, 565-567`) and only for `Chprov < 60`
+with a 20-unit chroma transition (`:567-577`). It is a hue *remapping* for skin, not a chroma protection: its purpose is
+to stop a saturated skin tone from drifting towards orange when the boost rises. It is off by default (the curve is
+`DCT_Linear`), so it does not enter the measurements above.
+
+**Controls exposed.** Vibrance: *Pastel tones* (-100..+100, default 0), *Saturated tones* (-100..+100, default 0, disabled
+while linked), *Pastel/saturated tones threshold* (two handles, default 0 and 75, plus a transition weighting -100..+100),
+*Protect skin-tones* (on), *Avoid color shift* (on), *Link pastel and saturated tones* (on), and the *Skin-tones* H = f(H)
+curve. GPL-3.0-or-later.
+
+### RawTherapee Exposure-tab Saturation
+
+`rtengine/improcfun.cc:2729-2742` (the operator), `rtengine/procparams.h:102` (the parameter),
+`rtgui/tools/tonecurve.cc:157` (the slider).
+
+It runs in the RGB stage of the Exposure tool, before the Lab conversion, in HSV:
+
+```c
+Color::rgb2hsvtc(r, g, b, h, s, v);            // color.h:430-452, v in [0,1], s = del_Max / var_Max
+if (sat > 0) s = max(0.f, intp(satby100, 1.f - SQR(SQR(1.f - min(s, 1.0f))), s));
+else         s *= 1.f + satby100;
+Color::hsv2rgbdcp(h * 6.f, s, v, r, g, b);
+```
+
+with `satby100 = sat / 100.f` and `intp(a, b, c) = a * (b - c) + c` (`rt_math.h:115-122`). Positive amounts therefore
+blend S towards `1 - (1 - S)^4`, a curve that is 1.0 at S = 1 and rises steeply from 0, so a pale colour moves most and
+a rich one least - the *inverse* of a vibrance, and the reason its lean is 1.98. Negative amounts are a plain scale.
+Range -100..+100, default 0, step 1. The HSV round trip is the source of its 3.58° skin hue drift: HSV hue is not
+perceptually uniform, and re-encoding through it moves the hue even when only S changes. GPL-3.0-or-later.
+
+### RawTherapee Lab chromaticity
+
+`rtengine/improcfun.cc:4357-4358` (`chromapro = (chromaticity + 100) / 100`), `:4660-4694` (the skinned scale),
+`rtgui/tools/labcurve.cc:45` (the slider).
+
+This is RawTherapee's Lab-tab saturation: `atmp *= factorsatc; btmp *= factorsatc` with `factorsatc = chromapro *
+factnoise` (`:4672-4693`), i.e. a flat scale of a and b by `1 + amount/100`, from -100 (×0, greyscale) to +100 (×2). It
+is a plain chroma scale, lean 1.11, and it carries a red/skin protection of its own: `Color::scalered`
+(`color.cc:2659-2678`) and `Color::transitred` (`:2680-2695`) reduce the factor from 1.0 to `100/100.1 = 0.999` inside a
+narrow red hue window (`HH` in 0.15-1.3 rad) and below a lightness-dependent `dred` (40-55 chroma), with a transition
+band. That protection is why its skin ΔE is 4.10 rather than 6.85. It is worth including because it is the closest thing
+RawTherapee has to a neutral saturation, and because it makes the vibrance-versus-chroma-control comparison fair (the
+Exposure-tab saturation is an HSV curve, not a chroma scale). GPL-3.0-or-later.
+
+### RawTherapee Lab/CIECAM chroma, and the other chroma controls
+
+RawTherapee exposes chroma in several more places, none of which is a better vibrance candidate:
+
+- **Luminance Curve tab:** *Chromaticity* (measured above), plus the `a`/`b`/`cc`/`ch`/`lh`/`hh`/`lc`/`cl` curves, which are
+  hue-selective chroma editors (`improcfun.cc:4196-4700`). A professional curve tool, like darktable's colour zones.
+- **CIECAM02 (`Color appearance` tab):** `C-Chroma`, `S-Chroma`, `M-Chroma` and a colorfulness curve
+  (`improcfun.cc:1309-1343`, `:1461-1482`) in the CAM02-UCS space, which *is* perceptual. It is a full appearance model
+  with its own adaptation and surround, applied per image; it is not a two-slider Basic-panel control and it re-renders
+  the whole picture, so it is not comparable here.
+- **Wavelet, Retinex, Soft Light, Dehaze, Local Contrast, Colour Toning, Selective Editing (`locallab`)**: each carries a
+  saturation or chroma slider of its own. `locallab` re-uses the Vibrance tool verbatim per spot
+  (`iplocallab.cc:17906`), which is the only one of these that is a vibrance at all.
+
+### ART Saturation/Vibrance
+
+`spikes/art-1.26.12/src/engine/ipsaturation.cc` (the whole operator, 84 lines), `src/engine/procparams.h:521-530`
+(parameters), `src/gui/saturation.cc` (the panel).
+
+The complete maths:
+
+```c
+const float saturation = 1.f + params->saturation.saturation / 100.f;
+const float vibrance   = 1.f - params->saturation.vibrance / 1000.f;
+float l = Color::rgbLuminance(r, g, b, ws);          // ws[1][*]: the working-space Y row
+float rl = r - l, gl = g - l, bl = b - l;
+if (vib) { rl = apply_vibrance(rl, vibrance); ... }   // SGN(x) * powf(|x|/65535, vib) * 65535
+r = max(l + saturation * rl, noise); ...
+```
+
+(`ipsaturation.cc:50-80`). The working space is Rec.2020 **linear** (`procparams.cc:2309`, the same default as
+RawTherapee), the stage is `STAGE_3`, step `saturationVibrance`, which sits **before** the tone curve in ART's pipeline
+order (`improcfun.cc:769-793`) - the opposite of where RawTherapee puts its vibrance, and the reason the two engines'
+numbers are not directly comparable scene-for-scene. `noise = 2^-16` is the floor clamp.
+
+**The vibrance is an exponent on the channel deviation, not on chroma.** `apply_vibrance` raises `|x|/65535` to the power
+`vib = 1 - v/1000` and restores the sign. At +60 that is 0.94; at +100 it is 0.9; at -100 it is 1.1. It is a *constant*
+per slider position: the code never reads the pixel's chroma, saturation or hue to choose it. The only chroma-dependence
+is the incidental one that `x^0.94 > x` for `x < 1` by more in absolute terms where `x` is small, which is a weak lean
+(1.27 measured) and not a calibrated law. There is no skin term, no hue term, and no gamut term.
+
+**The saturation is a luminance-preserving scale** of the same deviation (`ipsaturation.cc:77-79`), so it preserves
+luminance exactly by construction and is identical in shape to `Colour Correction`'s YUV scale - measured at ΔE 0.0016
+between them, which is the noise floor.
+
+**Controls exposed.** *Saturation* (-100..+100, default 0, step 1, log-scaled around 0 for finer control near neutral,
+`src/gui/saturation.cc:46-54`), *Vibrance* (-100..+100, default 0, step 1, log-scaled). Both in the `Saturation/Vibrance`
+tool (`data/languages/default:1410-1413`), disabled by default. GPL-3.0-or-later.
+
+### ART Colour Correction saturation
+
+`src/engine/ipcolorcorrection.cc:334` (`rs = 1 + inSaturation / 100`), `:581-585` (`u *= rs; v *= rs`),
+`:547-551` (`outsaturation`), `src/engine/procparams.h:1295-1332` (the region), `src/gui/colorcorrection.cc:658-669`
+(the sliders).
+
+A masked, per-region colour-grading tool with five modes (YUV, RGB, HSL, JzAzBz, LUT). Its *Input* and *Output*
+saturation sliders (-100..+100, default 0, `data/languages/default:1471-1472`) scale YUV u,v inside the region, before
+and after the slope/offset/power stage. With one region, YUV mode and no other change, it reduces to the same global
+scale as `Saturation/Vibrance`'s saturation slider - measured above at ΔE 0.0016 - but it carries a spatial mask, which
+is a different feature, not a different control. The default mode is JzAzBz (`procparams.cc:2450`), so a sidecar that
+does not name the mode gets a perceptual space, not YUV.
+
+It is included for completeness: it is the other place ART exposes a saturation, and its equality with the simpler
+slider is worth recording, because it means ART has *one* saturation law in two places rather than two designs.
+GPL-3.0-or-later.
 
 ### ChromaScope
 
@@ -291,6 +549,33 @@ colour-balance stages, a tone-curve stage and two matrix round trips through CIE
 The chroma part alone is a small share of that. `vibrance` and `velvia` are a handful of multiplies per pixel and cost
 almost nothing - they are cheap because they are simple, not because they are good.
 
+### RawTherapee and ART: wall time, because there is no module clock
+
+Neither Windows release build reports a per-module time. RawTherapee's `BENCHFUN` is `StopWatch StopFun(__func__);`
+only when compiled with `BENCHMARK` (`rtengine/StopWatch.h:27-32`), and ART inherits the same macro; the release zips
+are built without it. So the P8-16 method - read the module's own clock out of a debug trace - has no counterpart here.
+What is measurable is the whole-process wall time of a 1600 px 16-bit TIFF round trip with the operator on against the
+same round trip with it off, median of five, offscreen (`bench/p829_speed.py`):
+
+| Operator | portrait | landscape | muted | lantern |
+|---|---:|---:|---:|---:|
+| RawTherapee identity | 0.309 s | 0.290 s | 0.273 s | 0.297 s |
+| RawTherapee Vibrance | +0.024 s | -0.007 s | +0.011 s | -0.017 s |
+| RawTherapee Exposure saturation | -0.012 s | -0.007 s | -0.009 s | -0.002 s |
+| RawTherapee Lab chromaticity | +0.016 s | +0.002 s | -0.002 s | -0.002 s |
+| ART identity | 0.280 s | 0.241 s | 0.255 s | 0.258 s |
+| ART Vibrance | +0.016 s | +0.028 s | +0.023 s | +0.013 s |
+| ART Saturation | +0.001 s | +0.009 s | +0.005 s | +0.006 s |
+| ART Colour Correction saturation | +0.050 s | +0.050 s | +0.023 s | +0.029 s |
+
+**Read this as "below the noise floor", not as a ranking.** The differences are 0-50 ms on a 0.24-0.33 s process, and
+several are *negative*, which is the honest statement that process start-up, the TIFF read and write, and the output ICC
+transform dominate by an order of magnitude. The one signal that does emerge is that ART's Colour Correction costs about
+50 ms more than its plain Saturation slider on two scenes: that tool carries a mask generator, a per-region setup pass
+and (in JzAzBz or LUT mode) a colour-space round trip, and it is the only operator here that costs anything measurable.
+Both engines' simple vibrance and saturation operators are, like darktable's `vibrance` and `velvia`, a handful of
+arithmetic operations per pixel.
+
 The two designs are pure per-pixel functions: decode, one matrix to OKLab, a cube root, a hue atan2, a chroma scale, a
 gamut-table lookup, the inverse. **No neighbourhood, no reduction, no iteration** - so a WGSL twin is a straight-line
 translation with no cross-thread state, which is the ideal GPU case. A GPU twin can be held bit-exact against the CPU
@@ -325,20 +610,41 @@ because the gamut lookup's indices must not depend on iteration order - they do 
 | darktable `colorequal` saturation | medium | 4096-entry periodic RBF hue LUT, guided filter, darktable UCS gamut LUT; a hue-selective tool, not a global control |
 | darktable `colorzones` | medium-high | 20-node spline curves on three channels, 65536-entry LUTs, band arithmetic; a curve editor |
 | GreyCard vibrance/saturation | **low** | `color.rs` is 40 lines with four unit tests; the WGSL twin already exists at `viewport.wgsl:2416-2427` and matches it |
+| RawTherapee Vibrance | **medium-high, not recommended** | `ipvibrance.cc` is 660 lines and most of it is the hand-tuned `sathue`/`sathue2` response table (four lightness bands × six hue regions × seven knots) plus `Color::SkinSat`'s seven-band table and the Munsell `AllMunsellLch` correction. It is a faithful port of an operator whose chroma law is a hard floor at C = 6 and whose gains were tuned by eye. Only the `AvoidColorShift` Munsell correction is worth borrowing |
+| RawTherapee `SkinSat` | **low** | 75 lines of table lookup in Lab hue/chroma/lightness, no state, no neighbourhood. The best skin rule of any shipped engine in this report (ΔE 1.45 with it, 4.30 without) - but see the note below on why it is not adopted as-is |
+| RawTherapee Exposure saturation | **low** | 14 lines of HSV arithmetic; but it is an S curve, not a saturation (lean 1.98, hue drift 3.58°) |
+| RawTherapee Lab chromaticity | low | `factorsatc` multiply plus the `scalered`/`transitred` red protection; a flat scale with a narrow red window |
+| ART Saturation/Vibrance | **low** | 84 lines total, 50 of them the loop. But it is 6 lines of maths and a `powf`; porting it faithfully means porting a vibrance that barely leans (1.27) |
+| ART Colour Correction saturation | low for the slider, medium for the tool | the saturation itself is two multiplies; the tool around it is five modes, masks and a LUT path |
 | design A | **low** | one OKLab round trip, one smoothstepped HSV gate, one multiply, one clamp |
 | design B | **low-medium** | as A, plus the gamut table build (28 bisection steps at start-up) and the roll-off |
 
-Both designs and GreyCard are "low" because they are single-pass per-pixel arithmetic in a perceptual space the
-pipeline already has. The gamut table is the only new state, and it is constant for a given output colour space, so it
-is built once per process and shared by every frame.
+Both designs, GreyCard, ART's pair and RawTherapee's `SkinSat` are "low" because they are single-pass per-pixel
+arithmetic in a perceptual space the pipeline already has. The gamut table is the only new state, and it is constant for
+a given output colour space, so it is built once per process and shared by every frame.
+
+**RawTherapee's Vibrance is the only candidate here whose port would be large.** It is not the arithmetic - the
+per-pixel work is a segment lookup and a multiply - it is the four-dimensional table (lightness × hue × seven knots ×
+two slider halves) and the Munsell correction that keeps its hue drift low. A faithful port is a week of transcription
+and oracle work for an operator this report does not recommend. The one piece worth studying is `SkinSat`: not as code
+to lift (its hard 0.3/0.4/0.6 steps are exactly the discontinuity a modern rule should avoid) but as a measurement
+target - it shows that a table keyed on Lab hue *and chroma* *and* lightness can hold skin to ΔE 1.45, and design B's
+1.09 with a single hue window says the extra dimensions are not where the benefit comes from.
 
 ## Recommendation for the owner
 
 The complaint is correct and the cause is measurable: darktable's vibrance exponent is not calibrated against the chroma
 the module sees, and its saturation uses a curve of the same shape, so the two sliders land within ΔE 0.4 of each other.
-GreyCard improves the pair (gap 0.5-0.8) and has the best skin protection of the existing engines, but its own
-`ROOM_CHROMA = 0.3` has the same calibration defect (lean 1.23 instead of the 1.4+ that reads as a vibrance), and its
-flat saturation clips 4.5 % of the portrait and flattens the lantern.
+
+**All five shipped engines fail, each in its own way, and none is worth adopting as-is:**
+
+| Engine | What its vibrance actually is | Why it is not the answer |
+|---|---|---|
+| darktable `colorbalancergb` | a weak chroma-dependent boost in FilmLight Yrg | the exponent is 0.6 while the chroma it reads rarely exceeds 0.5, so lean is only 1.18 and it has no skin term at all |
+| GreyCard | a chroma-dependent boost with a hue protection | `ROOM_CHROMA = 0.3` is three times what a photograph reaches, so lean is 1.23; its saturation has no gamut guard and flattens the lantern |
+| RawTherapee | a steep hue- and lightness-tabulated chroma boost above a hard floor | the floor at Lab C = 6 means it does nothing to 34 % of the portrait and 56 % of the muted wood, so lean is 0.67 - below a saturation; it also clips 5-7 % |
+| ART | an exponent on the channel deviation, constant per slider position | the exponent never reads the pixel, so the lean is incidental (1.27) and there is no skin, hue or gamut term |
+| darktable `vibrance` (deprecated) | a rich-colour emphasiser that darkens | lean 0.92: inverted, and darktable itself redirects users away from it |
 
 Three options, in the order this report recommends them.
 
@@ -346,10 +652,15 @@ Three options, in the order this report recommends them.
 
 Adopt design B for both controls: a gamut-aware OKLCh vibrance with a calibrated chroma reference and an OKLCh skin
 window, and a flat OKLCh saturation with the same roll-off. This gives the largest measured separation between the two
-controls (gap 1.23-1.57 on the colour scenes, against darktable's 0.36-0.47), skin movement beaten only by design A
-(ΔE 1.09, hue drift 0.04°), and almost no added gamut clipping - 0.00 % on three of the four scenes and 0.17 % on the
-portrait, against 2-5 % for every existing engine. It is low-effort, has no neighbourhood, and has a verified
-thread-invariant CPU reference with an obvious WGSL twin.
+controls among the *candidates that separate them correctly* (gap 1.23-1.57 on the colour scenes, against darktable's
+0.36-0.47 and ART's 0.91-2.38), skin movement beaten only by design A (ΔE 1.09, hue drift 0.04°), and almost no added
+gamut clipping - 0.00 % on three of the four scenes and 0.17 % on the portrait, against 2.99-8.18 % for every shipped
+engine. It is low-effort, has no neighbourhood, and has a verified thread-invariant CPU reference with an obvious WGSL
+twin.
+
+RawTherapee's pair is further apart (ΔE 4.90 on the portrait) but that is not a reason to prefer it: the separation
+comes from one control doing nothing below C = 6 and the other being an HSV S curve that rotates hue by 3.58°, so the
+photographer can tell them apart because both are wrong in different directions.
 
 One thing to fix before shipping: design B's OKLCh skin window is broad on warm objects (25 % of the muted wood, 34 % of
 the red lantern), where design A's HSV gate protects far less. Narrowing the window, or adding the saturation floor
@@ -379,27 +690,97 @@ and zero clipping by the same arithmetic as the designs, at the cost of carrying
 LUMINEXIS's own, and of a chroma reference that is still a single constant for all pictures rather than a per-pixel
 gamut ceiling.
 
+### Not recommended: any RawTherapee or ART operator
+
+Neither is proposed as a source, and the reason is the same in both cases: the control does not measure the variable a
+vibrance is supposed to measure. RawTherapee reads the right variable (Lab chroma) but gates it at a floor and then
+applies a hand-tuned hue/lightness table; ART reads the wrong variable entirely (the per-channel deviation from
+luminance, raised to a constant power). Neither has a gamut guard that acts on the output channels, and neither is
+close to the designs on clipping: the best RawTherapee result on the portrait is 3.58 % (pastel-only) against design
+B's 0.00 %, and ART's is 2.99 %.
+
+There is one thing worth taking from RawTherapee: its `Protect skin-tones` table is the strongest skin protection of any
+shipped engine (ΔE 1.45 with it, 4.30 without, hue drift 0.08°), and it is the evidence that a Lab hue-plus-chroma rule
+is a sound basis. Design A's gate is a different rule that reaches ΔE 0.94, so the measurement does not argue for
+lifting the table - it argues that the designs' skin handling is at or beyond the state of the shipped art.
+
 **Confidence: high on the diagnosis and the measurements** (they are direct measurements of the shipped binaries and
 the source arithmetic on four real photographs). **Medium on the product choice**, which turns on whether the owner
-wants a darktable-parity slider, a GreyCard look, or a LUMINEXIS-native pair, and on the history-version decision that
-any change to these sliders forces.
+wants a darktable-parity slider, a GreyCard look, a RawTherapee/ART-compatible slider, or a LUMINEXIS-native pair, and
+on the history-version decision that any change to these sliders forces.
 
 ## Renders
 
-Sheets in `D:\Dev-temp\luminexis\P8-16\review\sheets\` and copied to
-`C:\Dev\LUMINEXIS_data\review\vibrance-p816\`:
+P8-16's sheets are in `D:\Dev-temp\luminexis\P8-16\review\sheets\`, this task's in
+`D:\Dev-temp\luminexis\P8-29\review\sheets\`; both are copied to `C:\Dev\LUMINEXIS_data\review\vibrance-p816\`
+(this task's into the `p829-rawtherapee-art` subfolder):
 
 | Sheet | What it shows |
 |---|---|
-| `<scene>-plus.jpg` | baseline and all eleven candidates at +60, full frame |
+| `<scene>-plus.jpg` | baseline and all eleven P8-16 candidates at +60, full frame |
 | `<scene>-minus.jpg` | the same at -60 |
 | `<scene>-crop-plus.jpg` | a 100 % centre crop at +60, where skin, foliage and paint detail sit |
 | `<scene>-vibrance-vs-saturation.jpg` | each engine's vibrance beside its own saturation, the owner's complaint |
+| `<scene>-plus-p829.jpg` | baseline, the eight RawTherapee/ART controls, and the four P8-16 reference pairs at +60 |
+| `<scene>-crop-plus-p829.jpg` | the same at 100 %, four tiles across |
+| `<scene>-rt-art-vibrance-vs-saturation-plus.jpg` | RawTherapee's and ART's vibrance beside their own saturations |
 
 Every render is the real engine: darktable-cli for the four darktable modules, GreyCard's export CLI for its colour
-maths, and the designs applied to the identical darktable baseline TIFF. 1600 px long edge, sRGB 16-bit, offscreen,
-OpenCL disabled, no window. Source SHA-256 verified before and after every run and unchanged at the end
-(`bench/p816_verify_sources.py`).
+maths, `rawtherapee-cli.exe` 5.13 for RawTherapee's four controls, `ART-cli.exe` 1.26.12 for ART's three, and the
+designs applied to the identical darktable baseline TIFF. 1600 px long edge, sRGB 16-bit, offscreen, OpenCL disabled,
+no window. Source SHA-256 verified before and after every run and unchanged at the end
+(`bench/p816_verify_sources.py`, `bench/p829_verify_sources.py`).
+
+### The identity check that bounds every new number
+
+Both new engines run their own pipeline even when the operator is off, so a raw difference against the baseline would
+mix the engine with the control. Measured, an untouched 16-bit TIFF through each:
+
+| Scene | Engine | max abs difference | mean ΔE2000 | p95 ΔE2000 | added clipping |
+|---|---|---:|---:|---:|---:|
+| portrait | RawTherapee | 3.05e-4 | 0.0057 | 0.0171 | 0.0074 % |
+| portrait | ART | 3.20e-4 | 0.0058 | 0.0171 | 0.0074 % |
+| landscape | RawTherapee | 1.98e-4 | 0.0042 | 0.0136 | 0.0019 % |
+| landscape | ART | 1.98e-4 | 0.0047 | 0.0136 | 0.0019 % |
+| muted | RawTherapee | 1.83e-4 | 0.0076 | 0.0214 | 0.0000 % |
+| muted | ART | 1.83e-4 | 0.0077 | 0.0214 | 0.0000 % |
+| saturated | RawTherapee | 3.51e-4 | 0.0038 | 0.0078 | 0.0069 % |
+| saturated | ART | 2.14e-4 | 0.0038 | 0.0080 | 0.0048 % |
+
+That is the 8-bit-to-16-bit round trip of the input TIFF and the output ICC transform, nothing more: a mean ΔE of
+0.006 against operator effects of 0.5-8.7, and an added clipping of at most 0.007 % against operator clipping of
+0.02-8.18 %. Every difference quoted in this report is two to three orders of magnitude above this floor.
+
+### How the two new engines were run
+
+Both are the official portable Windows builds, unpacked under `D:\Dev-temp\luminexis\P8-29\` and never installed:
+
+| Engine | Build | Renderer | Version |
+|---|---|---|---|
+| RawTherapee | `RawTherapee_5.13_win64_x86_64_release.zip` | `rawtherapee-cli.exe` | 5.13 |
+| ART | `ART_1.26.12_Win64_portable.7z` | `ART-cli.exe` | 1.26.12 |
+
+Each render is the four P8-16 baseline TIFFs fed through the CLI with a one-section profile: `.pp3` for RawTherapee
+(`[Vibrance]` or `[Exposure]` or `[Luminance Curve]`) and `.arp` for ART (`[Saturation]` or `[ColorCorrection]`), written
+by `bench/p829_rt_art.py`. Settings and caches are redirected out of the owner's profile with `RT_SETTINGS`/`RT_CACHE`
+and `ART_SETTINGS`/`ART_CACHE` (`rtgui/options.cc:2889, 2938`; `src/gui/options.cc:2773, 2829`), so nothing is written to
+`%LOCALAPPDATA%`. Every run is offscreen, no window, `creationflags = CREATE_NO_WINDOW`, output 16-bit TIFF.
+
+Two details matter for reproducibility:
+
+- **RawTherapee's `PastSatTog` default links the two vibrance sliders** (`procparams.cc:1529`), so a profile that sets
+  only `Pastels` gets that value copied into `Saturated` by the panel but *not* by the CLI. The measured `rt-vibrance`
+  sets both explicitly, which is what the panel produces when a user moves the linked slider. The separate
+  `rt-vibrance-pastel` row sets `PastSatTog=false` with `Pastels=60, Saturated=0`, which is the "pastel tones only"
+  control the tool's own label promises.
+- **`ProtectSkins` defaults to false in the parameter struct but true in the panel checkbox**
+  (`procparams.cc:1527` vs `rtgui/tools/vibrance.cc:60-61`). The measured `rt-vibrance` sets it true (the panel's
+  default), and `rt-vibrance-noskin` sets it false to isolate what the protection does.
+
+ART's `Saturation/Vibrance` tool is off by default (`procparams.cc:1494`), so the identity render and the operator
+renders differ by exactly that tool being enabled. ART's `Colour Correction` defaults to JzAzBz mode
+(`procparams.cc:2450`), so the measured `art-cc-saturation` profile names `Mode_1=YUV` explicitly - otherwise the
+comparison would be against a perceptual space, not against ART's plain saturation.
 
 ## The four scenes
 
@@ -424,9 +805,17 @@ snapshot was chosen over the statistically higher clay.
 |---|---|---|
 | darktable 5.6.2 | GPL-3.0-or-later | `spikes/s4_dt_build/src/LICENSE` |
 | GreyCard 0.14.1 | GPL-3.0-or-later | `spikes/s5_greycard/src/LICENSE` |
+| RawTherapee 5.13 | GPL-3.0-or-later | `spikes/rawtherapee-5.13/LICENSE` |
+| ART 1.26.12 | GPL-3.0-or-later | `spikes/art-1.26.12/LICENSE.txt` |
 | ChromaScope | GPL-3.0-or-later | `C:\Dev\ChromaScope\pyproject.toml:10`, read only |
 | corpus RAW files | CC0-1.0 | per-file SHA-256 verified in each folder's `manifest.json` |
 
 Design A's skin gate is ChromaScope's rule, and design B's is a new OKLCh window; both are described in
 `bench/p816_design.py`, which is committed with the task. Any adopted operator must be recorded in
 `docs/THIRD_PARTY.md`.
+
+Neither RawTherapee nor ART is proposed for adoption, so nothing is copied from either into LUMINEXIS. Both are read
+here as GPL-3.0-or-later sources under the same rule as darktable: the C/C++ is the specification, and a port would be
+written against it with attribution. Their build artefacts (the two portable Windows zips, unpacked under
+`D:\Dev-temp\luminexis\P8-29\`) are used only as oracles and are not shipped or committed. Their download URLs, versions
+and SHA-256 are in `docs/SOURCING.md`; both source trees are in `.gitignore`.

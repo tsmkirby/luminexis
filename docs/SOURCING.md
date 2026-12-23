@@ -149,3 +149,25 @@ BUILD" recommendation.
   and as in ChromaScope's ADR-13).
 
 **Inventory:** `docs/tasks/P5-07-greycard-masks-inventory.md`. **Plan:** `docs/design/MASKS.md`.
+
+## Read-only reference sources fetched for research (not shipped)
+
+Third-party source trees that are read as specifications or used as oracles, never modified and never committed. Each
+is recorded with its exact release, download URL and SHA-256 so a later run can prove it read the same bytes.
+
+| Source | Release | Licence | URL | SHA-256 | Local path |
+|---|---|---|---|---|---|
+| RawTherapee | 5.13 (2026-07-26) | GPL-3.0-or-later | `https://github.com/RawTherapee/RawTherapee/releases/download/5.13/rawtherapee-5.13.tar.xz` | `23bdff4b1817e1274c11a94b11d21cac59e9c1b1d209795d3194710ee73e77bf` | `spikes/rawtherapee-5.13/` |
+| ART | 1.26.12 (2026-12-12) | GPL-3.0-or-later | `https://github.com/artraweditor/ART/releases/download/1.26.12/ART-1.26.12.tar.xz` | `4febeac71573f9d33ac49affec652d6c1359ad71fd1b88992867566fa3b86ca0` | `spikes/art-1.26.12/` |
+
+RawTherapee's release also publishes `rawtherapee-5.13.tar.xz.sha256`; the hash above was checked against it.
+
+Both trees are in `.gitignore` and are read-only after download. The portable Windows builds used as render oracles in
+P8-29 are not committed either: they live only under `D:\Dev-temp\luminexis\P8-29\`.
+
+| Oracle build | Release asset | Purpose |
+|---|---|---|
+| RawTherapee 5.13 | `RawTherapee_5.13_win64_x86_64_release.zip` | `rawtherapee-cli.exe`, offscreen renders |
+| ART 1.26.12 | `ART_1.26.12_Win64_portable.7z` | `ART-cli.exe`, offscreen renders |
+
+`bench/p829_verify_sources.py` re-checks all four hashes.
