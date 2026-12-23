@@ -446,6 +446,7 @@ impl Document {
         let cy = (y / full_h as f32).clamp(0.0, 0.99);
         let cw = ((x + w) / full_w as f32).clamp(cx + 0.01, 1.0);
         let ch = ((y + h) / full_h as f32).clamp(cy + 0.01, 1.0);
+        lx_pipe::cancel::check()?;
         self.applier.apply_history(&mut self.history, state)?;
         let masked = self.uses_mask_history(state)?;
         let mut history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();

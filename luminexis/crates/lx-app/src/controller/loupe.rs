@@ -160,7 +160,7 @@ impl Controller {
         if !l.pending.as_ref().is_some_and(|(id, _, _)| *id == token) {
             return;
         }
-        let (_, state, view) = l.pending.take().unwrap();
+        let (_, state, _view) = l.pending.take().unwrap();
         let is_baseline = self
             .inner
             .borrow()
@@ -262,16 +262,26 @@ impl Controller {
             return;
         }
         if !ui.get_loupe_active() && !ui.get_zoomed() {
-            let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
-            if !inner.gate.settled() {
-                l.idle_since = None;
-                return;
-            }
-            // Keep live Fit edits ahead of the background full-resolution graph.
-            if l.idle_since.get_or_insert_with(std::time::Instant::now).elapsed()
-                < std::time::Duration::from_millis(180)
-            {
-                return;
+            let have_full = self.loupe.try_borrow().is_ok_and(|l| {
+                l.source.as_ref().is_some_and(|f| f.region.is_none())
+                    || l.baseline.as_ref().is_some_and(|f| f.region.is_none())
+            });
+            // GPU: the first full frame starts as soon as Fit is shown.
+            // CPU full develop is slower than a zoom region, so CPU keeps
+            // the idle wait. After a full frame exists, both wait until Fit
+            // is idle so a slider drag is not interleaved with another graph.
+            let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
+            if cpu || have_full {
+                let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
+                if !inner.gate.settled() {
+                    l.idle_since = None;
+                    return;
+                }
+                if l.idle_since.get_or_insert_with(std::time::Instant::now).elapsed()
+                    < std::time::Duration::from_millis(180)
+                {
+                    return;
+                }
             }
         }
         let baseline = inner.history.as_ref().map(|h| h.initial());
@@ -327,6 +337,9 @@ impl Controller {
         };
         let full_ready = l.source.as_ref().is_some_and(|f| f.region.is_none() && same_frame(&f.state, &state))
             || l.baseline.as_ref().is_some_and(|f| f.region.is_none() && same_frame(&f.state, &state));
+        if l.pending.as_ref().is_some_and(|(_, pending_state, _)| !same_frame(pending_state, &state)) {
+            l.pending = None;
+        }
         // A prefetched full-resolution frame already contains every visible
         // Zoom/Loupe pixel. Crop it in the existing lens renderer.
         let cached = l
@@ -342,19 +355,28 @@ impl Controller {
                 ui.set_loupe_status("Detail unavailable".into());
             } else {
                 ui.set_loupe_status("Loading detail…".into());
+                let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
+                // CPU full-frame develop is slower than a visible-region
+                // render. If Zoom starts before the prefetch finishes, show
+                // the region and leave the full frame for later.
+                if cpu
+                    && ui.get_zoomed()
+                    && !ui.get_loupe_active()
+                    && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())
+                {
+                    l.pending = None;
+                }
                 if l.pending.is_none() && crate::library_viewport::has_shared_device() {
                     l.serial += 1;
                     let token = l.serial;
-                    // Loupe tests and capture sharpening still consume the
-                    // full-resolution source. Zoom can show the visible region
-                    // immediately when that source is not ready yet.
-                    let request_view = if full_ready || ui.get_loupe_active() {
+                    let request_view = if ui.get_loupe_active() {
                         None
-                    } else {
+                    } else if ui.get_zoomed() && (cpu || ui.get_detail_width() > 0) {
                         wanted_view
+                    } else {
+                        None
                     };
                     l.pending = Some((token, state.clone(), request_view));
-                    lx_pipe::cancel::bump();
                     let _ = self.worker.tx.send(Req::Loupe {
                         token,
                         state: Box::new(state),
@@ -442,13 +464,13 @@ impl Controller {
             }
             // Prepare the full frame in the background so pan, split and the
             // navigator become exact, and the next edit reuses it.
-            if !source_full && !full_ready && l.pending.is_none()
+            let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
+            if !cpu && !source_full && !full_ready && l.pending.is_none()
                 && crate::library_viewport::has_shared_device()
             {
                 l.serial += 1;
                 let token = l.serial;
                 l.pending = Some((token, state.clone(), None));
-                lx_pipe::cancel::bump();
                 let _ = self.worker.tx.send(Req::Loupe {
                     token,
                     state: Box::new(state.clone()),
@@ -492,7 +514,6 @@ impl Controller {
                             wanted_view
                         };
                         l.pending = Some((token, state.clone(), request_view));
-                        lx_pipe::cancel::bump();
                         let _ = self.worker.tx.send(Req::Loupe {
                             token,
                             state: Box::new(state),

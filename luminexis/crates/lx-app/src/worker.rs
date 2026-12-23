@@ -1208,6 +1208,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                             (doc.develop_full(gpu.as_mut(), &state)?, None)
                         };
                         let rendered = started.elapsed();
+                        lx_pipe::cancel::check()?;
                         let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                         if profile {
                             eprintln!(
