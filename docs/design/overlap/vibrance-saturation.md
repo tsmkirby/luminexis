@@ -1,4 +1,4 @@
-﻿# Vibrance and saturation: darktable, GreyCard, RawTherapee, ART, and two OKLCh designs
+# Vibrance and saturation: darktable, GreyCard, RawTherapee, ART, and two OKLCh designs
 
 The owner's report is that Vibrance and Saturation behave nearly the same and that neither gives the Lightroom
 behaviour wanted. This report measures that claim on four corpus photographs, evaluates every candidate found in
@@ -1261,6 +1261,13 @@ and every candidate's error falls below 0.2. That is a property of the scene, no
 scenes and 0.11-0.20 on the other two, so a candidate cannot reach zero however well designed. design B's 0.126 on the
 portrait is *below* the floor there, which means its own error partly cancels the reference's value variation rather
 than tracking it - a caution against reading the ranking as more than it is.
+
+## Owner decision (2026-12-23)
+
+The owner approved **Option 1 for both controls**: the luminance-relative Saturation law, and the Vibrance design with its
+three corrections (negative amounts, skin window, brightness term). The owner added: "we don't need to replicate
+Lightroom". Lightroom's published behaviour is a guide to how the controls should feel, not a parity gate, so no
+Lightroom exports are needed. The build job is P8-33.
 
 ## Revised recommendation
 

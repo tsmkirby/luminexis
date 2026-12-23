@@ -80,3 +80,5 @@ A task is done when:
 - 2026-12-22: NO trial build goes to the owner until it measures at or faster than darktable 5.6.2 on the REAL APP PATH (actual binary, default engine, offscreen at the owner's window sizes and DPI): slider drags, strips, touch editing, first zoom and zoomed edits on 24 and 45 MP RAWs. Below that, the owner gets the measurement table, not a build.
 
 - 2026-12-22: CPU first. Builds B and D (and any pipeline work) must match or beat darktable 5.6.2's CPU on the real app path (offscreen) for Fit drags, zoom, zoomed edits and export, BEFORE further GPU work. GPU work resumes only after the CPU gate passes.
+
+- 2026-12-23: Vibrance and Saturation: the owner approved Option 1 in docs/design/overlap/vibrance-saturation.md for both controls (P8-33, queued after P8-32). Lightroom is a guide, not a parity target.
