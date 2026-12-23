@@ -162,6 +162,24 @@ is recorded with its exact release, download URL and SHA-256 so a later run can 
 
 RawTherapee's release also publishes `rawtherapee-5.13.tar.xz.sha256`; the hash above was checked against it.
 
+### Measured data from P8-30 (the Lightroom reference)
+
+The vibrance/saturation report's third edition is built on a directly measured table of Camera Raw 18.7's Vibrance,
+published by the MIT-licensed [rawmakase](https://github.com/pch/rawmakase) project. It is *measurement data about a
+commercial product's output*, not Adobe code, assets or profiles, and it is not shipped.
+
+| Artefact | Licence | URL | SHA-256 | Local path |
+|---|---|---|---|---|
+| `raw_vibrance.bin` (Camera Raw 18.7 Vibrance, 36 x 12 x 11 grid, 152,064 bytes) | MIT | `https://raw.githubusercontent.com/pch/rawmakase/main/crates/rawmakase-engine/src/develop/raw_vibrance.bin` | `c5cbe0b72fd5b30c4eadce273ccd741f02b18e226de1d7327e76c7a8ad168804` | `bench/work/p830/` (gitignored) |
+| rawmakase `LICENSE` | MIT | `https://raw.githubusercontent.com/pch/rawmakase/main/LICENSE` | `accaa7d72f35ed1c...` | `bench/work/p830/rawmakase-LICENSE` |
+
+`bench/p830_fetch.py` downloads both and verifies the hash; `python bench/p830_fetch.py --check` re-checks without
+downloading. Nothing from rawmakase's code is copied into LUMINEXIS: `bench/p830_lightroom.py` is a fresh
+implementation of the formula and interpolation rule its documentation publishes.
+
+Lightroom Classic 16.0.1 and Camera Raw 19.0 are installed on this machine. Neither was run or automated; no GUI window
+was opened. The report asks the owner for the exports that would let the model be checked against real Lightroom output.
+
 Both trees are in `.gitignore` and are read-only after download. The portable Windows builds used as render oracles in
 P8-29 are not committed either: they live only under `D:\Dev-temp\luminexis\P8-29\`.
 

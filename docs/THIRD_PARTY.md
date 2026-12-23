@@ -156,3 +156,20 @@ builds used as render oracles are not committed and are not shipped. Release URL
 
 If either is ever adopted, the same rule as darktable applies: the source is the specification, the port is written
 against it with attribution here, and the oracle is the shipped binary.
+
+### Measured reference data (P8-30)
+
+The third edition of [vibrance-saturation.md](design/overlap/vibrance-saturation.md) scores every candidate against a
+model of Adobe Camera Raw 18.7's Vibrance and Saturation. The model's Vibrance half rests on a table of measurements
+published by the MIT-licensed [rawmakase](https://github.com/pch/rawmakase) project: a 36 x 12 x 11 grid of linear
+saturation and value factors on HSV of linear ProPhoto, taken from Camera Raw 18.7 renders of a synthetic DNG chart.
+
+| Source | Licence | Note |
+|---|---|---|
+| rawmakase `raw_vibrance.bin` | MIT | Measurement data about a commercial product's output, not Adobe code, assets or profiles. Not shipped; fetched into `bench/work/p830/` (gitignored) and hash-checked by `bench/p830_fetch.py`. |
+| rawmakase `docs/color-mixer.md` and PR #1329 | MIT | The published description of Camera Raw's stage order, the analytic Saturation formula and the table's axes. Read as documentation; no rawmakase code is copied. `bench/p830_lightroom.py` is a fresh implementation of the published formula. |
+| BabelColor CC24 sRGB patch values | published reference data | A colour chart's own values, in `bench/p830_validate.py`, used to check the model against McNamee's 2023 ColorChecker measurement. Not Adobe data. |
+
+Nothing here is adopted into the product. If the recommended Saturation operator is implemented, the simplest route is
+the measured Camera Raw form already written down in `bench/p830_lightroom.py`, which carries no GPL obligation; if
+ART's source is used instead, ART's GPL-3.0-or-later attribution applies under the rule above.
