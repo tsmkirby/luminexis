@@ -473,7 +473,7 @@ them, and three different answers from the three editors.
 | AgX dynamic range | ✓ black/white relative EV, dynamic range scaling (`agx.c:107-109`) | — | ~ in the table |
 | AgX curve | ✓ pivot x/y, contrast, toe/shoulder start, toe/shoulder power, gamma, auto-gamma, target black/white (`agx.c:114-132`) | — | ~ in the table |
 | AgX primaries | ✓ base primaries, disable adjustments, 6 insets, 6 rotations, 2 master ratios, 6 outsets, 6 unrotations, reverse all (`agx.c:135-154`) | — | ~ in the table, behind a "Primaries" fold |
-| AgX presets | ✓ 7 (blender-like|base, blender-like|punchy, scene-referred default, sigmoid-like|default, sigmoid-like|smooth, smooth, unmodified base primaries) | — | — |
+| AgX presets | ✓ 7 (`blender-like\|base`, `blender-like\|punchy`, `scene-referred default`, `sigmoid-like\|default`, `sigmoid-like\|smooth`, `smooth`, `unmodified base primaries`) | — | — |
 | Sigmoid | ✓ 14 fields, 3 collapsible sections, 5 presets (`sigmoid.c:892-968`) | — | ✓ all 14 as 4 rows + 8 primaries + 2 display-luminance rows (`ui/app.slint:1860-1901`, `rendering.rs:92-115`) |
 | Filmic rgb | ✓ 32 fields on 5 pages, 1 preset (`filmicrgb.c:169-198, 4367-4553`) | — | ~ 29 in the table (`rendering.rs:176-206`); panel shows "Full controls coming" (`ui/app.slint:1860-1863`) |
 | Base curve | ✓ 8 fields: 3 banks of nodes/type, exposure fusion, stops, bias, preserve colours (`basecurve.c:55-72`) | — | ~ 4 in the table (`rendering.rs:120-131`); curve arrays deliberately opaque (`rendering.rs:118`) |
