@@ -8,6 +8,7 @@ pub mod masks;
 pub mod sharpening;
 pub mod raw_input;
 pub mod raw_prefix;
+pub mod wb_menu;
 
 #[cfg(test)]
 extern crate self as lx_pipe;

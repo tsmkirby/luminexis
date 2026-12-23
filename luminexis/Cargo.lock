@@ -3525,6 +3525,7 @@ dependencies = [
  "lx-op-toneequal",
  "lx-par",
  "lx-rawspeed",
+ "lx-semantic",
  "naga",
  "pollster",
  "rawler",

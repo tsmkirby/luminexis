@@ -1998,20 +1998,25 @@ export component MainWindow inherits Window {
                 }
             }
                     if root.preset-open: Rectangle {
+                        // The camera's own presets can make this list long (29 rows for a Nikon D750), so the
+                        // height is capped and the list scrolls; `viewport-y` follows the keyboard focus.
+                        height: min(root.preset-labels.length * 24px + 2px, min(sidebar.height - 120px, 480px));
                         x: 23px; y: clamp(wb.absolute-position.y - sidebar.absolute-position.y + wb.height - 8px, 0px, sidebar.height - self.height);
                         width: parent.width - 23px - 23px - 60px;
-                        height: root.preset-labels.length * 24px + 2px;
                         background: Tokens.bg-raised;
                         border-width: 1px; border-color: Tokens.focus; border-radius: 3px;
-                        VerticalLayout {
-                            padding: 1px;
-                            for name[i] in root.preset-labels: Rectangle {
-                                height: 24px;
-                                background: i == root.preset-focus || ta.has-hover ? #444444 : transparent;
-                                Rectangle { width: 3px; background: Tokens.focus; visible: i == root.preset-focus; }
-                                Text { x: 10px; text: i == root.preset-current ? "✓" : ""; color: Tokens.text; vertical-alignment: center; }
-                                Text { x: 30px; text: name; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; }
-                                ta := TouchArea { clicked => { root.preset-selected(i); root.preset-open = false; keys.focus(); } }
+                        preset-scroll := ScrollView {
+                            viewport-y: max(0px, min(root.preset-focus * 24px - 120px, root.preset-labels.length * 24px - self.height));
+                            VerticalLayout {
+                                padding: 1px;
+                                for name[i] in root.preset-labels: Rectangle {
+                                    height: 24px;
+                                    background: i == root.preset-focus || ta.has-hover ? #444444 : transparent;
+                                    Rectangle { width: 3px; background: Tokens.focus; visible: i == root.preset-focus; }
+                                    Text { x: 10px; text: i == root.preset-current ? "✓" : ""; color: Tokens.text; vertical-alignment: center; }
+                                    Text { x: 30px; width: parent.width - 40px; text: name; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
+                                    ta := TouchArea { clicked => { root.preset-selected(i); root.preset-open = false; keys.focus(); } }
+                                }
                             }
                         }
                     }

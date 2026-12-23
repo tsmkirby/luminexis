@@ -68,6 +68,7 @@ lx-op-rawprepare = { path = "../../../ports/lx-op-rawprepare" }
 lx-op-temperature = { path = "../../../ports/lx-op-temperature" }
 lx-op-highlights = { path = "../../../ports/lx-op-highlights" }
 lx-op-colorin = { path = "../../../ports/lx-op-colorin" }
+lx-semantic = { path = "../lx-semantic" }
 serde_json = "1"
 rawler = "0.8"
 sha2 = "0.10"

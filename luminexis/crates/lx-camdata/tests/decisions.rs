@@ -163,3 +163,96 @@ fn fine_tuning_uses_the_first_bracket_without_extrapolating() {
         PresetSource::Exact
     );
 }
+
+#[test]
+fn camera_menu_follows_darktables_combo_builder() {
+    use lx_camdata::white_balance::WhiteBalanceDatabase;
+    // Nikon D750: twelve tuned groups of 25 steps (-12..12) plus four single-step
+    // Kelvin names, in file order. temperature.c:745-810.
+    let db = WhiteBalanceDatabase::bundled();
+    let d750 = CameraData::bundled().identify("NIKON CORPORATION", "NIKON D750");
+    assert_eq!((&*d750.maker, &*d750.model), ("Nikon", "D750"));
+    let menu = db.camera_menu(&d750);
+    assert_eq!(menu.len(), 16, "{menu:#?}");
+    assert_eq!(menu[0].label, "Direct Sunlight");
+    assert_eq!(menu[0].name, "direct sunlight");
+    assert_eq!((menu[0].min_tuning, menu[0].no_tuning, menu[0].max_tuning), (-12, 0, 12));
+    assert!(menu[0].fine_tuning);
+    assert_eq!(menu[11].label, "Flash");
+    // A single-step Kelvin name has no fine-tuning slider (temperature.c:1898).
+    assert_eq!(menu[12].label, "2700K");
+    assert_eq!((menu[12].min_tuning, menu[12].no_tuning, menu[12].max_tuning), (0, 0, 0));
+    assert!(!menu[12].fine_tuning);
+
+    // Canon EOS R6: six untuned names.
+    let r6 = CameraData::bundled().identify("Canon", "Canon EOS R6");
+    let menu = db.camera_menu(&r6);
+    assert_eq!(
+        menu.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
+        ["Daylight", "Shade", "Cloudy", "Tungsten", "Cool White Fluorescent", "Flash"]
+    );
+    assert!(menu.iter().all(|p| !p.fine_tuning));
+
+    // A camera that is not listed has an empty menu, as in darktable.
+    let unknown = CameraData::bundled().identify("SONY", "ILCE-7RM5");
+    assert_eq!((&*unknown.maker, &*unknown.model), ("Sony", "ILCE-7RM5"));
+    assert!(db.camera_menu(&unknown).is_empty());
+}
+
+#[test]
+fn camera_menu_starts_a_group_at_every_name_change() {
+    use lx_camdata::white_balance::{CameraPreset, WhiteBalanceDatabase};
+    let db = WhiteBalanceDatabase::from_json(
+        r#"{
+        "version": 1,
+        "wb_presets": [{"maker":"Example","models":[{"model":"Camera","presets":[
+            {"name":"Daylight","tuning":-1,"channels":[2,1,4,0]},
+            {"name":"Daylight","tuning":1,"channels":[4,1,2,0]},
+            {"name":"Cloudy","channels":[2,1,2,0]},
+            {"name":"Flash","tuning":0,"channels":[3,1,3,0]},
+            {"name":"Flash","tuning":3,"channels":[5,1,5,0]}
+        ]}]}]
+    }"#,
+    )
+    .unwrap();
+    let camera = CameraData::bundled().identify("Example", "Camera");
+    let menu = db.camera_menu(&camera);
+    assert_eq!(
+        menu,
+        vec![
+            CameraPreset {
+                first: 0,
+                name: "daylight".into(),
+                label: "Daylight".into(),
+                min_tuning: -1,
+                // No zero row inside the run: darktable keeps the first row as
+                // `no_ft_pos` (temperature.c:775) and shows the default at -1.
+                no_tuning: -1,
+                max_tuning: 1,
+                fine_tuning: true,
+            },
+            CameraPreset {
+                first: 2,
+                name: "cloudy".into(),
+                label: "Cloudy".into(),
+                min_tuning: 0,
+                no_tuning: 0,
+                max_tuning: 0,
+                fine_tuning: false,
+            },
+            // `temperature.c:779` only looks for further tunings when the first
+            // row is non-zero, so this group is not fine-tunable even though a
+            // later row carries tuning 3. Real data has the same shape for
+            // Minolta DiMAGE A1 "Shade" ([0, 2]).
+            CameraPreset {
+                first: 3,
+                name: "flash".into(),
+                label: "Flash".into(),
+                min_tuning: 0,
+                no_tuning: 0,
+                max_tuning: 0,
+                fine_tuning: false,
+            },
+        ]
+    );
+}

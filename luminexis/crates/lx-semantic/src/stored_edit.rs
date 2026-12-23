@@ -50,6 +50,15 @@ struct StoredEdit<'a> {
     rendering: BTreeMap<&'a str, f64>,
     wb_preset: WbPreset,
     as_shot_xy: (f64, f64),
+    /// The camera's daylight gains and menu are per-image, but a saved edit must reproduce its own render on a
+    /// catalogue reload, so they travel with it. Absent in edits written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daylight_gains: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wb_menu: Option<StoredMenu>,
+    /// The temperature module params as loaded, needed to undo a camera preset exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    temperature_baseline: Option<TemperatureParams>,
     auto_xy: Option<(f64, f64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copied_exposure_base: Option<f64>,
@@ -64,6 +73,20 @@ struct StoredBaseline<'a> {
     exposure: f64,
     #[serde(borrow)]
     module_parameters: Vec<(&'a str, &'a str, f64)>,
+}
+
+/// The per-image preset menu, stored so a saved edit reproduces its own render without the camera's data.
+#[derive(Serialize, Deserialize)]
+struct StoredMenu {
+    choices: Vec<StoredChoice>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredChoice {
+    label: String,
+    preset: WbPreset,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tunings: Vec<wb::WbTuning>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,9 +152,23 @@ impl SemanticState {
             character: self.character,
             loaded_character: self.loaded_character,
             rendering: self.rendering.clone(),
-            wb_preset: self.wb_preset,
+            wb_preset: self.wb_preset.clone(),
             as_shot_xy: self.as_shot_xy,
+            daylight_gains: Some(self.daylight_gains),
+            wb_menu: Some(StoredMenu {
+                choices: self
+                    .wb_menu
+                    .choices()
+                    .iter()
+                    .map(|choice| StoredChoice {
+                        label: choice.label.clone(),
+                        preset: choice.preset.clone(),
+                        tunings: choice.tunings.clone(),
+                    })
+                    .collect(),
+            }),
             auto_xy: self.auto_xy,
+            temperature_baseline: Some(self.temperature_baseline),
             copied_exposure_base: self.copied_exposure_base,
             copied_wb_base: self.copied_wb_base,
             native_baseline: (!root.is_some_and(|root| root.baseline == self.baseline)).then(
@@ -202,7 +239,24 @@ impl SemanticState {
             loaded_character: edit.loaded_character,
             wb_preset: edit.wb_preset,
             as_shot_xy: edit.as_shot_xy,
+            daylight_gains: edit.daylight_gains.unwrap_or([1.0; 4]),
+            wb_menu: match edit.wb_menu {
+                Some(menu) => WbMenu::from_choices(
+                    menu.choices
+                        .into_iter()
+                        .map(|choice| wb::WbChoice {
+                            label: choice.label,
+                            preset: choice.preset,
+                            tunings: choice.tunings,
+                        })
+                        .collect(),
+                ),
+                // An edit written before the menu existed has no camera rows; the preset it holds still
+                // composes, and the caller can refresh the menu from the image after load.
+                None => WbMenu::default(),
+            },
             auto_xy: edit.auto_xy,
+            temperature_baseline: edit.temperature_baseline.unwrap_or_default(),
             copied_exposure_base: edit.copied_exposure_base,
             copied_wb_base: edit.copied_wb_base,
             values: [0.0; ALL.len()],

@@ -9,8 +9,7 @@ use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
 use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
-use lx_semantic::masks::{AiKind, Raster};
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use lx_semantic::masks::{AiKind, Raster};use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -188,7 +187,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -206,8 +205,33 @@ pub enum Msg {
     Failed(String),
 }
 
-pub struct VariantFrame {
-    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+/// Convert the pipeline's plain camera menu into the semantic menu.
+///
+/// The preset rows and the daylight gains come from the decoder (see `lx_pipe::wb_menu`); this is the seam where
+/// they become the semantic preset type.
+pub fn wb_menu_for(data: &lx_pipe::wb_menu::WbMenuData) -> lx_semantic::WbMenu {
+    let rows = data
+        .rows
+        .iter()
+        .map(|row| lx_semantic::WbRow {
+            name: row.name.clone(),
+            label: row.label.clone(),
+            default_tuning: row.default_tuning,
+            tunings: row
+                .tunings
+                .iter()
+                .map(|tuning| lx_semantic::WbTuning {
+                    tuning: tuning.tuning,
+                    gains: tuning.gains,
+                    xy: tuning.xy,
+                })
+                .collect(),
+        })
+        .collect();
+    lx_semantic::WbMenu::from_rows(rows, data.reference)
+}
+
+pub struct VariantFrame {    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub hash: u64,
     pub(crate) photo: Option<Arc<PhotoFrame>>,
 }
@@ -957,6 +981,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 Some((rev, option, measurement))
                             });
                         mixer.use_source(doc.source.clone());
+                        let menu = doc.wb_menu();
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -966,6 +991,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             state: Box::new(selected), frame_is_before, fit: bounds, frame,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
+                            menu: Box::new(wb_menu_for(&menu)),
                             early_harmony, saved_history, prefetch_full: true,
                         })
                     })();

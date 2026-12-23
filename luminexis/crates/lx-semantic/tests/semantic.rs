@@ -217,7 +217,7 @@ fn endpoints_and_monotonic() {
 fn white_balance_presets_and_shift() {
     let mut s = SemanticState::default();
     for (p, ill) in [(WbPreset::A, 1.0), (WbPreset::D50, 0.0), (WbPreset::E, 3.0), (WbPreset::LedB5, 5.0)] {
-        s.set_preset(p);
+        s.set_preset(p.clone());
         assert_eq!(val(&s.compose(), "channelmixerrgb", "illuminant"), ill, "{p:?}");
     }
     s.set_preset(WbPreset::D65);
