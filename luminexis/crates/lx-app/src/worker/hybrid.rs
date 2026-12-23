@@ -719,7 +719,7 @@ impl Hybrid {
 
     pub(super) fn native_sharpened_fit(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        extent: (u32, u32), present_texture: bool, input: impl FnOnce() -> Result<ImageF32, String>,
+        extent: (u32, u32), present_texture: bool, input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         self.present_texture = present_texture && crate::library_viewport::has_shared_device();
         let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, input);
@@ -732,7 +732,7 @@ impl Hybrid {
 
     fn render_sharpened_fit_from(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        start: Instant, (w, h): (u32, u32), input: impl FnOnce() -> Result<ImageF32, String>,
+        start: Instant, (w, h): (u32, u32), input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         let edit = sharpen::Edit::new(state);
         let grade = edit.grade(state);
@@ -741,7 +741,7 @@ impl Hybrid {
         let uploaded = cached.is_some();
         let source = match cached.or_else(|| self.fit_source.as_ref().filter(|(k, _)| *k == key)) {
             Some((_, source)) => source.clone(),
-            None => Arc::new(input()?),
+            None => input()?,
         };
         let scale = (source.w.max(source.h) as f32 / w.max(h) as f32).min(1.0);
         let mut frame = if self.ensure_pipe()? {
@@ -757,7 +757,16 @@ impl Hybrid {
             pipe.set_grade(grade);
             self.finish_gpu_frame(q, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)), Some((edit, scale)))?
         } else {
+            let sharpen_started = Instant::now();
             let image = edit.develop(&source, scale, grade);
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!(
+                    "lx-app gap sharpen {}x{} {:.2} ms",
+                    image.w,
+                    image.h,
+                    sharpen_started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             let encoded = encode_frame(&image, lut);
             let photo = PhotoFrame::sharpened(source, grade, edit, scale);
             let _ = photo.linear.set(Arc::new(image));
@@ -783,13 +792,13 @@ impl Hybrid {
 
     pub(super) fn native_sharpened_full(
         &mut self, state: &SemanticState, core: lx_pipe::gpu::Core,
-        input: impl FnOnce() -> Result<ImageF32, String>,
+        input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let key = MappedKey::new(state, (0, 0));
         let source = if let Some((_, source)) = self.sharpen_full.as_ref().filter(|(previous, _)| *previous == key) {
             source.clone()
         } else {
-            let image = Arc::new(input()?);
+            let image = input()?;
             self.retain_full_source(state, image.clone());
             image
         };

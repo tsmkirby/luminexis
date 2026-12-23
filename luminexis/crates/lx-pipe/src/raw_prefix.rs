@@ -20,7 +20,7 @@ pub use gpu::{
 };
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
-    render_stages, render_stock, render_stock_cached,
+    render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
     render_with_colorout_input,
     stock_output,
 };

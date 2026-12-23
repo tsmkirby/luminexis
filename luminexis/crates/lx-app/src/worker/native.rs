@@ -54,23 +54,35 @@ impl Document {
     }
 
     fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
-        raw_prefix::render_stock_cached(
+        Ok(Arc::unwrap_or_clone(self.render_cached_stock_shared(history, fit)?))
+    }
+
+    fn render_cached_stock_shared(
+        &mut self, history: &History, fit: Option<FitBounds>,
+    ) -> Result<Arc<ImageF32>, String> {
+        raw_prefix::render_stock_cached_shared(
             &mut self.stock_cache, &self.source, history, fit.map(|(w, h)| [w, h]),
         )
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
+        Ok(Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?))
+    }
+
+    pub fn ungraded_shared(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>,
+    ) -> Result<Arc<ImageF32>, String> {
         self.applier.apply_history(&mut self.history, state)?;
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
         let image = if !lx_semantic::presence::active(state) && !state.geometry().changes_pixels() {
-            raw_prefix::render_stock_cached(
+            raw_prefix::render_stock_cached_shared(
                 &mut self.stock_cache, &self.source, &self.history, fit.map(|(w, h)| [w, h]),
             )?
         } else {
             let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
-            self.render_cached_stock(&history, fit)?
+            self.render_cached_stock_shared(&history, fit)?
         };
         if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
             eprintln!(
@@ -120,11 +132,16 @@ impl Document {
             }
             return Ok(PhotoFrame::native(image, None));
         }
+        if !sharpen.active() && grade.is_identity() && !crate::masks::has_defringe(state)
+            && !crate::masks::active(&state.mask_layers)
+        {
+            return Ok(PhotoFrame::native_shared(self.ungraded_shared(state, fit)?, None));
+        }
         let image = if sharpen.active() {
-            let image = self.ungraded(state, fit)?;
+            let image = self.ungraded_shared(state, fit)?;
             sharpen.develop(&image, self.scale(&image), grade)
         } else if grade.is_identity() {
-            self.ungraded(state, fit)?
+            Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?)
         } else {
             self.applier.apply_history(&mut self.history, state)?;
             let history = Self::render_history(&self.source, &self.history, state, false)?;
@@ -200,7 +217,7 @@ impl Document {
             && !crate::masks::has_brush(&state.mask_layers)
         {
             match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
-                self.ungraded(state, Some(fit))
+                self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
                 Err(error) => log_cpu_fallback("Fit readback", &error),
@@ -271,7 +288,7 @@ impl Document {
             && !crate::masks::native::needed(&state.mask_layers)
         {
             match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
-                self.ungraded(state, Some(fit))
+                self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
                 Err(error) => log_cpu_fallback("Fit sharpening", &error),
@@ -312,16 +329,7 @@ impl Document {
     }
 
     fn encode(photo: Arc<PhotoFrame>, q: RenderReq, lut: &EncodeLut, start: Instant) -> Frame {
-        let encode_started = Instant::now();
         let encoded = encode_frame(&photo.linear(), lut);
-        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
-            eprintln!(
-                "lx-app gap encode+hash {}x{} {:.2} ms",
-                photo.w,
-                photo.h,
-                encode_started.elapsed().as_secs_f64() * 1e3
-            );
-        }
         let render_ms = start.elapsed().as_secs_f64() * 1000.0;
         Frame {
             rev: q.rev, full: q.full, px: (photo.w, photo.h), pixels: encoded.pixels,

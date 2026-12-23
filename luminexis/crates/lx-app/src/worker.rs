@@ -618,8 +618,46 @@ impl Applier {
 
 fn encode_frame(img: &ImageF32, lut: &EncodeLut) -> VariantFrame {
     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(img.w, img.h);
+    let encode_started = Instant::now();
     encode_rgba8(img, lut, pixels.make_mut_bytes());
-    VariantFrame { pixels, hash: fnv(&img.data), photo: None }
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
+    let hash_started = Instant::now();
+    // Hash the packed display bytes. They are a quarter of the linear float
+    // frame and already identify the picture the canvas shows.
+    let hash = fnv_bytes(pixels.as_bytes());
+    if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+        eprintln!(
+            "lx-app gap encode-only {}x{} {:.2} ms hash {:.2} ms",
+            img.w,
+            img.h,
+            encode_ms,
+            hash_started.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    VariantFrame { pixels, hash, photo: None }
+}
+
+fn fnv_bytes(data: &[u8]) -> u64 {
+    const BAND: usize = 1 << 16;
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let hash_band = |band: &[u8]| {
+        let mut h = OFFSET;
+        for v in band {
+            h = (h ^ u64::from(*v)).wrapping_mul(PRIME);
+        }
+        h
+    };
+    let bands = data.len().div_ceil(BAND);
+    let mut h = OFFSET;
+    if bands <= 1 {
+        h = hash_band(data);
+    } else {
+        for band in lx_par::par_map_index(bands, 8, |i| hash_band(&data[i * BAND..((i + 1) * BAND).min(data.len())])) {
+            h = (h ^ band).wrapping_mul(PRIME);
+        }
+    }
+    (h ^ data.len() as u64).wrapping_mul(PRIME)
 }
 
 // Classify the press frame once. The mask stays fixed while live renders change.
@@ -1117,7 +1155,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             && !crate::masks::has_defringe(&state)
                             && !native_adjustments(&state)
                         {
-                            match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None)) {
+                            match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded_shared(&state, None)) {
                                 Ok((texture, photo)) => return Ok((texture, photo, None)),
                                 Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                             }

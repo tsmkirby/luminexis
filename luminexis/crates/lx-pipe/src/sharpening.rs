@@ -161,10 +161,12 @@ impl Sharpening {
             return usm.expect("nonzero Amount requests unsharp mask");
         }
         let capture = p.needs_capture(output).then(|| {
-            let start: Vec<_> = lab
-                .chunks_exact(4)
-                .map(|px| capture_input(px[0], p.capture.pedestal()))
-                .collect();
+            let mut start = vec![0.0; width * height];
+            lx_par::par_bands_mut(&mut start, 1, 4_096, |i0, band| {
+                for (i, dst) in band.iter_mut().enumerate() {
+                    *dst = capture_input(lab[(i0 + i) * 4], p.capture.pedestal());
+                }
+            });
             let end = capture::deconvolve_full_blend(
                 &start,
                 width,
@@ -246,15 +248,16 @@ impl Committed {
             }
         };
         let inverse = self.mask_inverse();
-        let response: Vec<_> = gradient
-            .iter()
-            .map(|&g| {
+        let mut response = vec![0.0; gradient.len()];
+        lx_par::par_bands_mut(&mut response, 1, 4_096, |i0, band| {
+            for (i, dst) in band.iter_mut().enumerate() {
+                let g = gradient[i0 + i];
                 let exponent = 16.0 - inverse * g.clamp(0.0, 1.0);
                 let bits =
                     (0x3f800000 as f32 + exponent * ((0x402df854 - 0x3f800000) as f32)) as i32;
-                1.0 / (1.0 + f32::from_bits(bits.max(0) as u32))
-            })
-            .collect();
+                *dst = 1.0 / (1.0 + f32::from_bits(bits.max(0) as u32));
+            }
+        });
         let mut mask = lx_op_demosaic_xtrans::smooth_detail_mask(&response, w, h);
         let weight = (4.0 * self.masking).min(1.0);
         if weight < 1.0 {
@@ -279,38 +282,41 @@ impl Committed {
         mask: Option<&[f32]>,
     ) -> Vec<f32> {
         let mut result = lab.to_vec();
-        for (i, pixel) in result.chunks_exact_mut(4).enumerate() {
-            let original = pixel[0];
-            let unsharp = usm.map_or(original, |u| u[4 * i]);
-            let m = mask.map_or(1.0, |m| m[i]);
-            let sharpened = capture.map_or(unsharp, |(start, end)| {
-                let (x, y) = (i % width, i / width);
-                let at = |x, y| lab[4 * (y * width + x)];
-                let fine = ((original - at(x.saturating_sub(1), y))
-                    + (original - at((x + 1).min(width - 1), y)))
-                    + ((original - at(x, y.saturating_sub(1)))
-                        + (original - at(x, (y + 1).min(height - 1))));
-                let gain = 0.25 + (2.0 * (end[i] / start[i] - 1.0).abs()).min(0.75);
-                unsharp + (self.detail * self.usm.amount) * ((0.25 * fine) * gain)
-            });
-            let masked = if m == 1.0 || sharpened.to_bits() == original.to_bits() {
-                sharpened
-            } else if m == 0.0 {
-                original
-            } else {
-                original + m * (sharpened - original)
-            };
-            pixel[0] = match output {
-                Output::Image => masked,
-                Output::Amount => masked.clamp(0.0, 100.0),
-                Output::Radius => (4.0 * m * (unsharp - original).abs()).min(100.0),
-                Output::Detail => (4.0 * (masked - original).abs()).min(100.0),
-                Output::Masking => 100.0 * m,
-            };
-            if output != Output::Image {
-                pixel[1..3].fill(0.0);
+        lx_par::par_bands_mut(&mut result, 4, 1_024, |i0, band| {
+            for (local, pixel) in band.chunks_exact_mut(4).enumerate() {
+                let i = i0 + local;
+                let original = pixel[0];
+                let unsharp = usm.map_or(original, |u| u[4 * i]);
+                let m = mask.map_or(1.0, |m| m[i]);
+                let sharpened = capture.map_or(unsharp, |(start, end)| {
+                    let (x, y) = (i % width, i / width);
+                    let at = |x, y| lab[4 * (y * width + x)];
+                    let fine = ((original - at(x.saturating_sub(1), y))
+                        + (original - at((x + 1).min(width - 1), y)))
+                        + ((original - at(x, y.saturating_sub(1)))
+                            + (original - at(x, (y + 1).min(height - 1))));
+                    let gain = 0.25 + (2.0 * (end[i] / start[i] - 1.0).abs()).min(0.75);
+                    unsharp + (self.detail * self.usm.amount) * ((0.25 * fine) * gain)
+                });
+                let masked = if m == 1.0 || sharpened.to_bits() == original.to_bits() {
+                    sharpened
+                } else if m == 0.0 {
+                    original
+                } else {
+                    original + m * (sharpened - original)
+                };
+                pixel[0] = match output {
+                    Output::Image => masked,
+                    Output::Amount => masked.clamp(0.0, 100.0),
+                    Output::Radius => (4.0 * m * (unsharp - original).abs()).min(100.0),
+                    Output::Detail => (4.0 * (masked - original).abs()).min(100.0),
+                    Output::Masking => 100.0 * m,
+                };
+                if output != Output::Image {
+                    pixel[1..3].fill(0.0);
+                }
             }
-        }
+        });
         result
     }
 }
@@ -320,25 +326,30 @@ fn scharr_luminance(lab: &[f32], w: usize, h: usize) -> Vec<f32> {
     if w < 3 || h < 3 {
         return gradient;
     }
-    let luma: Vec<_> = lab
-        .chunks_exact(4)
-        .map(|p| linear_luminance(p[0]).max(0.0).sqrt())
-        .collect();
-    for (y, row) in gradient.chunks_exact_mut(w).enumerate() {
-        for (x, value) in row.iter_mut().enumerate() {
-            let i = y.clamp(1, h - 2) * w + x.clamp(1, w - 2);
-            let (nw, ne, sw, se) = (
-                luma[i - w - 1],
-                luma[i - w + 1],
-                luma[i + w - 1],
-                luma[i + w + 1],
-            );
-            let gx = (47.0 / 255.0) * ((nw + sw) - (ne + se))
-                + (162.0 / 255.0) * (luma[i - 1] - luma[i + 1]);
-            let gy = (47.0 / 255.0) * ((nw + ne) - (sw + se))
-                + (162.0 / 255.0) * (luma[i - w] - luma[i + w]);
-            *value = ((gx * gx + gy * gy).sqrt() * (1.0 / 16.0)).min(1.0);
+    let mut luma = vec![0.0; w * h];
+    lx_par::par_bands_mut(&mut luma, 1, 4_096, |i0, band| {
+        for (i, dst) in band.iter_mut().enumerate() {
+            *dst = linear_luminance(lab[(i0 + i) * 4]).max(0.0).sqrt();
         }
-    }
+    });
+    lx_par::par_bands_mut(&mut gradient, w, 4, |y0, band| {
+        for (local, row) in band.chunks_exact_mut(w).enumerate() {
+            let y = y0 + local;
+            for (x, value) in row.iter_mut().enumerate() {
+                let i = y.clamp(1, h - 2) * w + x.clamp(1, w - 2);
+                let (nw, ne, sw, se) = (
+                    luma[i - w - 1],
+                    luma[i - w + 1],
+                    luma[i + w - 1],
+                    luma[i + w + 1],
+                );
+                let gx = (47.0 / 255.0) * ((nw + sw) - (ne + se))
+                    + (162.0 / 255.0) * (luma[i - 1] - luma[i + 1]);
+                let gy = (47.0 / 255.0) * ((nw + ne) - (sw + se))
+                    + (162.0 / 255.0) * (luma[i - w] - luma[i + w]);
+                *value = ((gx * gx + gy * gy).sqrt() * (1.0 / 16.0)).min(1.0);
+            }
+        }
+    });
     gradient
 }

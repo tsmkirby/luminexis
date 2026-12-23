@@ -41,6 +41,17 @@ pub fn render_stock_cached(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
+    Ok(Arc::unwrap_or_clone(render_stock_cached_shared(cache, source, history, fit)?))
+}
+
+/// Same pixels as [`render_stock_cached`], sharing the cached frame instead of
+/// cloning it for the caller.
+pub fn render_stock_cached_shared(
+    cache: &mut super::StockCache,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+) -> Result<Arc<ImageF32>, String> {
     render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None)
 }
 
@@ -51,7 +62,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None)?))
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -61,7 +72,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, |_, _| {}, Some(adjust), None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None)?))
 }
 
 /// Evaluate the high-quality export graph through the Lab input to colorout.
@@ -94,7 +105,7 @@ pub fn render_export_lab_stages_with_resize_policy(
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights };
-    render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None)?))
 }
 
 struct ExportPlan<'a> {
@@ -176,7 +187,7 @@ impl PresencePreview {
         replay.pipe.select_presence_resolution(fit.is_none());
         let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay));
         replay.pipe.select_presence_resolution(false);
-        Ok((image?, replay.readback))
+        Ok((Arc::unwrap_or_clone(image?), replay.readback))
     }
 }
 
@@ -189,11 +200,11 @@ fn render(
     mut adjust_colorout: Option<impl FnOnce(&mut Vec<f32>)>,
     mut cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
-) -> Result<ImageF32, String> {
+) -> Result<Arc<ImageF32>, String> {
     let fit_key = fit;
     if presence.is_none() {
         if let Some(cache) = cache.as_deref() {
-            if let Some(image) = cache.cached_stock(history, fit_key)? {
+            if let Some(image) = cache.cached_stock_shared(history, fit_key)? {
                 return Ok(image);
             }
         }
@@ -882,6 +893,7 @@ fn render(
                         return Err("native export did not reach finalscale before colorout".into());
                     }
                     return ImageF32::new(width as u32, height as u32, 4, src.as_ref().clone())
+                        .map(Arc::new)
                         .map_err(|error| error.to_string());
                 }
                 let adjusted;
@@ -914,7 +926,7 @@ fn render(
                 if let Some(cache) = cache.as_mut() {
                     cache.store_stock_shared(history, fit_key, Arc::clone(&image))?;
                 }
-                return Ok(Arc::try_unwrap(image).unwrap_or_else(|shared| shared.as_ref().clone()));
+                return Ok(image);
             }
             _ => unreachable!(),
         }
