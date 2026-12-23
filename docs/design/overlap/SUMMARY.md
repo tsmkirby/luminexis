@@ -15,6 +15,12 @@ This report compares the implementations for decision preparation only. It does 
 
 Headless darktable/GreyCard renders, side-by-side images, 100% crops, and one wall-time sample per engine are now recorded for dehaze and defringe. The available D750 fixture depicts small metallic components rather than the landscape or fringe cases needed for a quality verdict, and the controls/output pipelines are not equivalent. Chromatic aberration, crop and perspective, and heal and clone remain without comparative renders.
 
+**The control surface (P8-28).** [control-surface.md](control-surface.md) compares, module by module, darktable's full
+parameter list, GreyCard's panel, and ours: what a third editor that ports darktable code chooses to reveal. Its answer is
+that GreyCard exposes *less* than we do (90 value-bearing controls in its whole Develop tab against our 75, and 0 of
+darktable's 90 tone-mapper parameters against our 14), and it names the twelve surfaces worth adopting from it. Offscreen
+panel shots are in `C:\Dev\LUMINEXIS_data\review\control-surface-p828\`.
+
 P5-35 adds three-strength native renders for vignette, grain, Bloom and Diffusion, plus a GreyCard Halation sweep. Grain also has cropped and 1500 px export comparisons. The [task result](../../tasks/P5-35-result.md) records the review sheets, matching assumptions and render limits. The [Effects panel proposal](../EFFECTS.md) maps the controls for each candidate.
 
 Dehaze and defringe have headless comparison renders from the D750 metallic-component fixture. Chromatic aberration now has matched real-photo render sets, two zoom levels, channel-edge measurements, a ColorChecker control and X-Trans coverage. Crop and perspective, and heal and clone, still await comparative renders.
