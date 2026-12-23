@@ -108,8 +108,8 @@ pub struct NativeGpuSession<'a> {
 /// Retained Fit pixels and mosaic upload for one source on one GPU pipe.
 #[derive(Default)]
 pub struct NativeGpuSourceCache {
-    fit: Option<(FitKey, Arc<ImageF32>)>,
-    full: Option<(FitKey, Arc<ImageF32>)>,
+    fit: Option<(FitKey, Option<Arc<ImageF32>>)>,
+    full: Option<(FitKey, Option<Arc<ImageF32>>)>,
     mosaic: Option<wgpu::Buffer>,
     mosaic_uploads: u64,
     camera_renders: u64,
@@ -159,6 +159,17 @@ impl<'a> NativeGpuSession<'a> {
         display: NativeGpuDisplay,
     ) -> Result<Arc<ImageF32>, String> {
         self.cache.render(self.pipe, self.source, history, fit, None, false, display)
+    }
+
+    /// Leave the Fit result on the GPU. Callers that only present the resident
+    /// display skip the linear Rec.2020 readback.
+    pub fn render_resident_display(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        display: NativeGpuDisplay,
+    ) -> Result<(u32, u32), String> {
+        self.cache.render_resident(self.pipe, self.source, history, fit, false, display)
     }
 
     pub fn camera_renders(&self) -> u64 {
@@ -214,6 +225,60 @@ impl NativeGpuSourceCache {
         self.render(pipe, source, history, fit, None, true, display)
     }
 
+    pub fn render_resident_display(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        gpu_masks: bool,
+        display: NativeGpuDisplay,
+    ) -> Result<(u32, u32), String> {
+        self.render_resident(pipe, source, history, fit, gpu_masks, display)
+    }
+
+    fn render_resident(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        gpu_masks: bool,
+        display: NativeGpuDisplay,
+    ) -> Result<(u32, u32), String> {
+        let order = history.order();
+        let modules = order
+            .entries()
+            .iter()
+            .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bounds = fit.unwrap_or([0, 0]);
+        let key = FitKey {
+            bounds,
+            order: order.clone(),
+            modules,
+            forms: history.active_forms().to_vec(),
+            gpu_masks,
+            display,
+        };
+        let cached = if fit.is_some() { &self.fit } else { &self.full };
+        if cached.as_ref().is_some_and(|(cached_key, _)| *cached_key == key) {
+            return pipe.native_frame_size().map_err(|error| error.to_string());
+        }
+        let uploaded = self.mosaic.is_none();
+        run_gpu_with_mosaic(
+            pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+        )?;
+        if uploaded && self.mosaic.is_some() {
+            self.mosaic_uploads += 1;
+        }
+        self.camera_renders = pipe.native_camera_renders();
+        let size = pipe.native_frame_size().map_err(|error| error.to_string())?;
+        let slot = if fit.is_some() { &mut self.fit } else { &mut self.full };
+        *slot = Some((key, None));
+        Ok(size)
+    }
+
     fn render(
         &mut self,
         pipe: &mut GpuPipe,
@@ -242,25 +307,30 @@ impl NativeGpuSourceCache {
                 };
                 if let Some((cached_key, image)) = &self.full {
                     if *cached_key == key {
-                        return Ok(image.clone());
+                        if let Some(image) = image {
+                            return Ok(image.clone());
+                        }
+                        let image = Arc::new(pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?);
+                        self.full = Some((key, Some(image.clone())));
+                        return Ok(image);
                     }
                 }
                 pipe.set_native_stage_trace(None);
                 let uploaded = self.mosaic.is_none();
                 let image = Arc::new(render_gpu_with_mosaic(
-                    pipe, source, history, None, Some(&mut self.mosaic), gpu_masks, display,
+                    pipe, source, history, None, Some(&mut self.mosaic), gpu_masks, display, true,
                 )?);
                 if uploaded && self.mosaic.is_some() {
                     self.mosaic_uploads += 1;
                 }
                 self.camera_renders = pipe.native_camera_renders();
-                self.full = Some((key, image.clone()));
+                self.full = Some((key, Some(image.clone())));
                 return Ok(image);
             }
             pipe.set_native_stage_trace(trace);
             let uploaded = self.mosaic.is_none();
             let result = render_gpu_with_mosaic(
-                pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+                pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display, true,
             );
             pipe.set_native_stage_trace(None);
             if uploaded && self.mosaic.is_some() {
@@ -285,18 +355,23 @@ impl NativeGpuSourceCache {
         };
         if let Some((cached_key, image)) = &self.fit {
             if *cached_key == key {
-                return Ok(image.clone());
+                if let Some(image) = image {
+                    return Ok(image.clone());
+                }
+                let image = Arc::new(pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?);
+                self.fit = Some((key, Some(image.clone())));
+                return Ok(image);
             }
         }
         let uploaded = self.mosaic.is_none();
         let image = Arc::new(render_gpu_with_mosaic(
-            pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+            pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display, true,
         )?);
         if uploaded && self.mosaic.is_some() {
             self.mosaic_uploads += 1;
         }
         self.camera_renders = pipe.native_camera_renders();
-        self.fit = Some((key, image.clone()));
+        self.fit = Some((key, Some(image.clone())));
         Ok(image)
     }
 
@@ -367,7 +442,7 @@ pub fn render_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    render_gpu_with_mosaic(pipe, source, history, fit, None, false, NativeGpuDisplay::default())
+    render_gpu_with_mosaic(pipe, source, history, fit, None, false, NativeGpuDisplay::default(), true)
 }
 
 /// GPU Develop plus optional capture sharpening and live Grade.
@@ -378,7 +453,7 @@ pub fn render_gpu_display(
     fit: Option<[u32; 2]>,
     display: NativeGpuDisplay,
 ) -> Result<ImageF32, String> {
-    render_gpu_with_mosaic(pipe, source, history, fit, None, false, display)
+    render_gpu_with_mosaic(pipe, source, history, fit, None, false, display, true)
 }
 
 /// GPU export graph through the Lab colorout boundary, matching Native Export.
@@ -421,18 +496,38 @@ fn render_gpu_with_mosaic(
     mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
     display: NativeGpuDisplay,
+    readback: bool,
 ) -> Result<ImageF32, String> {
+    run_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, display)?;
+    if !readback {
+        return Err("resident GPU render does not return CPU pixels".into());
+    }
+    let readback = std::time::Instant::now();
+    let result = pipe.read_native_linear_rec2020().map_err(|error| error.to_string());
+    if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
+        eprintln!("native colorout/readback {:?}", readback.elapsed());
+    }
+    result
+}
+
+fn run_gpu_with_mosaic(
+    pipe: &mut GpuPipe,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+    mosaic: Option<&mut Option<wgpu::Buffer>>,
+    gpu_masks: bool,
+    display: NativeGpuDisplay,
+) -> Result<(), String> {
     let prepare = std::time::Instant::now();
     prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None)?;
     apply_native_display(pipe, display)?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
-    let readback = std::time::Instant::now();
-    let result = pipe.read_native_linear_rec2020().map_err(|error| error.to_string());
     if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
-        eprintln!("native graph commit/upload {commit:?}, run {:?}, stages {:?}, colorout/readback {:?}", report.wall, report.stage_gpu, readback.elapsed());
+        eprintln!("native graph commit/upload {commit:?}, run {:?}, stages {:?}", report.wall, report.stage_gpu);
     }
-    result
+    Ok(())
 }
 
 /// Commit the native Bayer graph for an explicit history and Fit request.

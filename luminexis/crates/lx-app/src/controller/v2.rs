@@ -550,6 +550,10 @@ impl Controller {
         if self.mask_interacting() || ui.get_defringe_dragging() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
             return;
         }
+        // Live drag frames stay on the GPU. Instruments wait for the committed frame.
+        if !i.last_full {
+            return;
+        }
         let (frame, pixels) = if i.before_held {
             (i.before_float.clone(), i.shell.before_pixels.clone())
         } else if let Some(preview) = i.shell.river_preview.as_ref().filter(|p| p.frame.is_some()) {

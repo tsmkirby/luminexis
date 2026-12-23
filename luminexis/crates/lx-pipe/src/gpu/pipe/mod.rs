@@ -268,6 +268,10 @@ pub struct GpuPipe {
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
     display_readback: Option<wgpu::Buffer>,
+    linear_readback: Option<wgpu::Buffer>,
+    display_hash_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
+    display_hash_acc: Option<wgpu::Buffer>,
+    display_hash_readback: Option<wgpu::Buffer>,
     native_trace: Option<std::path::PathBuf>,
     presentation_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     images: Option<Images>,
@@ -438,6 +442,10 @@ impl GpuPipe {
             lut_buf,
             timestamps,
             display_readback: None,
+            linear_readback: None,
+            display_hash_pipeline: Default::default(),
+            display_hash_acc: None,
+            display_hash_readback: None,
             native_trace: None,
             presentation_pipeline: Default::default(),
             images: None,
@@ -1009,6 +1017,75 @@ impl GpuPipe {
         }
         self.core.queue.submit([encoder.finish()]);
         Ok(texture)
+    }
+
+    /// Fingerprint the packed display without a full-frame CPU readback.
+    pub fn display_hash(&mut self) -> Result<u64, GpuError> {
+        let (display, width, height) = self.display_plane()?;
+        let display = display.clone();
+        let count = width.saturating_mul(height);
+        if count == 0 {
+            return Ok(0);
+        }
+        if self.display_hash_acc.is_none() {
+            self.display_hash_acc = Some(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("display hash acc"),
+                size: 8,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if self.display_hash_readback.is_none() {
+            self.display_hash_readback = Some(readback_buffer(&self.core, 8));
+        }
+        let pipeline = self.display_hash_pipeline().clone();
+        let acc = self.display_hash_acc.as_ref().unwrap();
+        self.core.queue.write_buffer(acc, 0, &[0u8; 8]);
+        let bindings = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display hash"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: display.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: acc.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(count.div_ceil(256), 1, 1);
+        }
+        self.core.queue.submit([encoder.finish()]);
+        let staging = self.display_hash_readback.as_ref().unwrap();
+        let words = copy_readback(&self.core, acc, staging, 8, |view| {
+            let mut words = [0u32; 2];
+            words[0] = u32::from_le_bytes(view[0..4].try_into().unwrap());
+            words[1] = u32::from_le_bytes(view[4..8].try_into().unwrap());
+            words
+        })?;
+        let mut hash = 0xcbf29ce484222325u64;
+        hash = (hash ^ u64::from(words[0])).wrapping_mul(0x100000001b3);
+        hash = (hash ^ u64::from(words[1])).wrapping_mul(0x100000001b3);
+        hash = (hash ^ u64::from(width)).wrapping_mul(0x100000001b3);
+        Ok((hash ^ u64::from(height)).wrapping_mul(0x100000001b3))
+    }
+
+    fn display_hash_pipeline(&self) -> wgpu::ComputePipeline {
+        self.display_hash_pipeline.get_or_init(|| {
+            let shader = self.core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("display hash"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../display_hash.wgsl").into()),
+            });
+            self.core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("display hash"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("cs"),
+                compilation_options: Default::default(),
+                cache: self.core.pipeline_cache.as_ref(),
+            })
+        }).clone()
     }
 
     fn display_plane(&self) -> Result<(&wgpu::Buffer,u32,u32),GpuError> {
@@ -2154,7 +2231,7 @@ fn with_readback<T>(core: &Core, src: &wgpu::Buffer, bytes: u64, copy: impl FnOn
     copy_readback(core, src, &staging, bytes, copy)
 }
 
-fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
+pub(super) fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
     core.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lx-pipe readback"),
         size: bytes,
@@ -2163,7 +2240,7 @@ fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
     })
 }
 
-fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
+pub(super) fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
     let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lx-pipe readback"),
     });

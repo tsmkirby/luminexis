@@ -19,7 +19,8 @@ use lx_semantic::{RenderingCharacter, SemanticState, WbPreset};
 use lx_semantic::ControlId;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -30,12 +31,62 @@ pub struct PhotoFrame {
     pub w: u32,
     pub h: u32,
     linear: OnceLock<Arc<ImageF32>>,
+    gpu_fill: Option<Arc<GpuLinearFill>>,
     source: Option<(Arc<ImageF32>, Option<(Exposure, Sigmoid)>, lx_grade::GradeV1)>,
     sharpening: Option<(sharpen::Edit, f32)>,
     mask_guide: Option<Arc<ImageF32>>,
     pub(crate) mask_coverage: Option<crate::masks::CoverageCache>,
     mask_layers: Vec<lx_semantic::masks::Layer>,
     pub(crate) brush_overlays: Vec<BrushOverlay>,
+}
+
+/// A live GPU Fit frame whose linear pixels stay on the device until analysis
+/// or a committed frame asks for them.
+pub(crate) struct GpuLinearFill {
+    tx: Sender<super::Req>,
+    state: Mutex<GpuFillState>,
+    cv: Condvar,
+}
+
+enum GpuFillState {
+    Idle,
+    Requested,
+    Ready,
+    Failed(String),
+}
+
+impl GpuLinearFill {
+    fn new(tx: Sender<super::Req>) -> Self {
+        Self { tx, state: Mutex::new(GpuFillState::Idle), cv: Condvar::new() }
+    }
+
+    fn request(&self) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, GpuFillState::Idle) {
+            *state = GpuFillState::Requested;
+            let _ = self.tx.send(super::Req::FillLinear);
+        }
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        while matches!(*state, GpuFillState::Idle | GpuFillState::Requested) {
+            state = self.cv.wait(state).unwrap();
+        }
+    }
+
+    pub(crate) fn take_request(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), GpuFillState::Requested)
+    }
+
+    pub(crate) fn finish(&self, result: Result<(), String>) {
+        let mut state = self.state.lock().unwrap();
+        *state = match result {
+            Ok(()) => GpuFillState::Ready,
+            Err(error) => GpuFillState::Failed(error),
+        };
+        self.cv.notify_all();
+    }
 }
 
 impl PhotoFrame {
@@ -88,11 +139,39 @@ impl PhotoFrame {
         Self { mask_guide, ..Self::bridge_shared(image) }
     }
 
+    pub(super) fn native_resident(w: u32, h: u32, tx: Sender<super::Req>) -> Self {
+        Self {
+            w,
+            h,
+            linear: OnceLock::new(),
+            gpu_fill: Some(Arc::new(GpuLinearFill::new(tx))),
+            source: None,
+            sharpening: None,
+            mask_guide: None,
+            mask_coverage: None,
+            mask_layers: Vec::new(),
+            brush_overlays: Vec::new(),
+        }
+    }
+
+    pub(crate) fn gpu_fill(&self) -> Option<Arc<GpuLinearFill>> {
+        self.gpu_fill.clone()
+    }
+
+    pub(crate) fn store_linear(&self, image: Arc<ImageF32>) {
+        let _ = self.linear.set(image);
+    }
+
+    pub(crate) fn has_linear(&self) -> bool {
+        self.linear.get().is_some()
+    }
+
     pub(super) fn bridge_shared(image: Arc<ImageF32>) -> Self {
         Self {
             w: image.w,
             h: image.h,
             linear: OnceLock::from(image),
+            gpu_fill: None,
             source: None,
             sharpening: None,
             mask_guide: None,
@@ -108,6 +187,7 @@ impl PhotoFrame {
             w: source.w,
             h: source.h,
             linear: OnceLock::new(),
+            gpu_fill: None,
             source: Some((source, Some((exposure, sigmoid)), grade)),
             sharpening: None,
             mask_guide: None,
@@ -118,7 +198,7 @@ impl PhotoFrame {
     }
 
     fn mapped(source: Arc<ImageF32>, grade: lx_grade::GradeV1) -> Self {
-        Self { w: source.w, h: source.h, linear: OnceLock::new(), source: Some((source, None, grade)), sharpening: None, mask_guide: None, mask_coverage: None, mask_layers: Vec::new(), brush_overlays: Vec::new() }
+        Self { w: source.w, h: source.h, linear: OnceLock::new(), gpu_fill: None, source: Some((source, None, grade)), sharpening: None, mask_guide: None, mask_coverage: None, mask_layers: Vec::new(), brush_overlays: Vec::new() }
     }
 
     fn sharpened(source: Arc<ImageF32>, grade: lx_grade::GradeV1, edit: sharpen::Edit, scale: f32) -> Self {
@@ -133,6 +213,11 @@ impl PhotoFrame {
         }
         if let Some(image) = self.linear.get() {
             let p = crate::photo::pixel(image, at);
+            return [p[0], p[1], p[2]];
+        }
+        if self.gpu_fill.is_some() {
+            let image = self.linear();
+            let p = crate::photo::pixel(&image, at);
             return [p[0], p[1], p[2]];
         }
         let (source, mapper, grade) = self.source.as_ref().expect("GPU photo source");
@@ -150,6 +235,17 @@ impl PhotoFrame {
     }
 
     pub(crate) fn linear(&self) -> Arc<ImageF32> {
+        if let Some(image) = self.linear.get() {
+            return image.clone();
+        }
+        if let Some(fill) = &self.gpu_fill {
+            fill.request();
+            fill.wait();
+            if let Some(image) = self.linear.get() {
+                return image.clone();
+            }
+            eprintln!("GPU Fit linear fill did not produce pixels");
+        }
         self.linear
             .get_or_init(|| {
                 if let Some(guide) = &self.mask_guide {
@@ -632,7 +728,7 @@ impl Hybrid {
         let rendered = gpu.render(guide.clone(), &state.mask_layers)?;
         crate::library_viewport::check_shared_device()?;
         let photo = PhotoFrame {
-            w: guide.w, h: guide.h, linear: OnceLock::new(), source: None, sharpening: None,
+            w: guide.w, h: guide.h, linear: OnceLock::new(), gpu_fill: None, source: None, sharpening: None,
             mask_guide: Some(guide), mask_coverage: Some(rendered.coverage), mask_layers: state.mask_layers.clone(), brush_overlays: rendered.overlays,
         };
         let render_ms = start.elapsed().as_secs_f64() * 1e3;

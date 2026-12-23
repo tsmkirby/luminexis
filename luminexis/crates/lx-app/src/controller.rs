@@ -53,6 +53,7 @@ struct Inner {
     last_hash: u64,
     loaded_hash: u64,
     last_float: Option<Arc<PhotoFrame>>,
+    last_full: bool,
     shown_state: Option<SemanticState>,
     inputs: HashMap<u64, (Instant, SemanticState)>,
     before_float: Option<Arc<PhotoFrame>>,
@@ -332,6 +333,7 @@ impl Controller {
                 last_hash: 0,
                 loaded_hash: 0,
                 last_float: None,
+                last_full: false,
                 last_frame_info: FrameInfo::default(),
                 first_frame_times: (0.0, 0.0, 0.0),
                 inputs: HashMap::new(),
@@ -1289,6 +1291,7 @@ impl Controller {
                         i.last_hash = hash;
                         i.loaded_hash = hash;
                         i.last_float = Some(frame.photo);
+                        i.last_full = frame.full;
                         i.last_frame_info = frame.info;
                         i.first_frame_times = (init_ms, load_ms, render_ms);
                     }
@@ -1465,6 +1468,7 @@ impl Controller {
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
+            i.last_full = f.full;
             i.last_frame_info = f.info;
         }
         if let Some(ui) = self.ui.upgrade() {

@@ -429,6 +429,12 @@ impl GpuPipe {
         self.finish_native_display(&scaled, &gamma, &mut times)
     }
 
+    /// Fit size of the resident native frame, without a CPU readback.
+    pub fn native_frame_size(&self) -> Result<(u32, u32), GpuError> {
+        let frame = self.native_scaled.as_ref().ok_or_else(|| GpuError::Message("no native frame".into()))?;
+        Ok((frame.width, frame.height))
+    }
+
     /// Return floating-point linear Rec.2020 after native finalscale.
     pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
         let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
@@ -443,7 +449,11 @@ impl GpuPipe {
         };
         let rgb = self.pooled("native linear colorout RGB", bytes);
         self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
-        let output = super::with_readback(&self.core, &rgb, bytes, |mapped| {
+        if self.linear_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
+            self.linear_readback = Some(super::readback_buffer(&self.core, bytes));
+        }
+        let staging = self.linear_readback.as_ref().unwrap();
+        let output = super::copy_readback(&self.core, &rgb, staging, bytes, |mapped| {
             bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
         });
         if !frame.lab {

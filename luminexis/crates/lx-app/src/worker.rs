@@ -186,6 +186,8 @@ pub enum Req {
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
+    /// Read back the resident GPU Fit frame for analysis after a live present.
+    FillLinear,
     Quit,
 }
 
@@ -343,7 +345,10 @@ impl Worker {
         let worker_fit = fit.clone();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, vulkan, wrx, wtx, worker_rev, range, advice, worker_fit))
+            .spawn({
+                let req = tx.clone();
+                move || run(paths, vulkan, wrx, wtx, req, worker_rev, range, advice, worker_fit)
+            })
             .expect("spawn worker");
         Self { tx, rx, strip_rev, range_rev, harmony_rev, native: true, fit, join: Some(join) }
     }
@@ -840,7 +845,7 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: Sender<Req>, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
@@ -964,6 +969,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     }
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
+                Req::FillLinear => {
+                    if let Some(doc) = document.as_mut() {
+                        doc.fill_resident_linear(gpu.as_mut());
+                    }
+                }
                 Req::Amount(mut request) => {
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
@@ -1104,6 +1114,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             });
                         mixer.use_source(doc.source.clone());
                         let menu = doc.wb_menu();
+                        doc.set_req_tx(req_tx.clone());
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -1194,6 +1205,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         continue; // cancelled above
                     }
                     let Some(doc) = document.as_mut() else { continue };
+                    doc.fill_resident_linear(gpu.as_mut());
                     let result = (|| {
                         if before_fit.is_some_and(|cached| cached != bounds) {
                             let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;

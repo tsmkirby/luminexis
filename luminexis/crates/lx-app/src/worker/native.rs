@@ -14,6 +14,8 @@ pub(super) struct Document {
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
     presence_preview: raw_prefix::PresencePreview,
+    req_tx: Option<std::sync::mpsc::Sender<super::Req>>,
+    resident_photo: Option<Arc<PhotoFrame>>,
 }
 
 impl Document {
@@ -25,7 +27,31 @@ impl Document {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             presence_preview: Default::default(),
+            req_tx: None, resident_photo: None,
         })
+    }
+
+    pub fn set_req_tx(&mut self, tx: std::sync::mpsc::Sender<super::Req>) {
+        self.req_tx = Some(tx);
+    }
+
+    pub fn fill_resident_linear(&mut self, gpu: Option<&mut native_gpu::PreparedGpu>) {
+        let Some(photo) = self.resident_photo.clone() else { return };
+        let Some(fill) = photo.gpu_fill() else { return };
+        if photo.has_linear() {
+            fill.finish(Ok(()));
+            return;
+        }
+        if !fill.take_request() {
+            return;
+        }
+        let result = (|| {
+            let gpu = gpu.ok_or_else(|| "GPU pipe is not ready for linear fill".to_string())?;
+            let image = gpu.pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?;
+            photo.store_linear(Arc::new(image));
+            Ok(())
+        })();
+        fill.finish(result);
     }
 
     pub fn cache_counts(&self) -> (u64, u64, u64) {
@@ -269,6 +295,20 @@ impl Document {
         }
         let start = Instant::now();
         if let Some(gpu) = gpu.as_mut() {
+            let resident_live = !q.full
+                && crate::library_viewport::has_shared_device()
+                && !crate::masks::has_defringe(state);
+            if resident_live {
+                if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
+                    match Self::present_native_resident(gpu, photo.clone(), q, start) {
+                        Ok(frame) => {
+                            self.resident_photo = Some(photo);
+                            return Ok(self.stamp_cache(frame));
+                        }
+                        Err(error) => log_cpu_fallback("Fit resident presentation", &error),
+                    }
+                }
+            }
             if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
                 if crate::library_viewport::has_shared_device() {
                     match Self::present_native_resident(gpu, photo.clone(), q, start) {
@@ -304,11 +344,16 @@ impl Document {
         gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
         let texture = gpu.pipe.display_texture().map_err(|error| error.to_string())?;
         crate::library_viewport::check_shared_device()?;
+        let hash = if photo.gpu_fill().is_some() {
+            gpu.pipe.display_hash().map_err(|error| error.to_string())?
+        } else {
+            super::fnv(&photo.linear().data)
+        };
         let render_ms = start.elapsed().as_secs_f64() * 1e3;
         Ok(Frame {
             rev: q.rev, full: q.full, px: (photo.w, photo.h),
             pixels: slint::SharedPixelBuffer::new(0, 0), texture: Some(texture),
-            render_ms, hash: super::fnv(&photo.linear().data), photo,
+            render_ms, hash, photo,
             info: FrameInfo {
                 path: RenderPath::Native, render_ms, gpu: true, readback_bytes: 0,
                 ..FrameInfo::default()
@@ -581,6 +626,33 @@ impl Document {
             sharpening: sharpen.active().then_some((sharpen.controls, sharpen.output)),
             grade: sharpen.grade(state),
             scale,
+        }
+    }
+
+    fn vulkan_resident(
+        &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, fit: Option<FitBounds>,
+    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+        if lx_semantic::presence::active(state) {
+            return Ok(None);
+        }
+        let Some(tx) = self.req_tx.clone() else { return Ok(None) };
+        let masked = self.uses_mask_history(state)?;
+        self.applier.apply_history(&mut self.history, state)?;
+        let bounds = fit.map(|(w, h)| [w, h]);
+        let history = Self::render_history(&self.source, &self.history, state, masked)?;
+        let eligibility = raw_prefix::gpu_history_eligibility(&history);
+        if !eligibility.eligible {
+            return Ok(None);
+        }
+        let display = self.display_controls(state, fit);
+        match self.gpu_cache.render_resident_display(
+            &mut gpu.pipe, &self.source, &history, bounds, masked, display,
+        ) {
+            Ok((w, h)) => Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, tx)))),
+            Err(error) => {
+                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
         }
     }
 
