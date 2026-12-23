@@ -310,6 +310,11 @@ pub struct GpuPipe {
     native_camera_key: u64,
     native_prefix_key: u64,
     native_camera_renders: u64,
+    /// True after a native colour graph has left later-stage images resident.
+    native_suffix_ready: bool,
+    /// Sharpen/pre-colorequal image. Colorbalance and rgbcurve overwrite
+    /// `exposure`, so a later-stage edit restores this checkpoint first.
+    native_pre_tail: Option<wgpu::Buffer>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
@@ -473,6 +478,8 @@ impl GpuPipe {
             native_camera_key: 0,
             native_prefix_key: 0,
             native_camera_renders: 0,
+            native_suffix_ready: false,
+            native_pre_tail: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
@@ -689,6 +696,9 @@ impl GpuPipe {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
             self.fold_sharpen_into_exposure();
+            if self.native_running {
+                self.store_native_pre_tail();
+            }
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
             }
@@ -733,6 +743,9 @@ impl GpuPipe {
         } else {
             if work.contains(&Stage::Sharpen) {
                 self.prepare_history_sharpen()?;
+            }
+            if self.native_running {
+                self.store_native_pre_tail();
             }
             self.alloc_tail()?;
             self.ensure_bound()?;
@@ -1148,6 +1161,11 @@ impl GpuPipe {
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
+            if let Some(pre_tail) = self.native_pre_tail.take() {
+                let size = pre_tail.size();
+                self.pool.recycle(pre_tail, size, IMAGE);
+            }
+            self.native_suffix_ready = false;
             self.pool.drop_idle();
         }
         let stride = super::layout::row_stride(width);

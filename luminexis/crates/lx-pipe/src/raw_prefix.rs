@@ -396,7 +396,7 @@ pub fn expose(
 }
 
 #[derive(Clone, Copy)]
-struct FrameDimensions {
+pub(super) struct FrameDimensions {
     sensor: (i64, i64),
     prepared: [u32; 2],
     temperature: [f32; 4],
@@ -466,7 +466,7 @@ fn pre_color_suffix(
             )
             .map_err(|error| error.to_string())?;
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("toneequal", frame);
             continue;
         }
@@ -486,7 +486,7 @@ fn pre_color_suffix(
                 );
             }
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("hazeremoval", frame);
             continue;
         }
@@ -494,11 +494,13 @@ fn pre_color_suffix(
             let dimensions = dimensions.ok_or("profiled denoise requires unscaled dimensions")?;
             output.resize(frame.pixels.len(), 0.0);
             denoise(source, &state, dimensions, frame, &mut output)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            let original = std::sync::Arc::clone(&frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("denoiseprofile-unblended", frame);
-            std::mem::swap(&mut output, &mut frame.pixels);
+            output = frame.pixels.as_ref().clone();
+            frame.pixels = original;
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("denoiseprofile", frame);
             continue;
         }
@@ -518,10 +520,19 @@ fn pre_color_suffix(
                 highlight_preservation
             },
         )?;
+        let exposure_started = std::time::Instant::now();
         output.resize(frame.pixels.len(), 0.0);
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
         blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-        std::mem::swap(&mut output, &mut frame.pixels);
+        frame.replace_pixels(std::mem::take(&mut output));
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-pipe stage exposure {}x{} {:.2} ms",
+                frame.roi.width,
+                frame.roi.height,
+                exposure_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
         observe_exposure(instance, &data, frame);
         observe("exposure", frame);
     }

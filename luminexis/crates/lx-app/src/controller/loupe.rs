@@ -190,6 +190,27 @@ impl Controller {
                 if !keep_full {
                     *slot = Some(frame);
                 }
+                // A visible-region render already knows the full photo extent:
+                // its pixel size divided by the normalized crop. Publish that
+                // extent so the region can serve Zoom before the full frame
+                // prefetch finishes. Without this, `serves` rejects every
+                // region while detail-width is still 0 and first Zoom never
+                // becomes ready.
+                if let Some(ui) = self.ui.upgrade() {
+                    if let Some(frame) = slot.as_ref() {
+                        let (full_w, full_h) = if let Some(region) = frame.region {
+                            (
+                                (frame.photo.w as f32 / region.norm[2].max(1e-4)).round().max(1.0) as i32,
+                                (frame.photo.h as f32 / region.norm[3].max(1e-4)).round().max(1.0) as i32,
+                            )
+                        } else {
+                            (frame.photo.w as i32, frame.photo.h as i32)
+                        };
+                        if ui.get_detail_width() != full_w || ui.get_detail_height() != full_h {
+                            ui.invoke_detail_arrived(full_w, full_h);
+                        }
+                    }
+                }
                 l.draw = None;
             }
             Err(error) => {
@@ -297,7 +318,7 @@ impl Controller {
             same_frame(&frame.state, &state)
                 && match (&frame.region, wanted_visible) {
                     (None, _) => true,
-                    (Some(_), None) => false,
+                    (Some(_), None) => true,
                     (Some(region), Some(visible)) => region.contains(visible),
                 }
         };
@@ -357,10 +378,16 @@ impl Controller {
             // The stage shows the part of the resident frame under it. A
             // visible-region render covers exactly its own photo region, so the
             // rect is that sub-rectangle in source texels.
-            let rect = if let (true, Some(region)) = (view_frame, source_region) {
-                let region_w = source.width() as f32;
-                let region_h = source.height() as f32;
-                let [vx, vy, vw, vh] = region.visible;
+            let photo_rect = [
+                (ui.get_photo_x() - ui.get_stage_left()) * scale,
+                (ui.get_photo_y() - ui.get_stage_top()) * scale,
+                ui.get_photo_w() * scale,
+                ui.get_photo_h() * scale,
+            ];
+            let region_rect = |region: &crate::worker::DetailRegion, region_w: f32, region_h: f32| {
+                // Pan can stay inside the rendered margin. Crop the current
+                // view, not the visible rect stored when the region arrived.
+                let [vx, vy, vw, vh] = wanted_visible.unwrap_or(region.visible);
                 let [nx, ny, nw, nh] = region.norm;
                 [
                     ((vx - nx) / nw * region_w).max(0.0),
@@ -368,15 +395,18 @@ impl Controller {
                     (vw / nw * region_w).min(region_w),
                     (vh / nh * region_h).min(region_h),
                 ]
+            };
+            let rect = if let (true, Some(region)) = (view_frame, source_region) {
+                region_rect(&region, source.width() as f32, source.height() as f32)
             } else {
-                [
-                    (ui.get_photo_x() - ui.get_stage_left()) * scale,
-                    (ui.get_photo_y() - ui.get_stage_top()) * scale,
-                    ui.get_photo_w() * scale,
-                    ui.get_photo_h() * scale,
-                ]
+                photo_rect
             };
             if l.zoom_renderer.is_none() {
+                if lens::prepared_zoom().is_none() {
+                    if let Some(core) = crate::library_viewport::engine_core() {
+                        lens::prepare_renderers(core);
+                    }
+                }
                 let Some(renderer) = lens::prepared_zoom() else { return; };
                 l.zoom_renderer = Some(renderer);
             }
@@ -422,13 +452,22 @@ impl Controller {
             }
             if ui.get_split_active() && !ui.get_before_view() {
                 if let Some(frame) = l.baseline.as_ref().filter(|f| f.region.is_none() || serves(f)) {
-                    let key = (frame.token, rect, size);
+                    let before_rect = if let Some(region) = frame.region {
+                        region_rect(
+                            &region,
+                            frame.texture.width() as f32,
+                            frame.texture.height() as f32,
+                        )
+                    } else {
+                        photo_rect
+                    };
+                    let key = (frame.token, before_rect, size);
                     if l.before_draw != Some(key) {
                         if let Ok(image) = l
                             .zoom_renderer
                             .as_ref()
                             .unwrap()
-                            .render_zoom(&frame.texture, size, rect, false)
+                            .render_zoom(&frame.texture, size, before_rect, false)
                             .and_then(|t| slint::Image::try_from(t).map_err(|e| format!("{e:?}")))
                         {
                             ui.set_zoom_before_image(image);

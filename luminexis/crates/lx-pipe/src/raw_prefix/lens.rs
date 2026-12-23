@@ -66,7 +66,7 @@ impl LensStage {
             )
             .map_err(|error| format!("lens processing: {error:?}"))?;
         camera.roi = demosaic_roi(roi);
-        camera.pixels = pixels;
+        camera.replace_pixels(pixels);
         Ok(())
     }
 }

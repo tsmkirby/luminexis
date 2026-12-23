@@ -7,7 +7,7 @@ use lx_blend::{BlendMode, Roi, drawn};
 use lx_history::{BlendParams, History, StoredForm};
 
 use super::{ExposureHistory, ExposureLayer, ExposureLayers, GpuError, GpuPipe, MaskedExposure};
-use crate::gpu::ColorMaskKernels;
+use crate::gpu::{ColorMaskKernels, Stage};
 use crate::masks::{
     MaskGeometry, MaskRender, MaskStage,
     history::{stored_circle, stored_ellipse, stored_group_children, stored_path},
@@ -143,6 +143,9 @@ impl GpuPipe {
         }
         self.set_exposure(&committed.exposures[0])?;
         self.native_exposure_layers = Some(ExposureLayers { kernels, layers });
+        // Layer exposures are not part of the base exposure key. A grouped
+        // drag must rebuild the prefix even when the base exposure is unchanged.
+        self.plan.touch(Stage::Exposure);
         Ok(true)
     }
 }

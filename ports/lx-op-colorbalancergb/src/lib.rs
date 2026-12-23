@@ -472,13 +472,26 @@ fn render_pixels(input: &[f32], out: &mut [f32], pipe: &Pipe<'_>) {
 /// is not rebuilt per pixel, and the pixel loop does not allocate.
 pub fn process(input: &[f32], w: usize, h: usize, params: &Params, profile: &WorkProfile) -> Vec<f32> {
     assert_eq!(input.len(), w * h * 4, "RGBA buffer length must equal w*h*4");
+    let mut out = vec![0.0; input.len()];
+    process_into(input, &mut out, w, h, params, profile);
+    out
+}
+
+/// Same maths as [`process`], writing into a caller-owned buffer so the pipe
+/// can reuse the suffix allocation across stages.
+pub fn process_into(
+    input: &[f32],
+    out: &mut [f32],
+    w: usize,
+    h: usize,
+    params: &Params,
+    profile: &WorkProfile,
+) {
+    assert_eq!(input.len(), w * h * 4, "RGBA buffer length must equal w*h*4");
+    assert_eq!(out.len(), input.len(), "RGBA output length must equal input");
     let committed = commit_params(params, profile);
     let pipe = pipe_from(&committed, profile);
-    let mut out = Vec::with_capacity(input.len());
-    // Every lane is written by `render_pixels` before the buffer is read.
-    unsafe { out.set_len(input.len()); }
-    render_pixels(input, &mut out, &pipe);
-    out
+    render_pixels(input, out, &pipe);
 }
 
 /// One-thread stage times for the bench. Not the shipped `process` path:

@@ -363,7 +363,6 @@ impl GpuPipe {
         // Live flags decide whether a stage runs or copies. A reused mosaic must
         // still drop them so a reset control returns to the load kernel.
         self.twins.live.fill(false);
-        self.sharpening = None;
         self.set_grade(Default::default());
         self.disable_toneequal();
         self.disable_filmic();
@@ -503,6 +502,9 @@ impl GpuPipe {
         let native = self.native.as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
         let enable = setup.is_some();
+        if setup.is_none() && native.denoiseprofile.is_none() {
+            return Ok(());
+        }
         if let Some((settings, geometry)) = setup {
             if (geometry.width, geometry.height) != (native.width as usize, native.height as usize) {
                 return Err(GpuError::Message("profiled denoise ROI does not match the native mosaic".into()));
@@ -676,8 +678,13 @@ impl GpuPipe {
             let size = prefix.buf.size();
             self.pool.recycle(prefix.buf, size, IMAGE);
         }
+        if let Some(pre_tail) = self.native_pre_tail.take() {
+            let size = pre_tail.size();
+            self.pool.recycle(pre_tail, size, IMAGE);
+        }
         self.native_camera_key = 0;
         self.native_prefix_key = 0;
+        self.native_suffix_ready = false;
     }
     fn replace_graph_source(
         &mut self,
@@ -722,6 +729,7 @@ impl GpuPipe {
         }
         // The frame is read back only on demand. A display-only or clean run
         // has no intermediate at this boundary to read back.
+        self.native_suffix_ready = false;
         self.plan.touch(Stage::ColorIn);
         let mut checkpoint = None;
         self.run_native_capture(Some(&mut checkpoint))?;
@@ -740,6 +748,9 @@ impl GpuPipe {
                 gpu_total: None,
                 stage_gpu: Vec::new(),
             });
+        }
+        for stage in &dirty {
+            self.plan.touch(*stage);
         }
         if dirty == [Stage::Display] {
             if let Some(scaled) = self.native_scaled.clone() {
@@ -781,13 +792,54 @@ impl GpuPipe {
                 && prefix.width > 0
                 && prefix.height > 0
         });
-        let (cw, ch, scale) = if prefix_hit {
+        // A later-stage edit keeps the colour-in prefix and the resident graph.
+        // Restoring the prefix would copy camera RGB back over ColorIn and force
+        // every colour stage to run again. The tail ping must still be resident:
+        // a later render whose plan is empty reuses that ping, and a missing ping
+        // used to panic after instruments, variation or compare recycled it.
+        let ping_ready = self
+            .images
+            .as_ref()
+            .is_some_and(|images| images.ping.is_some());
+        let size_ready = self.native_prefix.as_ref().is_some_and(|prefix| {
+            prefix.width == self.width && prefix.height == self.height
+        });
+        let dirty_later = self
+            .plan
+            .dirty_from()
+            .is_some_and(|stage| stage >= Stage::ColorEqual);
+        let pre_tail_ready = self.native_pre_tail.as_ref().is_some_and(|pre_tail| {
+            self.images
+                .as_ref()
+                .is_some_and(|images| images.exposure.size() == pre_tail.size())
+        });
+        let later_hit = prefix_hit
+            && self.native_suffix_ready
+            && ping_ready
+            && size_ready
+            && pre_tail_ready
+            && dirty_later;
+        let (cw, ch, scale) = if later_hit {
+            let (cw, ch, scale) = {
+                let prefix = self.native_prefix.as_ref().expect("native prefix cache");
+                (prefix.width, prefix.height, prefix.scale)
+            };
+            self.restore_native_pre_tail()?;
+            // Colorbalance and rgbcurve overwrite the exposure buffer. Replay
+            // from colorequal, which still expects the sharpened image.
+            self.plan.touch(Stage::ColorEqual);
+            (cw, ch, scale)
+        } else if prefix_hit {
+            self.native_suffix_ready = false;
             self.restore_native_prefix()?
         } else {
+            self.native_suffix_ready = false;
             self.run_native_prefix(native, demosaic_roi, &mut times)?
         };
-        self.plan.take();
-        self.plan.touch(Stage::ColorIn);
+        if !later_hit {
+            self.plan.take();
+            self.plan.touch(Stage::ColorIn);
+        }
         let cs = super::super::layout::row_stride(cw);
         let sharpening = self.sharpening.filter(|settings| settings.active());
         let use_lab = native.shadhi.is_some()
@@ -805,7 +857,18 @@ impl GpuPipe {
                 .into_iter()
                 .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
         );
-        let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
+        if self.images.as_ref().is_none_or(|images| images.ping.is_none()) {
+            self.native_suffix_ready = false;
+            self.restore_native_prefix()?;
+            self.plan.touch(Stage::ColorIn);
+            self.run_graph(use_lab, native.linear_output, None)?;
+        }
+        let mapped = self
+            .images
+            .as_ref()
+            .and_then(|images| images.ping.as_ref())
+            .ok_or_else(|| GpuError::Message("native tail ping is missing".into()))?
+            .clone();
         let mut fit_lab = None;
         if use_lab {
             fit_lab = self.run_native_lab(
@@ -852,7 +915,9 @@ impl GpuPipe {
                 self.pool.recycle(display.buf, size, IMAGE);
             }
         }
-        self.free_ping();
+        // Keep the tail ping resident so the next later-stage edit can resume
+        // from the graph output without rebuilding ColorIn.
+        self.native_suffix_ready = true;
         let first = if native.raw.is_some() && native.ai_denoised.is_none() {
             Stage::RawPrepare
         } else {
@@ -1074,6 +1139,50 @@ impl GpuPipe {
         encoder.copy_buffer_to_buffer(source, 0, &dest, 0, size);
         self.core.queue.submit([encoder.finish()]);
         dest
+    }
+
+    fn copy_buffer(&self, source: &wgpu::Buffer, dest: &wgpu::Buffer) {
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(source, 0, dest, 0, source.size());
+        self.core.queue.submit([encoder.finish()]);
+    }
+
+    pub(super) fn store_native_pre_tail(&mut self) {
+        let Some(source) = self.images.as_ref().map(|images| images.exposure.clone()) else {
+            return;
+        };
+        let size = source.size();
+        if self
+            .native_pre_tail
+            .as_ref()
+            .is_none_or(|held| held.size() != size)
+        {
+            if let Some(old) = self.native_pre_tail.take() {
+                let bytes = old.size();
+                self.pool.recycle(old, bytes, IMAGE);
+            }
+            self.native_pre_tail = Some(self.pooled("native pre-tail", size));
+        }
+        let dest = self.native_pre_tail.as_ref().expect("native pre-tail").clone();
+        self.copy_buffer(&source, &dest);
+    }
+
+    fn restore_native_pre_tail(&mut self) -> Result<(), GpuError> {
+        let source = self
+            .native_pre_tail
+            .clone()
+            .ok_or_else(|| GpuError::Message("native pre-tail checkpoint is missing".into()))?;
+        let dest = self
+            .images
+            .as_ref()
+            .ok_or_else(|| GpuError::Message("upload a working image before running".into()))?
+            .exposure
+            .clone();
+        if source.size() != dest.size() {
+            return Err(GpuError::Message("native pre-tail size changed".into()));
+        }
+        self.copy_buffer(&source, &dest);
+        Ok(())
     }
 
     fn native_camera_input(

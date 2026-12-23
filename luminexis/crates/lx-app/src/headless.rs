@@ -337,6 +337,7 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
     h.ui.set_reduce_motion(true);
     let timeout = Duration::from_secs(180);
     h.load_and_wait(raw, timeout)?;
+    h.repaint()?;
     let pos = slint::LogicalPosition::new(h.ui.get_stage_left() + h.ui.get_loupe_stage_w() * 0.45,
         h.ui.get_stage_top() + h.ui.get_loupe_stage_h() * 0.45);
     let stage = [pos.x - h.ui.get_stage_left(), pos.y - h.ui.get_stage_top()];

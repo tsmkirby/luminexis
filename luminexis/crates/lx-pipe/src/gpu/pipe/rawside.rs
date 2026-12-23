@@ -2658,8 +2658,10 @@ impl super::GpuPipe {
     pub(crate) fn set_native_highlights_reference_order(&mut self) {
         let raw = self.native.as_mut().and_then(|input| input.raw.as_mut())
             .expect("native RAW input installed");
-        raw.highlights.reference_order = true;
-        self.plan.touch(Stage::Highlights);
+        if !raw.highlights.reference_order {
+            raw.highlights.reference_order = true;
+            self.plan.touch(Stage::Highlights);
+        }
     }
 
     pub(super) fn native_raw_prefix(&mut self,src:&wgpu::Buffer,state:&NativeRawState,filters:u32, output: lx_op_finalscale::Roi) -> Result<(wgpu::Buffer,Vec<(Stage,Duration)>),GpuError> {

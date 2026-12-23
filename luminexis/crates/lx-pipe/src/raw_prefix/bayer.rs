@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use lx_history::{History, Instance};
 use lx_op_demosaic_rcd as demosaic;
 use lx_op_finalscale::{self as scale, Interpolator, Sampling};
@@ -9,8 +11,15 @@ use super::RawPrefix;
 #[derive(Clone)]
 pub struct CameraRgb {
     pub roi: demosaic::Roi,
-    pub pixels: Vec<f32>,
+    /// Shared so a camera-cache hit does not copy the Fit frame before exposure.
+    pub pixels: Arc<Vec<f32>>,
     pub(super) processed_maximum: [f32; 4],
+}
+
+impl CameraRgb {
+    pub(super) fn replace_pixels(&mut self, pixels: Vec<f32>) {
+        self.pixels = Arc::new(pixels);
+    }
 }
 
 /// Camera-RGB checkpoint for origin-aligned mosaics in the export-type
@@ -95,7 +104,7 @@ pub(super) fn camera_rgb_roi(
                 && roi_out.width == i64::from(input.width) && roi_out.height == i64::from(input.height)
             {
                 return Ok(CameraRgb {
-                    roi: roi_out, pixels: input.pixels, processed_maximum: input.processed_maximum,
+                    roi: roi_out, pixels: Arc::new(input.pixels), processed_maximum: input.processed_maximum,
                 });
             }
             let ri = lx_op_finalscale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
@@ -105,7 +114,7 @@ pub(super) fn camera_rgb_roi(
             let mut pixels = vec![0.0; roi_out.samples() * 4];
             lx_op_finalscale::process(Interpolator::Lanczos3, lx_op_finalscale::Sampling::Plain,
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
-            return Ok(CameraRgb { roi: roi_out, pixels, processed_maximum: input.processed_maximum });
+            return Ok(CameraRgb { roi: roi_out, pixels: Arc::new(pixels), processed_maximum: input.processed_maximum });
         }
         return linear_camera_rgb(source, history, input, roi_out, reference_workers, interpolation, observe_highlights);
     }
@@ -241,7 +250,7 @@ fn resize_camera_rgb(
     }
     Ok(CameraRgb {
         roi: roi_out,
-        pixels,
+        pixels: Arc::new(pixels),
         processed_maximum,
     })
 }

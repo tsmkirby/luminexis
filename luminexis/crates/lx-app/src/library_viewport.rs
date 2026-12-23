@@ -23,6 +23,7 @@ impl Device {
     }
 }
 static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
+static ENGINE_CORE: OnceLock<lx_pipe::gpu::Core> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct RenderBackend {
@@ -194,7 +195,15 @@ pub(crate) fn has_shared_device() -> bool {
 }
 
 pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
-    GUI_DEVICE.get().map(|gpu| lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()))
+    GUI_DEVICE.get()?;
+    Some(
+        ENGINE_CORE
+            .get_or_init(|| {
+                let gpu = GUI_DEVICE.get().expect("shared GPU device");
+                lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone())
+            })
+            .clone(),
+    )
 }
 
 pub fn select_gui_backend() -> Result<(), String> {

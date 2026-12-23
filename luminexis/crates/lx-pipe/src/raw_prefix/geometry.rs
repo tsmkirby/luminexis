@@ -120,7 +120,7 @@ impl Geometry {
             data.process(&frame.pixels, &mut pixels, input, output, 1.0, Interpolator::FRESH_CONFIG)
                 .map_err(|error| format!("rotatepixels: {error:?}"))?;
             frame.roi = demosaic_roi(output);
-            frame.pixels = pixels;
+            frame.replace_pixels(pixels);
             return Ok(true);
         }
         if instance.operation == "flip" && let Some(orientation) = self.flip {
@@ -129,7 +129,7 @@ impl Geometry {
                 orientation, flip::Rect::new(input.width, input.height), 4, &frame.pixels, &mut pixels,
             ).map_err(|error| format!("flip: {error:?}"))?;
             frame.roi = demosaic_roi(self.after_flip);
-            frame.pixels = pixels;
+            frame.replace_pixels(pixels);
             return Ok(true);
         }
         if instance.operation == "crop" && self.crop.is_some() {
@@ -138,7 +138,7 @@ impl Geometry {
             crop::process(&frame.pixels, &as_crop_roi(input), &mut pixels, &as_crop_roi(output))
                 .map_err(|error| error.to_string())?;
             frame.roi = demosaic_roi(output);
-            frame.pixels = pixels;
+            frame.replace_pixels(pixels);
             return Ok(true);
         }
         Ok(false)

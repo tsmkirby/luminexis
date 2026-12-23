@@ -1419,7 +1419,13 @@ impl Controller {
             }
             ui.set_latency_text(format!("render {:.0} ms", f.render_ms).into());
         }
-        self.refresh_instruments();
+        // Scope analysis shares the process thread pool with the pixelpipe.
+        // GreyCard holds background develops until the editor is idle
+        // (`reduced.rs:93-96`). A live drag frame is not idle, so instruments
+        // wait until the gate settles.
+        if settled {
+            self.refresh_instruments();
+        }
         self.inner.borrow_mut().last_frame_info.ui_ms = ui_start.elapsed().as_secs_f64() * 1e3;
         self.log_line(&format!(
             "rev={rev} {} {}x{} path={} prefix_taps={} prefix_uploads={} input_to_image_ms={} render_ms={:.1}",
