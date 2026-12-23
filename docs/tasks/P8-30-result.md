@@ -148,9 +148,11 @@ Python scoring pass is the only slow part of the task (646 s for 144 rows) becau
 - **Portability:** no Windows-only code. The bench scripts are Python and run anywhere; the only platform-specific
   thing in the task is that Lightroom was located by reading `C:\Program Files\Adobe`, which is a one-line probe in the
   report's prose, not code.
-- **Disk:** `D:\Dev-temp\luminexis\P8-30` holds 227 MB of reference TIFFs, 3.6 MB of review output and 152 KB of fetched
-  table. No cargo target was created by this task (no Rust was built), so there is no `target/` to clean or report.
-  `C:\Dev\LUMINEXIS_data\review\vibrance-p816\p830-lightroom\` holds 3.6 MB.
+- **Disk:** `D:\Dev-temp\luminexis\P8-30` holds 231 MB - 227 MB of reference TIFFs (24 frames, needed to re-run any
+  table), 3.6 MB of review output, 152 KB of fetched table. No cargo target was created by this task (no Rust was
+  built), so there is no `target/` to clean; `Test-Path D:\Dev-temp\luminexis\P8-30\target` is false.
+  `C:\Dev\LUMINEXIS_data\review\vibrance-p816\p830-lightroom\` holds 3.6 MB. Nothing was deleted: the reference frames
+  are the evidence for every number in the report and are small enough to keep.
 
 ## Proposed STATUS row
 
