@@ -321,16 +321,42 @@ impl Document {
         }
     }
 
-    /// Render the visible Zoom/Loupe region from full-resolution pixels.
+    /// Render the visible Zoom or Loupe region from full-resolution pixels.
+    ///
+    /// The region is a crop of the full-resolution pipeline fed by the cached
+    /// upstream stages, exactly as darktable's full pipe works at 100%: a real
+    /// render of the visible region, never an upscaled Fit. Zoom output is one
+    /// image pixel per screen pixel for the region, so a pan crops the resident
+    /// texture instead of running the graph again.
     pub fn develop_view(
         &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
         view: crate::worker::DetailView,
-    ) -> Result<Arc<PhotoFrame>, String> {
+    ) -> Result<(Arc<PhotoFrame>, crate::worker::DetailRegion), String> {
+        use crate::worker::{DETAIL_MARGIN, DetailRegion};
         let (full_w, full_h) = self.extent();
-        let x = (view.norm[0].clamp(0.0, 1.0) * full_w as f32).floor();
-        let y = (view.norm[1].clamp(0.0, 1.0) * full_h as f32).floor();
-        let w = (view.norm[2].clamp(0.01, 1.0) * full_w as f32).ceil().max(4.0);
-        let h = (view.norm[3].clamp(0.01, 1.0) * full_h as f32).ceil().max(4.0);
+        let visible = view.visible([full_w as f32, full_h as f32]);
+        let (norm, out_w, out_h) = if view.loupe.is_some() {
+            (visible, crate::worker::LOUPE_PIXELS, crate::worker::LOUPE_PIXELS)
+        } else {
+            let (mx, my) = (visible[2] * DETAIL_MARGIN, visible[3] * DETAIL_MARGIN);
+            let x = (visible[0] - mx).max(0.0);
+            let y = (visible[1] - my).max(0.0);
+            let norm = [
+                x,
+                y,
+                (visible[0] + visible[2] + mx).min(1.0) - x,
+                (visible[1] + visible[3] + my).min(1.0) - y,
+            ];
+            // The region's own pixel count: 100% zoom renders exactly the
+            // pixels it shows, and the pan margin costs nothing extra.
+            let out_w = (norm[2] * full_w as f32).round().max(1.0) as u32;
+            let out_h = (norm[3] * full_h as f32).round().max(1.0) as u32;
+            (norm, out_w, out_h)
+        };
+        let x = (norm[0] * full_w as f32).floor();
+        let y = (norm[1] * full_h as f32).floor();
+        let w = (norm[2] * full_w as f32).ceil().max(4.0);
+        let h = (norm[3] * full_h as f32).ceil().max(4.0);
         let cx = (x / full_w as f32).clamp(0.0, 0.99);
         let cy = (y / full_h as f32).clamp(0.0, 0.99);
         let cw = ((x + w) / full_w as f32).clamp(cx + 0.01, 1.0);
@@ -357,19 +383,29 @@ impl Document {
         history.set_param("crop", "cy", f64::from(cy)).map_err(|error| error.to_string())?;
         history.set_param("crop", "cw", f64::from(cw)).map_err(|error| error.to_string())?;
         history.set_param("crop", "ch", f64::from(ch)).map_err(|error| error.to_string())?;
-        let fit = Some((view.output[0], view.output[1]));
-        if let Some(gpu) = gpu {
+        let fit = Some((out_w, out_h));
+        let photo = if let Some(gpu) = gpu {
             let display = self.display_controls(state, fit);
-            if let Ok(image) = self.gpu_cache.render_shared_display(
+            match self.gpu_cache.render_shared_display(
                 &mut gpu.pipe, &self.source, &history, fit.map(|(w, h)| [w, h]), display,
             ) {
-                return Ok(Arc::new(PhotoFrame::native_shared(image, None)));
+                Ok(image) => Arc::new(PhotoFrame::native_shared(image, None)),
+                Err(_) => Arc::new(PhotoFrame::native(
+                    raw_prefix::render_stock_cached(
+                        &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
+                    )?,
+                    None,
+                )),
             }
-        }
-        let image = raw_prefix::render_stock_cached(
-            &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
-        )?;
-        Ok(Arc::new(PhotoFrame::native(image, None)))
+        } else {
+            Arc::new(PhotoFrame::native(
+                raw_prefix::render_stock_cached(
+                    &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
+                )?,
+                None,
+            ))
+        };
+        Ok((photo, DetailRegion { norm: [cx, cy, cw - cx, ch - cy], visible }))
     }
 
     fn try_gpu_export_linear(

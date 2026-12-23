@@ -101,11 +101,70 @@ type PreparedGrade = JoinHandle<Result<(
     Result<lx_pipe::gpu::AnalysisGpu, lx_pipe::gpu::GpuError>,
 ), lx_pipe::gpu::GpuError>>;
 
-/// Visible photo region for Zoom or Loupe, in normalized oriented coordinates.
+/// What the worker should render for Zoom or Loupe.
+///
+/// Zoom is described by the view itself (centre, screen pixels per photo pixel,
+/// stage size), not by the laid-out photo rectangle: the first zoom happens
+/// before any full-resolution frame has told the UI the photo size, and the
+/// region must still be exact. The worker clamps it to the photo and reports the
+/// region it actually rendered, so the UI crops by the returned numbers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DetailView {
+    /// Loupe centre in normalized oriented coordinates. `None` for Zoom.
+    pub loupe: Option<[f32; 2]>,
+    /// Zoom centre in normalized oriented coordinates.
+    pub center: [f32; 2],
+    /// Screen pixels per photo pixel.
+    pub scale: f32,
+    /// Stage size in physical pixels.
+    pub stage: [f32; 2],
+}
+
+/// The region a [`DetailView`] render covered, in normalized oriented
+/// coordinates, and the pixels it produced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailRegion {
     pub norm: [f32; 4],
-    pub output: [u32; 2],
+    pub visible: [f32; 4],
+}
+
+impl DetailRegion {
+    /// True when this render already holds every pixel `visible` needs.
+    pub fn contains(&self, visible: [f32; 4]) -> bool {
+        let [x, y, w, h] = self.norm;
+        let [vx, vy, vw, vh] = visible;
+        vx >= x - 1e-4 && vy >= y - 1e-4
+            && vx + vw <= x + w + 1e-4 && vy + vh <= y + h + 1e-4
+    }
+}
+
+/// Fraction of the visible extent added on each side for Zoom, so a small pan
+/// crops the resident texture instead of running the graph again.
+pub const DETAIL_MARGIN: f32 = 0.25;
+/// Loupe radius in normalized oriented coordinates.
+pub const LOUPE_RADIUS: f32 = 0.08;
+/// Loupe render size in pixels.
+pub const LOUPE_PIXELS: u32 = 256;
+
+impl DetailView {
+    /// The photo region this view shows, in normalized oriented coordinates.
+    /// `full` is the processed photo extent in pixels, which only the worker
+    /// knows before the first full-resolution frame exists.
+    pub fn visible(&self, full: [f32; 2]) -> [f32; 4] {
+        if let Some([cx, cy]) = self.loupe {
+            return [
+                (cx - LOUPE_RADIUS).clamp(0.0, 1.0),
+                (cy - LOUPE_RADIUS).clamp(0.0, 1.0),
+                (LOUPE_RADIUS * 2.0).min(1.0),
+                (LOUPE_RADIUS * 2.0).min(1.0),
+            ];
+        }
+        let w = (self.stage[0] / self.scale.max(1e-4) / full[0].max(1.0)).clamp(1e-4, 1.0);
+        let h = (self.stage[1] / self.scale.max(1e-4) / full[1].max(1.0)).clamp(1e-4, 1.0);
+        let x = (self.center[0] - w * 0.5).clamp(0.0, (1.0 - w).max(0.0));
+        let y = (self.center[1] - h * 0.5).clamp(0.0, (1.0 - h).max(0.0));
+        [x, y, w, h]
+    }
 }
 
 pub enum Req {
@@ -196,7 +255,7 @@ pub enum Msg {
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
     Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
-    Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
+    Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
     MaskThumbnails { revision: u64, thumbnails: MaskThumbnails },
     Frame(Frame),
@@ -316,12 +375,30 @@ fn render_at_fit(engine: &lx_dtbridge::Engine, id: lx_dtbridge::ImageId, fit: Fi
     engine.preview_render(id, lx_dtbridge::RenderSize::Fit(fit.0, fit.1)).map_err(|e| e.to_string())
 }
 
+/// Fingerprint of a rendered frame. Bands are fixed so the value is identical at
+/// any thread count (LX_THREADS, 1 or 8), and the scan runs in parallel because a
+/// 4K frame is 46 M floats and the serial chain cost 40–70 ms per presented frame.
 fn fnv(data: &[f32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for v in data {
-        h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+    const BAND: usize = 1 << 15;
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let hash_band = |band: &[f32]| {
+        let mut h = OFFSET;
+        for v in band {
+            h = (h ^ u64::from(v.to_bits())).wrapping_mul(PRIME);
+        }
+        h
+    };
+    let bands = data.len().div_ceil(BAND);
+    let mut h = OFFSET;
+    if bands <= 1 {
+        h = hash_band(data);
+    } else {
+        for band in lx_par::par_map_index(bands, 8, |i| hash_band(&data[i * BAND..((i + 1) * BAND).min(data.len())])) {
+            h = (h ^ band).wrapping_mul(PRIME);
+        }
     }
-    h
+    (h ^ data.len() as u64).wrapping_mul(PRIME)
 }
 
 /// Brings the engine's history in line with a semantic state (CONTROLS.md caller protocol):
@@ -973,16 +1050,17 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                             && !native_adjustments(&state)
                         {
                             match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None)) {
-                                Ok(frame) => return Ok(frame),
+                                Ok((texture, photo)) => return Ok((texture, photo, None)),
                                 Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                             }
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
-                        let photo = if let Some(view) = view {
-                            doc.develop_view(gpu.as_mut(), &state, view)?
+                        let (photo, region) = if let Some(view) = view {
+                            let (photo, region) = doc.develop_view(gpu.as_mut(), &state, view)?;
+                            (photo, Some(region))
                         } else {
-                            doc.develop_full(gpu.as_mut(), &state)?
+                            (doc.develop_full(gpu.as_mut(), &state)?, None)
                         };
                         let rendered = started.elapsed();
                         let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
@@ -992,7 +1070,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 photo.w, photo.h, rendered, started.elapsed() - rendered,
                             );
                         }
-                        Ok((texture, photo))
+                        Ok((texture, photo, region))
                     })();
                     let _ = tx.send(Msg::Loupe { token, result });
                 }

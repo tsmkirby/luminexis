@@ -938,63 +938,67 @@ pub fn run_fit_drag_gpu_bench(raw: &Path) -> Result<String, String> {
     h.repaint()?;
     let first = h.ctrl.last_frame_info();
     let px = h.ctrl.last_frame_px();
-    let sample = |h: &GpuHeadless, n: usize, mut apply: Box<dyn FnMut(&GpuHeadless, usize)>| -> Result<(Vec<f64>, crate::worker::FrameInfo), String> {
+    let sample = |h: &GpuHeadless, n: usize, mut apply: Box<dyn FnMut(&GpuHeadless, usize)>| -> Result<(Vec<f64>, Vec<f64>, crate::worker::FrameInfo), String> {
         apply(h, 0);
         h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
         h.repaint()?;
         let mut samples = Vec::with_capacity(n);
+        let mut paints = Vec::with_capacity(n);
         let mut last = h.ctrl.last_frame_info();
         for i in 1..=n {
             let t0 = Instant::now();
             let n0 = h.ctrl.latencies_split().0.len();
             apply(h, i);
             h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
-            h.repaint()?;
+            let ready = t0.elapsed();
+            let timing = h.repaint_timed()?;
+            paints.push((t0.elapsed() - ready).as_secs_f64() * 1e3);
+            let _ = timing;
             samples.push(t0.elapsed().as_secs_f64() * 1e3);
             last = h.ctrl.last_frame_info();
         }
-        Ok((samples, last))
+        Ok((samples, paints, last))
     };
     let expo = control_index(ControlId::Exposure);
     let contrast = control_index(ControlId::Contrast);
     let colour = control_index(ControlId::Saturation);
     let tone = control_index(ControlId::Highlights);
-    let (exposure, exposure_info) = sample(&h, 20, Box::new(move |h, i| {
+    let (exposure, exposure_paint, exposure_info) = sample(&h, 20, Box::new(move |h, i| {
         h.ctrl.control_live(expo, (i as f64 - 10.0) * 0.1);
     }))?;
     h.ctrl.control_commit(expo, 0.0);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    let (contrast_s, contrast_info) = sample(&h, 20, Box::new(move |h, i| {
+    let (contrast_s, contrast_paint, contrast_info) = sample(&h, 20, Box::new(move |h, i| {
         h.ctrl.control_live(contrast, (i as f64 - 10.0) * 2.0);
     }))?;
     h.ctrl.control_commit(contrast, 0.0);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    let (colour_s, colour_info) = sample(&h, 20, Box::new(move |h, i| {
+    let (colour_s, colour_paint, colour_info) = sample(&h, 20, Box::new(move |h, i| {
         h.ctrl.control_live(colour, (i as f64 - 10.0) * 2.0);
     }))?;
     h.ctrl.control_commit(colour, 0.0);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    let (tone_s, tone_info) = sample(&h, 20, Box::new(move |h, i| {
+    let (tone_s, tone_paint, tone_info) = sample(&h, 20, Box::new(move |h, i| {
         h.ctrl.control_live(tone, (i as f64 - 10.0) * 2.0);
     }))?;
     h.ctrl.control_commit(tone, 0.0);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    let (sharpen_s, sharpen_info) = sample(&h, 20, Box::new(|h, i| {
+    let (sharpen_s, sharpen_paint, sharpen_info) = sample(&h, 20, Box::new(|h, i| {
         h.ui.invoke_sharpening_live(0, 20.0 + i as f32);
     }))?;
-    let row = |label: &str, times: &[f64], info: crate::worker::FrameInfo| {
+    let row = |label: &str, times: &[f64], paint: &[f64], info: crate::worker::FrameInfo| {
         format!(
-            "{label}\t{}x{}\t{}\t{}\treadback={}\tgpu={}",
-            px.0, px.1, times.len(), stats(times), info.readback_bytes, info.gpu
+            "{label}\t{}x{}\t{}\t{}\tpaint {}\treadback={}\tgpu={}",
+            px.0, px.1, times.len(), stats(times), stats(paint), info.readback_bytes, info.gpu
         )
     };
     Ok(format!(
         "control\tfit\tn\tslider input -> visible\n{}\n{}\n{}\n{}\n{}\nfirst_readback={} first_gpu={}",
-        row("exposure", &exposure, exposure_info),
-        row("contrast", &contrast_s, contrast_info),
-        row("saturation", &colour_s, colour_info),
-        row("highlights", &tone_s, tone_info),
-        row("sharpen-amount", &sharpen_s, sharpen_info),
+        row("exposure", &exposure, &exposure_paint, exposure_info),
+        row("contrast", &contrast_s, &contrast_paint, contrast_info),
+        row("saturation", &colour_s, &colour_paint, colour_info),
+        row("highlights", &tone_s, &tone_paint, tone_info),
+        row("sharpen-amount", &sharpen_s, &sharpen_paint, sharpen_info),
         first.readback_bytes,
         first.gpu,
     ))
