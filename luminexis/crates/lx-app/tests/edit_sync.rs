@@ -241,7 +241,8 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     chord(&scene, Key::Alt, "V");
     settle(&mut scene);
     assert_eq!(scene.ctrl.state().get(ControlId::Exposure), 0.85);
-    assert_eq!(history(&catalogue, ids[1]).steps.len(), 8);
+    // The seeded root plus one committed step per available group.
+    assert_eq!(history(&catalogue, ids[1]).steps.len(), 1 + Group::ALL.iter().filter(|g| g.available()).count());
     for record in records {
         assert_eq!(hash_file(&record.path).unwrap(), record.hash);
     }
