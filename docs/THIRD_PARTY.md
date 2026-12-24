@@ -103,6 +103,7 @@ of Eileen Collins supplied via scikit-image 0.19.3 according to the fixture's RE
 - Filmic GPU pointwise shader (`luminexis/crates/lx-pipe/src/gpu/filmic.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 Filmic and the LUMINEXIS CPU port. The CPU port's P4-43 Intel reciprocal table is reused by the GPU upload.
 - Filmic reconstruction shader (`luminexis/crates/lx-pipe/src/gpu/filmic_recon.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 `data/kernels/filmic.cl` and CPU filmicrgb. The reconstruction math lookup is generated from the CPU port's UCRT calls at runtime; no external profile or image assets are bundled.
 - Naga 24.0.0 (MIT OR Apache-2.0), already a transitive wgpu dependency, is used directly by the Filmic GPU pipeline to validate WGSL and emit bounds-checked SPIR-V with explicit NoContraction decorations. No Naga source files are copied.
+- zlib-rs 0.6.9 (**Zlib** licence), used directly through `flate2`'s `zlib-rs` feature for the PNG writer and the compressed TIFF writer. Its licence is the zlib licence, which is GPL-3 compatible: it permits use in a GPL program and imposes no further condition on the combined work. The reason for choosing it over `flate2`'s default `miniz_oxide` backend is that only the zlib-compatible backends implement `Compress::set_dictionary`, which the parallel PNG block splitter needs to prime each block with the bytes before it. No zlib-rs source files are copied; it is used as a library.
 - Base curve GPU fusion shader (`luminexis/crates/lx-pipe/src/gpu/basecurve_fusion.wgsl` and fusion entry in `basecurve.wgsl`), GPL-3.0-or-later derivative of darktable 5.6.2 `data/kernels/basecurve.cl` and the CPU basecurve port.
 
 The P4-67 toneequal GPU twin reuses `ports/lx-op-filmicrgb/src/rcp_table.rs` and `rsqrt_table.rs` (repository GPL-3.0-or-later, Intel hardware estimate tables measured and verified by the existing ports). It imports the table implementations and uploads the estimates to the shader without duplicating the source files.
@@ -144,3 +145,32 @@ The corresponding WGSL in `luminexis/crates/lx-pipe/src/gpu` follows the
 installed OpenCL modules. Source files and numerical differences between the
 CPU and OpenCL algorithms are listed in [the Atrous dossier](ports/atrous.md)
 and [the haze removal dossier](ports/hazeremoval.md).
+
+## Research-only reference sources (P8-29)
+
+RawTherapee 5.13 and ART 1.26.12 (both GPL-3.0-or-later) were read as specifications and run as oracles for the
+vibrance/saturation comparison in [docs/design/overlap/vibrance-saturation.md](design/overlap/vibrance-saturation.md).
+Neither is adopted, so **no code, data or asset from either is copied into LUMINEXIS**; the citations are file:line
+references for a decision, not a port. Both source trees live in `spikes/` and are gitignored; the portable Windows
+builds used as render oracles are not committed and are not shipped. Release URLs, versions and SHA-256 are recorded in
+[SOURCING.md](SOURCING.md#read-only-reference-sources-fetched-for-research-not-shipped).
+
+If either is ever adopted, the same rule as darktable applies: the source is the specification, the port is written
+against it with attribution here, and the oracle is the shipped binary.
+
+### Measured reference data (P8-30)
+
+The third edition of [vibrance-saturation.md](design/overlap/vibrance-saturation.md) scores every candidate against a
+model of Adobe Camera Raw 18.7's Vibrance and Saturation. The model's Vibrance half rests on a table of measurements
+published by the MIT-licensed [rawmakase](https://github.com/pch/rawmakase) project: a 36 x 12 x 11 grid of linear
+saturation and value factors on HSV of linear ProPhoto, taken from Camera Raw 18.7 renders of a synthetic DNG chart.
+
+| Source | Licence | Note |
+|---|---|---|
+| rawmakase `raw_vibrance.bin` | MIT | Measurement data about a commercial product's output, not Adobe code, assets or profiles. Not shipped; fetched into `bench/work/p830/` (gitignored) and hash-checked by `bench/p830_fetch.py`. |
+| rawmakase `docs/color-mixer.md` and PR #1329 | MIT | The published description of Camera Raw's stage order, the analytic Saturation formula and the table's axes. Read as documentation; no rawmakase code is copied. `bench/p830_lightroom.py` is a fresh implementation of the published formula. |
+| BabelColor CC24 sRGB patch values | published reference data | A colour chart's own values, in `bench/p830_validate.py`, used to check the model against McNamee's 2023 ColorChecker measurement. Not Adobe data. |
+
+Nothing here is adopted into the product. If the recommended Saturation operator is implemented, the simplest route is
+the measured Camera Raw form already written down in `bench/p830_lightroom.py`, which carries no GPL obligation; if
+ART's source is used instead, ART's GPL-3.0-or-later attribution applies under the rule above.
