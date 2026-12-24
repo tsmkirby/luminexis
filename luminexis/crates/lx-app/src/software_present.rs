@@ -2,7 +2,7 @@
 //! Keep the same window, controller, uncommitted slider state and edit writer.
 use crate::MainWindow;
 use i_slint_core::{graphics::ImageInner, renderer::RendererSealed, window::WindowInner};
-use slint::{ComponentHandle, Image, Rgb8Pixel, platform::software_renderer::SoftwareRenderer};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, platform::software_renderer::SoftwareRenderer};
 
 pub fn lost() -> bool {
     crate::library_viewport::poll_shared_device().is_err()
@@ -14,6 +14,17 @@ pub fn loss_latched() -> bool {
 
 fn texture(image: &Image) -> bool {
     matches!(<&ImageInner>::from(image), ImageInner::WGPUTexture(_))
+}
+
+/// Blank the GPU images inside a list, leaving CPU images and all other fields.
+fn retire_rows<T: Clone + 'static>(rows: ModelRc<T>, image: impl Fn(&mut T) -> &mut Image) {
+    for index in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(index) else { continue };
+        if texture(image(&mut row)) {
+            *image(&mut row) = Image::default();
+            rows.set_row_data(index, row);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +57,13 @@ impl SoftwarePaint {
             current.photo = Image::default();
             color.set_current(current);
         }
+        if texture(&color.get_wheel()) { color.set_wheel(Image::default()); }
+        let map = ui.global::<crate::MapState>();
+        if texture(&map.get_frame()) { map.set_frame(Image::default()); }
+        // Film strip and variants reuse the canvas texture as their thumbnail.
+        retire_rows(ui.get_roll_photos(), |row| &mut row.image);
+        retire_rows(ui.get_strip_tiles(), |row| &mut row.image);
+        retire_rows(ui.get_compare_tiles(), |row| &mut row.image);
         ui.set_mask_thumbnails(Default::default());
         ui.set_zoom_ready(false);
         ui.set_zoom_before_ready(false);
