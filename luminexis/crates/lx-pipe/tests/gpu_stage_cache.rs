@@ -49,7 +49,8 @@ fn contrast_edit_reuses_gpu_camera_and_matches_cpu() {
     let cpu = render_stock(&source, &history, fit).unwrap();
     let abs = max_abs(&cached.data, &cpu.data);
     let stats = compare_linear(&cpu.data, &cached.data);
-    let de = stats.de_max_x100 / 100.0;
+    stats.log("cached stage");
+    let de = stats.de_max_x100;
     eprintln!("cached GPU contrast vs CPU: max_abs={abs} dE={de}");
     assert!(
         abs <= 1e-5 || de < 0.5,
@@ -67,7 +68,8 @@ fn contrast_edit_reuses_gpu_camera_and_matches_cpu() {
     let cpu_exposed = render_stock(&source, &history, fit).unwrap();
     let abs = max_abs(&exposed.data, &cpu_exposed.data);
     let stats = compare_linear(&cpu_exposed.data, &exposed.data);
-    let de = stats.de_max_x100 / 100.0;
+    stats.log("cached stage");
+    let de = stats.de_max_x100;
     eprintln!("cached GPU exposure vs CPU: max_abs={abs} dE={de}");
     assert!(
         abs <= 1e-5 || de < 0.5,

@@ -1072,10 +1072,9 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
-        if i.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st)) {
+        if unchanged && i.gate.reuse_matching_frame(full) {
             let promote = full && !i.last_full;
             i.last_full |= full;
-            i.gate.keep_shown();
             i.inputs.clear();
             i.last_sent = Some(st);
             drop(i);
@@ -1395,6 +1394,18 @@ impl Controller {
                     self.show_error(&error);
                 }
             }
+        }
+        // Loss can arrive after presentation, with no further input.
+        // Invalidate both deduplication keys once and request real CPU pixels.
+        if self.is_loaded() && !self.loading_photo() && self.last_frame_info().gpu && self.settled()
+            && crate::library_viewport::check_shared_device().is_err()
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.shown_state = None;
+            inner.last_sent = None;
+            drop(inner);
+            self.sync_render(true, Instant::now());
+            any = true;
         }
         let zoom_was_ready = self.ui.upgrade().is_some_and(|ui| ui.get_zoom_ready());
         self.update_loupe();

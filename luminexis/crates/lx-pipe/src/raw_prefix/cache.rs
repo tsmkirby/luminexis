@@ -169,8 +169,22 @@ impl StockCache {
         Ok(())
     }
 
-    pub(super) fn retain_stages(&mut self, current: &[u64]) {
-        self.stages.retain(|hash, _| current.contains(hash));
+    pub(super) fn retain_stages(&mut self, current: &[u64]) -> Vec<Vec<f32>> {
+        // Reuse only retired, exclusively owned storage within this render.
+        // Never zero or overwrite a checkpoint that another view still holds.
+        let mut spare = Vec::new();
+        // Called only after the complete-image lookup missed.
+        if let Some((_, image)) = self.stock.take()
+            && let Ok(image) = Arc::try_unwrap(image)
+        {
+            spare.push(image.data);
+        }
+        for (_, frame) in self.stages.extract_if(|hash, _| !current.contains(hash)) {
+            if spare.len() < 3 && let Ok(pixels) = Arc::try_unwrap(frame.pixels) {
+                spare.push(pixels);
+            }
+        }
+        spare
     }
 
     pub fn store_stage(&mut self, hash: u64, image: ImageF32, in_lab: bool, roi: Roi) {
@@ -254,4 +268,18 @@ fn retiring_checkpoints_releases_only_obsolete_frames() {
     assert!(cache.cached_stage(1).is_none());
     assert!(Arc::ptr_eq(&shown.pixels, &pixels));
     assert_eq!(Arc::strong_count(&pixels), 4);
+}
+
+#[test]
+fn retired_buffers_exclude_shared_and_current_frames() {
+    let mut cache = StockCache::default();
+    for hash in 1..=3 {
+        cache.store_stage_shared(hash, Arc::new(vec![hash as f32; 4]), 1, 1, false, Roi::new(0, 0, 1, 1));
+    }
+    let held = cache.cached_stage(2).unwrap();
+    let mut spare = cache.retain_stages(&[3]);
+    assert_eq!(spare, vec![vec![1.0; 4]]);
+    spare[0].fill(9.0);
+    assert_eq!(*held.pixels, vec![2.0; 4]);
+    assert_eq!(*cache.cached_stage(3).unwrap().pixels, vec![3.0; 4]);
 }

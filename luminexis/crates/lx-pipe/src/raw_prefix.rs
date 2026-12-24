@@ -394,7 +394,7 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, &mut Vec::new(), observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -403,6 +403,14 @@ pub(super) struct FrameDimensions {
     prepared: [u32; 2],
     temperature: [f32; 4],
     processed_maximum: [f32; 4],
+}
+
+// Only for kernels that replace every lane, including alpha.
+fn overwrite_buffer(spare: &mut Vec<Vec<f32>>, len: usize) -> Vec<f32> {
+    match spare.iter().position(|buf| buf.len() == len) {
+        Some(i) => spare.swap_remove(i),
+        None => vec![0.0; len],
+    }
 }
 
 fn pre_color_suffix(
@@ -417,6 +425,7 @@ fn pre_color_suffix(
     mut masks: Option<&mut HistoryMasks>,
     camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
     mut presence: Option<&mut stock::PresenceReplay<'_>>,
+    spare: &mut Vec<Vec<f32>>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
@@ -523,7 +532,7 @@ fn pre_color_suffix(
             },
         )?;
         let exposure_started = std::time::Instant::now();
-        output.resize(frame.pixels.len(), 0.0);
+        output = overwrite_buffer(spare, frame.pixels.len());
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
         blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
         frame.replace_pixels(std::mem::take(&mut output));

@@ -87,11 +87,10 @@ fn open_adapter(
     }));
     let lost = fault.clone();
     device.set_device_lost_callback(move |reason, message| {
-        if reason != wgpu::DeviceLostReason::Destroyed {
-            let error = format!("Device lost: {reason:?}: {message}");
-            eprintln!("Library GPU fault: {error}");
-            *lost.lock().unwrap() = Some(error);
-        }
+        // Destroyed is also reported for an explicitly invalidated live
+        // device. During normal teardown the flag simply dies with Device.
+        let error = format!("Device lost: {reason:?}: {message}");
+        lost.lock().unwrap().get_or_insert(error);
     });
     eprintln!("Library GPU: {:?}, {:?}", adapter.get_info(), features);
     Ok((
@@ -184,6 +183,17 @@ pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), S
     let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone());
     GUI_DEVICE.set(gpu).map_err(|_| "shared device already installed".to_owned())?;
     Ok((instance, core))
+}
+
+/// Drain ready loss callbacks before submitting a new graph. Never wait
+/// for a healthy queue or hold the fault mutex while wgpu runs callbacks.
+pub(crate) fn poll_shared_device() -> Result<(), String> {
+    if let Some(gpu) = GUI_DEVICE.get() {
+        gpu.check()?;
+        gpu.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        gpu.check()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_shared_device() -> Result<(), String> {

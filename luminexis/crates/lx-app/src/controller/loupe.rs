@@ -364,12 +364,10 @@ impl Controller {
             } else {
                 ui.set_loupe_status("Loading detail…".into());
                 let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
-                // CPU full-frame develop is slower than a visible-region
-                // render. If Zoom starts before the prefetch finishes, show
-                // the region and leave the full frame for later.
-                if cpu
-                    && ui.get_zoomed()
-                    && !ui.get_loupe_active()
+                // Keep a full prefetch running when the requested view
+                // would just restart the same full graph (e.g. sharpening).
+                let region = wanted_view.filter(|_| crate::worker::detail_region_eligible(&state));
+                if cpu && region.is_some() && ui.get_zoomed() && !ui.get_loupe_active()
                     && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())
                 {
                     self.worker.detail.bump();
@@ -381,7 +379,7 @@ impl Controller {
                     let request_view = if ui.get_loupe_active() {
                         None
                     } else if ui.get_zoomed() && (cpu || ui.get_detail_width() > 0) {
-                        wanted_view
+                        region
                     } else {
                         None
                     };

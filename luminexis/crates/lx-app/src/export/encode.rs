@@ -75,12 +75,21 @@ pub(super) fn write(
                 ..jpeg_options(quality, subsampling, settings.ppi as u16)
             };
             check_cancelled(cancelled)?;
+            let profile = std::env::var_os("LX_PIPE_STAGE_MS").is_some();
+            let start = std::time::Instant::now();
             let rgb = pack_rgb8(image);
+            let packed = std::time::Instant::now();
             let jpeg = encode_rgb(&rgb, image.w as usize, image.h as usize, &options)?;
+            let encoded = std::time::Instant::now();
             if let Some(iptc) = &iptc {
                 iptc.write_jpeg(&mut writer, &jpeg)?;
             } else {
                 writer.write_all(&jpeg)?;
+            }
+            if profile {
+                writer.flush()?;
+                eprintln!("lx-export JPEG pack={:?} encode={:?} write_flush={:?}",
+                    packed - start, encoded - packed, encoded.elapsed());
             }
         }
         Format::Png { sixteen_bit } => {
@@ -358,10 +367,6 @@ fn jpeg_options(quality: u8, subsampling: JpegSubsampling, ppi: u16) -> EncodeOp
     }
 }
 
-fn worker_count() -> usize {
-    lx_par::threads().max(1)
-}
-
 fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
     pack_tiff(image, u8_sample)
 }
@@ -380,37 +385,14 @@ fn pack_rgb16_be(image: &ImageF32) -> Vec<u8> {
 }
 
 fn pack_tiff<T: Copy + Send>(image: &ImageF32, convert: impl Fn(f32) -> T + Sync) -> Vec<T> {
+    let convert = &convert;
     let pixels = image.w as usize * image.h as usize;
     let mut out = vec![convert(0.0); pixels * 3];
-    let width = image.w as usize;
-    let height = image.h as usize;
-    let threads = worker_count().min(height.max(1));
-    if threads <= 1 || height < 32 {
-        for (row, dest) in image.data.chunks_exact(width * 4).zip(out.chunks_exact_mut(width * 3)) {
-            for (pixel, sample) in row.chunks_exact(4).zip(dest.chunks_exact_mut(3)) {
-                sample[0] = convert(pixel[0]);
-                sample[1] = convert(pixel[1]);
-                sample[2] = convert(pixel[2]);
-            }
-        }
-        return out;
-    }
-    let rows_per = height.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, dest) in out.chunks_mut(rows_per * width * 3).enumerate() {
-            let convert = &convert;
-            let data = &image.data;
-            scope.spawn(move || {
-                let y0 = band * rows_per;
-                for (row_i, dest_row) in dest.chunks_exact_mut(width * 3).enumerate() {
-                    let src = &data[(y0 + row_i) * width * 4..][..width * 4];
-                    for (pixel, sample) in src.chunks_exact(4).zip(dest_row.chunks_exact_mut(3)) {
-                        sample[0] = convert(pixel[0]);
-                        sample[1] = convert(pixel[1]);
-                        sample[2] = convert(pixel[2]);
-                    }
-                }
-            });
+    lx_par::par_bands_mut(&mut out, 3, 4096, |start, band| {
+        for (pixel, sample) in image.data[start * 4..].chunks_exact(4).zip(band.chunks_exact_mut(3)) {
+            sample[0] = convert(pixel[0]);
+            sample[1] = convert(pixel[1]);
+            sample[2] = convert(pixel[2]);
         }
     });
     out
@@ -418,26 +400,12 @@ fn pack_tiff<T: Copy + Send>(image: &ImageF32, convert: impl Fn(f32) -> T + Sync
 
 fn pack_rows(image: &ImageF32, convert_row: impl Fn(&[f32], &mut [u8]) + Sync, out: &mut [u8], stride: usize) {
     let width = image.w as usize;
-    let height = image.h as usize;
-    let threads = worker_count().min(height.max(1));
-    if threads <= 1 || height < 32 {
-        for (row, dest) in image.data.chunks_exact(width * 4).zip(out.chunks_exact_mut(width * stride)) {
+    let convert_row = &convert_row;
+    lx_par::par_bands_mut(out, width * stride, 2, |start, band| {
+        for (row, dest) in image.data[start * width * 4..].chunks_exact(width * 4)
+            .zip(band.chunks_exact_mut(width * stride))
+        {
             convert_row(row, dest);
-        }
-        return;
-    }
-    let rows_per = height.div_ceil(threads);
-    std::thread::scope(|scope| {
-        for (band, dest) in out.chunks_mut(rows_per * width * stride).enumerate() {
-            let convert_row = &convert_row;
-            let data = &image.data;
-            scope.spawn(move || {
-                let y0 = band * rows_per;
-                for (row_i, dest_row) in dest.chunks_exact_mut(width * stride).enumerate() {
-                    let src = &data[(y0 + row_i) * width * 4..][..width * 4];
-                    convert_row(src, dest_row);
-                }
-            });
         }
     });
 }

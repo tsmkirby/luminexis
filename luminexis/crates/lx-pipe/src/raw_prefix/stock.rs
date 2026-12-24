@@ -452,6 +452,24 @@ fn render(
     } else {
         None
     };
+    let mut spare = Vec::new();
+    let mut current = Vec::new();
+    if presence.is_none() {
+        if let Some(cache) = cache.as_deref_mut() {
+            for instance in history.order().entries() {
+                if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
+                    continue;
+                }
+                if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
+                    continue;
+                }
+                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                current.push((instance.clone(), hash));
+            }
+            let keys: Vec<_> = current.iter().map(|(_, hash)| *hash).collect();
+            spare = cache.retain_stages(&keys);
+        }
+    }
     let (roi, mut src, mut in_lab) = if let Some(frame) = later_hit {
         if let Some(dimensions_cached) = cache.as_deref().and_then(|cache| cache.cached_dimensions()) {
             dimensions = dimensions_cached;
@@ -495,6 +513,7 @@ fn render(
             masks.as_mut(),
             if raster { Some(&working_profile) } else { camera_profile.as_ref() },
             presence.as_deref_mut(),
+            &mut spare,
             |_, _, _| {},
             |name, frame| {
                 observe(name, &frame.pixels);
@@ -523,7 +542,9 @@ fn render(
                 );
             }
             observe("colorin", &lab);
-            drop(camera);
+            if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(camera.pixels) {
+                spare.push(buf);
+            }
             Arc::new(lab)
         };
         (roi, pixels, in_lab)
@@ -564,24 +585,11 @@ fn render(
         }
     }
     let mut resume_stage = None;
-    if presence.is_none() {
-        if let Some(cache) = cache.as_deref_mut() {
-            let mut current = Vec::new();
-            for instance in history.order().entries() {
-                if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
-                    continue;
-                }
-                if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
-                    continue;
-                }
-                let hash = super::cache::stage_hash(history, fit_key, instance)?;
-                current.push(hash);
-                if let Some(frame) = cache.cached_stage(hash) {
-                    resume_stage = Some((instance.clone(), frame));
-                }
+    if let Some(cache) = cache.as_deref() {
+        for (instance, hash) in current {
+            if let Some(frame) = cache.cached_stage(hash) {
+                resume_stage = Some((instance, frame));
             }
-            // A drag can create hundreds of distinct hashes for a single stage.
-            cache.retain_stages(&current);
         }
     }
     let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone());
@@ -628,17 +636,18 @@ fn render(
         };
         if needs_lab != in_lab {
             let convert_started = Instant::now();
-            src = Arc::new(if needs_lab {
-                let mut lab = vec![0.0; src.len()];
-                lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, src.as_slice(), &mut lab);
-                observe("working-to-lab", &lab);
-                lab
+            let mut converted = super::overwrite_buffer(&mut spare, src.len());
+            if needs_lab {
+                lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, &src, &mut converted);
+                observe("working-to-lab", &converted);
             } else {
-                let mut rgb = vec![0.0; src.len()];
-                lab_to_working_into(src.as_slice(), &mut rgb);
-                observe("lab-to-working", &rgb);
-                rgb
-            });
+                lab_to_working_into(&src, &mut converted);
+                observe("lab-to-working", &converted);
+            }
+            let retired = std::mem::replace(&mut src, Arc::new(converted));
+            if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(retired) {
+                spare.push(buf);
+            }
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
                 eprintln!(
                     "lx-pipe stage {} {}x{} {:.2} ms",
@@ -706,9 +715,13 @@ fn render(
             }
             continue;
         }
-        if output.len() != src.len() {
-            output.clear();
-            output.resize(src.len(), 0.0);
+        // The export Lab return below needs no RGB destination.
+        if operation != "colorout" || export.is_none() {
+            output = match operation {
+                "channelmixerrgb" | "sigmoid" | "colorbalancergb" | "colorout" =>
+                    super::overwrite_buffer(&mut spare, src.len()),
+                _ => vec![0.0; src.len()],
+            };
         }
         match operation {
             "channelmixerrgb" => {
@@ -726,7 +739,6 @@ fn render(
                     threshold: f32::from_bits(word(bytes, 8)),
                 };
                 // The shipped kernel leaves the interior fourth lane unwritten.
-                output.fill(0.0);
                 lx_op_sharpen::process(
                     &lx_op_sharpen::commit(&params),
                     src.as_slice(),
@@ -957,7 +969,10 @@ fn render(
                 }).map_err(|error| error.to_string())?;
             }
         }
-        src = Arc::new(std::mem::take(&mut output));
+        let retired = std::mem::replace(&mut src, Arc::new(std::mem::take(&mut output)));
+        if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(retired) {
+            spare.push(buf);
+        }
         observe(operation, src.as_slice());
         if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
             eprintln!(

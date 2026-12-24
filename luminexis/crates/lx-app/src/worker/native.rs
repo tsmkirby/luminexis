@@ -18,7 +18,11 @@ pub(super) struct Document {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let start = Instant::now();
         let source = Arc::new(open_source(path)?);
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!("lx-native open_source={:?}", start.elapsed());
+        }
         Self::from_source(source)
     }
 
@@ -55,10 +59,6 @@ impl Document {
             frame.info.prefix_renders = prefix;
         }
         frame
-    }
-
-    fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
-        Ok(Arc::unwrap_or_clone(self.render_cached_stock_shared(history, fit)?))
     }
 
     fn render_cached_stock_shared(
@@ -120,14 +120,23 @@ impl Document {
         if self.uses_mask_history(state)? {
             self.applier.apply_history(&mut self.history, state)?;
             let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
-            let mut image = self.render_cached_stock(&history, fit)?;
-            if sharpen.active() {
-                image = sharpen.develop(&image, self.scale(&image), grade);
+            let stock = self.render_cached_stock_shared(&history, fit)?;
+            let image = if sharpen.active() {
+                sharpen.develop(&stock, self.scale(&stock), grade)
             } else if !grade.is_identity() {
-                let mut data = vec![0.0; image.data.len()];
-                lx_grade::process(&image.data, &mut data, &grade);
-                image.data = data;
-            }
+                let mut data = vec![0.0; stock.data.len()];
+                lx_grade::process(&stock.data, &mut data, &grade);
+                ImageF32 { w: stock.w, h: stock.h, channels: stock.channels, data }
+            } else {
+                return if defringe {
+                    let corrected = crate::masks::apply_defringe(
+                        &stock, state, self.scale(&stock), &mut Default::default(),
+                    )?;
+                    Ok(PhotoFrame::native(corrected, Some(stock)))
+                } else {
+                    Ok(PhotoFrame::native_shared(stock, None))
+                };
+            };
             if defringe {
                 let corrected = crate::masks::apply_defringe(
                     &image, state, self.scale(&image), &mut Default::default(),
@@ -235,6 +244,24 @@ impl Document {
     }
 
     pub fn canvas(
+        &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        if let Err(error) = crate::library_viewport::poll_shared_device() {
+            log_cpu_fallback("Fit device", &error);
+            return self.frame(state, q, lut, fit);
+        }
+        let result = self.canvas_on_device(hybrid, gpu, state, q, lut, fit);
+        // A loss during submission can leave an apparently valid texture.
+        // Discard it and replay this same revision using the CPU.
+        if let Err(error) = crate::library_viewport::check_shared_device() {
+            log_cpu_fallback("Fit device", &error);
+            return self.frame(state, q, lut, fit);
+        }
+        result
+    }
+
+    fn canvas_on_device(
         &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
@@ -769,6 +796,7 @@ impl Document {
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        let gpu = gpu.filter(|_| crate::library_viewport::check_shared_device().is_ok());
         let baseline = self.baseline.clone();
         // Alt preview is a Develop overlay. Export always writes the image.
         let exported = state.map(|state| state.clone().with_sharpening_preview(None));

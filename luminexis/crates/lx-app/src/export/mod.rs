@@ -99,10 +99,16 @@ pub fn publish(
                 error
             }
         })?;
+        let sync_start = std::time::Instant::now();
         temporary.as_file().sync_all().map_err(|error| crate::errors::export_io(error, &path))?;
         check_cancelled(cancelled)?;
         match temporary.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => {
+                if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                    eprintln!("lx-export sync_publish={:?}", sync_start.elapsed());
+                }
+                return Ok(path);
+            }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(crate::errors::export_io(error.error, &path).into()),
         }

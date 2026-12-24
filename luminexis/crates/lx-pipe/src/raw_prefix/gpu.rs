@@ -413,14 +413,18 @@ pub fn mixer_analysis_settings(
     ))
 }
 
-/// Offscreen GPU render of the supported Bayer histories. The CPU frames serve
-/// as the reference for qualifying this route.
+/// Offscreen render with explicit CPU routing for unqualified geometries.
+/// Other device or history failures propagate to the caller.
 pub fn render_gpu(
     pipe: &mut GpuPipe,
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
+    if let Some(reason) = cpu_geometry(source, history)? {
+        eprintln!("render_gpu backend=cpu fallback={reason}");
+        return stock::render_stock(source, history, fit);
+    }
     render_gpu_with_mosaic(pipe, source, history, fit, None, false, NativeGpuDisplay::default(), true)
 }
 
@@ -520,6 +524,18 @@ pub fn prepare_gpu(
     prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None)
 }
 
+// Never publish an unverified device texture. Readback-only callers can use
+// stock directly. Develop and Export need their own complete CPU tails.
+fn cpu_geometry(source: &RawSource, history: &History) -> Result<Option<&'static str>, String> {
+    if source.input.filters == 9 {
+        return Ok(Some("X-Trans demosaic requires CPU parity path"));
+    }
+    if history.effective(&Instance::base("rotatepixels")).map_err(|e| e.to_string())?.enabled {
+        return Ok(Some("rotatepixels requires CPU ROI planning"));
+    }
+    Ok(None)
+}
+
 fn prepare_gpu_with_mosaic(
     pipe: &mut GpuPipe,
     source: &RawSource,
@@ -529,6 +545,9 @@ fn prepare_gpu_with_mosaic(
     gpu_masks: bool,
     exact: Option<(u32, u32, f32)>,
 ) -> Result<(), String> {
+    if let Some(reason) = cpu_geometry(source, history)? {
+        return Err(reason.into());
+    }
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
         history
@@ -602,19 +621,20 @@ fn prepare_gpu_with_mosaic(
     }
 
     let mut geometry = Geometry::commit(source, history, [call.width as u32, call.height as u32], false)?;
-    let crop_changes = geometry.crop.is_some()
+    let planned_crop = geometry.crop.is_some()
         && (geometry.after_crop.width != geometry.after_flip.width
             || geometry.after_crop.height != geometry.after_flip.height);
-    // CPU Fit crop demosaics the planned camera window. Bayer export-fit can
-    // follow that ROI; X-Trans and rotate still take the full-frame late scale.
+    // Plan the same sensor window at unity as at Fit. Cropping after
+    // RCD changes its border neighbourhood and the highlights reduction.
     let fitting = fit.is_some() || exact.is_some();
-    let planned_crop_fit = fitting && crop_changes && geometry.rotate.is_none() && input.filters != 9;
-    let late_fit = fitting && (geometry.rotate.is_some() || (crop_changes && !planned_crop_fit));
+    if planned_crop && demo.demosaicing_method != demosaic::method::RCD {
+        return Err("planned GPU crop requires RCD demosaic".into());
+    }
     let output = if let Some((width, height, scale)) = exact {
         let mut output = demosaic::Roi::new(0, 0, i64::from(width), i64::from(height));
         output.scale = scale;
         output
-    } else if late_fit || planned_crop_fit {
+    } else if planned_crop {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
             fit,
@@ -622,7 +642,7 @@ fn prepare_gpu_with_mosaic(
     } else {
         super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?
     };
-    let planned_camera = if planned_crop_fit {
+    let planned_camera = if planned_crop {
         let output_roi = lx_op_finalscale::Roi::new(
             0, 0, output.width as i32, output.height as i32, output.scale,
         );
@@ -634,13 +654,11 @@ fn prepare_gpu_with_mosaic(
     };
     let (width, height, scale) = if let Some(camera) = planned_camera {
         (camera.width, camera.height, camera.scale)
-    } else if late_fit {
-        (geometry.after_crop.width, geometry.after_crop.height, 1.0)
     } else {
         (output.width as i32, output.height as i32, output.scale)
     };
 
-    let crop = if planned_crop_fit {
+    let crop = if planned_crop {
         None
     } else {
         geometry.crop.map(|(data, pipe_kind)| {
@@ -655,15 +673,21 @@ fn prepare_gpu_with_mosaic(
     let options = NativeOptions {
         orientation: geometry.flip.unwrap_or(0),
         crop,
-        finalscale: late_fit.then_some((
-            lx_op_finalscale::Roi::new(0, 0, output.width as i32, output.height as i32, output.scale),
-            lx_op_finalscale::Interpolator::FRESH_CONFIG,
-        )),
+        finalscale: None,
         gamma: Default::default(),
     };
 
-    let camera_key = cache_hash(history, fit, through_camera)?;
-    let prefix_key = cache_hash(history, fit, through_crop)?;
+    // Exact Lab export passes no Fit box. Its dimensions and isotropic
+    // scale must still distinguish both checkpoints from a full Develop.
+    let roi_key = |key| match exact {
+        None => key,
+        Some((w, h, scale)) => {
+            let key = super::hash::mix_u64(key, (u64::from(w) << 32) | u64::from(h));
+            super::hash::mix_u64(key, u64::from(scale.to_bits()))
+        }
+    };
+    let camera_key = roi_key(cache_hash(history, fit, |op| through_camera(op) || op == "crop")?);
+    let prefix_key = roi_key(cache_hash(history, fit, through_crop)?);
     let reuse = mosaic.as_ref().and_then(|buffer| buffer.as_ref()).is_some()
         && pipe.native_source_ready()
         && pipe.native_camera_key() == camera_key;
@@ -699,7 +723,7 @@ fn prepare_gpu_with_mosaic(
         .map_err(map_error)?;
     if let Some(camera) = planned_camera {
         pipe.set_native_bayer_export_fit(camera).map_err(map_error)?;
-    } else if !late_fit && (fitting || effective("lens")?.enabled) {
+    } else if fitting || effective("lens")?.enabled {
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
     }

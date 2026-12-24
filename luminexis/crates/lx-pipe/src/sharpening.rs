@@ -145,7 +145,10 @@ impl Sharpening {
             None
         };
         let usm = p.needs_usm(output).then(|| {
-            let mut sharpened = lab.to_vec();
+            // The USM kernel leaves interior alpha untouched. Composition
+            // restores it from Lab, but the direct USM return needs it now.
+            let direct = output == Output::Image && p.detail == 0.0 && p.masking == 0.0;
+            let mut sharpened = if direct { lab.to_vec() } else { vec![0.0; lab.len()] };
             lx_op_sharpen::process(
                 &lx_op_sharpen::commit(&p.usm),
                 lab,
@@ -181,7 +184,7 @@ impl Sharpening {
             width,
             height,
             output,
-            usm.as_deref(),
+            usm,
             capture.as_ref(),
             mask.as_deref(),
         )
@@ -277,16 +280,18 @@ impl Committed {
         width: usize,
         height: usize,
         output: Output,
-        usm: Option<&[f32]>,
+        usm: Option<Vec<f32>>,
         capture: Option<&(Vec<f32>, Vec<f32>)>,
         mask: Option<&[f32]>,
     ) -> Vec<f32> {
-        let mut result = lab.to_vec();
+        let has_usm = usm.is_some();
+        let mut result = usm.unwrap_or_else(|| vec![0.0; lab.len()]);
         lx_par::par_bands_mut(&mut result, 4, 1_024, |i0, band| {
             for (local, pixel) in band.chunks_exact_mut(4).enumerate() {
                 let i = i0 + local;
-                let original = pixel[0];
-                let unsharp = usm.map_or(original, |u| u[4 * i]);
+                let original = lab[4 * i];
+                let unsharp = if has_usm { pixel[0] } else { original };
+                pixel[1..].copy_from_slice(&lab[4 * i + 1..4 * i + 4]);
                 let m = mask.map_or(1.0, |m| m[i]);
                 let sharpened = capture.map_or(unsharp, |(start, end)| {
                     let (x, y) = (i % width, i / width);
@@ -352,4 +357,13 @@ fn scharr_luminance(lab: &[f32], w: usize, h: usize) -> Vec<f32> {
         }
     });
     gradient
+}
+
+#[test]
+fn compose_reuses_usm_luminance_but_restores_lab_and_alpha() {
+    let controls = Sharpening::default().commit(1.0);
+    let lab = [50.0, -3.0, 2.0, 0.75, 60.0, 5.0, 6.0, 0.25];
+    let usm = vec![51.0, 0.0, 0.0, 0.0, 59.0, 0.0, 0.0, 0.0];
+    let result = controls.compose(&lab, 2, 1, Output::Image, Some(usm), None, Some(&[1.0, 0.0]));
+    assert_eq!(result, [51.0, -3.0, 2.0, 0.75, 60.0, 5.0, 6.0, 0.25]);
 }

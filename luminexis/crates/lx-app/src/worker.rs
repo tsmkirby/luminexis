@@ -70,6 +70,15 @@ fn native_adjustments(state: &SemanticState) -> bool {
         || crate::masks::native::needed(&state.mask_layers)
 }
 
+/// Region replay replaces crop and bypasses the finishing passes.
+pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
+    !native_adjustments(state)
+        && !crate::masks::active(&state.mask_layers)
+        && !crate::masks::has_defringe(state)
+        && !sharpen::Edit::new(state).active()
+        && state.live_grade().is_identity()
+}
+
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
 pub fn fit_px() -> u32 {
     std::env::var("LX_FIT_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(FIT)
@@ -1231,17 +1240,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
-                        // A region replay replaces crop and bypasses the finishing
-                        // passes. Keep the full graph for edits it cannot represent.
                         let view = view.filter(|_| {
-                            doc.source.metadata.orientation <= 0
-                                && !state.geometry().changes_pixels()
-                                && !crate::masks::active(&state.mask_layers)
-                                && !crate::masks::native::needed(&state.mask_layers)
-                                && !crate::masks::has_defringe(&state)
-                                && !lx_semantic::presence::active(&state)
-                                && !sharpen::Edit::new(&state).active()
-                                && state.live_grade().is_identity()
+                            doc.source.metadata.orientation <= 0 && detail_region_eligible(&state)
                         });
                         let (photo, region) = if let Some(view) = view {
                             let (photo, region) = doc.develop_view(gpu.as_mut(), &state, view)?;
