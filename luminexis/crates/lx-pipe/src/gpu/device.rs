@@ -157,7 +157,10 @@ impl Core {
         }).map(|_| ()).map_err(|error| {
             let message = format!("GPU poll failed: {error}");
             if let Some(fault) = &self.poll_fault {
-                fault.lock().unwrap().get_or_insert_with(|| message.clone());
+                fault
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get_or_insert_with(|| message.clone());
             }
             GpuError::Message(message)
         })

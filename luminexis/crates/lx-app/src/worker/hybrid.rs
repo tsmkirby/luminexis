@@ -188,7 +188,11 @@ impl PhotoFrame {
         self.linear
             .get_or_init(|| {
                 if let Some(fill) = &self.gpu_fill {
-                    let read = fill.lock().unwrap().take().expect("first linear read");
+                    let read = fill
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                        .expect("first linear read");
                     return read();
                 }
                 if let Some(guide) = &self.mask_guide {
@@ -379,6 +383,23 @@ impl Hybrid {
         self.incompatible_split = false;
         self.taps = 0;
         self.uploads = 0;
+    }
+
+    /// Drop GPU pipes and mark the hybrid path unusable after a lost device.
+    /// CPU Fit caches stay so a replayed job can finish on the CPU.
+    pub(super) fn abandon_gpu(&mut self, reason: &str) {
+        self.gpu_fault = Some(reason.to_owned());
+        if let Some(task) = self.preparing.take() {
+            let _ = task.join();
+        }
+        self.pipe = None;
+        self.analysis = None;
+        self.prefix = None;
+        self.mask_gpu = None;
+        self.sharpen_full_pipe = None;
+        self.sharpen_full_uploaded = false;
+        self.present_texture = false;
+        self.mapped = None;
     }
 
     fn presence_pipe_available(&mut self, state: &SemanticState) -> bool {
@@ -871,6 +892,7 @@ impl Hybrid {
         if std::env::var("LX_GPU").as_deref() == Ok("off") { return None; }
         Some(std::thread::spawn(|| {
             let start = Instant::now();
+            let started = crate::library_viewport::catch_shared_gpu(|| {
             let shared = crate::library_viewport::engine_core();
             let has_shared = shared.is_some();
             let mut core = match shared { Some(core) => core, None => lx_pipe::gpu::Core::headless()? };
@@ -889,6 +911,11 @@ impl Hybrid {
                 eprintln!("P522 GPU startup and pipelines {:?}", start.elapsed());
             }
             pipe
+            });
+            match started {
+                Ok(pipe) => pipe,
+                Err(error) => Err(lx_pipe::gpu::GpuError::Message(error)),
+            }
         }))
     }
 
@@ -905,6 +932,9 @@ impl Hybrid {
     }
 
     fn ensure_pipe(&mut self) -> Result<bool, String> {
+        if self.gpu_fault.is_some() || crate::library_viewport::check_shared_device().is_err() {
+            return Ok(false);
+        }
         if self.pipe.is_none() {
             self.prepare_grade();
             let Some(task) = self.preparing.take() else { return Ok(false) };

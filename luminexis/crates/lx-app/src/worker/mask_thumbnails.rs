@@ -41,6 +41,10 @@ fn needs_photo(layers: &[Layer]) -> bool {
 }
 
 impl Thumbnails {
+    pub(super) fn abandon_gpu(&mut self) {
+        self.gpu = None;
+    }
+
     pub(super) fn render(
         &mut self,
         image: Arc<ImageF32>,
@@ -82,7 +86,7 @@ impl Thumbnails {
             .collect();
         let mut encoded = vec![0; photo.len()];
         display::encode_pixels(&photo, 4, lut, &mut encoded);
-        if self.gpu.is_none() {
+        if self.gpu.is_none() && crate::library_viewport::check_shared_device().is_ok() {
             self.gpu = crate::library_viewport::engine_core().map(Gpu::new);
         }
         let planes = self.coverage.planes(&image, layers, rendered);

@@ -21,6 +21,7 @@ LUMINEXIS is GPL-3.0-or-later. Everything reused is recorded here.
 | GreyCard capture sharpening, v0.14.1 (`4fe2c50b310b6c896c76380f814ad97fb576f827`) | `ports/lx-op-sharpen/src/capture.rs`, `luminexis/crates/lx-pipe/src/gpu/capture_sharpen.wgsl` | GPL-3.0-or-later | From [GreyCard](https://github.com/jessolmstead/greycard) `greycard-core/src/develop/{sharpen,dual,sum}.rs`. GreyCard credits RawTherapee's capture sharpening and detail blend, copyright 2019 Ingo Weyrich. The WGSL kernel follows the ported tiled CPU reference. |
 | GreyCard defringe, v0.14.1 | `ports/lx-gc-defringe` | GPL-3.0-or-later | From [GreyCard](https://github.com/jessolmstead/greycard), `greycard-core/src/develop/{defringe,dual,sum}.rs` and `greycard-core/src/color.rs`. GreyCard credits RawTherapee's `PF_correct_RT`, copyright 2008–2010 Emil Martinec, with optimizations by Ingo Weyrich in 2013 and 2018. |
 | `winresource` 0.1.34 | `luminexis/crates/lx-app/build.rs` (Windows build only) | MIT | Embeds the Windows `.exe` icon and version resource. Not used on macOS, which supplies the bundle icon from the approved artwork. |
+| Slint FemtoVG renderer 1.19.1, patched copy | `luminexis/vendor/i-slint-renderer-femtovg` | GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0 | Unmodified licence files kept. Local change: catch a lost-device panic in the wgpu draw and skip that frame. Carried forward by re-applying the same wrap on a newer Slint renderer crate. |
 
 ChromaScope's FiveK-derived Retoucher looks are research-only and are not shipped.
 

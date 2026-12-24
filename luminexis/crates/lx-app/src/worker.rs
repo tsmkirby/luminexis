@@ -402,10 +402,12 @@ impl Worker {
         } else if let Some(mut core) = crate::library_viewport::engine_core() {
             // Loupe and zoom still use the shared renderer with LX_GPU=off.
             std::thread::spawn(move || {
-                let cache = crate::pipeline_cache::Cache::open(&core);
-                core.pipeline_cache = cache.as_ref().map(|cache| cache.gpu.clone());
-                crate::loupe::prepare_renderers(core);
-                if let Some(cache) = cache { cache.save(); }
+                let _ = crate::library_viewport::catch_shared_gpu(|| {
+                    let cache = crate::pipeline_cache::Cache::open(&core);
+                    core.pipeline_cache = cache.as_ref().map(|cache| cache.gpu.clone());
+                    crate::loupe::prepare_renderers(core);
+                    if let Some(cache) = cache { cache.save(); }
+                });
             });
         }
     }
@@ -420,6 +422,50 @@ impl Worker {
 
 fn pack_fit((w, h): FitBounds) -> u64 { (u64::from(w) << 32) | u64::from(h) }
 fn unpack_fit(value: u64) -> FitBounds { ((value >> 32) as u32, value as u32) }
+
+fn abandon_lost_gpu(
+    gpu: &mut Option<native_gpu::PreparedGpu>,
+    hybrid: &mut Hybrid,
+    document: &mut Option<native::Document>,
+    mask_thumbnails: &mut mask_thumbnails::Thumbnails,
+    reason: &str,
+) {
+    native::log_cpu_fallback("Worker device", reason);
+    *gpu = None;
+    hybrid.abandon_gpu(reason);
+    if let Some(doc) = document.as_mut() {
+        doc.abandon_gpu();
+    }
+    mask_thumbnails.abandon_gpu();
+}
+
+/// One guard at the worker job boundary. A panic with an unusable shared
+/// device latches the loss, drops GPU caches, and replays the same job on
+/// the CPU. A panic with a healthy device is resumed.
+macro_rules! gpu_job {
+    ($gpu:ident, $hybrid:ident, $document:ident, $mask_thumbnails:ident, $body:expr) => {{
+        let mut recovered = false;
+        loop {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
+                Ok(value) => break value,
+                Err(payload) => match crate::library_viewport::poll_shared_device() {
+                    Err(error) if !recovered => {
+                        recovered = true;
+                        abandon_lost_gpu(
+                            &mut $gpu,
+                            &mut $hybrid,
+                            &mut $document,
+                            &mut $mask_thumbnails,
+                            &error,
+                        );
+                        continue;
+                    }
+                    _ => std::panic::resume_unwind(payload),
+                },
+            }
+        }
+    }};
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -994,38 +1040,46 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _ = reply.send(edited_thumbnail(&path, edge, &state));
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
-                    let result = if loaded_path.as_ref() == Some(&path) {
-                        if let Some(doc) = document.as_mut() {
-                            doc.export_opened(
-                                state.as_deref(),
-                                &settings,
-                                gpu.as_mut().map(|gpu| &mut gpu.pipe),
-                            )
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        if loaded_path.as_ref() == Some(&path) {
+                            if let Some(doc) = document.as_mut() {
+                                doc.export_opened(
+                                    state.as_deref(),
+                                    &settings,
+                                    gpu.as_mut().map(|gpu| &mut gpu.pipe),
+                                )
+                            } else {
+                                native::Document::export(&path, state.as_deref(), &settings)
+                            }
                         } else {
                             native::Document::export(&path, state.as_deref(), &settings)
                         }
-                    } else {
-                        native::Document::export(&path, state.as_deref(), &settings)
-                    };
+                    });
                     let _ = reply.send(result);
                 }
                 Req::SlideshowFrame(request) => {
-                    let result = request.render(|path, state, settings| {
-                        native::Document::export(&path, state, settings)
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        request.render(|path, state, settings| {
+                            native::Document::export(&path, state, settings)
+                        })
                     });
                     let _ = request.reply.send(result);
                 }
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = tone_mask(&frame.linear(), control);
                     if rev == range_rev.load(Ordering::Relaxed) {
-                        let texture = full_range_texture(&pixels, bounds);
+                        let texture = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                            full_range_texture(&pixels, bounds)
+                        });
                         let _ = tx.send(Msg::ToneMask { rev, pixels, texture });
                     }
                 }
                 Req::ColourMask { rev, frame, weights } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = colour_mask(&frame.linear(), &weights);
                     if rev == range_rev.load(Ordering::Relaxed) {
-                        let texture = full_range_texture(&pixels, bounds);
+                        let texture = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                            full_range_texture(&pixels, bounds)
+                        });
                         let _ = tx.send(Msg::ColourMask { rev, pixels, texture });
                     }
                 }
@@ -1034,19 +1088,21 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
                     let started = Instant::now();
-                    let result = (|| {
-                        let doc = document.as_mut().ok_or("No photo")?;
-                        if !crate::controller::same_edit(&main_state, &request.baseline) {
-                            return Err("Stale advice".into());
-                        }
-                        let q = RenderReq { rev, full: true };
-                        let mut frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
-                        if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
-                            request.target = request.baseline.clone();
-                            frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
-                        }
-                        request.measure(frame)
-                    })();
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        (|| {
+                            let doc = document.as_mut().ok_or("No photo")?;
+                            if !crate::controller::same_edit(&main_state, &request.baseline) {
+                                return Err("Stale advice".into());
+                            }
+                            let q = RenderReq { rev, full: true };
+                            let mut frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
+                            if request.skin.as_ref().is_some_and(|screen| !harmony::accepts_skin(screen, &frame.pixels)) {
+                                request.target = request.baseline.clone();
+                                frame = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.target, q, &lut, bounds)?;
+                            }
+                            request.measure(frame)
+                        })()
+                    });
                     if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
                         eprintln!("P481 amount {amount} completed in {:?}", started.elapsed());
                     }
@@ -1071,32 +1127,34 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     };
                     let started = current();
                     let result = if started {
-                        Some((|| {
-                            let doc = document.as_mut().ok_or("No photo")?;
-                            if !crate::controller::same_edit(&main_state, &request.baseline) {
-                                return Err("Stale advice".into());
-                            }
-                            let q = RenderReq { rev, full: true };
-                            if request.verify_baseline {
+                        Some(gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                            (|| {
+                                let doc = document.as_mut().ok_or("No photo")?;
+                                if !crate::controller::same_edit(&main_state, &request.baseline) {
+                                    return Err("Stale advice".into());
+                                }
+                                let q = RenderReq { rev, full: true };
+                                if request.verify_baseline {
+                                    if !current() {
+                                        return Err("Superseded advice".into());
+                                    }
+                                    let actual = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.baseline, q, &lut, bounds)?;
+                                    request.measurement = crate::instruments::measure_harmony(&actual.pixels)
+                                        .ok_or("could not measure the baseline render")?;
+                                    request.pixels = actual.pixels;
+                                }
                                 if !current() {
                                     return Err("Superseded advice".into());
                                 }
-                                let actual = doc.fit_readback(&mut hybrid, gpu.as_mut(), &request.baseline, q, &lut, bounds)?;
-                                request.measurement = crate::instruments::measure_harmony(&actual.pixels)
-                                    .ok_or("could not measure the baseline render")?;
-                                request.pixels = actual.pixels;
-                            }
-                            if !current() {
-                                return Err("Superseded advice".into());
-                            }
-                            let source = doc.ungraded(&request.baseline, Some(bounds))?;
-                            if !current() {
-                                return Err("Superseded advice".into());
-                            }
-                            harmony::solve(&request, &source, None, &lut, &current, |state| {
-                                doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
-                            })
-                        })())
+                                let source = doc.ungraded(&request.baseline, Some(bounds))?;
+                                if !current() {
+                                    return Err("Superseded advice".into());
+                                }
+                                harmony::solve(&request, &source, None, &lut, &current, |state| {
+                                    doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
+                                })
+                            })()
+                        }))
                     } else {
                         None
                     };
@@ -1109,11 +1167,13 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     }
                 }
                 Req::Variants { rev, states } => {
-                    let Some(doc) = document.as_mut() else { continue };
+                    if document.is_none() { continue; }
                     for (tile, state) in states.iter().enumerate() {
                         if strip_rev.load(Ordering::Relaxed) != rev { break; }
-                        let result = doc.fit_readback(&mut hybrid, gpu.as_mut(), state, RenderReq { rev, full: true }, &lut, bounds)
-                            .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) });
+                        let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                            document.as_mut().unwrap().fit_readback(&mut hybrid, gpu.as_mut(), state, RenderReq { rev, full: true }, &lut, bounds)
+                                .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) })
+                        });
                         if strip_rev.load(Ordering::Relaxed) != rev { break; }
                         let _ = tx.send(Msg::Variant { rev, tile, result });
                     }
@@ -1154,7 +1214,25 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
-                        let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)?;
+                        let frame = {
+                            let mut recovered = false;
+                            loop {
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)
+                                })) {
+                                    Ok(frame) => break frame,
+                                    Err(payload) => match crate::library_viewport::poll_shared_device() {
+                                        Err(error) if !recovered => {
+                                            recovered = true;
+                                            abandon_lost_gpu(&mut gpu, &mut hybrid, &mut document, &mut mask_thumbnails, &error);
+                                            doc.abandon_gpu();
+                                            continue;
+                                        }
+                                        _ => std::panic::resume_unwind(payload),
+                                    },
+                                }
+                            }
+                        }?;
                         let early_harmony = initial_harmony
                             .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
                             .and_then(|(rev, selection)| {
@@ -1192,8 +1270,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     if let Some(request) = early_request { pending.push(Req::Harmony(Box::new(request))); }
                 }
                 Req::Before => {
-                    if let Some(doc) = document.as_mut() {
-                        let result = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds);
+                    if document.is_some() {
+                        let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                            document.as_mut().unwrap().canvas(&mut hybrid, gpu.as_mut(), &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds)
+                        });
                         let _ = tx.send(match result {
                             Ok(frame) => { before_fit = Some(bounds); Msg::Before { fit: bounds, frame } }
                             Err(error) => Msg::Failed(error),
@@ -1228,7 +1308,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         pending.push(Req::Loupe { token, state, view });
                         continue;
                     }
-                    let result = (|| {
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
                         let doc = document.as_mut().ok_or("Open a photo first")?;
@@ -1264,7 +1345,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             );
                         }
                         Ok((texture, photo, region))
-                    })();
+                    })()
+                    });
                     let _ = tx.send(Msg::Loupe { token, result });
                 }
                 Req::MixerAuto(request) => {
@@ -1281,7 +1363,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     if Some(q) != newest {
                         continue; // cancelled above
                     }
-                    let Some(doc) = document.as_mut() else { continue };
+                    if document.is_none() { continue; }
                     // Guarantee progress under continuous input. After yielding
                     // once, complete the newest coalesced frame unconditionally.
                     // A mouse sample is not a reason to throw away a live
@@ -1292,14 +1374,17 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         if q.full { edits.begin() } else { commits.begin() }
                     });
                     let started = Instant::now();
-                    let result = (|| {
-                        if before_fit.is_some_and(|cached| cached != bounds) {
-                            let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
-                            before_fit = Some(bounds);
-                            let _ = tx.send(Msg::Before { fit: bounds, frame });
-                        }
-                        doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
-                    })();
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        (|| {
+                            let doc = document.as_mut().ok_or("No photo")?;
+                            if before_fit.is_some_and(|cached| cached != bounds) {
+                                let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
+                                before_fit = Some(bounds);
+                                let _ = tx.send(Msg::Before { fit: bounds, frame });
+                            }
+                            doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
+                        })()
+                    });
                     finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
                     if trace_fit {
                         let now = Instant::now();
@@ -1318,7 +1403,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
             }
         }
         if let Some((revision, frame, layers)) = thumbnail_request {
-            let thumbnails = mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut);
+            let thumbnails = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut)
+            });
             let _ = tx.send(Msg::MaskThumbnails { revision, thumbnails });
         }
     }

@@ -151,8 +151,8 @@ pub struct AmountRequest {
 }
 
 impl AmountRequest {
-    pub(super) fn measure(self, frame: Frame) -> Result<VerifiedHarmony, String> {
-        measure_preview(self.relationship, self.before, self.target, frame.pixels)
+    pub(super) fn measure(&self, frame: Frame) -> Result<VerifiedHarmony, String> {
+        measure_preview(self.relationship, self.before, self.target.clone(), frame.pixels)
     }
 }
 

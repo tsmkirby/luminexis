@@ -252,7 +252,7 @@ impl Controller {
                     }
                 };
                 map.places = std::mem::take(&mut earth.places);
-                map.viewport = Some(Viewport::new(core, earth));
+                map.viewport = crate::library_viewport::catch_shared_gpu(|| Viewport::new(core, earth)).ok();
             } else {
                 state.set_data_message("Map needs the shared wgpu renderer.".into());
             }
@@ -444,10 +444,13 @@ impl Controller {
         let Some(viewport) = viewport else {
             return false;
         };
-        match Image::try_from(viewport.render(camera, size, markers, selection)) {
+        match crate::library_viewport::catch_shared_gpu(|| viewport.render(camera, size, markers, selection))
+            .map_err(|error| error)
+            .and_then(|texture| Image::try_from(texture).map_err(|error| format!("{error:?}")))
+        {
             Ok(image) => state.set_frame(image),
             Err(error) => {
-                state.set_data_message(format!("Map viewport: {error:?}").into());
+                state.set_data_message(format!("Map viewport: {error}").into());
                 return false;
             }
         }

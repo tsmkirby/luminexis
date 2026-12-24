@@ -45,11 +45,19 @@ impl PreparedGpu {
     }
 
     pub fn start(cache_dir: PathBuf, use_cache: bool) -> JoinHandle<Result<Self, String>> {
-        thread::spawn(move || Self::open(cache_dir, true, use_cache))
+        thread::spawn(move || {
+            crate::library_viewport::catch_shared_gpu(|| Self::open(cache_dir, true, use_cache))
+                .unwrap_or_else(Err)
+        })
     }
 
     pub fn start_vulkan(cache_dir: PathBuf) -> JoinHandle<Result<Self, String>> {
-        thread::spawn(move || Self::open_with(cache_dir, true, true, true, Core::headless_vulkan))
+        thread::spawn(move || {
+            crate::library_viewport::catch_shared_gpu(|| {
+                Self::open_with(cache_dir, true, true, true, Core::headless_vulkan)
+            })
+            .unwrap_or_else(Err)
+        })
     }
 }
 

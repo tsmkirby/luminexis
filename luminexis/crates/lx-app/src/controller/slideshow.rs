@@ -284,7 +284,14 @@ impl Controller {
             size: [0; 2],
             was_fullscreen,
             saved_edits: Some(saved_edits),
-            compositor: Compositor::new(core),
+            compositor: match crate::library_viewport::catch_shared_gpu(|| Compositor::new(core)) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    view.set_message(error.into());
+                    view.set_playing(false);
+                    return;
+                }
+            },
             prefetch: Prefetch::default(),
             last_frame: None,
         });
@@ -396,13 +403,15 @@ impl Controller {
             view.set_caption_text(session.prefetch.ready[&caption].caption.as_str().into());
             view.set_slide_number(caption as i32 + 1);
         }
-        if let Some(texture) = session.compositor.present(
-            size,
-            &current.texture,
-            &incoming.texture,
-            progress,
-            backdrop,
-        ) {
+        if let Ok(Some(texture)) = crate::library_viewport::catch_shared_gpu(|| {
+            session.compositor.present(
+                size,
+                &current.texture,
+                &incoming.texture,
+                progress,
+                backdrop,
+            )
+        }) {
             view.set_frame(
                 Image::try_from(texture).expect("slideshow uses a Slint-compatible texture"),
             );

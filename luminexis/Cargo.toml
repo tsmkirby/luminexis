@@ -13,4 +13,9 @@ publish = false
 [profile.release.package.lx-op-colorbalancergb]
 codegen-units = 1
 
+# P8-40: catch a lost-device panic inside FemtoVG's wgpu draw so the window
+# can drop that frame and continue on the CPU. See vendor/i-slint-renderer-femtovg.
+[patch.crates-io]
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
+
 

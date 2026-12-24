@@ -14,9 +14,15 @@ struct Device {
     fault: Arc<Mutex<Option<String>>>,
     info: wgpu::AdapterInfo,
 }
+fn lock_fault(fault: &Mutex<Option<String>>) -> std::sync::MutexGuard<'_, Option<String>> {
+    // A panic on another GPU thread can poison this std Mutex. Recover the
+    // guard so later paints and worker jobs still see the latched loss.
+    fault.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 impl Device {
     fn check(&self) -> Result<(), String> {
-        match self.fault.lock().unwrap().as_ref() {
+        match lock_fault(&self.fault).as_ref() {
             Some(error) => Err(error.clone()),
             None => Ok(()),
         }
@@ -83,14 +89,14 @@ fn open_adapter(
     let errors = fault.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         eprintln!("Library GPU fault: {error}");
-        *errors.lock().unwrap() = Some(error.to_string());
+        *lock_fault(&errors) = Some(error.to_string());
     }));
     let lost = fault.clone();
     device.set_device_lost_callback(move |reason, message| {
         // Destroyed is also reported for an explicitly invalidated live
         // device. During normal teardown the flag simply dies with Device.
         let error = format!("Device lost: {reason:?}: {message}");
-        lost.lock().unwrap().get_or_insert(error);
+        lock_fault(&lost).get_or_insert(error);
     });
     eprintln!("Library GPU: {:?}, {:?}", adapter.get_info(), features);
     Ok((
@@ -191,7 +197,7 @@ pub(crate) fn poll_shared_device() -> Result<(), String> {
     if let Some(gpu) = GUI_DEVICE.get() {
         gpu.check()?;
         if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
-            gpu.fault.lock().unwrap().get_or_insert_with(|| error.to_string());
+            lock_fault(&gpu.fault).get_or_insert_with(|| error.to_string());
         }
         gpu.check()?;
         // The device-lost callback waits for work in flight, but the device is
@@ -204,7 +210,7 @@ pub(crate) fn poll_shared_device() -> Result<(), String> {
             mapped_at_creation: true,
         });
         if let Err(error) = probe.get_mapped_range_mut(..) {
-            gpu.fault.lock().unwrap().get_or_insert_with(|| format!("Device lost: {error}"));
+            lock_fault(&gpu.fault).get_or_insert_with(|| format!("Device lost: {error}"));
         }
         gpu.check()?;
     }
@@ -216,7 +222,27 @@ pub(crate) fn check_shared_device() -> Result<(), String> {
 }
 
 pub(crate) fn has_shared_device() -> bool {
-    GUI_DEVICE.get().is_some()
+    GUI_DEVICE.get().is_some_and(|gpu| gpu.check().is_ok())
+}
+
+/// Run GPU work that may panic after the shared device is lost. A panic with
+/// an unusable device latches the loss and returns that error. A panic with a
+/// healthy device is resumed, so a real bug is still reported.
+pub(crate) fn catch_shared_gpu<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            if let Err(error) = poll_shared_device() {
+                Err(error)
+            } else {
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+}
+
+fn lock_mailbox<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
@@ -315,16 +341,23 @@ impl Viewport {
                 let mut renderer = Renderer::new(gpu);
                 renderer.gpu.check()?;
                 loop {
-                    let mut next = input.0.lock().unwrap();
+                    let mut next = lock_mailbox(&input.0);
                     while next.is_none() && !stop.load(std::sync::atomic::Ordering::Acquire) {
-                        next = input.1.wait(next).unwrap();
+                        next = input.1.wait(next).unwrap_or_else(|poisoned| poisoned.into_inner());
                     }
                     if stop.load(std::sync::atomic::Ordering::Acquire) {
                         return Ok(());
                     }
                     let scene = next.take().unwrap();
                     drop(next);
-                    let frame = renderer.render(scene, readback)?;
+                    let frame = match catch_shared_gpu(|| renderer.render(scene, readback)) {
+                        Ok(Ok(frame)) => frame,
+                        Ok(Err(error)) => return Err(error),
+                        Err(error) => {
+                            let _ = tx.send(Err(error));
+                            return Ok(());
+                        }
+                    };
                     if tx.send(Ok(frame)).is_err() {
                         return Ok(());
                     }
@@ -342,7 +375,7 @@ impl Viewport {
         }
     }
     pub fn submit(&self, scene: Scene) {
-        *self.pending.0.lock().unwrap() = Some(scene);
+        *lock_mailbox(&self.pending.0) = Some(scene);
         self.pending.1.notify_one();
     }
 }
@@ -351,7 +384,7 @@ impl Drop for Viewport {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         {
-            let _guard = self.pending.0.lock().unwrap();
+            let _guard = lock_mailbox(&self.pending.0);
             self.pending.1.notify_one();
         }
         if let Some(worker) = self.worker.take() {

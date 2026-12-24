@@ -40,6 +40,13 @@ impl Document {
         (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
     }
 
+    /// Drop GPU-resident caches after a lost device. CPU caches stay, so the
+    /// replayed job can finish without touching the dead mosaic buffer.
+    pub(super) fn abandon_gpu(&mut self) {
+        self.gpu_cache = Default::default();
+        self.mask_base = None;
+    }
+
     /// darktable's white-balance menu for this image: the camera's own presets and its daylight gains.
     pub fn wb_menu(&self) -> lx_pipe::wb_menu::WbMenuData {
         lx_pipe::wb_menu::menu(&self.source)
@@ -255,14 +262,30 @@ impl Document {
             log_cpu_fallback("Fit device", &error);
             return self.frame(state, q, lut, fit);
         }
-        let result = self.canvas_on_device(hybrid, gpu, state, q, lut, fit);
+        // wgpu's create_buffer_init panics when a mapped upload fails after
+        // the device is lost. Catch that so this worker can replay on the CPU.
+        let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.canvas_on_device(hybrid, gpu, state, q, lut, fit)
+        }));
         // A loss during submission can leave an apparently valid texture.
         // Discard it and replay this same revision using the CPU.
-        if let Err(error) = crate::library_viewport::check_shared_device() {
-            log_cpu_fallback("Fit device", &error);
-            return self.frame(state, q, lut, fit);
+        let lost = crate::library_viewport::poll_shared_device();
+        match painted {
+            Ok(result) => {
+                if let Err(error) = lost {
+                    log_cpu_fallback("Fit device", &error);
+                    return self.frame(state, q, lut, fit);
+                }
+                result
+            }
+            Err(payload) => {
+                if let Err(error) = lost {
+                    log_cpu_fallback("Fit device", &error);
+                    return self.frame(state, q, lut, fit);
+                }
+                std::panic::resume_unwind(payload)
+            }
         }
-        result
     }
 
     fn canvas_on_device(

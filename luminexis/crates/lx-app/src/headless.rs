@@ -304,15 +304,29 @@ impl GpuHeadless {
         let start = Instant::now();
         let mut completion_wait = Duration::ZERO;
         if !crate::software_present::lost() {
-            let result = self.window.renderer.render_to_texture(&self.output);
-            if crate::library_viewport::check_shared_device().is_ok() {
-                result.map_err(|e| e.to_string())?;
-                let wait = Instant::now();
-                self.core.wait();
-                completion_wait = wait.elapsed();
+            // The patched FemtoVG renderer catches a lost-device panic and
+            // returns. Poll afterwards so this frame can fall through to CPU.
+            let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.window.renderer.render_to_texture(&self.output)
+            }));
+            let lost_now = crate::library_viewport::poll_shared_device().is_err();
+            match painted {
+                Ok(Ok(())) if !lost_now => {
+                    let wait = Instant::now();
+                    self.core.wait();
+                    completion_wait = wait.elapsed();
+                }
+                Ok(Err(error)) if !lost_now => return Err(error.to_string()),
+                Ok(_) => {}
+                Err(payload) if lost_now || crate::software_present::lost() => {
+                    let _ = payload;
+                }
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         }
-        if crate::library_viewport::check_shared_device().is_err() {
+        if crate::library_viewport::check_shared_device().is_err()
+            || crate::software_present::lost()
+        {
             let (w, h) = self.window.size.get();
             self.software.borrow_mut().draw(&self.ui, w as usize, h as usize);
         }

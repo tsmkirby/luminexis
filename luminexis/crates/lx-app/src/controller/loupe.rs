@@ -406,7 +406,7 @@ impl Controller {
             if l.zoom_renderer.is_none() {
                 if lens::prepared_zoom().is_none() {
                     if let Some(core) = crate::library_viewport::engine_core() {
-                        lens::prepare_renderers(core);
+                        let _ = crate::library_viewport::catch_shared_gpu(|| lens::prepare_renderers(core));
                     }
                 }
                 let Some(renderer) = lens::prepared_zoom() else { return; };
@@ -415,12 +415,15 @@ impl Controller {
             let clipping = ui.get_clipping_on() && !ui.get_before_view() && state.sharpening_preview().is_none();
             let key = (token, rect, size, clipping);
             if l.zoom_draw != Some(key) {
-                match l
-                    .zoom_renderer
-                    .as_ref()
-                    .unwrap()
-                    .render_zoom(&source, size, rect, clipping)
-                    .and_then(|t| slint::Image::try_from(t).map_err(|e| format!("{e:?}")))
+                match crate::library_viewport::catch_shared_gpu(|| {
+                    l.zoom_renderer
+                        .as_ref()
+                        .unwrap()
+                        .render_zoom(&source, size, rect, clipping)
+                })
+                .map_err(|error| error)
+                .and_then(|result| result)
+                .and_then(|t| slint::Image::try_from(t).map_err(|e| format!("{e:?}")))
                 {
                     Ok(image) => {
                         ui.set_zoom_image(image);
@@ -450,12 +453,15 @@ impl Controller {
                     };
                     let key = (frame.token, before_rect, size);
                     if l.before_draw != Some(key) {
-                        if let Ok(image) = l
-                            .zoom_renderer
-                            .as_ref()
-                            .unwrap()
-                            .render_zoom(&frame.texture, size, before_rect, false)
-                            .and_then(|t| slint::Image::try_from(t).map_err(|e| format!("{e:?}")))
+                        if let Ok(image) = crate::library_viewport::catch_shared_gpu(|| {
+                            l.zoom_renderer
+                                .as_ref()
+                                .unwrap()
+                                .render_zoom(&frame.texture, size, before_rect, false)
+                        })
+                        .map_err(|error| error)
+                        .and_then(|result| result)
+                        .and_then(|t| slint::Image::try_from(t).map_err(|e| format!("{e:?}")))
                         {
                             ui.set_zoom_before_image(image);
                             ui.set_zoom_before_ready(true);
@@ -503,12 +509,15 @@ impl Controller {
             let Some(renderer) = lens::prepared_loupe() else { return; };
             l.renderer = Some(renderer);
         }
-        match l
-            .renderer
-            .as_ref()
-            .unwrap()
-            .render(&source, at, placement.diameter, clipping, ui.get_surround())
-            .and_then(|texture| slint::Image::try_from(texture).map_err(|e| format!("{e:?}")))
+        match crate::library_viewport::catch_shared_gpu(|| {
+            l.renderer
+                .as_ref()
+                .unwrap()
+                .render(&source, at, placement.diameter, clipping, ui.get_surround())
+        })
+        .map_err(|error| error)
+        .and_then(|result| result)
+        .and_then(|texture| slint::Image::try_from(texture).map_err(|e| format!("{e:?}")))
         {
             Ok(image) => {
                 ui.set_loupe_image(image);

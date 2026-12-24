@@ -94,13 +94,16 @@ The GPU drag row uses software window presentation; the pipeline-only figures ar
 Losing the graphics card while it still has work queued could crash the next window repaint. The loss is now seen before every
 repaint and the window switches to CPU painting. The new test fails without the fix; with it, it passed 10 of 10 runs on each engine.
 
+A failure in the middle of a repaint or of a background job (zoom, mask, Texture, export) is now survived too (P8-40): the lost frame is
+dropped, the job runs again on the CPU and later edits still render and save. The Slint renderer is a patched copy (`luminexis/vendor`).
+Not proven: a real window on a real driver reset, Linux and macOS, and a loss that lands inside the export upload itself.
+
 **Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
 - CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
 - The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.
 - A continuous CPU drag in a 5760x3240 window shows 4.4 updates a second; on the GPU the 45 MP file shows 17 to 18.
 - RAW demosaic (RCD) on the CPU was 183 / 335 ms against 113 / 186 when last measured.
 - Memory of a GPU export is still far above the CPU export's.
-- A graphics card failure is survived before and between paints. One that strikes inside a running draw can still close the app.
 - Two Phase One IIQ "Sv2" files do not open; rawspeed itself does not support the format.
 - Fujifilm X-Trans and rotated Fuji sensors still render on the CPU in Develop (P8-35, working in its own branch, being tested).
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.

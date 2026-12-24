@@ -511,14 +511,20 @@ impl Workspace {
             })
             .unwrap_or_default();
         if self.viewport.is_none() {
-            self.viewport = crate::library_viewport::engine_core().map(Viewport::new);
+            self.viewport = crate::library_viewport::engine_core().and_then(|core| {
+                crate::library_viewport::catch_shared_gpu(|| Viewport::new(core)).ok()
+            });
         }
         let gpu = self
             .viewport
             .as_ref()
             .filter(|_| crate::library_viewport::check_shared_device().is_ok());
         let image = gpu
-            .and_then(|gpu| Image::try_from(gpu.render(size, &self.dots, &nodes)).ok())
+            .and_then(|gpu| {
+                crate::library_viewport::catch_shared_gpu(|| gpu.render(size, &self.dots, &nodes))
+                    .ok()
+                    .and_then(|texture| Image::try_from(texture).ok())
+            })
             .unwrap_or_else(|| color_viewport::software(size, &self.dots, &nodes));
         view.set_wheel(image);
         self.wheel_key = Some((size, selected));
