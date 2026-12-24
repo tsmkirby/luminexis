@@ -221,6 +221,101 @@ fn camera_exif_respects_metadata_modes() {
 }
 
 #[test]
+fn oversized_maker_note_still_exports_a_jpeg() {
+    use exif::{Exif, Ifd, Value};
+    use image::ImageDecoder;
+
+    // A Pentax 645D, Phase One and Leaf source each carry a verbatim maker note
+    // far larger than a JPEG APP1 segment. darktable rewrites the note through
+    // Exiv2 and exports; the export must not fail on a note that cannot fit.
+    let folder = scratch();
+    let source = folder.path().join("pentax.pef");
+    let note = vec![0x5au8; 102_400];
+    fs::write(
+        &source,
+        Exif {
+            image: Ifd::from([(
+                0x010f,
+                Value {
+                    kind: 2,
+                    bytes: b"PENTAX\0".to_vec(),
+                },
+            )]),
+            interop: Ifd::new(),
+            photo: Ifd::from([
+                (0x927c, Value { kind: 7, bytes: note.clone() }),
+                (
+                    0x829a,
+                    Value {
+                        kind: 5,
+                        bytes: [1u32, 125].into_iter().flat_map(u32::to_ne_bytes).collect(),
+                    },
+                ),
+            ]),
+            gps: Ifd::new(),
+        }
+        .packet(true),
+    )
+    .unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let image = ImageF32 {
+        w: 8,
+        h: 8,
+        channels: 4,
+        data: vec![0.25; 8 * 8 * 4],
+    };
+    let mut settings = Settings {
+        destination: folder.path().into(),
+        format: Format::Jpeg {
+            quality: 95,
+            subsampling: JpegSubsampling::S444,
+        },
+        ..Settings::default()
+    };
+    for mode in [MetadataMode::All, MetadataMode::None] {
+        settings.metadata = mode;
+        let output = publish(
+            &image,
+            &icc,
+            &settings,
+            &Metadata::default(),
+            &source,
+            1,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let encoded = fs::read(&output).unwrap();
+        assert_eq!(&encoded[..2], b"\xff\xd8");
+        // Every APP1 segment is at most 65,533 bytes including its length field.
+        let mut pos = 2;
+        let mut exif_segments = 0;
+        while encoded[pos] == 0xff && encoded[pos + 1] != 0xda {
+            let length = usize::from(u16::from_be_bytes([encoded[pos + 2], encoded[pos + 3]]));
+            assert!(length <= 65_535, "APPn length {length}");
+            if encoded[pos + 1] == 0xe1 && encoded[pos + 4..pos + 10] == *b"Exif\0\0" {
+                exif_segments += 1;
+            }
+            pos += 2 + length;
+        }
+        assert_eq!(exif_segments, usize::from(mode == MetadataMode::All));
+        let mut jpeg =
+            image::codecs::jpeg::JpegDecoder::new(BufReader::new(fs::File::open(&output).unwrap()))
+                .unwrap();
+        assert_eq!(jpeg.dimensions(), (8, 8));
+        if mode == MetadataMode::All {
+            let packet = jpeg.exif_metadata().unwrap().unwrap();
+            // The rest of the camera metadata survives; only the note is dropped.
+            assert!(packet.windows(7).any(|bytes| bytes == b"PENTAX\0"));
+            assert!(!packet.windows(64).any(|bytes| bytes.iter().all(|b| *b == 0x5a)));
+        }
+    }
+    assert_eq!(hash(&source), before);
+}
+
+#[test]
 fn catalogue_gps_replaces_and_can_remove_camera_gps() {
     use exif::{Exif, Ifd, Value};
     let folder = scratch();

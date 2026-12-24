@@ -52,7 +52,7 @@ pub(super) fn write(
             const EXIF_ID: &[u8] = b"Exif\0\0";
             const XMP_ID: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
             let exif = camera_exif
-                .map(|exif| exif.packet(false))
+                .map(|exif| exif.packet_within(false, super::exif::JPEG_EXIF_BUDGET))
                 .or_else(|| metadata.exif(settings.metadata))
                 .map(|data| [EXIF_ID, &data].concat());
             let xmp = xmp.map(|data| [XMP_ID, data.as_bytes()].concat());
