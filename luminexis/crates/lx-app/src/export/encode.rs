@@ -101,7 +101,12 @@ pub(super) fn write(
                 png::BitDepth::Eight
             };
             let mut encoder = png::Encoder::with_info(&mut writer, info)?;
-            encoder.set_compression(png::Compression::Fast);
+            // darktable 5.6.2 uses libpng's default deflate level (Z_DEFAULT_COMPRESSION
+            // = 6) with per-row Sub filtering. Fast/fdeflate wrote files 21.9% larger
+            // on a 24 MP export; the default level is 0.976x darktable's size.
+            encoder.set_compression(png::Compression::Default);
+            encoder.set_filter(png::FilterType::Sub);
+            encoder.set_adaptive_filter(png::AdaptiveFilterType::NonAdaptive);
             let mut encoder = encoder.write_header()?;
             let exif = camera_exif
                 .map(|exif| exif.packet(false))
@@ -367,7 +372,7 @@ fn jpeg_options(quality: u8, subsampling: JpegSubsampling, ppi: u16) -> EncodeOp
     }
 }
 
-fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
+pub(super) fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
     pack_tiff(image, u8_sample)
 }
 

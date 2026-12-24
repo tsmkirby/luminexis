@@ -221,6 +221,59 @@ fn camera_exif_respects_metadata_modes() {
 }
 
 #[test]
+fn png_uses_darktable_compression_not_fast() {
+    // darktable's PNG writer leaves libpng at its default deflate level with Sub
+    // filtering. The previous Fast/fdeflate setting produced files 21.9% larger
+    // than darktable on a 24 MP export, so guard the setting through file size.
+    let folder = scratch();
+    let source = folder.path().join("gradient.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let (w, h) = (512u32, 384u32);
+    let image = ImageF32 {
+        w,
+        h,
+        channels: 4,
+        data: (0..w * h)
+            .flat_map(|i| {
+                let x = (i % w) as f32 / w as f32;
+                let y = (i / w) as f32 / h as f32;
+                [x * 0.8 + y * 0.1, y * 0.7, (x + y) * 0.4, 0.0]
+            })
+            .collect(),
+    };
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let settings = Settings {
+        destination: folder.path().into(),
+        format: Format::Png { sixteen_bit: false },
+        metadata: MetadataMode::None,
+        ..Settings::default()
+    };
+    let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &cancelled)
+        .unwrap();
+    let ours = fs::metadata(&output).unwrap().len();
+    // Same pixels through the Fast/fdeflate setting the encoder used before.
+    let rgb = super::encode::pack_rgb8(&image);
+    let mut fast = Vec::new();
+    let mut encoder = png::Encoder::new(&mut fast, w, h);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&rgb).unwrap();
+    writer.finish().unwrap();
+    assert!(
+        (ours as f64) < fast.len() as f64 * 0.9,
+        "PNG {ours} bytes vs {} at the Fast setting: compression setting regressed",
+        fast.len()
+    );
+    assert_eq!(before, hash(&source));
+}
+
+#[test]
 fn oversized_maker_note_still_exports_a_jpeg() {
     use exif::{Exif, Ifd, Value};
     use image::ImageDecoder;
