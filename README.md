@@ -180,8 +180,10 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Library:**
   - an Import window for folders, files and memory cards, with verified copying and in-process metadata reading;
   - culling and filters;
-  - copy, paste and sync of edits across photos, as in Lightroom.
-- **Export:** JPEG, TIFF and PNG rendered on the GPU, carrying the camera's EXIF, maker notes and XMP.
+  - copy, paste and sync of edits across photos, as in Lightroom, including Texture, Clarity and Dehaze. Crop can be
+    included too, and is unticked by default.
+- **Export:** JPEG, TIFF and PNG rendered on the GPU, carrying the camera's EXIF, maker notes and XMP. PNG and compressed
+  TIFF files are smaller than darktable's and are written faster (PNG many times faster).
 - **Workspaces:** Color, Print and Slideshow (the Map is hidden for now).
 - **Saved edits:** every photo's full edit history is kept in the app's own catalogue. Undo, redo and branches
   survive restarts.
@@ -189,14 +191,14 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - photos are opened read-only, and nothing is written next to them;
   - a local crash log (never uploaded);
   - catalogue backups before upgrades;
-  - a GPU fallback to the CPU.
+  - a fallback to the CPU if the graphics card fails while you are editing.
 
 **In progress:**
-- **Interactive speed in Develop.** Individual modules are faster than darktable's, but in the app as a whole, adjusting
-  sliders, touch editing and zooming are not yet as fast as darktable. The cause is the code that runs the modules,
-  which was written new instead of ported. Two fixes are being built and will be tested side by side:
-  - a faithful port of darktable's pixelpipe (its caching, invalidation and region handling);
-  - our own pipeline, reworked to operate the way darktable's does.
+- **Interactive speed in Develop.** The pipeline has been reworked to operate the way darktable's does. Slider drags are
+  about three times faster than before, exports three to four times faster, and most heavy operations need less memory.
+  On the graphics card a slider follows the pointer at up to 125 updates a second in a normal window (RTX 4090). Still behind
+  darktable: most slider drags when running on the CPU only, and the first zoom to 100% on the graphics card.
+  Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on).
 
