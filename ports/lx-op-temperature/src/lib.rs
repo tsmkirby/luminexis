@@ -139,6 +139,26 @@ pub fn process_rgba(d: &Data, input: &[f32], output: &mut [f32]) -> usize {
     px
 }
 
+/// Bayer coefficients repeat every two sites within each row. Preserve
+/// the full eight-row CFA phase (temperature.c:588-616).
+pub fn process_bayer_in_place(d: &Data, filters: u32, width: usize, pixels: &mut [f32]) {
+    if width == 0 { return; }
+    par_bands_mut(pixels, width, 4, |y0, band| {
+        for (y, row) in band.chunks_mut(width).enumerate() {
+            let a = d.coeffs[fc(filters, y0 + y, 0)];
+            let b = d.coeffs[fc(filters, y0 + y, 1)];
+            let mut pairs = row.chunks_exact_mut(2);
+            for pair in &mut pairs {
+                pair[0] *= a;
+                pair[1] *= b;
+            }
+            if let [last] = pairs.into_remainder() {
+                *last *= a;
+            }
+        }
+    });
+}
+
 /// Bayer mosaic path (temperature.c:588).
 pub fn process_bayer(
     d: &Data,
@@ -240,6 +260,18 @@ pub fn daylight_fallback(candidate: Option<[f32; 3]>, seed: [f32; 4]) -> [f32; 4
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_place_bayer_matches_all_row_phases_and_odd_tails() {
+        let d = Data { coeffs: [1.21, 1.0, 2.43, 0.93], preset: 2 };
+        for width in [1, 16, 259] {
+            let mut pixels: Vec<_> = (0..width * 73).map(|i| i as f32 / 128.0).collect();
+            let mut expected = vec![0.0; pixels.len()];
+            process_bayer(&d, 0x1b4e_93c6, width, &pixels, &mut expected);
+            process_bayer_in_place(&d, 0x1b4e_93c6, width, &mut pixels);
+            assert_eq!(expected, pixels);
+        }
+    }
 
     #[test]
     fn cpu_multiplies_alpha_lane() {

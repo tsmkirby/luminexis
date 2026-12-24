@@ -35,6 +35,15 @@ impl Drop for Walk {
     }
 }
 
+/// Snapshot the caller's walk for parallel strips. Workers must not consult
+/// their own thread-local state or inherit unrelated generations.
+pub(crate) fn strip_cancelled() -> impl Fn() -> bool + Sync {
+    let active = ACTIVE.with_borrow(Clone::clone);
+    move || active.as_ref().is_some_and(|(generation, start)| {
+        generation.0.load(Ordering::Relaxed) != *start
+    })
+}
+
 pub fn superseded_here() -> bool {
     ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|(generation, start)| {
         generation.0.load(Ordering::Relaxed) != *start

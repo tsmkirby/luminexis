@@ -45,7 +45,7 @@ fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
             loupe: Some([ui.get_loupe_photo_x().clamp(0.0, 1.0), ui.get_loupe_photo_y().clamp(0.0, 1.0)]),
             center: [0.5, 0.5],
             scale: 1.0,
-            stage: [crate::worker::LOUPE_PIXELS as f32; 2],
+            stage: [ui.get_loupe_size().max(1) as f32; 2],
         });
     }
     let scale = ui.get_device_scale().max(0.1);
@@ -336,7 +336,7 @@ impl Controller {
                 && match (&frame.region, wanted_visible) {
                     (None, _) => true,
                     (Some(_), None) => false,
-                    (Some(region), Some(visible)) => !ui.get_loupe_active() && region.contains(visible),
+                    (Some(region), Some(visible)) => !(ui.get_zoomed() && ui.get_loupe_active()) && region.contains(visible),
                 }
         };
         let full_ready = l.source.as_ref().is_some_and(|f| f.region.is_none() && same_frame(&f.state, &state))
@@ -363,11 +363,9 @@ impl Controller {
                 ui.set_loupe_status("Detail unavailable".into());
             } else {
                 ui.set_loupe_status("Loading detail…".into());
-                let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
-                // Keep a full prefetch running when the requested view
-                // would just restart the same full graph (e.g. sharpening).
-                let region = wanted_view.filter(|_| crate::worker::detail_region_eligible(&state));
-                if cpu && region.is_some() && ui.get_zoomed() && !ui.get_loupe_active()
+                let region = wanted_view.filter(|_| crate::worker::detail_region_eligible(&state)
+                    && !(ui.get_zoomed() && ui.get_loupe_active()));
+                if region.is_some()
                     && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())
                 {
                     self.worker.detail.bump();
@@ -376,13 +374,7 @@ impl Controller {
                 if l.pending.is_none() && crate::library_viewport::has_shared_device() {
                     l.serial += 1;
                     let token = l.serial;
-                    let request_view = if ui.get_loupe_active() {
-                        None
-                    } else if ui.get_zoomed() && (cpu || ui.get_detail_width() > 0) {
-                        region
-                    } else {
-                        None
-                    };
+                    let request_view = region;
                     l.pending = Some((token, state.clone(), request_view));
                     let _ = self.worker.tx.send(Req::Loupe {
                         token,
@@ -514,7 +506,15 @@ impl Controller {
             }
         }
         let Some(placement) = placement else { return };
-        let at = [ui.get_loupe_photo_x(), ui.get_loupe_photo_y()];
+        let mut at = [ui.get_loupe_photo_x(), ui.get_loupe_photo_y()];
+        if let Some(region) = source_region {
+            for axis in 0..2 {
+                let full = region.extent[axis] as f32;
+                let origin = (region.norm[axis] * full).round();
+                let size = (region.norm[axis + 2] * full).round();
+                at[axis] = ((at[axis] * full).floor() - origin + 0.5) / size;
+            }
+        }
         let clipping = ui.get_clipping_on() && !ui.get_before_view() && state.sharpening_preview().is_none();
         let key = (token, at, placement.diameter, clipping, ui.get_surround());
         if l.draw == Some(key) {

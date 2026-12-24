@@ -164,20 +164,8 @@ impl Sharpening {
             return usm.expect("nonzero Amount requests unsharp mask");
         }
         let capture = p.needs_capture(output).then(|| {
-            let mut start = vec![0.0; width * height];
-            lx_par::par_bands_mut(&mut start, 1, 4_096, |i0, band| {
-                for (i, dst) in band.iter_mut().enumerate() {
-                    *dst = capture_input(lab[(i0 + i) * 4], p.capture.pedestal());
-                }
-            });
-            let end = capture::deconvolve_full_blend(
-                &start,
-                width,
-                height,
-                &p.capture.kernel(None),
-                &p.capture,
-            );
-            (start, end)
+            debug_assert!(p.capture.stop_early && p.capture.iterations == 2);
+            p.capture.kernel(None).try_into().expect("three-tap capture kernel")
         });
         p.compose(
             lab,
@@ -185,7 +173,7 @@ impl Sharpening {
             height,
             output,
             usm,
-            capture.as_ref(),
+            capture,
             mask.as_deref(),
         )
     }
@@ -281,44 +269,79 @@ impl Committed {
         height: usize,
         output: Output,
         usm: Option<Vec<f32>>,
-        capture: Option<&(Vec<f32>, Vec<f32>)>,
+        capture: Option<[f32; 3]>,
         mask: Option<&[f32]>,
     ) -> Vec<f32> {
         let has_usm = usm.is_some();
         let mut result = usm.unwrap_or_else(|| vec![0.0; lab.len()]);
-        lx_par::par_bands_mut(&mut result, 4, 1_024, |i0, band| {
-            for (local, pixel) in band.chunks_exact_mut(4).enumerate() {
-                let i = i0 + local;
-                let original = lab[4 * i];
-                let unsharp = if has_usm { pixel[0] } else { original };
-                pixel[1..].copy_from_slice(&lab[4 * i + 1..4 * i + 4]);
-                let m = mask.map_or(1.0, |m| m[i]);
-                let sharpened = capture.map_or(unsharp, |(start, end)| {
-                    let (x, y) = (i % width, i / width);
-                    let at = |x, y| lab[4 * (y * width + x)];
-                    let fine = ((original - at(x.saturating_sub(1), y))
-                        + (original - at((x + 1).min(width - 1), y)))
-                        + ((original - at(x, y.saturating_sub(1)))
-                            + (original - at(x, (y + 1).min(height - 1))));
-                    let gain = 0.25 + (2.0 * (end[i] / start[i] - 1.0).abs()).min(0.75);
-                    unsharp + (self.detail * self.usm.amount) * ((0.25 * fine) * gain)
-                });
-                let masked = if m == 1.0 || sharpened.to_bits() == original.to_bits() {
-                    sharpened
-                } else if m == 0.0 {
-                    original
-                } else {
-                    original + m * (sharpened - original)
-                };
-                pixel[0] = match output {
-                    Output::Image => masked,
-                    Output::Amount => masked.clamp(0.0, 100.0),
-                    Output::Radius => (4.0 * m * (unsharp - original).abs()).min(100.0),
-                    Output::Detail => (4.0 * (masked - original).abs()).min(100.0),
-                    Output::Masking => 100.0 * m,
-                };
-                if output != Output::Image {
-                    pixel[1..3].fill(0.0);
+        let pedestal = self.capture.pedestal();
+        let row = width * 4;
+        let mut bands: Vec<_> = result.chunks_mut(row * capture::BLOCK).collect();
+        lx_par::par_bands_mut(&mut bands, 1, 1, |first, jobs| {
+            for (offset, band) in jobs.iter_mut().enumerate() {
+                let y0 = (first + offset) * capture::BLOCK;
+                let rows = band.len() / row;
+                for x0 in (0..width).step_by(capture::BLOCK) {
+                    let cols = capture::BLOCK.min(width - x0);
+                    let skip = output == Output::Image && mask.is_some_and(|m| {
+                        (0..rows).all(|dy| {
+                            let at = (y0 + dy) * width + x0;
+                            m[at..at + cols].iter().all(|&v| v == 0.0)
+                        })
+                    });
+                    if skip {
+                        for dy in 0..rows {
+                            let at = dy * row + x0 * 4;
+                            let src = y0 * row + at;
+                            band[at..at + cols * 4].copy_from_slice(&lab[src..src + cols * 4]);
+                        }
+                        continue;
+                    }
+                    let mut write = |dx: usize, dy: usize, pair: Option<(f32, f32)>| {
+                        let i = (y0 + dy) * width + x0 + dx;
+                        let at = dy * row + (x0 + dx) * 4;
+                        let pixel = &mut band[at..at + 4];
+                        let original = lab[4 * i];
+                        let unsharp = if has_usm { pixel[0] } else { original };
+                        pixel[1..].copy_from_slice(&lab[4 * i + 1..4 * i + 4]);
+                        let m = mask.map_or(1.0, |m| m[i]);
+                        let sharpened = pair.map_or(unsharp, |(start, end)| {
+                            let (x, y) = (x0 + dx, y0 + dy);
+                            let at = |x, y| lab[4 * (y * width + x)];
+                            let fine = ((original - at(x.saturating_sub(1), y))
+                                + (original - at((x + 1).min(width - 1), y)))
+                                + ((original - at(x, y.saturating_sub(1)))
+                                    + (original - at(x, (y + 1).min(height - 1))));
+                            let gain = 0.25 + (2.0 * (end / start - 1.0).abs()).min(0.75);
+                            unsharp + (self.detail * self.usm.amount) * ((0.25 * fine) * gain)
+                        });
+                        let masked = if m == 1.0 || sharpened.to_bits() == original.to_bits() {
+                            sharpened
+                        } else if m == 0.0 {
+                            original
+                        } else {
+                            original + m * (sharpened - original)
+                        };
+                        pixel[0] = match output {
+                            Output::Image => masked,
+                            Output::Amount => masked.clamp(0.0, 100.0),
+                            Output::Radius => (4.0 * m * (unsharp - original).abs()).min(100.0),
+                            Output::Detail => (4.0 * (masked - original).abs()).min(100.0),
+                            Output::Masking => 100.0 * m,
+                        };
+                        if output != Output::Image {
+                            pixel[1..3].fill(0.0);
+                        }
+                    };
+                    if let Some(k) = capture {
+                        capture::develop_block(width, height, x0, y0, k, pedestal,
+                            |i| capture_input(lab[i * 4], pedestal),
+                            |x, y, a, b| write(x, y, Some((a, b))));
+                    } else {
+                        for y in 0..rows {
+                            for x in 0..cols { write(x, y, None); }
+                        }
+                    }
                 }
             }
         });

@@ -12,7 +12,16 @@ use lx_rawspeed::{Error, ErrorKind, Result};
 
 use super::{RawInput, RawPixels, decode_cr3, decode_foveon, decode_rawspeed};
 
+// Decodes can have identical dimensions, defaults and history. Identity must
+// survive moves and cannot be the address of a recyclable allocation.
+fn next_source_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct RawSource {
+    pub(crate) cache_id: u64,
     pub input: RawInput,
     pub metadata: ImageMetadata,
     export_highlight_override: Option<f32>,
@@ -43,6 +52,7 @@ impl RawSource {
                 orientation: lx_op_flip::exif_to_flip_bits(i32::from(exif_orientation)),
                 ..Default::default()
             },
+            cache_id: next_source_id(),
             export_highlight_override: None,
             lens_data: None,
             raster_profile: icc,
@@ -71,6 +81,7 @@ impl RawSource {
             target_geometry: defaults.target_geometry,
         });
         self.lens_data = Some((database, embedded));
+        self.cache_id = next_source_id();
         Ok(())
     }
 
@@ -114,6 +125,7 @@ impl RawSource {
                 input_profile_type: Some(lx_op_colorin::ProfileKind::StandardMatrix as i32),
                 ..Default::default()
             },
+            cache_id: next_source_id(),
             export_highlight_override: None,
             lens_data: None,
             raster_profile: None,
@@ -180,6 +192,7 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
     Ok(RawSource {
         input,
         metadata,
+        cache_id: next_source_id(),
         export_highlight_override,
         lens_data: None,
         raster_profile: None,

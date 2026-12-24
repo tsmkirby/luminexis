@@ -571,6 +571,19 @@ pub fn process_into(
     render_pixels(input, out, w, &pipe);
 }
 
+/// Prepare the same pixel kernel once for an outer parallel strip walk.
+/// Each call consumes a packed run of independent RGBA pixels.
+pub fn strip_processor<'a>(
+    committed: &'a Committed, profile: &WorkProfile,
+) -> impl Fn(&[f32], &mut [f32]) + Sync + 'a + use<'a> {
+    let pipe = pipe_from(committed, profile);
+    move |input, output| {
+        assert_eq!(input.len(), output.len());
+        assert_eq!(input.len() % 4, 0);
+        render_row(input, output, &pipe);
+    }
+}
+
 /// One-thread stage times for the bench. Not the shipped `process` path:
 /// each stage is timed over the whole frame, serially, so the three pixel
 /// figures add up to one pass and the LUT build is separate.

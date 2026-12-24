@@ -75,8 +75,9 @@ pub fn threads() -> usize {
 }
 
 fn band_len(count: usize, min_count: usize) -> Option<usize> {
+    if count <= min_count { return None; }
     let workers = threads();
-    if workers <= 1 || count <= min_count {
+    if workers <= 1 {
         None
     } else {
         Some((count / (workers * 4)).max(1))

@@ -70,12 +70,11 @@ fn native_adjustments(state: &SemanticState) -> bool {
         || crate::masks::native::needed(&state.mask_layers)
 }
 
-/// Region replay replaces crop and bypasses the finishing passes.
+/// Window replay supports capture sharpening with its full processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
     !native_adjustments(state)
         && !crate::masks::active(&state.mask_layers)
         && !crate::masks::has_defringe(state)
-        && !sharpen::Edit::new(state).active()
         && state.live_grade().is_identity()
 }
 
@@ -162,8 +161,9 @@ impl DetailRegion {
     pub fn contains(&self, visible: [f32; 4]) -> bool {
         let [x, y, w, h] = self.norm;
         let [vx, vy, vw, vh] = visible;
-        vx >= x - 1e-4 && vy >= y - 1e-4
-            && vx + vw <= x + w + 1e-4 && vy + vh <= y + h + 1e-4
+        let eps = 2.0 * f32::EPSILON;
+        vx >= x - eps && vy >= y - eps
+            && vx + vw <= x + w + eps && vy + vh <= y + h + eps
     }
 }
 
@@ -181,12 +181,13 @@ impl DetailView {
     /// knows before the first full-resolution frame exists.
     pub fn visible(&self, full: [f32; 2]) -> [f32; 4] {
         if let Some([cx, cy]) = self.loupe {
-            return [
-                (cx - LOUPE_RADIUS).clamp(0.0, 1.0),
-                (cy - LOUPE_RADIUS).clamp(0.0, 1.0),
-                (LOUPE_RADIUS * 2.0).min(1.0),
-                (LOUPE_RADIUS * 2.0).min(1.0),
-            ];
+            let mut rect = [0.0; 4];
+            for (axis, center) in [cx, cy].into_iter().enumerate() {
+                let half = (self.stage[axis] * 0.5 + 2.0) / full[axis].max(1.0);
+                rect[axis] = (center - half).max(0.0);
+                rect[axis + 2] = (center + half).min(1.0) - rect[axis];
+            }
+            return rect;
         }
         let w = (self.stage[0] / self.scale.max(1e-4) / full[0].max(1.0)).clamp(1e-4, 1.0);
         let h = (self.stage[1] / self.scale.max(1e-4) / full[1].max(1.0)).clamp(1e-4, 1.0);
@@ -1233,7 +1234,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             && !crate::masks::has_defringe(&state)
                             && !native_adjustments(&state)
                         {
-                            match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded_shared(&state, None)) {
+                            match hybrid.native_sharpened_full(&state, core.clone(), doc.extent(), || doc.ungraded_shared(&state, None)) {
                                 Ok((texture, photo)) => return Ok((texture, photo, None)),
                                 Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                             }
@@ -1244,8 +1245,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             doc.source.metadata.orientation <= 0 && detail_region_eligible(&state)
                         });
                         let (photo, region) = if let Some(view) = view {
-                            let (photo, region) = doc.develop_view(gpu.as_mut(), &state, view)?;
-                            (photo, Some(region))
+                            doc.develop_view(gpu.as_mut(), &state, view)?
                         } else {
                             (doc.develop_full(gpu.as_mut(), &state)?, None)
                         };

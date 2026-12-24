@@ -63,7 +63,7 @@ pub fn camera_rgb_stages(
         1,
         interpolation,
         observe_highlights,
-        observe_unscaled,
+        |roi, pixels| observe_unscaled(roi, pixels),
     )
 }
 
@@ -96,7 +96,7 @@ pub(super) fn camera_rgb_roi(
     reference_workers: usize,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
-    observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
+    observe_unscaled: impl FnOnce(&demosaic::Roi, &Arc<Vec<f32>>),
 ) -> Result<CameraRgb, String> {
     if input.channels == 4 && input.filters == 0 {
         if source.metadata.ldr && !source.metadata.raw_prepare {
@@ -210,12 +210,13 @@ pub(super) fn camera_rgb_roi(
         )
         .map_err(|error| error.to_string())?;
     }
+    let pixels = Arc::new(pixels);
     observe_unscaled(&roi_in, &pixels);
     resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum)
 }
 
 fn resize_camera_rgb(
-    mut pixels: Vec<f32>,
+    mut pixels: Arc<Vec<f32>>,
     roi_in: demosaic::Roi,
     roi_out: demosaic::Roi,
     interpolation: Interpolator,
@@ -246,11 +247,11 @@ fn resize_camera_rgb(
             &input_roi,
         )
         .map_err(|error| error.to_string())?;
-        pixels = resized;
+        pixels = Arc::new(resized);
     }
     Ok(CameraRgb {
         roi: roi_out,
-        pixels: Arc::new(pixels),
+        pixels,
         processed_maximum,
     })
 }
@@ -342,7 +343,7 @@ fn linear_camera_rgb(
         return Err("scaled linear RAW requires opposed highlights".into());
     }
     resize_camera_rgb(
-        Arc::try_unwrap(input.pixels).unwrap_or_else(|shared| shared.as_ref().clone()),
+        input.pixels,
         sensor,
         output,
         interpolation,

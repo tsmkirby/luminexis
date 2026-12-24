@@ -98,14 +98,13 @@ impl Document {
         Ok(image)
     }
 
-    fn extent(&self) -> FitBounds {
+    pub(super) fn extent(&self) -> FitBounds {
         let [left, top, right, bottom] = self.source.input.crop;
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
     }
 
     fn scale(&self, image: &ImageF32) -> f32 {
-        let (w, h) = self.extent();
-        (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0)
+        raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), self.extent())
     }
 
     fn render(
@@ -315,6 +314,7 @@ impl Document {
                     }
                 }
             }
+            crate::library_viewport::check_shared_device()?;
             if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
                 if !crate::masks::has_defringe(state) && crate::library_viewport::has_shared_device() {
                     match Self::present_native_resident(gpu, photo.clone(), q, start) {
@@ -333,6 +333,7 @@ impl Document {
             && !crate::masks::has_defringe(state)
             && !crate::masks::native::needed(&state.mask_layers)
         {
+            crate::library_viewport::check_shared_device()?;
             match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
                 self.ungraded_shared(state, Some(fit))
             }) {
@@ -428,93 +429,53 @@ impl Document {
         }
     }
 
-    /// Render the visible Zoom or Loupe region from full-resolution pixels.
-    ///
-    /// The region is a crop of the full-resolution pipeline fed by the cached
-    /// upstream stages, exactly as darktable's full pipe works at 100%: a real
-    /// render of the visible region, never an upscaled Fit. Zoom output is one
-    /// image pixel per screen pixel for the region, so a pan crops the resident
-    /// texture instead of running the graph again.
+    /// Render an integer 1:1 window. Trim the halo before publishing so
+    /// a subsequent pan cannot expose the temporary processing boundary.
     pub fn develop_view(
-        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        &mut self, mut gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
         view: crate::worker::DetailView,
-    ) -> Result<(Arc<PhotoFrame>, crate::worker::DetailRegion), String> {
-        use crate::worker::{DETAIL_MARGIN, DetailRegion};
-        let (full_w, full_h) = self.extent();
-        let visible = view.visible([full_w as f32, full_h as f32]);
-        let (norm, out_w, out_h) = if view.loupe.is_some() {
-            (visible, crate::worker::LOUPE_PIXELS, crate::worker::LOUPE_PIXELS)
-        } else {
-            let (mx, my) = (visible[2] * DETAIL_MARGIN, visible[3] * DETAIL_MARGIN);
-            let x = (visible[0] - mx).max(0.0);
-            let y = (visible[1] - my).max(0.0);
-            let norm = [
-                x,
-                y,
-                (visible[0] + visible[2] + mx).min(1.0) - x,
-                (visible[1] + visible[3] + my).min(1.0) - y,
-            ];
-            // The region's own pixel count: 100% zoom renders exactly the
-            // pixels it shows, and the pan margin costs nothing extra.
-            let out_w = (norm[2] * full_w as f32).round().max(1.0) as u32;
-            let out_h = (norm[3] * full_h as f32).round().max(1.0) as u32;
-            (norm, out_w, out_h)
-        };
-        let x = (norm[0] * full_w as f32).floor();
-        let y = (norm[1] * full_h as f32).floor();
-        let w = (norm[2] * full_w as f32).ceil().max(4.0);
-        let h = (norm[3] * full_h as f32).ceil().max(4.0);
-        let cx = (x / full_w as f32).clamp(0.0, 0.99);
-        let cy = (y / full_h as f32).clamp(0.0, 0.99);
-        let cw = ((x + w) / full_w as f32).clamp(cx + 0.01, 1.0);
-        let ch = ((y + h) / full_h as f32).clamp(cy + 0.01, 1.0);
-        lx_pipe::cancel::check()?;
+    ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> {
+        let (fw, fh) = self.extent();
+        let visible = view.visible([fw as f32, fh as f32]);
+        let (window, inner) = detail_rects(visible, [fw, fh]);
         self.applier.apply_history(&mut self.history, state)?;
-        let masked = self.uses_mask_history(state)?;
-        let mut history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
-        // Default RAW history has no crop module. Add one so the visible
-        // Zoom/Loupe region is taken from full-resolution pixels.
-        history.add_module("crop").map_err(|error| error.to_string())?;
-        let (cx, cy, cw, ch) = if history.get_param("crop", "cw").ok().is_some_and(|w| w < 0.999)
-            || history.get_param("crop", "ch").ok().is_some_and(|h| h < 0.999)
+        let history = Self::render_history(&self.source, &self.history, state, false)?;
+        if !raw_prefix::supports_detail_window(&self.source, &history)
+            || window == [0, 0, fw, fh]
         {
-            let ux = history.get_param("crop", "cx").unwrap_or(0.0) as f32;
-            let uy = history.get_param("crop", "cy").unwrap_or(0.0) as f32;
-            let uw = history.get_param("crop", "cw").unwrap_or(1.0) as f32;
-            let uh = history.get_param("crop", "ch").unwrap_or(1.0) as f32;
-            (ux + cx * uw, uy + cy * uh, (cw * uw).max(0.01), (ch * uh).max(0.01))
+            return Ok((self.develop_full(gpu, state)?, None));
+        }
+        lx_pipe::cancel::check()?;
+        let device = gpu.as_mut().and_then(|gpu| {
+            self.gpu_cache.render_window(&mut gpu.pipe, &self.source, &history, window,
+                Self::display_controls(state)).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
+        });
+        lx_pipe::cancel::check()?;
+        if gpu.is_some() { crate::library_viewport::check_shared_device()?; }
+        let image = if let Some(image) = device {
+            Arc::new(image)
         } else {
-            (cx, cy, cw, ch)
+            let stock = self.stock_cache.render_window(&self.source, &history, window)?;
+            let edit = sharpen::Edit::new(state);
+            if edit.active() { Arc::new(edit.develop(&stock, 1.0, edit.grade(state))) } else { stock }
         };
-        history.set_enabled("crop", true).map_err(|error| error.to_string())?;
-        history.set_param("crop", "cx", f64::from(cx)).map_err(|error| error.to_string())?;
-        history.set_param("crop", "cy", f64::from(cy)).map_err(|error| error.to_string())?;
-        history.set_param("crop", "cw", f64::from(cw)).map_err(|error| error.to_string())?;
-        history.set_param("crop", "ch", f64::from(ch)).map_err(|error| error.to_string())?;
-        let fit = Some((out_w, out_h));
-        let photo = if let Some(gpu) = gpu {
-            let display = self.display_controls(state, fit);
-            match self.gpu_cache.render_shared_display(
-                &mut gpu.pipe, &self.source, &history, fit.map(|(w, h)| [w, h]), display,
-            ) {
-                Ok(image) => Arc::new(PhotoFrame::native_shared(image, None)),
-                Err(_) if lx_pipe::cancel::superseded_here() => return Err("superseded".into()),
-                Err(_) => Arc::new(PhotoFrame::native(
-                    raw_prefix::render_stock_cached(
-                        &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
-                    )?,
-                    None,
-                )),
+        if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
+            return Ok((self.develop_full(gpu, state)?, None));
+        }
+        let [x, y, w, h] = inner;
+        let stride = w as usize * 4;
+        let mut data = vec![0.0; stride * h as usize];
+        lx_par::par_bands_mut(&mut data, stride, 4, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                let offset = ((y0 + dy + (y - window[1]) as usize) * image.w as usize
+                    + (x - window[0]) as usize) * 4;
+                row.copy_from_slice(&image.data[offset..offset + stride]);
             }
-        } else {
-            Arc::new(PhotoFrame::native(
-                raw_prefix::render_stock_cached(
-                    &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
-                )?,
-                None,
-            ))
-        };
-        Ok((photo, DetailRegion { norm: [cx, cy, cw - cx, ch - cy], visible, extent: [full_w, full_h] }))
+        });
+        let norm = [x as f32 / fw as f32, y as f32 / fh as f32,
+                    w as f32 / fw as f32, h as f32 / fh as f32];
+        let photo = PhotoFrame::native(ImageF32 { w, h, channels: 4, data }, None);
+        Ok((Arc::new(photo), Some(DetailRegion { norm, visible, extent: [fw, fh] })))
     }
 
     fn try_gpu_export_linear(
@@ -539,7 +500,7 @@ impl Document {
             );
             return Ok(None);
         }
-        let display = self.display_controls(state, None);
+        let display = Self::display_controls(state);
         let rendered = if let Some(pipe) = gpu {
             if masked {
                 self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
@@ -641,16 +602,12 @@ impl Document {
         Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
     }
 
-    fn display_controls(&self, state: &SemanticState, fit: Option<FitBounds>) -> raw_prefix::NativeGpuDisplay {
+    fn display_controls(state: &SemanticState) -> raw_prefix::NativeGpuDisplay {
         let sharpen = sharpen::Edit::new(state);
-        let (width, height) = self.extent();
-        let scale = fit.map_or(1.0, |(w, h)| {
-            (w.max(h) as f32 / width.max(height) as f32).min(1.0)
-        });
         raw_prefix::NativeGpuDisplay {
             sharpening: sharpen.active().then_some((sharpen.controls, sharpen.output)),
             grade: sharpen.grade(state),
-            scale,
+            scale: raw_prefix::NativeGpuDisplay::PHOTO_SCALE,
         }
     }
 
@@ -668,7 +625,7 @@ impl Document {
         if !eligibility.eligible {
             return Ok(None);
         }
-        let display = self.display_controls(state, fit);
+        let display = Self::display_controls(state);
         match self.gpu_cache.render_resident_display(
             &mut gpu.pipe, &self.source, &history, bounds, masked, display,
         ) {
@@ -677,7 +634,7 @@ impl Document {
                 let source = self.source.clone();
                 let state = state.clone();
                 Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
-                    match read() {
+                    match crate::library_viewport::check_shared_device().and_then(|_| read().map_err(|e| e.to_string())) {
                         Ok(image) => Arc::new(image),
                         Err(error) => {
                             log_cpu_fallback("Fit sampling", &error.to_string());
@@ -721,7 +678,7 @@ impl Document {
             );
             return Ok(None);
         }
-        let display = self.display_controls(state, fit);
+        let display = Self::display_controls(state);
         let rendered = if masked {
             self.gpu_cache.render_shared_drawn_display(
                 &mut gpu.pipe, &self.source, &history, bounds, display,
@@ -891,4 +848,54 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
         ImageF32::new(width, height, 4, pixels)?
     };
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
+}
+
+#[test]
+fn wide_pane_sharpens_at_the_photo_scale() {
+    let pane = (2400, 1000);
+    let full = (6000, 4000);
+    let photo = (1500, 1000);
+    let display = Document::display_controls(&SemanticState::default());
+    assert_eq!(display.scale, raw_prefix::NativeGpuDisplay::PHOTO_SCALE);
+    let scale = raw_prefix::NativeGpuDisplay::photo_scale;
+    assert_eq!(scale(photo, full), 0.25);
+    assert_ne!(scale(photo, full), scale(pane, full));
+    assert_eq!(scale((1000, 1500), full), 0.25);
+    assert_eq!(scale(full, full), 1.0);
+}
+
+fn detail_rects(visible: [f32; 4], full: [u32; 2]) -> ([u32; 4], [u32; 4]) {
+    // Align the processing origin to both RCD (92) and Richardson-Lucy
+    // early-stop blocks (32). Keep a complete RCD tile plus one capture
+    // block outside the reusable pan margin. Real sensor edges stay put.
+    const GRID: u32 = 736;
+    const HALO: u32 = 112 + 32;
+    let mut window = [0; 4];
+    let mut inner = [0; 4];
+    for axis in 0..2 {
+        let n = full[axis];
+        let pad = visible[axis + 2] * DETAIL_MARGIN;
+        let start = ((visible[axis] - pad) * n as f32).floor().max(0.0) as u32;
+        let end = (((visible[axis] + visible[axis + 2] + pad) * n as f32).ceil() as u32).min(n);
+        let origin = start.saturating_sub(HALO) / GRID * GRID;
+        inner[axis] = start;
+        inner[axis + 2] = end - start;
+        window[axis] = origin;
+        window[axis + 2] = (end + HALO).min(n) - origin;
+    }
+    (window, inner)
+}
+
+#[test]
+fn detail_margin_keeps_both_tile_phases_and_sensor_edges() {
+    for xy in [0.0, 0.42, 0.9] {
+        let (work, inner) = detail_rects([xy, xy, 0.1, 0.1], [8288, 5520]);
+        for (axis, extent) in [8288, 5520].into_iter().enumerate() {
+            assert_eq!(work[axis] % 92, 0);
+            assert_eq!(work[axis] % 32, 0);
+            assert!(work[axis] == 0 || work[axis] + 144 <= inner[axis]);
+            let end = work[axis] + work[axis + 2];
+            assert!(end == extent || end >= inner[axis] + inner[axis + 2] + 144);
+        }
+    }
 }

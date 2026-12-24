@@ -839,7 +839,7 @@ impl GpuPipe {
                     let tile_times = if self.timestamps.is_some() {
                         self.read_timestamps(&[Stage::Grade], 2, submission)?
                     } else {
-                        self.core.wait_submission(submission);
+                        self.core.try_wait(Some(submission))?;
                         Vec::new()
                     };
                     let waited = tile_started.elapsed();
@@ -1565,11 +1565,11 @@ impl GpuPipe {
 
     fn read_timestamps(&self, stages: &[Stage], queries: u32, submission: wgpu::SubmissionIndex) -> Result<Vec<(Stage, Duration)>, GpuError> {
         if queries == 0 || self.core.timestamp_period <= 0.0 {
-            self.core.wait_submission(submission);
+            self.core.try_wait(Some(submission))?;
             return Ok(Vec::new());
         }
         let Some(ts) = self.timestamps.as_ref() else {
-            self.core.wait_submission(submission);
+            self.core.try_wait(Some(submission))?;
             return Ok(Vec::new());
         };
         let slice = ts.staging.slice(..);
@@ -1577,9 +1577,9 @@ impl GpuPipe {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.core.wait_submission(submission);
-        rx.recv()
-            .map_err(|_| GpuError::Message("timestamp map closed".into()))?
+        self.core.try_wait(Some(submission))?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|err| GpuError::Message(format!("timestamp map: {err}")))?
             .map_err(|err| GpuError::Message(err.to_string()))?;
         let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
         let mut out = Vec::with_capacity(stages.len());
@@ -2258,9 +2258,9 @@ pub(super) fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    core.wait();
-    rx.recv()
-        .map_err(|_| GpuError::Message("readback map closed".into()))?
+    core.try_wait(None)?;
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|err| GpuError::Message(format!("readback map: {err}")))?
         .map_err(|err| GpuError::Message(err.to_string()))?;
     let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
     let out = copy(&view);

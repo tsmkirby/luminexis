@@ -82,6 +82,16 @@ pub struct NativeGpuDisplay {
     pub scale: f32,
 }
 
+impl NativeGpuDisplay {
+    /// Resolve after geometry negotiation. Explicit positive scales are
+    /// retained for probes and for windows cut from a 1:1 detail render.
+    pub const PHOTO_SCALE: f32 = 0.0;
+
+    pub fn photo_scale((w, h): (u32, u32), (full_w, full_h): (u32, u32)) -> f32 {
+        (w.max(h) as f32 / full_w.max(full_h).max(1) as f32).min(1.0)
+    }
+}
+
 impl Default for NativeGpuDisplay {
     fn default() -> Self {
         Self { sharpening: None, grade: Default::default(), scale: 1.0 }
@@ -108,6 +118,7 @@ pub struct NativeGpuSession<'a> {
 /// Retained Fit pixels and mosaic upload for one source on one GPU pipe.
 #[derive(Default)]
 pub struct NativeGpuSourceCache {
+    source_id: u64,
     fit: Option<(FitKey, Arc<ImageF32>)>,
     // Loupe owns its displayed frame. Do not pin an extra full-size export
     // or force a deep copy when the encoder takes sole ownership.
@@ -180,6 +191,29 @@ impl<'a> NativeGpuSession<'a> {
 }
 
 impl NativeGpuSourceCache {
+    fn bind_source(&mut self, source: &RawSource) {
+        if self.source_id != source.cache_id {
+            *self = Self { source_id: source.cache_id, ..Default::default() };
+        }
+    }
+
+    /// A 1:1 sensor window, including the caller's processing halo.
+    pub fn render_window(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        rect: [u32; 4], mut display: NativeGpuDisplay,
+    ) -> Result<ImageF32, String> {
+        self.bind_source(source);
+        let uploaded = self.mosaic.is_none();
+        prepare_gpu_with_mosaic(pipe, source, history, None, Some(&mut self.mosaic),
+            false, None, Some(rect))?;
+        if uploaded && self.mosaic.is_some() { self.mosaic_uploads += 1; }
+        display.scale = 1.0;
+        apply_native_display(pipe, display)?;
+        pipe.run().map_err(|e| e.to_string())?;
+        self.camera_renders = pipe.native_camera_renders();
+        pipe.read_native_linear_rec2020().map_err(|e| e.to_string())
+    }
+
     pub fn render_shared(
         &mut self,
         pipe: &mut GpuPipe,
@@ -248,6 +282,7 @@ impl NativeGpuSourceCache {
         gpu_masks: bool,
         display: NativeGpuDisplay,
     ) -> Result<(u32, u32), String> {
+        self.bind_source(source);
         // The pipe has a single mutable display slot. A matching CPU cache
         // key says nothing about its contents after detail, export or abort.
         // Let the graph's dirty plan decide which stages are still resident.
@@ -273,6 +308,7 @@ impl NativeGpuSourceCache {
         gpu_masks: bool,
         display: NativeGpuDisplay,
     ) -> Result<Arc<ImageF32>, String> {
+        self.bind_source(source);
         let Some(bounds) = fit.filter(|_| trace.is_none()) else {
             if trace.is_none() {
                 let order = history.order();
@@ -370,6 +406,7 @@ impl NativeGpuSourceCache {
         history: &History,
         fit: Option<(u32, u32, f32)>,
     ) -> Result<ImageF32, String> {
+        self.bind_source(source);
         let uploaded = self.mosaic.is_none();
         let image = render_gpu_lab_with_mosaic(
             pipe, source, history, fit, Some(&mut self.mosaic),
@@ -459,7 +496,7 @@ pub fn render_gpu_lab_with_mosaic(
     mosaic: Option<&mut Option<wgpu::Buffer>>,
 ) -> Result<ImageF32, String> {
     let prepare = std::time::Instant::now();
-    prepare_gpu_with_mosaic(pipe, source, history, None, mosaic, false, fit)?;
+    prepare_gpu_with_mosaic(pipe, source, history, None, mosaic, false, fit, None)?;
     apply_native_display(pipe, NativeGpuDisplay::default())?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
@@ -503,7 +540,13 @@ fn run_gpu_with_mosaic(
     display: NativeGpuDisplay,
 ) -> Result<(), String> {
     let prepare = std::time::Instant::now();
-    prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None)?;
+    let size = prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None, None)?;
+    let mut display = display;
+    if display.scale == NativeGpuDisplay::PHOTO_SCALE {
+        let [l, t, r, b] = source.input.crop;
+        let full = (source.input.width - l - r, source.input.height - t - b);
+        display.scale = NativeGpuDisplay::photo_scale(size, full);
+    }
     apply_native_display(pipe, display)?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
@@ -521,7 +564,7 @@ pub fn prepare_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<(), String> {
-    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None)
+    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None, None).map(|_| ())
 }
 
 // Never publish an unverified device texture. Readback-only callers can use
@@ -544,7 +587,8 @@ fn prepare_gpu_with_mosaic(
     mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
     exact: Option<(u32, u32, f32)>,
-) -> Result<(), String> {
+    window: Option<[u32; 4]>,
+) -> Result<(u32, u32), String> {
     if let Some(reason) = cpu_geometry(source, history)? {
         return Err(reason.into());
     }
@@ -630,7 +674,9 @@ fn prepare_gpu_with_mosaic(
     if planned_crop && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
     }
-    let output = if let Some((width, height, scale)) = exact {
+    let output = if let Some([x, y, w, h]) = window {
+        demosaic::Roi::new(x.into(), y.into(), w.into(), h.into())
+    } else if let Some((width, height, scale)) = exact {
         let mut output = demosaic::Roi::new(0, 0, i64::from(width), i64::from(height));
         output.scale = scale;
         output
@@ -642,9 +688,9 @@ fn prepare_gpu_with_mosaic(
     } else {
         super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?
     };
-    let planned_camera = if planned_crop {
+    let planned_camera = if planned_crop || window.is_some() {
         let output_roi = lx_op_finalscale::Roi::new(
-            0, 0, output.width as i32, output.height as i32, output.scale,
+            output.x as i32, output.y as i32, output.width as i32, output.height as i32, output.scale,
         );
         let (planned, camera) = geometry.plan(output_roi);
         geometry = planned;
@@ -679,15 +725,26 @@ fn prepare_gpu_with_mosaic(
 
     // Exact Lab export passes no Fit box. Its dimensions and isotropic
     // scale must still distinguish both checkpoints from a full Develop.
-    let roi_key = |key| match exact {
-        None => key,
-        Some((w, h, scale)) => {
-            let key = super::hash::mix_u64(key, (u64::from(w) << 32) | u64::from(h));
-            super::hash::mix_u64(key, u64::from(scale.to_bits()))
+    // One device pipe can alternate between multiple decoded documents.
+    let roi_key = |hash| {
+        let key = super::hash::mix_u64(hash, source.cache_id);
+        match (window, exact) {
+            (Some(rect), _) => rect.into_iter().fold(super::hash::mix_u64(key, 0x524f49),
+                |hash, value| super::hash::mix_u64(hash, value.into())),
+            (_, None) => key,
+            (_, Some((w, h, scale))) => {
+                let key = super::hash::mix_u64(key, (u64::from(w) << 32) | u64::from(h));
+                super::hash::mix_u64(key, u64::from(scale.to_bits()))
+            }
         }
     };
     let camera_key = roi_key(cache_hash(history, fit, |op| through_camera(op) || op == "crop")?);
-    let prefix_key = roi_key(cache_hash(history, fit, through_crop)?);
+    // Exposure blends consume the camera profile. Grouped drawn masks
+    // and CPU-composed exposure history use different graph inputs.
+    let prefix_key = super::hash::mix_u64(
+        roi_key(cache_hash(history, fit, |op| through_crop(op) || op == "colorin")?),
+        u64::from(gpu_masks),
+    );
     let reuse = mosaic.as_ref().and_then(|buffer| buffer.as_ref()).is_some()
         && pipe.native_source_ready()
         && pipe.native_camera_key() == camera_key;
@@ -909,7 +966,7 @@ fn prepare_gpu_with_mosaic(
         pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
     pipe.set_native_linear_output(fitting);
-    Ok(())
+    Ok((output.width as u32, output.height as u32))
 }
 
 fn commit_denoise(

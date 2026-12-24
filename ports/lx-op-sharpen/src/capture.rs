@@ -759,6 +759,88 @@ fn deconvolve(
     deconvolve_in_tiles(luminance, blend, w, h, k, options, tile_for(h))
 }
 
+/// Fixed three-tap, two-iteration full-blend path used by Develop.
+/// Keep the original block-wide stopping decision, including partial edges.
+/// The four 42x42 planes are private to the calling worker.
+pub fn develop_block(
+    w: usize, h: usize, x0: usize, y0: usize, taps: [f32; 3], pedestal: f32,
+    sample: impl Fn(usize) -> f32, mut emit: impl FnMut(usize, usize, f32, f32),
+) {
+    const B: usize = 5;
+    const N: usize = BLOCK + 2 * B;
+    type Plane = [[f32; N]; N];
+    let mut original = [[0.0; N]; N];
+    let mut tmp = [[0.0; N]; N];
+    let mut ratio = [[0.0; N]; N];
+    let cols = BLOCK.min(w - x0);
+    let rows = BLOCK.min(h - y0);
+    for (y, row) in original.iter_mut().enumerate() {
+        let sy = (y0 + y).saturating_sub(B).min(h - 1);
+        for (x, v) in row.iter_mut().enumerate() {
+            *v = sample(sy * w + (x0 + x).saturating_sub(B).min(w - 1));
+        }
+    }
+    let mut estimate = original;
+    #[inline]
+    fn horizontal(src: &Plane, dst: &mut Plane, [a, b, c]: [f32; 3]) {
+        for (s, d) in src.iter().zip(dst) {
+            d[0] = (a * s[0] + b * s[0]) + c * s[1];
+            for x in 1..N - 1 {
+                d[x] = (a * s[x - 1] + b * s[x]) + c * s[x + 1];
+            }
+            d[N - 1] = (a * s[N - 2] + b * s[N - 1]) + c * s[N - 1];
+        }
+    }
+    let [a, b, c] = taps;
+    for iteration in 0..2 {
+        horizontal(&estimate, &mut tmp, taps);
+        for y in 0..N {
+            let (u, v, z) = (&tmp[y.saturating_sub(1)], &tmp[y], &tmp[(y + 1).min(N - 1)]);
+            for x in 0..N {
+                let blur = (a * u[x] + b * v[x]) + c * z[x];
+                ratio[y][x] = original[y][x] / blur.max(1e-6);
+            }
+        }
+        horizontal(&ratio, &mut tmp, taps);
+        for y in 0..N {
+            let (u, v, z) = (&tmp[y.saturating_sub(1)], &tmp[y], &tmp[(y + 1).min(N - 1)]);
+            for x in 0..N {
+                estimate[y][x] *= (a * u[x] + b * v[x]) + c * z[x];
+            }
+        }
+        if iteration == 0 && (B..B + rows).any(|y| (B..B + cols).any(|x|
+            estimate[y][x] - stop_floor(original[y][x], 1.0, pedestal) < 0.0))
+        {
+            break;
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let start = original[y + B][x + B];
+            emit(x, y, start, start + (estimate[y + B][x + B] - start));
+        }
+    }
+}
+
+#[test]
+fn develop_blocks_match_generic_full_blend_including_partial_edges() {
+    let (w, h) = (77, 65);
+    let input: Vec<_> = (0..w * h).map(|i| ((i * 137) % 293) as f32 / 293.0 + 0.001).collect();
+    for radius in [0.4, 0.55] {
+        let options = SharpenOptions { iterations: 2, radius: Radius::Fixed(radius), ..Default::default() };
+        let k = options.kernel(None);
+        let expected = deconvolve_full_blend(&input, w, h, &k, &options);
+        let mut result = vec![0.0; w * h];
+        for y in (0..h).step_by(BLOCK) {
+            for x in (0..w).step_by(BLOCK) {
+                develop_block(w, h, x, y, k.as_slice().try_into().unwrap(), options.pedestal(),
+                    |i| input[i], |dx, dy, _, v| result[(y + dy) * w + x + dx] = v);
+            }
+        }
+        assert_eq!(result, expected);
+    }
+}
+
 /// Full-weight capture deconvolution for a short, fixed-kernel stage.
 /// The caller supplies pedestal-adjusted luminance. A single stop block
 /// per tile lets the GPU keep the working set in workgroup memory.

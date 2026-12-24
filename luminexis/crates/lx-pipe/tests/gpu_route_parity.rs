@@ -76,6 +76,26 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
     let rendered = render_gpu(&mut gpu, &source, &baseline, fit).unwrap();
     compare("d750-default", &rendered, &cpu);
 
+    // Exercise the app's automatic scale, including a box whose long edge
+    // would select a different capture kernel from the actual photo.
+    {
+        let wide = Some([5400, 1800]);
+        let stock = render_stock(&source, &baseline, wide).unwrap();
+        assert!(stock.w < 5400 && stock.h == 1800);
+        let [left, top, right, bottom] = source.input.crop;
+        let full_edge = (source.input.width - left - right).max(source.input.height - top - bottom);
+        let scale = stock.w.max(stock.h) as f32 / full_edge as f32;
+        let controls = Sharpening::default();
+        let reference = controls.render_rec2020(&stock, scale, Output::Image);
+        let display = NativeGpuDisplay {
+            scale: NativeGpuDisplay::PHOTO_SCALE,
+            sharpening: Some((controls, Output::Image)),
+            ..Default::default()
+        };
+        let image = render_gpu_display(&mut gpu, &source, &baseline, wide, display).unwrap();
+        compare("d750-wide-pane-sharpening", &image, &reference);
+    }
+
     let modules = [
         "toneequal", "crop", "lens", "colorequal", "colorbalancergb", "rgbcurve",
         "shadhi", "bilat", "denoiseprofile", "sharpen", "rotatepixels", "flip",

@@ -69,3 +69,34 @@ fn stock_cache_matches_uncached_and_survives_exposure() {
 
     assert_eq!(before, hash_file(path), "source RAW changed");
 }
+
+#[test]
+fn sharpened_sensor_window_matches_full_and_fit_reuse() {
+    use lx_pipe::sharpening::{Output, Sharpening};
+    let path = Path::new(NIKON);
+    let before = hash_file(path);
+    let source = raw_input::open(path, 1).unwrap();
+    let history = source.history(Default::default()).unwrap();
+    assert!(lx_pipe::raw_prefix::supports_detail_window(&source, &history));
+    let rect = [1472, 736, 1031, 839];
+    let sharpen = |image: &lx_core::ImageF32| {
+        Sharpening::default().render_rec2020(image, 1.0, Output::Image)
+    };
+    let expected = sharpen(&render_stock(&source, &history, None).unwrap());
+    let mut cache = StockCache::default();
+    for warm in [false, true] {
+        if warm {
+            render_stock_cached(&mut cache, &source, &history, Some([1708, 1142])).unwrap();
+        }
+        let actual = sharpen(&cache.render_window(&source, &history, rect).unwrap());
+        assert_eq!([actual.w, actual.h], [rect[2], rect[3]]);
+        for y in 144..actual.h - 144 {
+            let start = ((rect[1] + y) * expected.w + rect[0] + 144) as usize * 4;
+            let local = (y * actual.w + 144) as usize * 4;
+            let len = (actual.w - 288) as usize * 4;
+            assert!(actual.data[local..local + len].iter().zip(&expected.data[start..start + len])
+                .all(|(a, b)| a.to_bits() == b.to_bits()), "window mismatch at y={y}, warm={warm}");
+        }
+    }
+    assert_eq!(before, hash_file(path), "source RAW changed");
+}

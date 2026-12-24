@@ -316,20 +316,22 @@ fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), St
     if frame.filters == 9 && cfa.is_none() {
         return Err("missing X-Trans CFA for temperature".into());
     }
-    let mut output = vec![0.0; frame.pixels.len()];
-    temperature::process(
-        &data,
-        frame.filters,
-        cfa.unwrap_or(&[0; 36]),
-        frame.width as usize,
-        &frame.pixels,
-        &mut output,
-    );
+    if frame.filters != 0 && frame.filters != 9 {
+        temperature::process_bayer_in_place(
+            &data, frame.filters, frame.width as usize, Arc::make_mut(&mut frame.pixels).as_mut_slice(),
+        );
+    } else {
+        let mut output = vec![0.0; frame.pixels.len()];
+        temperature::process(
+            &data, frame.filters, cfa.unwrap_or(&[0; 36]), frame.width as usize,
+            &frame.pixels, &mut output,
+        );
+        frame.pixels = Arc::new(output);
+    }
     for (maximum, coefficient) in frame.processed_maximum.iter_mut().zip(data.coeffs) {
         *maximum *= coefficient;
     }
     frame.temperature = Some(data);
-    frame.pixels = Arc::new(output);
     Ok(())
 }
 
@@ -665,4 +667,34 @@ fn require_unblended(state: &ModuleDefaults, instance: &Instance) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// Only point operations may follow a windowed RCD replay. The app supplies
+/// the halo for its separate capture sharpener and aligns its block grid.
+pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
+    use lx_op_demosaic_rcd as rcd;
+    if matches!(source.input.filters, 0 | 9) || source.metadata.four_bayer { return false; }
+    // Opposed reduces over the full sensor before packing the requested
+    // rectangle. Other highlight modes do not all honour a nonzero origin.
+    let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };
+    if !hl.enabled || !highlights::Params::from_bytes(&hl.params)
+        .is_some_and(|params| params.mode == highlights::mode::OPPOSED) { return false; }
+    for id in history.order().entries() {
+        let Ok(state) = history.effective(id) else { return false };
+        if !state.enabled { continue; }
+        match id.operation.as_str() {
+            "colorout" => return true,
+            "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
+            | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
+            | "finalscale" => {}
+            "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
+            "demosaic" => {
+                let Some(d) = rcd::Params::from_bytes(&state.params) else { return false };
+                if d.demosaicing_method != rcd::method::RCD || d.cs_enabled
+                    || d.color_smoothing != rcd::smooth::OFF { return false; }
+            }
+            _ => return false,
+        }
+    }
+    false
 }

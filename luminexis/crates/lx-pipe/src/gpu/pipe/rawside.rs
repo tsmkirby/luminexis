@@ -2044,8 +2044,8 @@ impl super::GpuPipe {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.core.wait();
-        rx.recv().ok()?.ok()?;
+        self.core.try_wait(None).ok()?;
+        rx.recv_timeout(Duration::from_secs(5)).ok()?.ok()?;
         let view = slice.get_mapped_range().ok()?;
         let begin = u64::from_le_bytes(view[0..8].try_into().ok()?);
         let end = u64::from_le_bytes(view[8..16].try_into().ok()?);

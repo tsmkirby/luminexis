@@ -180,7 +180,7 @@ pub fn probe_render_backend() -> RenderBackend {
 
 pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), String> {
     let (instance, _, gpu) = open_device()?;
-    let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone());
+    let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()).with_poll_fault(gpu.fault.clone());
     GUI_DEVICE.set(gpu).map_err(|_| "shared device already installed".to_owned())?;
     Ok((instance, core))
 }
@@ -210,7 +210,7 @@ pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
         ENGINE_CORE
             .get_or_init(|| {
                 let gpu = GUI_DEVICE.get().expect("shared GPU device");
-                lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone())
+                lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()).with_poll_fault(gpu.fault.clone())
             })
             .clone(),
     )

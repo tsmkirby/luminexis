@@ -488,7 +488,7 @@ impl Hybrid {
                         (full.w, full.h)
                     }
                 };
-                (guide.w.max(guide.h) as f32 / w.max(h) as f32).min(1.0)
+                lx_pipe::raw_prefix::NativeGpuDisplay::photo_scale((guide.w, guide.h), (w, h))
             } else { 1.0 };
             let composite_start = Instant::now();
             let image = if defringe {
@@ -785,7 +785,7 @@ impl Hybrid {
             Some((_, source)) => source.clone(),
             None => input()?,
         };
-        let scale = (source.w.max(source.h) as f32 / w.max(h) as f32).min(1.0);
+        let scale = lx_pipe::raw_prefix::NativeGpuDisplay::photo_scale((source.w, source.h), (w, h));
         let mut frame = if self.ensure_pipe()? {
             let pipe = self.pipe.as_mut().unwrap();
             if !uploaded {
@@ -829,11 +829,11 @@ impl Hybrid {
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState, core: lx_pipe::gpu::Core,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let source = self.full_source(engine, id, state)?;
-        self.render_sharpened_full_from(source, state, core)
+        self.render_sharpened_full_from(source, state, core, 1.0)
     }
 
     pub(super) fn native_sharpened_full(
-        &mut self, state: &SemanticState, core: lx_pipe::gpu::Core,
+        &mut self, state: &SemanticState, core: lx_pipe::gpu::Core, extent: FitBounds,
         input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let key = MappedKey::new(state, (0, 0));
@@ -844,11 +844,12 @@ impl Hybrid {
             self.retain_full_source(state, image.clone());
             image
         };
-        self.render_sharpened_full_from(source, state, core)
+        let scale = lx_pipe::raw_prefix::NativeGpuDisplay::photo_scale((source.w, source.h), extent);
+        self.render_sharpened_full_from(source, state, core, scale)
     }
 
     fn render_sharpened_full_from(
-        &mut self, source: Arc<ImageF32>, state: &SemanticState, core: lx_pipe::gpu::Core,
+        &mut self, source: Arc<ImageF32>, state: &SemanticState, core: lx_pipe::gpu::Core, scale: f32,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let edit = sharpen::Edit::new(state);
         let grade = edit.grade(state);
@@ -861,9 +862,9 @@ impl Hybrid {
             self.sharpen_full_uploaded = true;
         }
         pipe.set_grade(grade);
-        pipe.run_mapped_sharpening(edit.controls, 1.0, edit.output).map_err(|e| e.to_string())?;
+        pipe.run_mapped_sharpening(edit.controls, scale, edit.output).map_err(|e| e.to_string())?;
         let texture = pipe.display_texture().map_err(|e| e.to_string())?;
-        Ok((texture, Arc::new(PhotoFrame::sharpened(source, grade, edit, 1.0))))
+        Ok((texture, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale))))
     }
 
     pub(super) fn start_grade() -> Option<super::PreparedGrade> {

@@ -1,3 +1,5 @@
+mod strips;
+
 use lx_core::ImageF32;
 use lx_blend::{ColorSpace, Roi as MaskRoi, mask_profile::MaskProfile, rgb_mask::RgbMaskSpace};
 use lx_history::{BlendParams, History, Instance, IopOrder, ModuleDefaults, StoredForm, modules};
@@ -136,6 +138,7 @@ struct ColorCheckpoint {
 
 #[derive(PartialEq, Eq)]
 struct CheckpointKey {
+    source_id: u64,
     bounds: Option<[u32; 2]>,
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
@@ -165,6 +168,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            source_id: source.cache_id,
             bounds: fit,
             order: order.clone(),
             modules: order.entries().iter()
@@ -201,6 +205,7 @@ fn render(
     mut cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
 ) -> Result<Arc<ImageF32>, String> {
+    if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
     let fit_key = fit;
     if presence.is_none() {
         if let Some(cache) = cache.as_deref() {
@@ -295,7 +300,13 @@ fn render(
         }
         _ => 1,
     };
-    let output = if let Some(destination) = export_destination {
+    let window = cache.as_deref().and_then(|cache| cache.window);
+    let output = if let Some([x, y, w, h]) = window {
+        if w == 0 || h == 0 || x.saturating_add(w) > extent[0] || y.saturating_add(h) > extent[1] {
+            return Err("detail window outside the photo".into());
+        }
+        Roi::new(x as i32, y as i32, w as i32, h as i32, 1.0)
+    } else if let Some(destination) = export_destination {
         if destination.x != 0
             || destination.y != 0
             || destination.width <= 0
@@ -376,17 +387,43 @@ fn render(
             (*cached).clone()
         } else {
             let raw = input.expect("uncached camera input");
-            let camera = camera_rgb_roi(
-                source,
-                history,
-                Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
-                lens.as_ref()
-                    .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
-                reference_workers,
-                lx_op_finalscale::Interpolator::FRESH_CONFIG,
-                |frame| observe("highlights", &frame.pixels),
-                |_, _| {},
-            )?;
+            let requested = lens.as_ref()
+                .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));
+            let key = super::cache_hash(history, None, super::through_camera)?;
+            let reusable = cache.as_deref().and_then(|c| {
+                if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
+                    && [requested.width as u32, requested.height as u32] == dimensions.prepared)
+                {
+                    c.sensor_window(key, requested, dimensions.prepared)
+                } else { None }
+            });
+            let camera = if let Some(sensor) = reusable {
+                sensor
+            } else {
+                let mut sensor = None;
+                let camera = camera_rgb_roi(
+                    source, history,
+                    Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
+                    requested, reference_workers, lx_op_finalscale::Interpolator::FRESH_CONFIG,
+                    |frame| observe("highlights", &frame.pixels),
+                    |roi, pixels| {
+                        if cache.is_some() && fit.is_some() && roi.x == 0 && roi.y == 0
+                            && geometry.crop.is_none() && lens.is_none() && !source.metadata.four_bayer
+                            && source.input.filters != 9 && source.input.filters != 0
+                        {
+                            sensor = Some((*roi, Arc::clone(pixels)));
+                        }
+                    },
+                )?;
+                if let Some(cache) = cache.as_deref_mut() {
+                    if let Some((roi, pixels)) = sensor {
+                        cache.sensor = Some((key, CameraRgb {
+                            roi, pixels, processed_maximum: camera.processed_maximum,
+                        }));
+                    }
+                }
+                camera
+            };
             if let Some(cache) = cache.as_mut() {
                 cache.store_camera(history, fit_key, camera.clone())?;
                 cache.store_dimensions(dimensions);
@@ -520,7 +557,7 @@ fn render(
             },
         )?;
         let roi = camera.roi;
-        let cached_colorin = if presence.is_none() && !color_cached {
+        let cached_colorin = if !needs_masks && presence.is_none() && !color_cached {
             cache.as_deref().and_then(|cache| cache.cached_colorin(history, fit_key).ok().flatten())
         } else {
             None
@@ -531,6 +568,14 @@ fn render(
         } else if raster {
             camera.pixels
         } else {
+            if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
+                && let Some(cache) = cache.as_deref_mut()
+                && let Some(image) = strips::render_default(
+                    source, history, fit_key, &camera, cache, &mut spare,
+                )?
+            {
+                return Ok(image);
+            }
             let colorin_started = Instant::now();
             let lab = colorin_lab(source, history, &camera)?;
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
@@ -560,7 +605,7 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
-    if presence.is_none() {
+    if !needs_masks && presence.is_none() {
         if let Some(frame) = cache.as_deref().and_then(|cache| {
             cache.cached_colorin(history, fit_key).ok().flatten()
         }) {
@@ -569,7 +614,7 @@ fn render(
             samples = width * height;
         }
     }
-    if presence.is_none() && !color_cached {
+    if !needs_masks && presence.is_none() && !color_cached {
         if let Some(cache) = cache.as_mut() {
             if cache.cached_colorin(history, fit_key)?.is_none() {
                 cache.store_colorin_shared(
@@ -585,7 +630,9 @@ fn render(
         }
     }
     let mut resume_stage = None;
-    if let Some(cache) = cache.as_deref() {
+    // A pixel-only checkpoint cannot republish the upstream raster masks
+    // consumed by a later blend. A complete stock hit remains safe.
+    if !needs_masks && let Some(cache) = cache.as_deref() {
         for (instance, hash) in current {
             if let Some(frame) = cache.cached_stage(hash) {
                 resume_stage = Some((instance, frame));
@@ -593,7 +640,13 @@ fn render(
         }
     }
     let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone());
-    if let Some((_, frame)) = resume_stage {
+    if let Some((last, frame)) = resume_stage {
+        if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
+            && let Some(cache) = cache.as_deref_mut()
+            && let Some(image) = strips::render_balance(history, fit_key, &last, &frame, cache, &mut spare)?
+        {
+            return Ok(image);
+        }
         src = Arc::clone(&frame.pixels);
         in_lab = frame.in_lab;
         width = frame.w as usize;
@@ -700,7 +753,7 @@ fn render(
             // Unity finalscale still requests RGB, even when the preceding
             // module (such as shadhi) produced Lab.
             observe(operation, src.as_slice());
-            if presence.is_none() {
+            if !needs_masks && presence.is_none() {
                 if let Some(cache) = cache.as_mut() {
                     let hash = super::cache::stage_hash(history, fit_key, instance)?;
                     cache.store_stage_shared(
@@ -982,7 +1035,7 @@ fn render(
                 stage_started.elapsed().as_secs_f64() * 1e3
             );
         }
-        if presence.is_none() {
+        if !needs_masks && presence.is_none() {
             if let Some(cache) = cache.as_mut() {
                 let hash = super::cache::stage_hash(history, fit_key, instance)?;
                 cache.store_stage_shared(

@@ -25,8 +25,12 @@ pub struct StageFrame {
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
+    source_id: u64,
     raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
+    // One unscaled Bayer checkpoint, shared with the Fit resampler.
+    pub(super) sensor: Option<(u64, CameraRgb)>,
+    pub(super) window: Option<[u32; 4]>,
     colorin: Option<StageFrame>,
     stages: HashMap<u64, StageFrame>,
     stock: Option<(u64, Arc<ImageF32>)>,
@@ -38,6 +42,52 @@ pub struct StockCache {
 }
 
 impl StockCache {
+    pub(super) fn bind_source(&mut self, source_id: u64) {
+        if self.source_id != source_id {
+            *self = Self { source_id, window: self.window, ..Default::default() };
+        }
+    }
+
+    /// Isolate window-specific checkpoints from the interactive Fit cache.
+    pub fn render_window(
+        &self, source: &super::RawSource, history: &History, rect: [u32; 4],
+    ) -> Result<Arc<ImageF32>, String> {
+        let mut local = Self {
+            source_id: self.source_id,
+            raw: self.raw.clone(), sensor: self.sensor.clone(), window: Some(rect),
+            ..Default::default()
+        };
+        super::render_stock_cached_shared(&mut local, source, history, None)
+    }
+
+    pub(super) fn sensor_window(&self, key: u64, roi: Roi, full: [u32; 2]) -> Option<CameraRgb> {
+        let (stored, sensor) = self.sensor.as_ref()?;
+        let src = sensor.roi;
+        if *stored != key || src.x != 0 || src.y != 0 || roi.scale != 1.0
+            || roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0
+        {
+            return None;
+        }
+        // Fit can truncate the last rows/columns. The partial edge tiles
+        // then have a different neighbourhood from a full-size replay.
+        for (end, limit, extent) in [(roi.x + roi.width, src.width, full[0]),
+                                     (roi.y + roi.height, src.height, full[1])] {
+            if end > limit || (limit != i64::from(extent) && end + 112 > limit) {
+                return None;
+            }
+        }
+        if src == roi { return Some(sensor.clone()); }
+        let mut pixels = vec![0.0; roi.samples() * 4];
+        let stride = roi.width as usize * 4;
+        lx_par::par_bands_mut(&mut pixels, stride, 4, |y0, band| {
+            for (y, row) in band.chunks_exact_mut(stride).enumerate() {
+                let at = ((roi.y as usize + y0 + y) * src.width as usize + roi.x as usize) * 4;
+                row.copy_from_slice(&sensor.pixels[at..at + stride]);
+            }
+        });
+        Some(CameraRgb { roi, pixels: Arc::new(pixels), processed_maximum: sensor.processed_maximum })
+    }
+
     pub fn cached_stock(
         &self,
         history: &History,
@@ -110,6 +160,7 @@ impl StockCache {
         self.raw = Some((raw_key(history)?, frame));
         self.raw_renders += 1;
         self.camera = None;
+        self.sensor = None;
         self.dimensions = None;
         self.colorin = None;
         self.stages.clear();
@@ -237,7 +288,11 @@ fn camera_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
 }
 
 fn colorin_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
-    cache_hash(history, fit, |name| through_crop(name) || name == "colorin")
+    // V50Jpeg also runs its RGB prelude after colorin. Include that
+    // fixed dependency set as well as every ordered predecessor for RAW.
+    let input = lx_history::Instance::base("colorin");
+    let upstream = super::hash::through_stage(history, &input);
+    cache_hash(history, fit, |name| through_crop(name) || upstream(name) || name == "colorin")
 }
 
 fn stock_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
@@ -282,4 +337,15 @@ fn retired_buffers_exclude_shared_and_current_frames() {
     spare[0].fill(9.0);
     assert_eq!(*held.pixels, vec![2.0; 4]);
     assert_eq!(*cache.cached_stage(3).unwrap().pixels, vec![3.0; 4]);
+}
+
+#[test]
+fn switching_decodes_drops_all_reusable_stages() {
+    let mut cache = StockCache::default();
+    cache.bind_source(1);
+    cache.store_stage_shared(42, Arc::new(vec![0.0; 4]), 1, 1, false, Roi::new(0, 0, 1, 1));
+    cache.bind_source(1);
+    assert!(cache.cached_stage(42).is_some());
+    cache.bind_source(2);
+    assert!(cache.cached_stage(42).is_none());
 }
