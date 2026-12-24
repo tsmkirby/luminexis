@@ -23,7 +23,7 @@ wall of technical modules.
 
 ### Edit the photo, not a list of modules
 darktable exposes about 90 modules, each with its own vocabulary. LUMINEXIS gives you the controls photographers
-already know: Temp, Tint, Exposure, Highlights, Shadows, Whites, Blacks, Vibrance, a colour mixer, curves and grading.
+already know: Temp, Tint, Exposure, Highlights, Shadows, Whites, Blacks, Vibrance, a colour mixer and grading.
 It maps them onto darktable's modules underneath. You never need to know that "Shadows" is a tone-equalizer band.
 
 - **Touch the photo.**
@@ -201,6 +201,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on).
 
 **Next, for the first test build:**
+- the Develop panels still missing: Tone Curve (its engine is done), a white balance eyedropper, Noise, Lens and
+  Colour Calibration;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;

@@ -59,3 +59,6 @@ spikes/lensfun/
 spikes/libjpeg-turbo/
 spikes/exiv2/
 spikes/osm-gps-map/
+# P8-29: RawTherapee and ART source trees, read-only research references (GPL-3.0), not committed
+spikes/rawtherapee-*/
+spikes/art-*/
