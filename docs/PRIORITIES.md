@@ -84,3 +84,7 @@ A task is done when:
 - 2026-12-23: Vibrance and Saturation: the owner approved Option 1 in docs/design/overlap/vibrance-saturation.md for both controls (P8-33, queued after P8-32). Lightroom is a guide, not a parity target.
 - 2026-12-23: Control surface: approved per docs/design/overlap/control-surface.md ("Owner decision"). Sharpening unchanged; tone mappers get Basic and Advanced folds; the Colour Calibration panel stays, as the spec has it. Items that were in the original spec and are missing from Develop come first, starting with the Tone Curve.
 - 2026-12-23: Control budget: at most about 100 controls in Develop outside Advanced folds; one panel open by default; about 6 visible controls per panel. No demosaic menu and no vignette Saturation slider. Details in docs/design/overlap/control-surface.md.
+- 2026-12-23: The pipeline must meet or exceed darktable on EVERY metric (picture, CPU, GPU, zoom, Loupe, Export). Build D does not merge into main while any metric is behind. A miss is worked on until it is closed, never recorded and skipped.
+- 2026-12-23: No thread limits: tests, benchmarks and builds use all 32 threads, on both sides of a comparison.
+- 2026-12-23: Astra 6.3 reviews and fixes the pipeline code; DeepSeek runs all tests, measurements and results.
+- 2026-12-23: One Auto button like Lightroom's (white balance, tone, vibrance and saturation), not a Tone Auto button. No Midtones slider.

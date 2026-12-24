@@ -59,7 +59,9 @@ Saturation (P8-33):
 7. Vignette (without a Saturation slider) and grain.
 
 **Approved additions**
-8. Tone: Auto and Midtones.
+8. Auto: one button like Lightroom's, not a Tone-only Auto. In one undo step it sets white balance, Exposure, Contrast,
+   Highlights, Shadows, Whites, Blacks, Vibrance and Saturation, by deterministic rules (no AI), from the cropped photo.
+   Shift + double-click sets a single slider. It is built right after P8-33. There is **no Midtones slider**.
 9. Tone mappers: the Basic and Advanced folds.
 10. Structure; the colour-wheel gestures; Radius and Threshold for Defringe.
 11. Camera profile list.
