@@ -196,8 +196,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 **In progress:**
 - **Interactive speed in Develop.** The pipeline has been reworked to operate the way darktable's does. Slider drags are
   about three times faster than before, exports three to four times faster, and most heavy operations need less memory.
-  On the graphics card a slider follows the pointer at up to 125 updates a second in a normal window (RTX 4090). Still behind
-  darktable: most slider drags when running on the CPU only, and the first zoom to 100% on the graphics card.
+  On the graphics card a slider follows the pointer at up to 125 updates a second in a normal window (RTX 4090). CPU-only slider
+  drags and the first zoom to 100% on the graphics card are still too slow. Speed comparisons with darktable are being measured again.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on).

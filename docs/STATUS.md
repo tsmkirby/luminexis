@@ -105,7 +105,13 @@ Fujifilm X-Trans and rotated Fuji sensors render on the GPU in Develop and expor
 the CPU's on six cameras; drags, first zoom, Loupe and export take 0.5 to 0.8 of the time they took. Large X-Trans photos render in bands,
 which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (X-S10, X-T30 III) now open.
 
-**Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
+**The comparisons with darktable below are withdrawn until they are measured again (P8-44).** An audit found that the two programs were not
+timed on the same work. darktable's first-zoom figures (102 / 164 ms) were the whole photo scaled down to the window, not a 100 % view; its
+CPU zoom figure was a full-size render; the drag figures subtract steps from one cold run; some export figures leave out writing the file;
+memory was read from different counters. LUMINEXIS's own times, and its times against earlier versions, are not affected. Matched tests that
+must first prove equal pictures are being written.
+
+**Open gaps, being worked on before any new module (comparisons provisional):**
 - CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
 - The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.
 - A continuous CPU drag in a 5760x3240 window shows 4.4 updates a second; on the GPU the 45 MP file shows 17 to 18.
@@ -118,8 +124,8 @@ which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (
   1.0 to 1.7 times our own CPU render, and at Fit it is about twice as much.
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
 
-**What darktable's figures measure.** They come from darktable-cli's export pipe, which demosaics the whole region at full quality and
-resizes afterwards, as we do. The gaps above are therefore not explained by lower-quality previews. The darktable application does use them:
+**Reduced previews in darktable.** The figures above come from darktable-cli's export pipe, which demosaics at full quality and then resizes.
+They contain no lower-quality previews. The darktable application does use them:
 - A second, small preview render (at most 1440x900, or 1920x1200 with `highres_preview_mip`) replaces the demosaic with a half-size
   (Bayer) or third-size (X-Trans) shortcut when small enough, and simplifies profiled denoise. It feeds the navigator, scopes and pickers.
 - After a zoom or a pan beyond the rendered area, the main view shows that preview, stretched, until the real render is ready
