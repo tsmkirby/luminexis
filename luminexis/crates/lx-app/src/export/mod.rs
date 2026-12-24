@@ -5,6 +5,7 @@ mod exif;
 mod icc;
 mod iptc;
 mod metadata;
+mod png_data;
 pub(crate) mod queue;
 mod render;
 mod settings;
@@ -17,6 +18,17 @@ pub(crate) use render::with_export_pipe;
 #[cfg(test)]
 pub use render::render_export;
 pub use settings::*;
+
+/// Measure the EXIF packet an export of `source` would embed. Diagnostic only.
+pub fn debug_exif_packet(
+    source: &Path,
+    settings: &Settings,
+    metadata: &Metadata,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    exif::Exif::from_source(source, settings, metadata, w, h).map(|exif| exif.packet(false))
+}
 
 use lx_core::ImageF32;
 use std::{
@@ -99,10 +111,16 @@ pub fn publish(
                 error
             }
         })?;
+        let sync_start = std::time::Instant::now();
         temporary.as_file().sync_all().map_err(|error| crate::errors::export_io(error, &path))?;
         check_cancelled(cancelled)?;
         match temporary.persist_noclobber(&path) {
-            Ok(_) => return Ok(path),
+            Ok(_) => {
+                if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                    eprintln!("lx-export sync_publish={:?}", sync_start.elapsed());
+                }
+                return Ok(path);
+            }
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(crate::errors::export_io(error.error, &path).into()),
         }

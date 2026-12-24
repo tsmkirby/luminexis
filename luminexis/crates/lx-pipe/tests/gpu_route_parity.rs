@@ -32,9 +32,10 @@ fn compare(name: &str, gpu: &lx_core::ImageF32, cpu: &lx_core::ImageF32) {
     let abs = max_abs(&gpu.data, &cpu.data);
     let codes = max_code16(&gpu.data, &cpu.data);
     let stats = compare_linear(&cpu.data, &gpu.data);
-    let de = stats.de_max_x100 / 100.0;
+    stats.log(name);
+    let de = stats.de_max_x100;
     eprintln!(
-        "route {name}: {}x{} max_abs={abs:.6e} max_code16={codes} dE_oklab={de:.4}",
+        "route {name}: {}x{} max_abs={abs:.6e} max_code16={codes} dE_oklab_x100={de:.4}",
         gpu.w, gpu.h
     );
     assert!(
@@ -74,6 +75,26 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
     let cpu = render_stock(&source, &baseline, fit).unwrap();
     let rendered = render_gpu(&mut gpu, &source, &baseline, fit).unwrap();
     compare("d750-default", &rendered, &cpu);
+
+    // Exercise the app's automatic scale, including a box whose long edge
+    // would select a different capture kernel from the actual photo.
+    {
+        let wide = Some([5400, 1800]);
+        let stock = render_stock(&source, &baseline, wide).unwrap();
+        assert!(stock.w < 5400 && stock.h == 1800);
+        let [left, top, right, bottom] = source.input.crop;
+        let full_edge = (source.input.width - left - right).max(source.input.height - top - bottom);
+        let scale = stock.w.max(stock.h) as f32 / full_edge as f32;
+        let controls = Sharpening::default();
+        let reference = controls.render_rec2020(&stock, scale, Output::Image);
+        let display = NativeGpuDisplay {
+            scale: NativeGpuDisplay::PHOTO_SCALE,
+            sharpening: Some((controls, Output::Image)),
+            ..Default::default()
+        };
+        let image = render_gpu_display(&mut gpu, &source, &baseline, wide, display).unwrap();
+        compare("d750-wide-pane-sharpening", &image, &reference);
+    }
 
     let modules = [
         "toneequal", "crop", "lens", "colorequal", "colorbalancergb", "rgbcurve",
@@ -191,8 +212,10 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
     let xtrans = open(&xt5, lx_par::threads()).unwrap();
     let history = xtrans.history(Default::default()).unwrap();
     let cpu = render_stock(&xtrans, &history, fit).unwrap();
+    let reason = lx_pipe::raw_prefix::prepare_gpu(&mut gpu, &xtrans, &history, fit).unwrap_err();
+    assert!(reason.contains("X-Trans"), "{reason}");
     let rendered = render_gpu(&mut gpu, &xtrans, &history, fit).unwrap();
-    compare("xt5-default", &rendered, &cpu);
+    compare("xt5-default-cpu-fallback", &rendered, &cpu);
 
     let (_, fuji_rotate) = xtrans.input.rotatepixels_defaults();
     eprintln!("xt5 rotatepixels defaults enabled={fuji_rotate} fuji_rotation_pos={}", xtrans.input.fuji_rotation_pos);
@@ -206,14 +229,11 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
         rotated_source.input.rotatepixels_defaults().1,
         rotated_source.input.fuji_rotation_pos
     );
-    match (render_gpu(&mut gpu, &rotated_source, &rotated, fit), render_stock(&rotated_source, &rotated, fit)) {
-        (Ok(gpu_image), Ok(cpu_image)) => compare("s2pro-rotatepixels", &gpu_image, &cpu_image),
-        (Err(gpu_error), Ok(_)) => eprintln!("route fallback s2pro-rotatepixels: {gpu_error}"),
-        (Ok(_), Err(cpu_error)) => panic!("CPU stock refused s2pro-rotatepixels: {cpu_error}"),
-        (Err(gpu_error), Err(cpu_error)) => {
-            eprintln!("route both refused s2pro-rotatepixels: gpu={gpu_error} cpu={cpu_error}");
-        }
-    }
+    let reason = lx_pipe::raw_prefix::prepare_gpu(&mut gpu, &rotated_source, &rotated, fit).unwrap_err();
+    assert!(reason.contains("rotatepixels"), "{reason}");
+    let routed = render_gpu(&mut gpu, &rotated_source, &rotated, fit).unwrap();
+    let cpu = render_stock(&rotated_source, &rotated, fit).unwrap();
+    compare("s2pro-rotatepixels-cpu-fallback", &routed, &cpu);
 
     assert_eq!(hash(&d750), "F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665");
     assert_eq!(hash(&xt5), "B2A067E7FDA16338F15C2532CAA12B238B2415DC1C75A96A6D24D3445CFD0AE3");

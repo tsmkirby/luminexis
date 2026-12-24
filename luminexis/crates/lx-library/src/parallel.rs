@@ -1,11 +1,24 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn workers() -> usize {
-    std::env::var("LX_THREADS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|&n: &usize| n > 0)
-        .unwrap_or(1)
+    worker_count(std::env::var("LX_THREADS").ok().as_deref(),
+        std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+fn worker_count(raw: Option<&str>, available: usize) -> usize {
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        None | Some(0) => available,
+        Some(n) => n.min(available),
+    }
+}
+
+#[test]
+fn library_defaults_to_all_logical_cpus() {
+    for value in [None, Some("0"), Some(""), Some("bad"), Some("64")] {
+        assert_eq!(worker_count(value, 32), 32);
+    }
+    assert_eq!(worker_count(Some(" 8 "), 32), 8);
+    assert_eq!(worker_count(Some("1"), 32), 1);
 }
 
 /// Map `items` in parallel, preserving order. A cancelled flag stops remaining work.

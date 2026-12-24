@@ -20,23 +20,15 @@ enum Event {
     ThumbnailsDone { ids: Vec<PhotoId>, cancelled: bool },
 }
 
-struct Renderer {
-    worker: mpsc::Sender<Req>,
-}
+struct Renderer;
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
-        let (reply, result) = mpsc::channel();
-        self.worker.send(Req::LibraryThumbnail {
-            path: source.to_owned(),
-            edge,
-            reply,
-        }).map_err(|_| "Render worker stopped")?;
-        result.recv()?
+        crate::worker::library_thumbnail(source, edge)
     }
 }
 
 fn edited_thumbnail(
-    catalogue: &Catalogue, worker: &mpsc::Sender<Req>, id: PhotoId,
+    catalogue: &Catalogue, id: PhotoId,
     epoch: u64, request: &ThumbnailRequest,
 ) -> lx_library::Result<Option<Event>> {
     if !catalogue.is_edited(id)? {
@@ -49,11 +41,9 @@ fn edited_thumbnail(
     if lx_library::hash_file(&request.file.path)? != request.file.hash {
         return Err("Source changed before rendering the edited thumbnail".into());
     }
-    let (reply, result) = mpsc::channel();
-    worker.send(Req::EditedThumbnail {
-        path: request.file.path.clone(), edge: request.size.edge(), state: Box::new(step.state), reply,
-    }).map_err(|_| "Render worker stopped")?;
-    let image = result.recv()??;
+    let image = crate::worker::edited_thumbnail(
+        &request.file.path, request.size.edge(), &step.state,
+    )?;
     let size = [image.width(), image.height()];
     let pixels = crate::library_viewport::thumbnail_pixels(image::DynamicImage::ImageRgba8(image.clone()));
     // The atlas uses a path as its cache key. Edited tiles are held in memory.
@@ -69,48 +59,25 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
     let temp = crate::test_support::scratch("broken-thumbnail-");
     let source = temp.path().join("broken.jpg");
     crate::test_support::io_retry(|| std::fs::write(&source, b"not a JPEG")).unwrap();
-    let (worker, requests) = mpsc::channel();
-    let expected = source.clone();
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            let renderer = Renderer { worker };
-            assert!(renderer.render(&source, 256).is_err());
-        });
-        // Native thumbnails always go through the worker. A missing reply
-        // means the worker channel closed without a Bridge fallback.
-        match requests.recv() {
-            Ok(Req::LibraryThumbnail { path, edge, reply }) => {
-                assert_eq!(path, expected);
-                assert_eq!(edge, 256);
-                let _ = reply.send(Err("corrupt raster".into()));
-            }
-            Ok(_) => panic!("corrupt raster thumbnail request was not LibraryThumbnail"),
-            Err(_) => panic!("worker channel closed before LibraryThumbnail"),
-        }
-    });
+    // Native thumbnails render on the thumbnail thread. A corrupt raster
+    // fails there and never falls back to the Bridge.
+    let renderer = Renderer;
+    assert!(renderer.render(&source, 256).is_err());
 }
 
 #[cfg(test)]
 #[test]
-fn native_raster_thumbnails_use_the_worker() {
+fn native_raster_thumbnails_preserve_small_dimensions() {
     let scratch = crate::test_support::scratch("native-thumbnail-");
     for extension in ["jpg", "tiff"] {
         let source = scratch.path().join("source").with_extension(extension);
         image::RgbImage::new(4, 4).save(&source).unwrap();
-        let (worker, requests) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let path = &source;
-            scope.spawn(move || {
-                let renderer = Renderer { worker };
-                assert_eq!(renderer.render(path, 256).unwrap().width(), 7);
-            });
-            let Req::LibraryThumbnail { path, edge, reply } = requests.recv().unwrap() else {
-                panic!("expected a Library thumbnail request");
-            };
-            assert_eq!(path, source);
-            assert_eq!(edge, 256);
-            reply.send(Ok(image::DynamicImage::ImageRgb8(image::RgbImage::new(7, 7)))).unwrap();
-        });
+        let renderer = Renderer;
+        let image = renderer.render(&source, 256).unwrap();
+        assert_eq!(image.width(), 4);
+        assert_eq!(image.height(), 4);
+        let small = renderer.render(&source, 2).unwrap();
+        assert_eq!((small.width(), small.height()), (2, 2));
     }
 }
 
@@ -151,7 +118,6 @@ pub(super) struct LibraryController {
     filmstrip: Vec<PhotoId>,
     filmstrip_visible: Vec<PhotoId>,
     cache: ThumbnailCache,
-    worker: mpsc::Sender<Req>,
     edit_epochs: HashMap<PhotoId, u64>,
     edits_changed: bool,
     catalogue_changed: bool,
@@ -177,8 +143,8 @@ impl LibraryController {
         self.images.get(&id).cloned()
     }
 
-    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
-        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer { worker: worker.clone() }));
+    fn new(catalogue: Catalogue) -> lx_library::Result<Self> {
+        let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer));
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             model: LibraryModel::new(catalogue)?,
@@ -194,7 +160,6 @@ impl LibraryController {
             filmstrip: Vec::new(),
             filmstrip_visible: Vec::new(),
             cache,
-            worker,
             edit_epochs: HashMap::new(),
             edits_changed: false,
             catalogue_changed: false,
@@ -275,14 +240,13 @@ impl LibraryController {
         self.batch_cancel = Some(cancel.clone());
         let cache = self.cache.clone();
         let tx = self.tx.clone();
-        let worker = self.worker.clone();
         let store = self.model.catalogue.store().to_owned();
         std::thread::spawn(move || {
             let catalogue = Catalogue::open(&store).ok();
             let mut visible = Vec::new();
             let mut targets: HashMap<PathBuf, Vec<_>> = HashMap::new();
             for (id, epoch, request) in requests.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed)) {
-                if let Some(event) = catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, &worker, id, epoch, &request).ok().flatten()) {
+                if let Some(event) = catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, id, epoch, &request).ok().flatten()) {
                     let _ = tx.send(event);
                     continue;
                 }
@@ -1036,7 +1000,7 @@ impl Controller {
         { self.map.borrow_mut().index_revision = None; }
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
-            Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
+            Some(LibraryController::new(catalogue)?);
         *self.library_store.borrow_mut() = Some(store);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(lib) = self.library.borrow().as_ref() {
@@ -1662,8 +1626,7 @@ fn old_edited_thumbnail_is_rejected_after_reimport() {
         metadata: lx_library::PhotoMetadata::default(),
     };
     let id = catalogue.import_records(&source, std::slice::from_ref(&record)).unwrap()[0];
-    let (worker, _requests) = mpsc::channel();
-    let mut library = LibraryController::new(catalogue, worker).unwrap();
+    let mut library = LibraryController::new(catalogue).unwrap();
     let original_hash = record.hash;
     assert!(library.thumbnail_is_current(id, 0, original_hash));
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use lx_history::{History, Instance};
 use lx_op_demosaic_rcd as demosaic;
 use lx_op_finalscale::{self as scale, Interpolator, Sampling};
@@ -9,8 +11,15 @@ use super::RawPrefix;
 #[derive(Clone)]
 pub struct CameraRgb {
     pub roi: demosaic::Roi,
-    pub pixels: Vec<f32>,
+    /// Shared so a camera-cache hit does not copy the Fit frame before exposure.
+    pub pixels: Arc<Vec<f32>>,
     pub(super) processed_maximum: [f32; 4],
+}
+
+impl CameraRgb {
+    pub(super) fn replace_pixels(&mut self, pixels: Vec<f32>) {
+        self.pixels = Arc::new(pixels);
+    }
 }
 
 /// Camera-RGB checkpoint for origin-aligned mosaics in the export-type
@@ -54,7 +63,7 @@ pub fn camera_rgb_stages(
         1,
         interpolation,
         observe_highlights,
-        observe_unscaled,
+        |roi, pixels| observe_unscaled(roi, pixels),
     )
 }
 
@@ -87,7 +96,7 @@ pub(super) fn camera_rgb_roi(
     reference_workers: usize,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
-    observe_unscaled: impl FnOnce(&demosaic::Roi, &[f32]),
+    observe_unscaled: impl FnOnce(&demosaic::Roi, &Arc<Vec<f32>>),
 ) -> Result<CameraRgb, String> {
     if input.channels == 4 && input.filters == 0 {
         if source.metadata.ldr && !source.metadata.raw_prepare {
@@ -105,7 +114,7 @@ pub(super) fn camera_rgb_roi(
             let mut pixels = vec![0.0; roi_out.samples() * 4];
             lx_op_finalscale::process(Interpolator::Lanczos3, lx_op_finalscale::Sampling::Plain,
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
-            return Ok(CameraRgb { roi: roi_out, pixels, processed_maximum: input.processed_maximum });
+            return Ok(CameraRgb { roi: roi_out, pixels: Arc::new(pixels), processed_maximum: input.processed_maximum });
         }
         return linear_camera_rgb(source, history, input, roi_out, reference_workers, interpolation, observe_highlights);
     }
@@ -201,12 +210,13 @@ pub(super) fn camera_rgb_roi(
         )
         .map_err(|error| error.to_string())?;
     }
+    let pixels = Arc::new(pixels);
     observe_unscaled(&roi_in, &pixels);
     resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum)
 }
 
 fn resize_camera_rgb(
-    mut pixels: Vec<f32>,
+    mut pixels: Arc<Vec<f32>>,
     roi_in: demosaic::Roi,
     roi_out: demosaic::Roi,
     interpolation: Interpolator,
@@ -237,7 +247,7 @@ fn resize_camera_rgb(
             &input_roi,
         )
         .map_err(|error| error.to_string())?;
-        pixels = resized;
+        pixels = Arc::new(resized);
     }
     Ok(CameraRgb {
         roi: roi_out,
@@ -283,8 +293,8 @@ fn linear_camera_rgb(
         let width = sensor.width as usize * 4;
         // Fit and Finalscale can request smaller input when the target's
         // shorter edge rounds down. Opposed uses that exact rectangle.
-        input.pixels = input.pixels.chunks_exact(stride).take(sensor.height as usize)
-            .flat_map(|row| row[..width].iter().copied()).collect();
+        input.pixels = Arc::new(input.pixels.chunks_exact(stride).take(sensor.height as usize)
+            .flat_map(|row| row[..width].iter().copied()).collect());
         input.width = sensor.width as u32;
         input.height = sensor.height as u32;
     }
@@ -327,10 +337,16 @@ fn linear_camera_rgb(
                 &roi, &input.pixels, &roi, &mut pixels,
             ).map(|_| ())
         }.map_err(|error| error.to_string())?;
-        input.pixels = pixels;
+        input.pixels = Arc::new(pixels);
         observe(&input);
     } else if output.scale != 1.0 {
         return Err("scaled linear RAW requires opposed highlights".into());
     }
-    resize_camera_rgb(input.pixels, sensor, output, interpolation, input.processed_maximum)
+    resize_camera_rgb(
+        input.pixels,
+        sensor,
+        output,
+        interpolation,
+        input.processed_maximum,
+    )
 }

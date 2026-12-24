@@ -14,6 +14,7 @@ pub struct Core {
     pub timestamps: bool,
     /// Nanoseconds per timestamp tick. Zero when the device has no timestamp queries.
     pub timestamp_period: f32,
+    poll_fault: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
 impl Core {
@@ -130,21 +131,36 @@ impl Core {
             pipeline_cache,
             timestamps,
             timestamp_period,
+            poll_fault: None,
         }
     }
 
-    pub fn wait(&self) {
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(std::time::Duration::from_secs(5)),
-        }).expect("GPU poll failed");
+    /// Submission failure can precede the device-lost callback. Notify the same
+    /// owner so the current frame can be replayed before another GPU attempt.
+    pub fn with_poll_fault(mut self, fault: Arc<std::sync::Mutex<Option<String>>>) -> Self {
+        self.poll_fault = Some(fault);
+        self
     }
 
-    pub(super) fn wait_submission(&self, submission: wgpu::SubmissionIndex) {
+    pub fn wait(&self) {
+        // Allocation/retirement barriers have no result channel. On the
+        // shared device try_wait has already notified the frame owner.
+        if let Err(error) = self.try_wait(None) {
+            if self.poll_fault.is_none() { panic!("{error}"); }
+        }
+    }
+
+    pub(super) fn try_wait(&self, submission_index: Option<wgpu::SubmissionIndex>) -> Result<(), GpuError> {
         self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index,
             timeout: Some(std::time::Duration::from_secs(5)),
-        }).expect("GPU poll failed");
+        }).map(|_| ()).map_err(|error| {
+            let message = format!("GPU poll failed: {error}");
+            if let Some(fault) = &self.poll_fault {
+                fault.lock().unwrap().get_or_insert_with(|| message.clone());
+            }
+            GpuError::Message(message)
+        })
     }
 }
 

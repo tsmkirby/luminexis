@@ -268,6 +268,10 @@ pub struct GpuPipe {
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
     display_readback: Option<wgpu::Buffer>,
+    linear_readback: Option<wgpu::Buffer>,
+    display_hash_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
+    display_hash_acc: Option<wgpu::Buffer>,
+    display_hash_readback: Option<wgpu::Buffer>,
     native_trace: Option<std::path::PathBuf>,
     presentation_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     images: Option<Images>,
@@ -306,6 +310,17 @@ pub struct GpuPipe {
     grouped_mask_kernels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::ColorMaskKernels>>>,
     grouped_coverage: Option<native_masks::GroupedCoverage>,
     grouped_camera: Option<native::GroupedCamera>,
+    native_prefix: Option<native::NativePrefix>,
+    native_camera_key: u64,
+    sensor_key: Option<u64>,
+    recovered_sensor: Option<(u64, wgpu::Buffer)>,
+    native_prefix_key: u64,
+    native_camera_renders: u64,
+    /// True after a native colour graph has left later-stage images resident.
+    native_suffix_ready: bool,
+    /// Sharpen/pre-colorequal image. Colorbalance and rgbcurve overwrite
+    /// `exposure`, so a later-stage edit restores this checkpoint first.
+    native_pre_tail: Option<wgpu::Buffer>,
     native_colorout: Option<StagePipe>,
     shadhi_gaussian: shadhi::GaussianPipelines,
     lens: lens::Pipelines,
@@ -429,6 +444,10 @@ impl GpuPipe {
             lut_buf,
             timestamps,
             display_readback: None,
+            linear_readback: None,
+            display_hash_pipeline: Default::default(),
+            display_hash_acc: None,
+            display_hash_readback: None,
             native_trace: None,
             presentation_pipeline: Default::default(),
             images: None,
@@ -465,6 +484,14 @@ impl GpuPipe {
             grouped_mask_kernels: Default::default(),
             grouped_coverage: None,
             grouped_camera: None,
+            native_prefix: None,
+            native_camera_key: 0,
+            sensor_key: None,
+            recovered_sensor: None,
+            native_prefix_key: 0,
+            native_camera_renders: 0,
+            native_suffix_ready: false,
+            native_pre_tail: None,
             native_colorout: None,
             shadhi_gaussian: Default::default(),
             lens: Default::default(),
@@ -656,6 +683,7 @@ impl GpuPipe {
             return Err(err);
         }
 
+        crate::cancel::check_gpu()?;
         let mut wall = Duration::ZERO;
         let mut stage_gpu = Vec::new();
         let clobber = work.iter().any(|stage| {
@@ -672,6 +700,7 @@ impl GpuPipe {
                 head.insert(0, Stage::Sharpen);
             }
             self.prepare_history_sharpen()?;
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(&head, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -683,6 +712,9 @@ impl GpuPipe {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
             self.fold_sharpen_into_exposure();
+            if self.native_running {
+                self.store_native_pre_tail();
+            }
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
             }
@@ -700,6 +732,7 @@ impl GpuPipe {
             if self.twins.live[stages::LIVE_CE] {
                 if !self.native_running && self.sharpening.is_none() { self.park_source(); }
                 self.alloc_ce()?;
+                crate::cancel::check_gpu()?;
                 let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
                 wall += part;
                 stage_gpu.extend(gpu);
@@ -720,6 +753,7 @@ impl GpuPipe {
                     tail = &tail[index + 1..];
                 }
             }
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(tail, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -727,8 +761,12 @@ impl GpuPipe {
             if work.contains(&Stage::Sharpen) {
                 self.prepare_history_sharpen()?;
             }
+            if self.native_running {
+                self.store_native_pre_tail();
+            }
             self.alloc_tail()?;
             self.ensure_bound()?;
+            crate::cancel::check_gpu()?;
             let (part, gpu) = self.submit(&work, &stages)?;
             wall += part;
             stage_gpu.extend(gpu);
@@ -805,7 +843,7 @@ impl GpuPipe {
                     let tile_times = if self.timestamps.is_some() {
                         self.read_timestamps(&[Stage::Grade], 2, submission)?
                     } else {
-                        self.core.wait_submission(submission);
+                        self.core.try_wait(Some(submission))?;
                         Vec::new()
                     };
                     let waited = tile_started.elapsed();
@@ -990,6 +1028,77 @@ impl GpuPipe {
         Ok(texture)
     }
 
+    /// Fingerprint the packed display without a full-frame CPU readback.
+    pub fn display_hash(&mut self) -> Result<u64, GpuError> {
+        let (display, width, height) = self.display_plane()?;
+        let display = display.clone();
+        let count = width.saturating_mul(height);
+        if count == 0 {
+            return Ok(0);
+        }
+        if self.display_hash_acc.is_none() {
+            self.display_hash_acc = Some(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("display hash acc"),
+                size: 8,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if self.display_hash_readback.is_none() {
+            self.display_hash_readback = Some(readback_buffer(&self.core, 8));
+        }
+        let pipeline = self.display_hash_pipeline().clone();
+        let acc = self.display_hash_acc.as_ref().unwrap();
+        self.core.queue.write_buffer(acc, 0, &[0u8; 8]);
+        let bindings = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("display hash"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &display, offset: 0, size: std::num::NonZeroU64::new(u64::from(count) * 4),
+                }) },
+                wgpu::BindGroupEntry { binding: 1, resource: acc.as_entire_binding() },
+            ],
+        });
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(count.div_ceil(256).min(256), 1, 1);
+        }
+        self.core.queue.submit([encoder.finish()]);
+        let staging = self.display_hash_readback.as_ref().unwrap();
+        let words = copy_readback(&self.core, acc, staging, 8, |view| {
+            let mut words = [0u32; 2];
+            words[0] = u32::from_le_bytes(view[0..4].try_into().unwrap());
+            words[1] = u32::from_le_bytes(view[4..8].try_into().unwrap());
+            words
+        })?;
+        let mut hash = 0xcbf29ce484222325u64;
+        hash = (hash ^ u64::from(words[0])).wrapping_mul(0x100000001b3);
+        hash = (hash ^ u64::from(words[1])).wrapping_mul(0x100000001b3);
+        hash = (hash ^ u64::from(width)).wrapping_mul(0x100000001b3);
+        Ok((hash ^ u64::from(height)).wrapping_mul(0x100000001b3))
+    }
+
+    fn display_hash_pipeline(&self) -> wgpu::ComputePipeline {
+        self.display_hash_pipeline.get_or_init(|| {
+            let shader = self.core.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("display hash"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../display_hash.wgsl").into()),
+            });
+            self.core.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("display hash"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("cs"),
+                compilation_options: Default::default(),
+                cache: self.core.pipeline_cache.as_ref(),
+            })
+        }).clone()
+    }
+
     fn display_plane(&self) -> Result<(&wgpu::Buffer,u32,u32),GpuError> {
         if let Some(display)=&self.native_display { return Ok((&display.buf,display.width,display.height)); }
         let display=self.images.as_ref().and_then(|images|images.display.as_ref()).ok_or_else(||GpuError::Message("display output is not resident".into()))?;
@@ -1040,6 +1149,27 @@ impl GpuPipe {
             budget_bytes: self.pool.budget(),
             allocator_bytes: allocator_bytes(&self.core.device),
         }
+    }
+
+    pub(crate) fn set_sensor_key(&mut self, key: Option<u64>) {
+        let key = key.filter(|_| self.native_trace.is_none());
+        self.sensor_key = key;
+        if self.recovered_sensor.as_ref().is_some_and(|(old, _)| Some(*old) != key) {
+            let (_, old) = self.recovered_sensor.take().unwrap();
+            let bytes = old.size();
+            self.pool.recycle(old, bytes, IMAGE);
+        }
+    }
+
+    pub(crate) fn memory_trace(&self, point: &str, host_bytes: usize) {
+        if std::env::var_os("LX_PIPE_MEMORY").is_none() { return; }
+        let stats = self.memory();
+        eprintln!("lx-memory {point} {}x{} host_output={} upload_source={} readback={} display_staging={} sensor={} pool_live={} pool_idle={} pool_peak={} allocator={:?}",
+            self.width, self.height, host_bytes, self.native.as_ref().map_or(0, |n| n.mosaic.size()),
+            self.linear_readback.as_ref().map_or(0, |b| b.size()),
+            self.display_readback.as_ref().map_or(0, |b| b.size()),
+            self.recovered_sensor.as_ref().map_or(0, |(_, b)| b.size()),
+            self.pool.steady(), self.pool.idle_bytes(), self.pool.peak(), stats.allocator_bytes);
     }
 
     /// Evict idle buffers once `bytes` more would pass this cap. Exact-size
@@ -1138,9 +1268,15 @@ impl GpuPipe {
         }
         if let Some(old) = self.images.take() {
             self.display_readback = None;
+            self.linear_readback = None;
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
+            if let Some(pre_tail) = self.native_pre_tail.take() {
+                let size = pre_tail.size();
+                self.pool.recycle(pre_tail, size, IMAGE);
+            }
+            self.native_suffix_ready = false;
             self.pool.drop_idle();
         }
         let stride = super::layout::row_stride(width);
@@ -1455,11 +1591,11 @@ impl GpuPipe {
 
     fn read_timestamps(&self, stages: &[Stage], queries: u32, submission: wgpu::SubmissionIndex) -> Result<Vec<(Stage, Duration)>, GpuError> {
         if queries == 0 || self.core.timestamp_period <= 0.0 {
-            self.core.wait_submission(submission);
+            self.core.try_wait(Some(submission))?;
             return Ok(Vec::new());
         }
         let Some(ts) = self.timestamps.as_ref() else {
-            self.core.wait_submission(submission);
+            self.core.try_wait(Some(submission))?;
             return Ok(Vec::new());
         };
         let slice = ts.staging.slice(..);
@@ -1467,9 +1603,9 @@ impl GpuPipe {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.core.wait_submission(submission);
-        rx.recv()
-            .map_err(|_| GpuError::Message("timestamp map closed".into()))?
+        self.core.try_wait(Some(submission))?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|err| GpuError::Message(format!("timestamp map: {err}")))?
             .map_err(|err| GpuError::Message(err.to_string()))?;
         let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
         let mut out = Vec::with_capacity(stages.len());
@@ -2128,7 +2264,7 @@ fn with_readback<T>(core: &Core, src: &wgpu::Buffer, bytes: u64, copy: impl FnOn
     copy_readback(core, src, &staging, bytes, copy)
 }
 
-fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
+pub(super) fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
     core.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lx-pipe readback"),
         size: bytes,
@@ -2137,7 +2273,7 @@ fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
     })
 }
 
-fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
+pub(super) fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
     let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lx-pipe readback"),
     });
@@ -2148,9 +2284,9 @@ fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, byt
     slice.map_async(wgpu::MapMode::Read, move |result| {
         let _ = tx.send(result);
     });
-    core.wait();
-    rx.recv()
-        .map_err(|_| GpuError::Message("readback map closed".into()))?
+    core.try_wait(None)?;
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|err| GpuError::Message(format!("readback map: {err}")))?
         .map_err(|err| GpuError::Message(err.to_string()))?;
     let view = slice.get_mapped_range().map_err(|err| GpuError::Message(err.to_string()))?;
     let out = copy(&view);

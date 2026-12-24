@@ -396,16 +396,42 @@ pub fn process_with_profile(
     if input.len() != w.saturating_mul(h).saturating_mul(4) {
         return Vec::new();
     }
+    let mut out = vec![0.0; input.len()];
+    process_into_with_profile(input, &mut out, w, h, params, work_profile);
+    out
+}
+
+/// Same maths as [`process`], writing into a caller-owned buffer.
+pub fn process_into(
+    input: &[f32],
+    out: &mut [f32],
+    w: usize,
+    h: usize,
+    params: &Params,
+    work_profile: &WorkProfile,
+) {
+    process_into_with_profile(input, out, w, h, params, Some(work_profile));
+}
+
+fn process_into_with_profile(
+    input: &[f32],
+    out: &mut [f32],
+    w: usize,
+    h: usize,
+    params: &Params,
+    work_profile: Option<&WorkProfile>,
+) {
+    if input.len() != w.saturating_mul(h).saturating_mul(4) || out.len() != input.len() {
+        return;
+    }
     let curves = [
         make_curve(params, 0, work_profile),
         make_curve(params, 1, work_profile),
         make_curve(params, 2, work_profile),
     ];
-    let mut out = vec![0.0; input.len()];
-    lx_par::par_bands_mut(&mut out, 4, 1_024, |i0, band| {
+    lx_par::par_bands_mut(out, 4, 1_024, |i0, band| {
         process_band(input, i0, band, params, work_profile, &curves)
     });
-    out
 }
 
 fn process_band(

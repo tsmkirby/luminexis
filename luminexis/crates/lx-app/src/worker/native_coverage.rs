@@ -180,7 +180,7 @@ fn check_routes(worker: &Worker, source: &Path, phase: Option<&str>) {
     if matches!(phase, None | Some("loupe")) {
         let setup = started.elapsed();
         let requested = Instant::now();
-        send(Req::Loupe { token: 1, state: edited.clone() });
+        send(Req::Loupe { token: 1, state: edited.clone(), view: None });
         match worker.rx.recv_timeout(WAIT).unwrap() {
             Msg::Loupe { result, .. } => assert!(result.unwrap().1.w > 0),
             _ => panic!("missing Loupe reply"),

@@ -47,13 +47,16 @@ pub fn encode_rgba8(img: &ImageF32, lut: &EncodeLut, out: &mut [u8]) {
 
 pub(crate) fn encode_pixels(data: &[f32], ch: usize, lut: &EncodeLut, out: &mut [u8]) {
     let m = &REC2020_TO_SRGB;
-    for (src, dst) in data.chunks_exact(ch).zip(out.chunks_exact_mut(4)) {
-        let (r, g, b) = (src[0], src[1], src[2]);
-        dst[0] = lut.get(m[0][0] * r + m[0][1] * g + m[0][2] * b);
-        dst[1] = lut.get(m[1][0] * r + m[1][1] * g + m[1][2] * b);
-        dst[2] = lut.get(m[2][0] * r + m[2][1] * g + m[2][2] * b);
-        dst[3] = 255;
-    }
+    lx_par::par_bands_mut(out, 4, 1_024, |i0, band| {
+        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
+            let src = &data[(i0 + i) * ch..(i0 + i) * ch + ch];
+            let (r, g, b) = (src[0], src[1], src[2]);
+            dst[0] = lut.get(m[0][0] * r + m[0][1] * g + m[0][2] * b);
+            dst[1] = lut.get(m[1][0] * r + m[1][1] * g + m[1][2] * b);
+            dst[2] = lut.get(m[2][0] * r + m[2][1] * g + m[2][2] * b);
+            dst[3] = 255;
+        }
+    });
 }
 
 #[cfg(test)]

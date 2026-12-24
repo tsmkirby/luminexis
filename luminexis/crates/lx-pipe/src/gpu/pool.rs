@@ -132,6 +132,12 @@ impl Pool {
         }
     }
 
+    /// Transfer a live allocation to an external cache. No buffer was
+    /// destroyed, so this must not force a queue wait on the next alloc.
+    pub(super) fn transfer_out(&mut self, bytes: u64) {
+        self.allocated -= bytes;
+    }
+
     /// Drop a buffer the caller is destroying. Idle reuse does not apply.
     pub fn destroy(&mut self, bytes: u64) {
         self.release(bytes);

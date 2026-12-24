@@ -71,6 +71,37 @@ CPU ports at parity preserve their output bits across worker counts.
   each worker reuses scratch memory across tile rows. As with highlight segmentation, the port will follow darktable's
   single-thread result.
 
+## Develop in the app: speed and memory (24 December 2026)
+
+Measured offscreen through the app's own code, 32 threads, Nikon D750 (24 MP) / D850 (45 MP). Methods and every row:
+[P8-32 round 4](tasks/P8-32-result-r4.md), [P8-36](tasks/P8-36-result.md). "Before" is the version this replaced.
+
+| | Before | Now | darktable 5.6.2 |
+|---|---:|---:|---:|
+| Exposure drag, 1920x1080, GPU | 47 / 64 ms | 14 / 13 ms | 13 / 14 ms (CPU) |
+| Exposure drag, 1920x1080, CPU | 82 / 95 ms | 30 / 30 ms | 13 / 14 ms |
+| Exposure drag, 4K screen at 150 %, CPU | 297 / 312 ms | 106 / 110 ms | 61 / 68 ms |
+| First 100 % zoom, CPU | not measured | 283 / 425 ms | 361 / 676 ms (full render) |
+| First 100 % zoom, GPU | 457 / 836 ms | 463 / 706 ms | 102 / 164 ms (OpenCL, visible region) |
+| JPEG export, whole process, CPU | 4.0 / 8.1 s (other harness) | 1.2 / 2.2 s | 1.5 / 2.2 s |
+| JPEG export, whole process, GPU | 3.2 / 6.6 s (other harness) | 1.3 / 2.2 s | 1.7 / 2.4 s |
+| Peak private memory, GPU export | 5.7 / 10.0 GB | 5.6 / 8.0 GB | not measured on this counter |
+| Peak private memory, CPU export | 2.7 / 5.1 GB | 1.6 / 2.8 GB | not measured on this counter |
+
+darktable's drag figure is its pipe without the RAW steps, because neither program repeats those while a slider moves.
+The GPU drag row uses software window presentation; the pipeline-only figures are in the report.
+
+**Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
+- CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
+- The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.
+- A continuous CPU drag in a 5760x3240 window shows 4.4 updates a second; on the GPU the 45 MP file shows 17 to 18.
+- RAW demosaic (RCD) on the CPU was 183 / 335 ms against 113 / 186 when last measured.
+- Memory of a GPU export is still far above the CPU export's.
+- A graphics card failure is survived before and between paints. One that strikes inside a running draw can still close the app.
+- Two Phase One IIQ "Sv2" files do not open; rawspeed itself does not support the format.
+- Fujifilm X-Trans and rotated Fuji sensors still render on the CPU in Develop (P8-35, working in its own branch, being tested).
+- Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
+
 ## Open items
 
 - **Speed:** every ported module is now at least as fast as darktable's best. The highlights "opposed" time is

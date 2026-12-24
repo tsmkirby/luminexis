@@ -3,6 +3,7 @@ use lx_history::History;
 use lx_pipe::{raw_input::{self, RawSource}, raw_prefix};
 use std::borrow::Cow;
 use std::path::Path;
+use std::time::Instant;
 
 pub(super) struct Document {
     pub source: Arc<RawSource>,
@@ -17,7 +18,15 @@ pub(super) struct Document {
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
+        let start = Instant::now();
         let source = Arc::new(open_source(path)?);
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!("lx-native open_source={:?}", start.elapsed());
+        }
+        Self::from_source(source)
+    }
+
+    fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
         Ok(Self {
@@ -52,26 +61,55 @@ impl Document {
         frame
     }
 
-    fn render_cached_stock(&mut self, history: &History, fit: Option<FitBounds>) -> Result<ImageF32, String> {
-        raw_prefix::render_stock_cached(
+    fn render_cached_stock_shared(
+        &mut self, history: &History, fit: Option<FitBounds>,
+    ) -> Result<Arc<ImageF32>, String> {
+        raw_prefix::render_stock_cached_shared(
             &mut self.stock_cache, &self.source, history, fit.map(|(w, h)| [w, h]),
         )
     }
 
     pub fn ungraded(&mut self, state: &SemanticState, fit: Option<FitBounds>) -> Result<ImageF32, String> {
-        self.applier.apply_history(&mut self.history, state)?;
-        let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
-        self.render_cached_stock(&history, fit)
+        Ok(Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?))
     }
 
-    fn extent(&self) -> FitBounds {
+    pub fn ungraded_shared(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>,
+    ) -> Result<Arc<ImageF32>, String> {
+        self.applier.apply_history(&mut self.history, state)?;
+        let started = Instant::now();
+        // Borrow the applied history on the common Fit path. Cloning it on every
+        // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
+        let image = if fit.is_none() && detail_region_eligible(state)
+            && raw_prefix::supports_detail_window(&self.source, &self.history)
+        {
+            let (w, h) = self.extent();
+            self.stock_cache.render_window(&self.source, &self.history, [0, 0, w, h])?
+        } else if !lx_semantic::presence::active(state) && !state.geometry().changes_pixels() {
+            raw_prefix::render_stock_cached_shared(
+                &mut self.stock_cache, &self.source, &self.history, fit.map(|(w, h)| [w, h]),
+            )?
+        } else {
+            let history = Self::render_history(&self.source, &self.history, state, false)?.into_owned();
+            self.render_cached_stock_shared(&history, fit)?
+        };
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-app gap stock {} {:.2} ms",
+                fit.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "full".into()),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        Ok(image)
+    }
+
+    pub(super) fn extent(&self) -> FitBounds {
         let [left, top, right, bottom] = self.source.input.crop;
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
     }
 
     fn scale(&self, image: &ImageF32) -> f32 {
-        let (w, h) = self.extent();
-        (image.w.max(image.h) as f32 / w.max(h) as f32).min(1.0)
+        raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), self.extent())
     }
 
     fn render(
@@ -86,14 +124,23 @@ impl Document {
         if self.uses_mask_history(state)? {
             self.applier.apply_history(&mut self.history, state)?;
             let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
-            let mut image = self.render_cached_stock(&history, fit)?;
-            if sharpen.active() {
-                image = sharpen.develop(&image, self.scale(&image), grade);
+            let stock = self.render_cached_stock_shared(&history, fit)?;
+            let image = if sharpen.active() {
+                sharpen.develop(&stock, self.scale(&stock), grade)
             } else if !grade.is_identity() {
-                let mut data = vec![0.0; image.data.len()];
-                lx_grade::process(&image.data, &mut data, &grade);
-                image.data = data;
-            }
+                let mut data = vec![0.0; stock.data.len()];
+                lx_grade::process(&stock.data, &mut data, &grade);
+                ImageF32 { w: stock.w, h: stock.h, channels: stock.channels, data }
+            } else {
+                return if defringe {
+                    let corrected = crate::masks::apply_defringe(
+                        &stock, state, self.scale(&stock), &mut Default::default(),
+                    )?;
+                    Ok(PhotoFrame::native(corrected, Some(stock)))
+                } else {
+                    Ok(PhotoFrame::native_shared(stock, None))
+                };
+            };
             if defringe {
                 let corrected = crate::masks::apply_defringe(
                     &image, state, self.scale(&image), &mut Default::default(),
@@ -102,11 +149,16 @@ impl Document {
             }
             return Ok(PhotoFrame::native(image, None));
         }
+        if !sharpen.active() && grade.is_identity() && !crate::masks::has_defringe(state)
+            && !crate::masks::active(&state.mask_layers)
+        {
+            return Ok(PhotoFrame::native_shared(self.ungraded_shared(state, fit)?, None));
+        }
         let image = if sharpen.active() {
-            let image = self.ungraded(state, fit)?;
+            let image = self.ungraded_shared(state, fit)?;
             sharpen.develop(&image, self.scale(&image), grade)
         } else if grade.is_identity() {
-            self.ungraded(state, fit)?
+            Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?)
         } else {
             self.applier.apply_history(&mut self.history, state)?;
             let history = Self::render_history(&self.source, &self.history, state, false)?;
@@ -170,6 +222,10 @@ impl Document {
             }
             log_cpu_fallback("Fit readback Presence", "Presence GPU path unavailable");
         }
+        if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
+            // The GPU history alone omits raster-only overlays on advice tiles.
+            return self.frame(state, q, lut, fit);
+        }
         if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
             let frame = Self::encode_vulkan(photo, q, lut, start);
             return Ok(self.stamp_cache(frame));
@@ -182,7 +238,7 @@ impl Document {
             && !crate::masks::has_brush(&state.mask_layers)
         {
             match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
-                self.ungraded(state, Some(fit))
+                self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
                 Err(error) => log_cpu_fallback("Fit readback", &error),
@@ -192,6 +248,24 @@ impl Document {
     }
 
     pub fn canvas(
+        &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Frame, String> {
+        if let Err(error) = crate::library_viewport::poll_shared_device() {
+            log_cpu_fallback("Fit device", &error);
+            return self.frame(state, q, lut, fit);
+        }
+        let result = self.canvas_on_device(hybrid, gpu, state, q, lut, fit);
+        // A loss during submission can leave an apparently valid texture.
+        // Discard it and replay this same revision using the CPU.
+        if let Err(error) = crate::library_viewport::check_shared_device() {
+            log_cpu_fallback("Fit device", &error);
+            return self.frame(state, q, lut, fit);
+        }
+        result
+    }
+
+    fn canvas_on_device(
         &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
@@ -201,7 +275,7 @@ impl Document {
             }
             log_cpu_fallback("Fit Presence", "Presence GPU path unavailable");
         }
-        let overlay = !crate::masks::native::needed(&state.mask_layers)
+        let overlay = !self.uses_mask_history(state)?
             && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
         if overlay {
             let start = Instant::now();
@@ -233,7 +307,30 @@ impl Document {
             return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
         }
         let start = Instant::now();
-        if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
+        if let Some(gpu) = gpu.as_mut() {
+            let resident_live = !q.full
+                && crate::library_viewport::has_shared_device()
+                && !crate::masks::has_defringe(state);
+            if resident_live {
+                if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
+                    match Self::present_native_resident(gpu, photo, q, start) {
+                        Ok(frame) => return Ok(self.stamp_cache(frame)),
+                        Err(error) => log_cpu_fallback("Fit resident presentation", &error),
+                    }
+                }
+            }
+            crate::library_viewport::check_shared_device()?;
+            if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
+                if !crate::masks::has_defringe(state) && crate::library_viewport::has_shared_device() {
+                    match Self::present_native_resident(gpu, photo.clone(), q, start) {
+                        Ok(frame) => return Ok(self.stamp_cache(frame)),
+                        Err(error) => log_cpu_fallback("Fit resident presentation", &error),
+                    }
+                }
+                let frame = self.present_vulkan(hybrid, photo, q, lut, start);
+                return Ok(self.stamp_cache(frame));
+            }
+        } else if let Some(photo) = self.vulkan(None, state, Some(fit))? {
             let frame = self.present_vulkan(hybrid, photo, q, lut, start);
             return Ok(self.stamp_cache(frame));
         }
@@ -241,14 +338,44 @@ impl Document {
             && !crate::masks::has_defringe(state)
             && !crate::masks::native::needed(&state.mask_layers)
         {
+            crate::library_viewport::check_shared_device()?;
             match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
-                self.ungraded(state, Some(fit))
+                self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
                 Err(error) => log_cpu_fallback("Fit sharpening", &error),
             }
         }
         self.frame(state, q, lut, fit)
+    }
+
+    fn present_native_resident(
+        gpu: &mut native_gpu::PreparedGpu, photo: Arc<PhotoFrame>, q: RenderReq, start: Instant,
+    ) -> Result<Frame, String> {
+        crate::library_viewport::check_shared_device()?;
+        gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
+        let texture = gpu.pipe.display_texture().map_err(|error| error.to_string())?;
+        crate::library_viewport::check_shared_device()?;
+        let resident = photo.is_resident();
+        let bytes = u64::from(photo.w) * u64::from(photo.h) * 16;
+        let hash = if resident {
+            gpu.pipe.display_hash().map_err(|error| error.to_string())?
+        } else {
+            super::fnv(&photo.linear().data)
+        };
+        let render_ms = start.elapsed().as_secs_f64() * 1e3;
+        Ok(Frame {
+            rev: q.rev, full: q.full, px: (photo.w, photo.h),
+            pixels: slint::SharedPixelBuffer::new(0, 0), texture: Some(texture),
+            render_ms, hash, photo,
+            info: FrameInfo {
+                path: RenderPath::Native, render_ms, gpu: true, readback_bytes: 0,
+                hash_readback_bytes: if resident { 8 } else { 0 },
+                linear_snapshot_bytes: if resident { bytes } else { 0 },
+                ..FrameInfo::default()
+            },
+        })
     }
 
     fn present_vulkan(
@@ -290,15 +417,76 @@ impl Document {
         if lx_semantic::presence::active(state) {
             return self.presence_full(gpu.map(|gpu| &mut gpu.pipe), state);
         }
+        if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
+            let mut global = state.clone();
+            global.mask_layers.clear();
+            if let Some(photo) = self.vulkan(gpu, &global, None)? {
+                let source = photo.linear();
+                let image = crate::masks::apply_cached(
+                    &source, &state.mask_layers, 1.0, &mut Default::default(),
+                )?;
+                return Ok(Arc::new(PhotoFrame::native(image, Some(source))));
+            }
+            return self.full(state);
+        }
         match self.vulkan(gpu, state, None)? {
             Some(photo) => Ok(photo),
             None => self.full(state),
         }
     }
 
+    /// Render an integer 1:1 window. Trim the halo before publishing so
+    /// a subsequent pan cannot expose the temporary processing boundary.
+    pub fn develop_view(
+        &mut self, mut gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        view: crate::worker::DetailView,
+    ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> {
+        let (fw, fh) = self.extent();
+        let visible = view.visible([fw as f32, fh as f32]);
+        let (window, inner) = detail_rects(visible, [fw, fh]);
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, false)?;
+        if !raw_prefix::supports_detail_window(&self.source, &history)
+            || window == [0, 0, fw, fh]
+        {
+            return Ok((self.develop_full(gpu, state)?, None));
+        }
+        lx_pipe::cancel::check()?;
+        let device = gpu.as_mut().and_then(|gpu| {
+            self.gpu_cache.render_window(&mut gpu.pipe, &self.source, &history, window,
+                Self::display_controls(state)).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
+        });
+        lx_pipe::cancel::check()?;
+        if gpu.is_some() { crate::library_viewport::check_shared_device()?; }
+        let image = if let Some(image) = device {
+            Arc::new(image)
+        } else {
+            let stock = self.stock_cache.render_window(&self.source, &history, window)?;
+            let edit = sharpen::Edit::new(state);
+            if edit.active() { Arc::new(edit.develop(&stock, 1.0, edit.grade(state))) } else { stock }
+        };
+        if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
+            return Ok((self.develop_full(gpu, state)?, None));
+        }
+        let [x, y, w, h] = inner;
+        let stride = w as usize * 4;
+        let mut data = vec![0.0; stride * h as usize];
+        lx_par::par_bands_mut(&mut data, stride, 4, |y0, rows| {
+            for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                let offset = ((y0 + dy + (y - window[1]) as usize) * image.w as usize
+                    + (x - window[0]) as usize) * 4;
+                row.copy_from_slice(&image.data[offset..offset + stride]);
+            }
+        });
+        let norm = [x as f32 / fw as f32, y as f32 / fh as f32,
+                    w as f32 / fw as f32, h as f32 / fh as f32];
+        let photo = PhotoFrame::native(ImageF32 { w, h, channels: 4, data }, None);
+        Ok((Arc::new(photo), Some(DetailRegion { norm, visible, extent: [fw, fh] })))
+    }
+
     fn try_gpu_export_linear(
         &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
-    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+    ) -> Result<Option<Arc<ImageF32>>, String> {
         if lx_semantic::presence::active(state) {
             log_cpu_fallback("Export", "Presence stays on the CPU export path");
             return Ok(None);
@@ -318,7 +506,7 @@ impl Document {
             );
             return Ok(None);
         }
-        let display = self.display_controls(state, None);
+        let display = Self::display_controls(state);
         let rendered = if let Some(pipe) = gpu {
             if masked {
                 self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
@@ -343,10 +531,11 @@ impl Document {
         match rendered {
             Ok(image) => {
                 eprintln!("Native Export: backend=gpu {}x{}", image.w, image.h);
-                Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
+                Ok(Some(image))
             }
             Err(error) => {
-                log_cpu_fallback("Export", &crate::errors::readable_gpu(&error));
+                let reason = crate::errors::readable_gpu(&error);
+                log_cpu_fallback("Export", &reason);
                 Ok(None)
             }
         }
@@ -419,16 +608,59 @@ impl Document {
         Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
     }
 
-    fn display_controls(&self, state: &SemanticState, fit: Option<FitBounds>) -> raw_prefix::NativeGpuDisplay {
+    fn display_controls(state: &SemanticState) -> raw_prefix::NativeGpuDisplay {
         let sharpen = sharpen::Edit::new(state);
-        let (width, height) = self.extent();
-        let scale = fit.map_or(1.0, |(w, h)| {
-            (w.max(h) as f32 / width.max(height) as f32).min(1.0)
-        });
         raw_prefix::NativeGpuDisplay {
             sharpening: sharpen.active().then_some((sharpen.controls, sharpen.output)),
             grade: sharpen.grade(state),
-            scale,
+            scale: raw_prefix::NativeGpuDisplay::PHOTO_SCALE,
+        }
+    }
+
+    fn vulkan_resident(
+        &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, fit: Option<FitBounds>,
+    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+        if lx_semantic::presence::active(state) {
+            return Ok(None);
+        }
+        let masked = self.uses_mask_history(state)?;
+        self.applier.apply_history(&mut self.history, state)?;
+        let bounds = fit.map(|(w, h)| [w, h]);
+        let history = Self::render_history(&self.source, &self.history, state, masked)?;
+        let eligibility = raw_prefix::gpu_history_eligibility(&history);
+        if !eligibility.eligible {
+            return Ok(None);
+        }
+        let display = Self::display_controls(state);
+        match self.gpu_cache.render_resident_display(
+            &mut gpu.pipe, &self.source, &history, bounds, masked, display,
+        ) {
+            Ok((w, h)) => {
+                let read = gpu.pipe.snapshot_native_linear().map_err(|error| error.to_string())?;
+                let source = self.source.clone();
+                let state = state.clone();
+                Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
+                    match crate::library_viewport::check_shared_device().and_then(|_| read().map_err(|e| e.to_string())) {
+                        Ok(image) => Arc::new(image),
+                        Err(error) => {
+                            log_cpu_fallback("Fit sampling", &error.to_string());
+                            // Sampling an already displayed frame is independent of a newer walk.
+                            let _recovery = lx_pipe::cancel::Generation::default().begin();
+                            Self::from_source(source).and_then(|mut doc| doc.render(&state, fit, false))
+                                .map(|photo| photo.linear())
+                                .expect("CPU recovery after device loss")
+                        }
+                    }
+                }))))
+            }
+            Err(error) => {
+                let reason = crate::errors::readable_gpu(&error);
+                if reason.contains("superseded") {
+                    return Err("superseded".into());
+                }
+                log_cpu_fallback("Vulkan Develop", &reason);
+                Ok(None)
+            }
         }
     }
 
@@ -452,7 +684,7 @@ impl Document {
             );
             return Ok(None);
         }
-        let display = self.display_controls(state, fit);
+        let display = Self::display_controls(state);
         let rendered = if masked {
             self.gpu_cache.render_shared_drawn_display(
                 &mut gpu.pipe, &self.source, &history, bounds, display,
@@ -464,16 +696,25 @@ impl Document {
         };
         match rendered {
             Ok(image) => {
-                let photo = PhotoFrame::native_shared(image, None);
                 if crate::masks::has_defringe(state) {
-                    let linear = photo.linear();
-                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(linear), state)?)))
+                    if masked {
+                        // Native history already applied these layers.
+                        let corrected = crate::masks::apply_defringe(
+                            &image, state, self.scale(&image), &mut Default::default(),
+                        )?;
+                        return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(image)))));
+                    }
+                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(image), state)?)))
                 } else {
-                    Ok(Some(Arc::new(photo)))
+                    Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
                 }
             }
             Err(error) => {
-                log_cpu_fallback("Vulkan Develop", &crate::errors::readable_gpu(&error));
+                let reason = crate::errors::readable_gpu(&error);
+                if reason.contains("superseded") {
+                    return Err("superseded".into());
+                }
+                log_cpu_fallback("Vulkan Develop", &reason);
                 Ok(None)
             }
         }
@@ -518,25 +759,39 @@ impl Document {
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        let gpu = gpu.filter(|_| crate::library_viewport::check_shared_device().is_ok());
         let baseline = self.baseline.clone();
         // Alt preview is a Develop overlay. Export always writes the image.
         let exported = state.map(|state| state.clone().with_sharpening_preview(None));
         let state = exported.as_ref().unwrap_or(&baseline);
         let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
-        if sharpened || crate::masks::has_defringe(state) || (!masked && crate::masks::active(&state.mask_layers)) {
-            if !crate::masks::has_defringe(state) && !crate::masks::active(&state.mask_layers) {
-                if let Some(photo) = self.try_gpu_export_linear(state, gpu)? {
+        let overlay = !masked && crate::masks::active(&state.mask_layers);
+        if sharpened || crate::masks::has_defringe(state) || overlay {
+            if !crate::masks::has_defringe(state) {
+                if overlay {
+                    let mut global = state.clone();
+                    global.mask_layers.clear();
+                    if let Some(source) = self.try_gpu_export_linear(&global, gpu)? {
+                        let mut coverage = crate::masks::CoverageCache::default();
+                        let image = crate::masks::apply_cached(
+                            &source, &state.mask_layers, 1.0, &mut coverage,
+                        )?;
+                        return crate::export::finish_linear_rec2020(
+                            image, settings, None, &Default::default(),
+                        );
+                    }
+                } else if let Some(image) = self.try_gpu_export_linear(state, gpu)? {
                     return crate::export::finish_linear_rec2020(
-                        Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+                        Arc::unwrap_or_clone(image), settings, None, &Default::default(),
                     );
                 }
             } else {
-                log_cpu_fallback("Export", "masks or defringe stay on the CPU export path");
+                log_cpu_fallback("Export", "defringe stays on the CPU export path");
             }
-            let photo = self.render(state, None, true)?;
+            let image = self.render(state, None, true)?.linear();
             return crate::export::finish_linear_rec2020(
-                Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+                Arc::unwrap_or_clone(image), settings, None, &Default::default(),
             );
         }
         self.applier.apply_history(&mut self.history, state)?;
@@ -599,4 +854,54 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
         ImageF32::new(width, height, 4, pixels)?
     };
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
+}
+
+#[test]
+fn wide_pane_sharpens_at_the_photo_scale() {
+    let pane = (2400, 1000);
+    let full = (6000, 4000);
+    let photo = (1500, 1000);
+    let display = Document::display_controls(&SemanticState::default());
+    assert_eq!(display.scale, raw_prefix::NativeGpuDisplay::PHOTO_SCALE);
+    let scale = raw_prefix::NativeGpuDisplay::photo_scale;
+    assert_eq!(scale(photo, full), 0.25);
+    assert_ne!(scale(photo, full), scale(pane, full));
+    assert_eq!(scale((1000, 1500), full), 0.25);
+    assert_eq!(scale(full, full), 1.0);
+}
+
+fn detail_rects(visible: [f32; 4], full: [u32; 2]) -> ([u32; 4], [u32; 4]) {
+    // Align the processing origin to both RCD (92) and Richardson-Lucy
+    // early-stop blocks (32). Keep a complete RCD tile plus one capture
+    // block outside the reusable pan margin. Real sensor edges stay put.
+    const GRID: u32 = 736;
+    const HALO: u32 = 112 + 32;
+    let mut window = [0; 4];
+    let mut inner = [0; 4];
+    for axis in 0..2 {
+        let n = full[axis];
+        let pad = visible[axis + 2] * DETAIL_MARGIN;
+        let start = ((visible[axis] - pad) * n as f32).floor().max(0.0) as u32;
+        let end = (((visible[axis] + visible[axis + 2] + pad) * n as f32).ceil() as u32).min(n);
+        let origin = start.saturating_sub(HALO) / GRID * GRID;
+        inner[axis] = start;
+        inner[axis + 2] = end - start;
+        window[axis] = origin;
+        window[axis + 2] = (end + HALO).min(n) - origin;
+    }
+    (window, inner)
+}
+
+#[test]
+fn detail_margin_keeps_both_tile_phases_and_sensor_edges() {
+    for xy in [0.0, 0.42, 0.9] {
+        let (work, inner) = detail_rects([xy, xy, 0.1, 0.1], [8288, 5520]);
+        for (axis, extent) in [8288, 5520].into_iter().enumerate() {
+            assert_eq!(work[axis] % 92, 0);
+            assert_eq!(work[axis] % 32, 0);
+            assert!(work[axis] == 0 || work[axis] + 144 <= inner[axis]);
+            let end = work[axis] + work[axis + 2];
+            assert!(end == extent || end >= inner[axis] + inner[axis + 2] + 144);
+        }
+    }
 }

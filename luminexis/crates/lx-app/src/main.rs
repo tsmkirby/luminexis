@@ -41,6 +41,14 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_v2_screenshots(&dir, &raw_of(2))?);
             Ok(())
         }
+        Some("--bench-export") => {
+            let [_, raw, output] = args else {
+                return Err("usage: lx-app --bench-export RAW OUTPUT-FOLDER".into());
+            };
+            println!("{}", headless::run_export_bench(raw.as_ref(), output.as_ref())
+                .map_err(|error| error.to_string())?);
+            Ok(())
+        }
         Some("--bench-zoom") => {
             let shots = args.get(2).map(PathBuf::from);
             print!("{}", headless::run_zoom_bench(&raw_of(1), shots.as_deref())?);
@@ -67,8 +75,12 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{}", headless::run_fit_drag_bench(&raw_of(1))?);
             Ok(())
         }
+        Some("--bench-fit-drag-gpu") => {
+            println!("{}", headless::run_fit_drag_gpu_bench(&raw_of(1))?);
+            Ok(())
+        }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-interaction [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-export RAW OUTPUT-FOLDER  (offscreen, full-size JPEG 95)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-interaction [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
         Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),
@@ -78,8 +90,8 @@ fn run(args: &[String]) -> Result<(), String> {
 
 fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let paths = default_paths();
-    let worker = lx_app::worker::Worker::spawn(paths.clone());
     lx_app::library_viewport::select_gui_backend()?;
+    let worker = lx_app::worker::Worker::spawn(paths.clone());
     let ui = MainWindow::new().map_err(|e| e.to_string())?;
     worker.prepare_grade();
     let ctrl = Controller::new_started(&ui, paths, worker, Some(data_dir().join("latency.log")));
@@ -111,8 +123,17 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     {
         let c = ctrl.clone();
         let weak = ui.as_weak();
+        let mut last_redraw = std::time::Instant::now();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
             c.pump();
+            // PreventDefault bypasses WinitWindowAdapter::draw, including
+            // its pending-redraw reset. Drive the native window directly.
+            if last_redraw.elapsed() >= Duration::from_millis(33) {
+                last_redraw = std::time::Instant::now();
+                if lx_app::software_present::loss_latched() && let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|window| window.request_redraw());
+                }
+            }
             if close_after_import.get()
                 && weak.upgrade().is_some_and(|ui| !ui.global::<ImportState>().get_working())
             {
@@ -127,8 +148,15 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let mut control = false;
     let mut phased_scroll = false;
     let mut menu_input = lx_app::WinitMenuInput::default();
+    let mut software = lx_app::software_present::SoftwarePaint::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        if matches!(event, WindowEvent::RedrawRequested) && lx_app::software_present::lost() {
+            if let Err(error) = software.present(&ui) {
+                eprintln!("Software presentation failed: {error}");
+            }
+            return EventResult::PreventDefault;
+        }
         if let WindowEvent::DroppedFile(path) = event {
             if let Some(path) = path.to_str() {
                 ui.global::<ImportState>().invoke_drop_path(path.into());

@@ -23,6 +23,7 @@ impl Device {
     }
 }
 static GUI_DEVICE: OnceLock<Device> = OnceLock::new();
+static ENGINE_CORE: OnceLock<lx_pipe::gpu::Core> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct RenderBackend {
@@ -86,11 +87,10 @@ fn open_adapter(
     }));
     let lost = fault.clone();
     device.set_device_lost_callback(move |reason, message| {
-        if reason != wgpu::DeviceLostReason::Destroyed {
-            let error = format!("Device lost: {reason:?}: {message}");
-            eprintln!("Library GPU fault: {error}");
-            *lost.lock().unwrap() = Some(error);
-        }
+        // Destroyed is also reported for an explicitly invalidated live
+        // device. During normal teardown the flag simply dies with Device.
+        let error = format!("Device lost: {reason:?}: {message}");
+        lost.lock().unwrap().get_or_insert(error);
     });
     eprintln!("Library GPU: {:?}, {:?}", adapter.get_info(), features);
     Ok((
@@ -180,9 +180,22 @@ pub fn probe_render_backend() -> RenderBackend {
 
 pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), String> {
     let (instance, _, gpu) = open_device()?;
-    let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone());
+    let core = lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()).with_poll_fault(gpu.fault.clone());
     GUI_DEVICE.set(gpu).map_err(|_| "shared device already installed".to_owned())?;
     Ok((instance, core))
+}
+
+/// Drain ready loss callbacks before submitting a new graph. Never wait
+/// for a healthy queue or hold the fault mutex while wgpu runs callbacks.
+pub(crate) fn poll_shared_device() -> Result<(), String> {
+    if let Some(gpu) = GUI_DEVICE.get() {
+        gpu.check()?;
+        if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
+            gpu.fault.lock().unwrap().get_or_insert_with(|| error.to_string());
+        }
+        gpu.check()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_shared_device() -> Result<(), String> {
@@ -194,7 +207,15 @@ pub(crate) fn has_shared_device() -> bool {
 }
 
 pub(crate) fn engine_core() -> Option<lx_pipe::gpu::Core> {
-    GUI_DEVICE.get().map(|gpu| lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()))
+    GUI_DEVICE.get()?;
+    Some(
+        ENGINE_CORE
+            .get_or_init(|| {
+                let gpu = GUI_DEVICE.get().expect("shared GPU device");
+                lx_pipe::gpu::Core::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.info.clone()).with_poll_fault(gpu.fault.clone())
+            })
+            .clone(),
+    )
 }
 
 pub fn select_gui_backend() -> Result<(), String> {

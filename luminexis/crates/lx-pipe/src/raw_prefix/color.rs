@@ -135,12 +135,21 @@ pub(super) fn mix_channels(
     instance: &Instance,
     working: &[f32],
 ) -> Result<Vec<f32>, String> {
+    let mut output = vec![0.0; working.len()];
+    mix_channels_into(source, history, instance, working, &mut output)?;
+    Ok(output)
+}
+
+pub(super) fn mix_channels_into(
+    source: &RawSource,
+    history: &History,
+    instance: &Instance,
+    working: &[f32],
+    output: &mut [f32],
+) -> Result<(), String> {
     let (params, context, profiles) = commit_channel_context(source, history, instance)?;
     let piece = cat::commit_params(&params, &context);
-    let mut output = vec![0.0; working.len()];
-    cat::process(&piece, &context, &profiles, working, &mut output)
-        .map_err(|error| error.to_string())?;
-    Ok(output)
+    cat::process(&piece, &context, &profiles, working, output).map_err(|error| error.to_string())
 }
 
 pub(super) fn commit_channel_context(
@@ -198,15 +207,22 @@ pub(super) fn commit_channel_context(
 }
 
 pub(super) fn lab_to_working(lab: &[f32]) -> Vec<f32> {
+    let mut working = vec![0.0; lab.len()];
+    lab_to_working_into(lab, &mut working);
+    working
+}
+
+pub(super) fn lab_to_working_into(lab: &[f32], working: &mut [f32]) {
     let columns: [[f32; 4]; 3] =
         std::array::from_fn(|c| std::array::from_fn(|r| LIN_REC2020.matrix_out[r][c]));
-    let mut working = vec![0.0; lab.len()];
-    for (lab, rgb) in lab.chunks_exact(4).zip(working.chunks_exact_mut(4)) {
-        let pixel = [lab[0], lab[1], lab[2], lab[3]];
-        let converted =
-            lx_op_colorout::lab_to_linear_rgb(pixel, &columns[0], &columns[1], &columns[2]);
-        rgb[..3].copy_from_slice(&converted[..3]);
-        rgb[3] = lab[3];
-    }
-    working
+    lx_par::par_bands_mut(working, 4, 1_024, |i0, band| {
+        for (i, rgb) in band.chunks_exact_mut(4).enumerate() {
+            let src = &lab[(i0 + i) * 4..(i0 + i) * 4 + 4];
+            let pixel = [src[0], src[1], src[2], src[3]];
+            let converted =
+                lx_op_colorout::lab_to_linear_rgb(pixel, &columns[0], &columns[1], &columns[2]);
+            rgb[..3].copy_from_slice(&converted[..3]);
+            rgb[3] = src[3];
+        }
+    });
 }

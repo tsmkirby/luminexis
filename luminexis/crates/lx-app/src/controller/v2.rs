@@ -526,6 +526,8 @@ impl Controller {
         i.last_sent = Some(state.clone());
         i.shown_state = None;
         drop(i);
+        self.worker.edits.bump();
+        self.worker.detail.bump();
         let _ = self
             .worker
             .tx
@@ -548,6 +550,10 @@ impl Controller {
         };
         let mut i = self.inner.borrow_mut();
         if self.mask_interacting() || ui.get_defringe_dragging() || ui.get_sharpening_dragging() || i.shown_state.as_ref().is_some_and(|s| s.sharpening_preview().is_some()) {
+            return;
+        }
+        // Live drag frames stay on the GPU. Instruments wait for the committed frame.
+        if !i.last_full {
             return;
         }
         let (frame, pixels) = if i.before_held {

@@ -1,57 +1,132 @@
 //! Pixelpipe cache keyed like darktable: a stage survives edits that act later.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use lx_core::ImageF32;
-use lx_history::{History, IopOrder, Instance, ModuleDefaults, StoredForm};
+use lx_history::History;
+use lx_op_demosaic_rcd::Roi;
 
-use super::{CameraRgb, RawPrefix};
+use super::hash::{cache_hash, through_camera, through_crop};
+use super::{CameraRgb, FrameDimensions, RawPrefix};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct StageKey {
-    order: IopOrder,
-    modules: Vec<(Instance, ModuleDefaults)>,
-    forms: Vec<StoredForm>,
-    fit: Option<[u32; 2]>,
+/// One retained CPU pixelpipe checkpoint. Pixels are shared so a cache hit
+/// does not copy the frame before the next stage reads it.
+#[derive(Clone)]
+pub struct StageFrame {
+    pub hash: u64,
+    pub pixels: Arc<Vec<f32>>,
+    pub w: u32,
+    pub h: u32,
+    pub in_lab: bool,
+    pub roi: Roi,
 }
 
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
-    raw: Option<(StageKey, RawPrefix)>,
-    camera: Option<(StageKey, CameraRgb)>,
-    stock: Option<(StageKey, ImageF32)>,
+    source_id: u64,
+    raw: Option<(u64, Arc<RawPrefix>)>,
+    camera: Option<(u64, Arc<CameraRgb>)>,
+    // One unscaled Bayer checkpoint, shared with the Fit resampler.
+    pub(super) sensor: Option<(u64, CameraRgb)>,
+    pub(super) window: Option<[u32; 4]>,
+    colorin: Option<StageFrame>,
+    stages: HashMap<u64, StageFrame>,
+    stock: Option<(u64, Arc<ImageF32>)>,
+    dimensions: Option<FrameDimensions>,
     pub raw_renders: u64,
     pub demosaic_renders: u64,
     pub prefix_renders: u64,
+    pub suffix_renders: u64,
 }
 
 impl StockCache {
+    pub(super) fn bind_source(&mut self, source_id: u64) {
+        if self.source_id != source_id {
+            *self = Self { source_id, window: self.window, ..Default::default() };
+        }
+    }
+
+    /// Isolate window-specific checkpoints from the interactive Fit cache.
+    pub fn render_window(
+        &self, source: &super::RawSource, history: &History, rect: [u32; 4],
+    ) -> Result<Arc<ImageF32>, String> {
+        let mut local = Self {
+            source_id: self.source_id,
+            raw: self.raw.clone(), sensor: self.sensor.clone(), window: Some(rect),
+            ..Default::default()
+        };
+        super::render_stock_cached_shared(&mut local, source, history, None)
+    }
+
+    pub(super) fn sensor_window(&self, key: u64, roi: Roi, full: [u32; 2]) -> Option<CameraRgb> {
+        let (stored, sensor) = self.sensor.as_ref()?;
+        let src = sensor.roi;
+        if *stored != key || src.x != 0 || src.y != 0 || roi.scale != 1.0
+            || roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0
+        {
+            return None;
+        }
+        // Fit can truncate the last rows/columns. The partial edge tiles
+        // then have a different neighbourhood from a full-size replay.
+        for (end, limit, extent) in [(roi.x + roi.width, src.width, full[0]),
+                                     (roi.y + roi.height, src.height, full[1])] {
+            if end > limit || (limit != i64::from(extent) && end + 112 > limit) {
+                return None;
+            }
+        }
+        if src == roi { return Some(sensor.clone()); }
+        let mut pixels = vec![0.0; roi.samples() * 4];
+        let stride = roi.width as usize * 4;
+        lx_par::par_bands_mut(&mut pixels, stride, 4, |y0, band| {
+            for (y, row) in band.chunks_exact_mut(stride).enumerate() {
+                let at = ((roi.y as usize + y0 + y) * src.width as usize + roi.x as usize) * 4;
+                row.copy_from_slice(&sensor.pixels[at..at + stride]);
+            }
+        });
+        Some(CameraRgb { roi, pixels: Arc::new(pixels), processed_maximum: sensor.processed_maximum })
+    }
+
     pub fn cached_stock(
         &self,
         history: &History,
         fit: Option<[u32; 2]>,
     ) -> Result<Option<ImageF32>, String> {
+        Ok(self.cached_stock_shared(history, fit)?.map(|image| image.as_ref().clone()))
+    }
+
+    pub fn cached_stock_shared(
+        &self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+    ) -> Result<Option<Arc<ImageF32>>, String> {
         let key = stock_key(history, fit)?;
         Ok(self
             .stock
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, image)| image.clone()))
+            .map(|(_, image)| Arc::clone(image)))
     }
 
     pub fn cached_raw(&self, history: &History) -> Result<Option<RawPrefix>, String> {
+        Ok(self.cached_raw_shared(history)?.map(|frame| frame.as_ref().clone()))
+    }
+
+    pub fn cached_raw_shared(&self, history: &History) -> Result<Option<Arc<RawPrefix>>, String> {
         let key = raw_key(history)?;
         Ok(self
             .raw
             .as_ref()
             .filter(|(cached, _)| *cached == key)
-            .map(|(_, frame)| frame.clone()))
+            .map(|(_, frame)| Arc::clone(frame)))
     }
 
     pub fn cached_camera(
         &self,
         history: &History,
         fit: Option<[u32; 2]>,
-    ) -> Result<Option<CameraRgb>, String> {
+    ) -> Result<Option<Arc<CameraRgb>>, String> {
         let key = camera_key(history, fit)?;
         Ok(self
             .camera
@@ -60,10 +135,35 @@ impl StockCache {
             .map(|(_, frame)| frame.clone()))
     }
 
+    pub(super) fn cached_dimensions(&self) -> Option<FrameDimensions> {
+        self.dimensions
+    }
+
+    pub fn cached_colorin(
+        &self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+    ) -> Result<Option<StageFrame>, String> {
+        let key = colorin_key(history, fit)?;
+        Ok(self.colorin.as_ref().filter(|frame| frame.hash == key).cloned())
+    }
+
+    pub fn cached_stage(&self, hash: u64) -> Option<StageFrame> {
+        self.stages.get(&hash).cloned()
+    }
+
     pub fn store_raw(&mut self, history: &History, frame: RawPrefix) -> Result<(), String> {
+        self.store_raw_shared(history, Arc::new(frame))
+    }
+
+    pub fn store_raw_shared(&mut self, history: &History, frame: Arc<RawPrefix>) -> Result<(), String> {
         self.raw = Some((raw_key(history)?, frame));
         self.raw_renders += 1;
         self.camera = None;
+        self.sensor = None;
+        self.dimensions = None;
+        self.colorin = None;
+        self.stages.clear();
         self.stock = None;
         Ok(())
     }
@@ -74,10 +174,85 @@ impl StockCache {
         fit: Option<[u32; 2]>,
         frame: CameraRgb,
     ) -> Result<(), String> {
-        self.camera = Some((camera_key(history, fit)?, frame));
+        self.camera = Some((camera_key(history, fit)?, Arc::new(frame)));
         self.demosaic_renders += 1;
+        self.colorin = None;
+        self.stages.clear();
         self.stock = None;
         Ok(())
+    }
+
+    pub(super) fn store_dimensions(&mut self, dimensions: FrameDimensions) {
+        self.dimensions = Some(dimensions);
+    }
+
+    pub fn store_colorin(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        image: ImageF32,
+        in_lab: bool,
+        roi: Roi,
+    ) -> Result<(), String> {
+        self.store_colorin_shared(history, fit, Arc::new(image.data), image.w, image.h, in_lab, roi)
+    }
+
+    pub fn store_colorin_shared(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        pixels: Arc<Vec<f32>>,
+        w: u32,
+        h: u32,
+        in_lab: bool,
+        roi: Roi,
+    ) -> Result<(), String> {
+        self.colorin = Some(StageFrame {
+            hash: colorin_key(history, fit)?,
+            pixels,
+            w,
+            h,
+            in_lab,
+            roi,
+        });
+        self.stages.clear();
+        self.stock = None;
+        Ok(())
+    }
+
+    pub(super) fn retain_stages(&mut self, current: &[u64]) -> Vec<Vec<f32>> {
+        // Reuse only retired, exclusively owned storage within this render.
+        // Never zero or overwrite a checkpoint that another view still holds.
+        let mut spare = Vec::new();
+        // Called only after the complete-image lookup missed.
+        if let Some((_, image)) = self.stock.take()
+            && let Ok(image) = Arc::try_unwrap(image)
+        {
+            spare.push(image.data);
+        }
+        for (_, frame) in self.stages.extract_if(|hash, _| !current.contains(hash)) {
+            if spare.len() < 3 && let Ok(pixels) = Arc::try_unwrap(frame.pixels) {
+                spare.push(pixels);
+            }
+        }
+        spare
+    }
+
+    pub fn store_stage(&mut self, hash: u64, image: ImageF32, in_lab: bool, roi: Roi) {
+        self.store_stage_shared(hash, Arc::new(image.data), image.w, image.h, in_lab, roi);
+    }
+
+    pub fn store_stage_shared(&mut self, hash: u64, pixels: Arc<Vec<f32>>, w: u32, h: u32, in_lab: bool, roi: Roi) {
+        self.stages.insert(hash, StageFrame {
+            hash,
+            pixels,
+            w,
+            h,
+            in_lab,
+            roi,
+        });
+        self.suffix_renders += 1;
+        self.stock = None;
     }
 
     pub fn store_stock(
@@ -86,57 +261,91 @@ impl StockCache {
         fit: Option<[u32; 2]>,
         image: ImageF32,
     ) -> Result<(), String> {
+        self.store_stock_shared(history, fit, Arc::new(image))
+    }
+
+    pub fn store_stock_shared(
+        &mut self,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        image: Arc<ImageF32>,
+    ) -> Result<(), String> {
         self.stock = Some((stock_key(history, fit)?, image));
         self.prefix_renders += 1;
         Ok(())
     }
 }
 
-fn raw_key(history: &History) -> Result<StageKey, String> {
-    stage_key(history, None, |name| matches!(name, "rawprepare" | "temperature"))
+fn raw_key(history: &History) -> Result<u64, String> {
+    cache_hash(history, None, |name| matches!(name, "rawprepare" | "temperature"))
 }
 
-fn camera_key(history: &History, fit: Option<[u32; 2]>) -> Result<StageKey, String> {
-    stage_key(history, fit, |name| {
-        matches!(
-            name,
-            "rawprepare"
-                | "temperature"
-                | "highlights"
-                | "demosaic"
-                | "lens"
-                | "crop"
-                | "flip"
-                | "rotatepixels"
-        )
-    })
+fn camera_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
+    // Camera RGB is before crop, but the demosaic ROI follows the crop. A Zoom
+    // region can request the same output Fit size as the canvas while needing a
+    // different camera window, so crop belongs in this key. Exposure does not.
+    cache_hash(history, fit, |name| through_camera(name) || name == "crop")
 }
 
-fn stock_key(history: &History, fit: Option<[u32; 2]>) -> Result<StageKey, String> {
-    stage_key(history, fit, |_| true)
+fn colorin_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
+    // V50Jpeg also runs its RGB prelude after colorin. Include that
+    // fixed dependency set as well as every ordered predecessor for RAW.
+    let input = lx_history::Instance::base("colorin");
+    let upstream = super::hash::through_stage(history, &input);
+    cache_hash(history, fit, |name| through_crop(name) || upstream(name) || name == "colorin")
 }
 
-fn stage_key(
+fn stock_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
+    cache_hash(history, fit, |_| true)
+}
+
+pub(super) fn stage_hash(
     history: &History,
     fit: Option<[u32; 2]>,
-    include: impl Fn(&str) -> bool,
-) -> Result<StageKey, String> {
-    let order = history.order().clone();
-    let mut modules = Vec::new();
-    for instance in order.entries() {
-        if include(&instance.operation) {
-            modules.push((
-                instance.clone(),
-                history
-                    .effective(instance)
-                    .map_err(|error| error.to_string())?,
-            ));
-        }
+    last: &lx_history::Instance,
+) -> Result<u64, String> {
+    // Duplicate instances share an operation name but produce distinct pixels.
+    let prefix = cache_hash(history, fit, super::hash::through_stage(history, last))?;
+    let prefix = super::hash::mix_bytes(prefix, last.operation.as_bytes());
+    Ok(super::hash::mix_u64(prefix, last.priority as u32 as u64))
+}
+
+#[test]
+fn retiring_checkpoints_releases_only_obsolete_frames() {
+    let mut cache = StockCache::default();
+    let pixels = Arc::new(vec![0.0; 4]);
+    for hash in 0..64 {
+        cache.store_stage_shared(hash, pixels.clone(), 1, 1, false, Roi::new(0, 0, 1, 1));
     }
-    Ok(StageKey {
-        order,
-        modules,
-        forms: history.active_forms().to_vec(),
-        fit,
-    })
+    let shown = cache.cached_stage(1).unwrap();
+    cache.retain_stages(&[0, 63]);
+    assert_eq!(cache.stages.len(), 2);
+    assert!(cache.cached_stage(1).is_none());
+    assert!(Arc::ptr_eq(&shown.pixels, &pixels));
+    assert_eq!(Arc::strong_count(&pixels), 4);
+}
+
+#[test]
+fn retired_buffers_exclude_shared_and_current_frames() {
+    let mut cache = StockCache::default();
+    for hash in 1..=3 {
+        cache.store_stage_shared(hash, Arc::new(vec![hash as f32; 4]), 1, 1, false, Roi::new(0, 0, 1, 1));
+    }
+    let held = cache.cached_stage(2).unwrap();
+    let mut spare = cache.retain_stages(&[3]);
+    assert_eq!(spare, vec![vec![1.0; 4]]);
+    spare[0].fill(9.0);
+    assert_eq!(*held.pixels, vec![2.0; 4]);
+    assert_eq!(*cache.cached_stage(3).unwrap().pixels, vec![3.0; 4]);
+}
+
+#[test]
+fn switching_decodes_drops_all_reusable_stages() {
+    let mut cache = StockCache::default();
+    cache.bind_source(1);
+    cache.store_stage_shared(42, Arc::new(vec![0.0; 4]), 1, 1, false, Roi::new(0, 0, 1, 1));
+    cache.bind_source(1);
+    assert!(cache.cached_stage(42).is_some());
+    cache.bind_source(2);
+    assert!(cache.cached_stage(42).is_none());
 }

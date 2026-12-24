@@ -19,6 +19,9 @@ local-defringe = []
 map-workspace = []
 
 [dependencies]
+# Same versions already used by Slint Winit. The renderer adapter hook is version-specific.
+i-slint-core = { version = "=1.19.1", default-features = false }
+softbuffer = { version = "0.4.8", default-features = false }
 lx-library = { path = "../lx-library" }
 lx-exiv2 = { path = "../../../ports/lx-exiv2" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
@@ -37,7 +40,10 @@ lx-blend = { path = "../../../ports/lx-blend" }
 lx-par = { path = "../../../ports/lx-par" }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"
-flate2 = "=1.1.11"
+# zlib-rs behind flate2 so the PNG writer can prime each deflate block with the
+# bytes before it (`Compress::set_dictionary`). zlib-rs is Zlib-licensed, which
+# is GPL-3 compatible; see docs/THIRD_PARTY.md.
+flate2 = { version = "=1.1.11", features = ["zlib-rs"] }
 tiff = "0.11.3"
 tempfile = "3.27"
 serde = { version = "1", features = ["derive"] }

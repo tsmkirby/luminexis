@@ -47,10 +47,12 @@ impl Group {
     }
 
     pub fn available(self) -> bool {
-        !matches!(self, Self::Effects | Self::CropGeometry)
+        !matches!(self, Self::Effects)
     }
 }
 
+/// Crop and masks belong to one photo, so a batch copies them only when ticked
+/// (LUMINEXIS_README.md, batch sync defaults).
 pub const DEFAULT_GROUPS: u16 = Group::Light.bit()
     | Group::TonePresence.bit()
     | Group::Colour.bit()
@@ -97,7 +99,10 @@ impl SemanticState {
                 Group::Light,
                 &[Exposure, Highlights, Shadows, Whites, Blacks][..],
             ),
-            (Group::TonePresence, &[Contrast, Vibrance, Saturation][..]),
+            (
+                Group::TonePresence,
+                &[Contrast, Vibrance, Saturation, Texture, Clarity, Dehaze][..],
+            ),
         ] {
             if selected(group) {
                 for &id in ids {
@@ -184,6 +189,9 @@ impl SemanticState {
         {
             self.mask_layers.clone_from(&source.mask_layers);
         }
+        if selected(Group::CropGeometry) && before.is_none_or(|old| old.geometry != source.geometry) {
+            self.set_geometry(source.geometry);
+        }
         if *self != previous && self.version == previous.version {
             self.version += 1;
         }
@@ -245,6 +253,108 @@ fn auto_sync_applies_changed_fields_only() {
     assert_eq!(target.get(Highlights), 15.0);
     assert_eq!(target.get(Exposure), 2.0);
     assert_eq!(target.mask_layers.len(), 1);
+}
+
+/// Presence (Texture, Clarity, Dehaze) belongs to the Tone / Presence group: the
+/// chooser has always listed it there, but the transfer skipped the three
+/// controls, so Copy Settings and Sync dropped them silently.
+#[test]
+fn presence_controls_travel_with_tone_and_presence() {
+    let mut source = SemanticState::default();
+    source.set(Texture, 35.0);
+    source.set(Clarity, -20.0);
+    source.set(Dehaze, 60.0);
+    let mut target = SemanticState::default();
+    target.transfer_from(&source, Group::TonePresence.bit(), None);
+    assert_eq!(target.get(Texture), 35.0);
+    assert_eq!(target.get(Clarity), -20.0);
+    assert_eq!(target.get(Dehaze), 60.0);
+    // Presence composes through `presence::edits` rather than the scalar table.
+    let modules: Vec<_> = super::presence::edits(&target)
+        .map(|edit| edit.operation)
+        .collect();
+    assert_eq!(modules, ["atrous", "bilat", "hazeremoval"]);
+    // Another group leaves them alone.
+    let mut other = SemanticState::default();
+    other.transfer_from(&source, Group::Detail.bit(), None);
+    assert_eq!(other.get(Texture), 0.0);
+}
+
+/// Crop and geometry is a real editable value on the state now, so the chooser
+/// offers it and a transfer carries the crop, the aspect lock and the rotation.
+/// The default groups still leave it out, because a batch must not move one
+/// photo's framing onto another.
+#[test]
+fn crop_and_geometry_is_available_and_transfers() {
+    use geometry::{Aspect, Edit};
+    assert!(Group::CropGeometry.available());
+    assert_eq!(DEFAULT_GROUPS & Group::CropGeometry.bit(), 0);
+    assert_eq!(DEFAULT_GROUPS & Group::Masks.bit(), 0);
+    let mut edit = Edit::default();
+    edit.set_crop([0.125, 0.25, 0.875, 0.75]);
+    edit.aspect = Aspect::FourFive;
+    edit.locked = true;
+    edit.turn(true);
+    edit.flip(true);
+    let mut source = SemanticState::default();
+    source.set_geometry(edit);
+    let mut target = SemanticState::default();
+    assert_ne!(target.geometry(), edit);
+    target.transfer_from(&source, Group::CropGeometry.bit(), None);
+    assert_eq!(target.geometry(), edit);
+    // Auto Sync only moves a geometry that the committed edit changed.
+    let before = target.clone();
+    let mut moved = target.clone();
+    let mut turned = edit;
+    turned.turn(false);
+    moved.set_geometry(turned);
+    let mut destination = SemanticState::default();
+    destination.set_geometry(edit);
+    destination.transfer_from(&moved, Group::CropGeometry.bit(), Some(&before));
+    assert_eq!(destination.geometry(), turned);
+    let unchanged = destination.clone();
+    destination.transfer_from(&before, Group::CropGeometry.bit(), Some(&before));
+    assert_eq!(destination.geometry(), unchanged.geometry());
+}
+
+/// A plain Paste carries the default groups, and the default groups never
+/// move a crop. The destination keeps its own framing, before and after the
+/// source's crop changes.
+#[test]
+fn a_default_paste_leaves_the_destination_crop_alone() {
+    use geometry::{Aspect, Edit};
+    let mut own = Edit::default();
+    own.set_crop([0.2, 0.2, 0.8, 0.8]);
+    own.aspect = Aspect::Square;
+    let mut destination = SemanticState::default();
+    destination.set_geometry(own);
+    let mut source = SemanticState::default();
+    source.set(ControlId::Exposure, 0.75);
+    let mut theirs = Edit::default();
+    theirs.set_crop([0.01, 0.02, 0.5, 0.6]);
+    theirs.turn(true);
+    source.set_geometry(theirs);
+
+    // Plain paste.
+    let mut pasted = destination.clone();
+    pasted.transfer_from(&source, DEFAULT_GROUPS, None);
+    assert_eq!(pasted.geometry(), own, "a default paste moved the crop");
+    assert_eq!(pasted.get(ControlId::Exposure), 0.75, "the default paste dropped Exposure");
+
+    // Auto Sync with the default groups: the source's crop and Exposure both
+    // changed inside the committed edit; only Exposure travels.
+    let mut before = source.clone();
+    before.set_geometry(Edit::default());
+    before.set(ControlId::Exposure, 0.25);
+    let mut synced = destination.clone();
+    synced.transfer_from(&source, DEFAULT_GROUPS, Some(&before));
+    assert_eq!(synced.geometry(), own, "Auto Sync with the default groups moved the crop");
+    assert_eq!(synced.get(ControlId::Exposure), 0.75);
+
+    // Ticking the group is the only way it moves.
+    let mut ticked = destination.clone();
+    ticked.transfer_from(&source, DEFAULT_GROUPS | Group::CropGeometry.bit(), None);
+    assert_eq!(ticked.geometry(), theirs);
 }
 
 /// A camera preset travels through copy/paste with its own gains, and returning to As Shot puts the loaded

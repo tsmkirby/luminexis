@@ -21,6 +21,16 @@ impl RevisionGate {
     pub fn is_latest_pending(&self, rev: u64) -> bool {
         rev == self.issued && !self.settled()
     }
+    /// During a live crossing, keep completed frames eligible and queue
+    /// the return position. Release can retire all older work immediately.
+    pub fn reuse_matching_frame(&mut self, committed: bool) -> bool {
+        if !committed && !self.settled() {
+            return false;
+        }
+        self.keep_shown();
+        true
+    }
+
     /// The displayed state already matches the edit. Discard any outstanding revisions.
     pub fn keep_shown(&mut self) {
         self.shown = self.issued;
@@ -67,6 +77,25 @@ pub fn coalesce(reqs: &[RenderReq]) -> (Option<RenderReq>, Vec<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_crossings_allow_progress_and_release_retires_older_frames() {
+        let mut gate = RevisionGate::new();
+        assert!(gate.reuse_matching_frame(false));
+        for _ in 0..21 {
+            let away = gate.next();
+            assert!(!gate.reuse_matching_frame(false));
+            let back = gate.next();
+            assert!(gate.accept(away));
+            assert!(gate.is_latest_pending(back));
+            assert!(gate.accept(back));
+            assert!(!gate.accept(away));
+        }
+        let pending = gate.next();
+        assert!(gate.reuse_matching_frame(true));
+        assert!(gate.settled());
+        assert!(!gate.accept(pending));
+    }
+
     #[test]
     fn stale_frames_are_dropped() {
         let mut g = RevisionGate::new();

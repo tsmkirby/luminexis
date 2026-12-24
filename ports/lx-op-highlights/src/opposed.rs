@@ -556,6 +556,35 @@ fn reduce_chrominance<const STRICT: bool>(
     }
     let samples = rows * plan.w;
     let bands = if STRICT { reference_workers.min(samples) } else { REDUCTION_BANDS.min(rows) };
+    // The one-reference-worker Fit sum has to stay in raster order,
+    // but candidate selection and opposing means are independent. Bound
+    // storage even for an image covered in clipped neighbourhoods.
+    if STRICT && bands == 1 && lx_par::threads() > 1 && samples >= 262_144 {
+        let mut total = Acc::default();
+        let block = (1_048_576 / plan.w).max(1);
+        for y0 in (0..rows).step_by(block) {
+            let mut terms = vec![Vec::new(); (rows - y0).min(block)];
+            par_bands_mut(&mut terms, 1, 1, |first, chunk| {
+                for (dy, row_terms) in chunk.iter_mut().enumerate() {
+                    let row = y0 + first + dy;
+                    for (col, &value) in input[row * plan.w..][..plan.w].iter().enumerate() {
+                        let c = fcol(plan.ctx.filters, &plan.ctx.xtrans, row as i64, col as i64);
+                        if value < plan.clips[c] && value > lo_clips[c]
+                            && mask[(c + 3) * plan.msize + raw_to_cmap(plan.mwidth, row, col)] != 0
+                        {
+                            row_terms.push((c as u8, value, plan.refavg(input, &roi, row, col, &cube_root)));
+                        }
+                    }
+                }
+            });
+            for (c, value, reference) in terms.into_iter().flatten() {
+                let c = c as usize;
+                total.sums[c] = (value + total.sums[c]) - reference;
+                total.cnts[c] += 1.0;
+            }
+        }
+        return total;
+    }
     let per = rows.div_ceil(bands);
     let mut parts = vec![Acc::default(); bands];
     par_bands_mut(&mut parts, 1, 1, |b0, band| {

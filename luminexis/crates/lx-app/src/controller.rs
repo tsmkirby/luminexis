@@ -53,6 +53,8 @@ struct Inner {
     last_hash: u64,
     loaded_hash: u64,
     last_float: Option<Arc<PhotoFrame>>,
+    last_full: bool,
+    committed_rev: Option<u64>,
     shown_state: Option<SemanticState>,
     inputs: HashMap<u64, (Instant, SemanticState)>,
     before_float: Option<Arc<PhotoFrame>>,
@@ -332,6 +334,8 @@ impl Controller {
                 last_hash: 0,
                 loaded_hash: 0,
                 last_float: None,
+                last_full: false,
+                committed_rev: None,
                 last_frame_info: FrameInfo::default(),
                 first_frame_times: (0.0, 0.0, 0.0),
                 inputs: HashMap::new(),
@@ -642,6 +646,10 @@ impl Controller {
     pub fn latencies(&self) -> Vec<f64> {
         self.inner.borrow().latencies.clone()
     }
+    pub(crate) fn live_frame_count(&self) -> usize {
+        self.inner.borrow().lat_interactive.len()
+    }
+
     /// (interactive, full) input -> image-set milliseconds.
     pub fn latencies_split(&self) -> (Vec<f64>, Vec<f64>) {
         let i = self.inner.borrow();
@@ -1064,8 +1072,9 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
-        if i.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st)) {
-            i.gate.keep_shown();
+        if unchanged && i.gate.reuse_matching_frame(full) {
+            let promote = full && !i.last_full;
+            i.last_full |= full;
             i.inputs.clear();
             i.last_sent = Some(st);
             drop(i);
@@ -1073,7 +1082,7 @@ impl Controller {
                 ui.set_render_state("Ready".into());
             }
             if full { self.recompute_mixer_auto(); }
-            if full && self.mask_scope_active() {
+            if promote || (full && self.mask_scope_active()) {
                 self.refresh_instruments();
             }
             return;
@@ -1083,6 +1092,9 @@ impl Controller {
             // cleared or the worker cancelled it. Re-issue rather than leaving
             // the gate unsettled while the UI reports Ready.
             if i.gate.settled() || !i.inputs.is_empty() {
+                if full && !i.gate.settled() {
+                    i.committed_rev = Some(i.gate.issued());
+                }
                 drop(i);
                 if full { self.recompute_mixer_auto(); }
                 return;
@@ -1092,6 +1104,9 @@ impl Controller {
         i.inputs.insert(rev, (origin, st.clone()));
         i.last_sent = Some(st.clone());
         drop(i);
+        self.worker.edits.bump();
+        if full { self.worker.commits.bump(); }
+        self.worker.detail.bump();
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
         if full { self.recompute_mixer_auto(); }
         if let Some(ui) = self.ui.upgrade() {
@@ -1289,6 +1304,7 @@ impl Controller {
                         i.last_hash = hash;
                         i.loaded_hash = hash;
                         i.last_float = Some(frame.photo);
+                        i.last_full = frame.full;
                         i.last_frame_info = frame.info;
                         i.first_frame_times = (init_ms, load_ms, render_ms);
                     }
@@ -1380,6 +1396,18 @@ impl Controller {
                 }
             }
         }
+        // Loss can arrive after presentation, with no further input.
+        // Invalidate both deduplication keys once and request real CPU pixels.
+        if self.is_loaded() && !self.loading_photo() && self.last_frame_info().gpu && self.settled()
+            && crate::library_viewport::check_shared_device().is_err()
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.shown_state = None;
+            inner.last_sent = None;
+            drop(inner);
+            self.sync_render(true, Instant::now());
+            any = true;
+        }
         let zoom_was_ready = self.ui.upgrade().is_some_and(|ui| ui.get_zoom_ready());
         self.update_loupe();
         if let Some(ui) = self.ui.upgrade() {
@@ -1465,6 +1493,7 @@ impl Controller {
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
+            i.last_full = f.full || i.committed_rev == Some(rev);
             i.last_frame_info = f.info;
         }
         if let Some(ui) = self.ui.upgrade() {
@@ -1492,8 +1521,19 @@ impl Controller {
             }
             ui.set_latency_text(format!("render {:.0} ms", f.render_ms).into());
         }
-        self.refresh_instruments();
+        // Scope analysis shares the process thread pool with the pixelpipe.
+        // GreyCard holds background develops until the editor is idle
+        // (`reduced.rs:93-96`). A live drag frame is not idle, so instruments
+        // wait until the gate settles.
+        if settled {
+            self.refresh_instruments();
+        }
         self.inner.borrow_mut().last_frame_info.ui_ms = ui_start.elapsed().as_secs_f64() * 1e3;
+        if std::env::var_os("LX_FIT_TIMELINE").is_some() {
+            let info = self.last_frame_info();
+            eprintln!("fit-ui rev={rev} input_ms={ms:?} render_ms={:.2} handoff_ms={:.2} ui_ms={:.2}",
+                f.render_ms, info.image_handoff_ms, info.ui_ms);
+        }
         self.log_line(&format!(
             "rev={rev} {} {}x{} path={} prefix_taps={} prefix_uploads={} input_to_image_ms={} render_ms={:.1}",
             if full { "full" } else { "interactive" },

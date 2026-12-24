@@ -831,8 +831,9 @@ pub fn trace_one_tile(
     let mut dump = TraceDump::new();
     run_tile(
         &mut s,
-        &mut band,
+        &mut band.chunks_exact_mut(width * 4).collect::<Vec<_>>(),
         band_first,
+        0,
         input,
         width,
         height,
@@ -851,8 +852,8 @@ pub fn trace_one_tile(
 
 /// The tile grid `rcd_demosaic` uses (rcd.c:132-133).
 pub fn tile_grid(width: usize, height: usize) -> (usize, usize) {
-    let nv = 1 + (height - 2 * BORDER - 1) / TILEVALID;
-    let nh = 1 + (width - 2 * BORDER - 1) / TILEVALID;
+    let nv = 1 + height.saturating_sub(2 * BORDER + 1) / TILEVALID;
+    let nh = 1 + width.saturating_sub(2 * BORDER + 1) / TILEVALID;
     (nv, nh)
 }
 
@@ -945,6 +946,7 @@ fn rcd_demosaic_tiled(
     filters: u32,
     scaler: f32,
 ) {
+    let timing = std::env::var_os("LX_RCD_TIMELINE").map(|_| std::time::Instant::now());
     demosaic_ppg(out, input, width, height, filters, 0.0, BORDER as i32);
     // rcd.c:127-128: below two borders the PPG result is the whole answer.
     if width < 2 * BORDER || height < 2 * BORDER {
@@ -979,102 +981,71 @@ fn rcd_demosaic_tiled(
     }
 
     let kernel = Kernel::detect();
-    let workers = lx_par::threads().min(num_vertical).max(1);
-    let bands = &bands;
-    if workers == 1 {
-        let mut s = Scratch::new();
-        for (tv, band) in slices.iter_mut().enumerate() {
-            run_band_with(
-                &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height, filters,
-                scaler, revscaler, kernel,
-            );
+    // As in rcd.c:149, distribute both tile axes. A task owns short
+    // disjoint slices of the destination rows. Four adjacent tiles amortize
+    // scheduling without leaving a whole sensor-width band on a slow core.
+    const GROUP: usize = 4;
+    let groups = num_horizontal.div_ceil(GROUP);
+    let mut jobs = Vec::with_capacity(num_vertical * groups);
+    for (tv, band) in slices.into_iter().enumerate() {
+        let mut rows: Vec<_> = band.chunks_exact_mut(width * 4).collect();
+        let mut left = 0;
+        for th in (0..num_horizontal).step_by(GROUP) {
+            let end = (th + GROUP).min(num_horizontal);
+            let right = if end == num_horizontal { width } else { end * TILEVALID + BORDER };
+            let mut stripe = Vec::with_capacity(rows.len());
+            for row in &mut rows {
+                let (head, tail) = std::mem::take(row).split_at_mut((right - left) * 4);
+                stripe.push(head);
+                *row = tail;
+            }
+            jobs.push((tv, th..end, left, stripe));
+            left = right;
         }
-        return;
     }
-    // Bands are claimed from a shared queue, not handed out in fixed chunks.
-    //
-    // The work per band is uniform (one tile row of `num_horizontal` tiles), so a static split is
-    // only balanced when the workers are equal - and on a hybrid CPU they are not. This machine
-    // has 8 P-cores and 16 E-cores, and `cref/sweep51.py` measures one P thread at 602 ms against
-    // one E thread at 1,232 ms for the same tiles: a chunked split puts an E-core worker on the
-    // critical path with nothing left for the idle P-cores to take. Claiming makes each worker's
-    // share follow its own speed. It also removes an arithmetic defect of the old split:
-    // `num_vertical.div_ceil(workers)` is 2 for 44 bands over 24 workers, which makes 22 chunks,
-    // so two of the 24 workers never started at all.
-    //
-    // The claim order does not change any value: a band writes only its own rows (see the module
-    // comment on determinism), so which worker runs it is not observable and the order they
-    // finish in is not either. `LX_THREADS=1` keeps the sequential path above, and
-    // `tests/thread_invariance.rs` asserts the two agree bit for bit.
-    let queue = std::sync::Mutex::new(slices.into_iter().enumerate().map(|(tv, b)| (tv, b)).collect::<Vec<_>>());
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let queue = &queue;
-            scope.spawn(move || {
-                // One `Scratch` per worker, reused across every band it claims: that is how the
-                // source allocates its planes (rcd.c:138-146, once per OpenMP thread) and it
-                // avoids re-zeroing 326 KB for each of the 2,860 bands of a full frame.
-                let mut s = Scratch::new();
-                loop {
-                    let Some((tv, band)) = ({
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        q.pop()
-                    }) else {
-                        return;
-                    };
-                    run_band_with(
-                        &mut s, band, bands[tv].0, tv, num_vertical, num_horizontal, input, width, height,
-                        filters, scaler, revscaler, kernel,
-                    );
-                }
-            });
+    let workers = lx_par::threads().min(jobs.len());
+    // Partition the flattened grid statically as in rcd.c:149. Keep each
+    // stripe owned by exactly one batch and allocate one scratch per batch.
+    let count = jobs.len();
+    let mut tail = jobs.as_mut_slice();
+    let mut batches = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let size = count / workers + usize::from(index < count % workers);
+        let (batch, rest) = tail.split_at_mut(size);
+        batches.push(batch);
+        tail = rest;
+    }
+    let setup = timing.map(|start| start.elapsed());
+    lx_par::par_bands_mut(&mut batches, 1, 1, |_, batch| {
+        let mut s = Scratch::new();
+        for (tv, columns, left, rows) in batch.iter_mut().flat_map(|b| b.iter_mut()) {
+            let (tv, left) = (*tv, *left);
+            for th in columns.clone() {
+                run_tile(
+                    &mut s, rows, bands[tv].0, left, input, width, height, filters,
+                    scaler, revscaler, tv, th, num_vertical, num_horizontal, NoTrace, kernel,
+                );
+            }
         }
     });
-}
-
-/// One vertical band, on a caller-owned [`Scratch`].
-///
-/// The scratch is reused between bands, which is what the source does: darktable allocates its six
-/// tile planes once per OpenMP thread (rcd.c:138-146), not once per tile or per band. The port
-/// allocated a fresh 326 KB scratch per band until P4-51, and at 5976x3984 that is 2,860 bands and
-/// ~933 MB of zeroing that the arithmetic never sees. Reuse is safe for the same reason the source
-/// relies on it: every buffer a step reads before writing is one an earlier step of the *same*
-/// tile wrote, or one the partial-tile branch cleared. See the module comment.
-#[allow(clippy::too_many_arguments)]
-fn run_band_with(
-    s: &mut Scratch,
-    band: &mut [f32],
-    band_first: usize,
-    tv: usize,
-    num_vertical: usize,
-    num_horizontal: usize,
-    input: &[f32],
-    width: usize,
-    height: usize,
-    filters: u32,
-    scaler: f32,
-    revscaler: f32,
-    kernel: Option<Kernel>,
-) {
-    for th in 0..num_horizontal {
-        run_tile(
-            s, band, band_first, input, width, height, filters, scaler, revscaler, tv, th, num_vertical,
-            num_horizontal, NoTrace, kernel,
-        );
+    if let (Some(start), Some(setup)) = (timing, setup) {
+        eprintln!("RCD {width}x{height} workers={workers} groups={count} simd={} border+setup={setup:?} tiles={:?}",
+                  kernel.is_some(), start.elapsed() - setup);
     }
 }
 
 /// One tile of `rcd_demosaic`.
 ///
-/// `band` starts at global row `band_start`, and its first element is that row's column 0.
+/// `band` starts at global row `band_start`, and each row starts at column `band_left`.
 /// `trace` receives the six tile planes at their step boundaries. The processing path passes
 /// [`NoTrace`], whose impls are empty, so every hook below is monomorphised away and the
 /// benchmarked path carries no cost at all; [`trace_one_tile`] passes a [`TraceDump`].
 #[allow(clippy::too_many_arguments)]
 fn run_tile<T: Sink>(
     s: &mut Scratch,
-    band: &mut [f32],
+    band: &mut [&mut [f32]],
     band_start: usize,
+    band_left: usize,
     input: &[f32],
     width: usize,
     height: usize,
@@ -1553,18 +1524,19 @@ fn run_tile<T: Sink>(
     let first_horizontal = col_start + if th == 0 { MARGIN } else { BORDER };
     let last_horizontal = col_end - if th + 1 == num_horizontal { MARGIN } else { BORDER };
     for row in first_vertical..last_vertical {
-        let o_base = (row - band_start) * width * 4;
+        let band = &mut band[row - band_start]
+            [(first_horizontal - band_left) * 4..(last_horizontal - band_left) * 4];
         let t_base = (row - row_start) * TILESIZE;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let plane_start = t_base + first_horizontal - col_start;
         let written = packed!(kernel, write(
             [&s.r0[plane_start..], &s.r1[plane_start..], &s.r2[plane_start..]],
-            &mut band[o_base + first_horizontal * 4..o_base + last_horizontal * 4],
+            &mut band[..],
             scaler
         ), 0);
         for col in first_horizontal + written..last_horizontal {
             let idx = t_base + col - col_start;
-            let o_idx = o_base + col * 4;
+            let o_idx = (col - first_horizontal) * 4;
             band[o_idx] = scaler * s.r0[idx].max(0.0);
             band[o_idx + 1] = scaler * s.r1[idx].max(0.0);
             band[o_idx + 2] = scaler * s.r2[idx].max(0.0);
@@ -1609,8 +1581,9 @@ mod tests {
                 let mut band = vec![0.0; width * (height - MARGIN) * 4];
                 run_tile(
                     &mut Scratch::new(),
-                    &mut band,
+                    &mut band.chunks_exact_mut(width * 4).collect::<Vec<_>>(),
                     MARGIN,
+                    0,
                     &input,
                     width,
                     height,

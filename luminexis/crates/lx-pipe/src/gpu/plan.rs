@@ -215,6 +215,11 @@ impl Plan {
         self.set_key(Stage::Sigmoid, key);
     }
 
+    /// Earliest dirty stage, if any. Does not clear the dirty flag.
+    pub fn dirty_from(&self) -> Option<Stage> {
+        self.dirty
+    }
+
     /// Stages to dispatch, in pipe order, and clears the dirty flag.
     /// Empty when nothing since the last take has changed.
     pub fn take(&mut self) -> Vec<Stage> {

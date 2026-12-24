@@ -346,6 +346,22 @@ fn rw(bindings: &[u32], writers: &[u32]) -> Vec<(u32, bool)> {
 }
 
 impl Twins {
+    pub(super) fn colorequal_pipelines(&self) -> [super::LazyPipeline; 11] {
+        [
+            self.ce.front.pipeline.clone(),
+            self.ce.hsb.pipeline.clone(),
+            self.ce.finish.pipeline.clone(),
+            self.ce.cov_init.pipeline.clone(),
+            self.ce.solve.pipeline.clone(),
+            self.ce.pre_apply.pipeline.clone(),
+            self.ce.guide_apply.pipeline.clone(),
+            self.ce.bilinear.pipeline.clone(),
+            self.ce.gauss_v.pipeline.clone(),
+            self.ce.gauss_h.pipeline.clone(),
+            self.ce.gauss_hold.pipeline.clone(),
+        ]
+    }
+
     pub(super) fn new(core: &super::Core) -> Self {
         let device = core.device.as_ref();
         let backend = core.info.backend;

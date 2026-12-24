@@ -150,6 +150,7 @@ pub fn roundf_i32(x: f32) -> i32 {
 }
 
 /// `dt_vector_log2` with `LOG_POLY_DEGREE == 5`.
+#[inline]
 pub fn vector_log2(x: Pix) -> Pix {
     let mut res = [0.0; 4];
     for c in 0..4 {
@@ -170,6 +171,7 @@ pub fn vector_log2(x: Pix) -> Pix {
 }
 
 /// SSE2 `dt_vector_round`: ties-to-even, then back to f32.
+#[inline]
 fn vector_round_ties_even(x: Pix) -> Pix {
     let mut o = [0.0; 4];
     for c in 0..4 {
@@ -179,6 +181,7 @@ fn vector_round_ties_even(x: Pix) -> Pix {
 }
 
 /// `dt_vector_exp2` with `EXP_POLY_DEGREE == 4`.
+#[inline]
 pub fn vector_exp2(input: Pix) -> Pix {
     const LOWER: f32 = -126.99999;
     const UPPER: f32 = 129.00000;
@@ -214,6 +217,7 @@ pub fn vector_exp2(input: Pix) -> Pix {
 }
 
 /// `dt_vector_powf`: `2^(log2(x) * p)` via the approximations above.
+#[inline]
 pub fn vector_powf(input: Pix, power: Pix) -> Pix {
     let mut log = vector_log2(input);
     for c in 0..4 {

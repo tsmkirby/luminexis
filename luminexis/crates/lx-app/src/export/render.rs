@@ -154,7 +154,8 @@ fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cac
     if let Some(cache) = &cache {
         core.pipeline_cache = Some(cache.gpu.clone());
     }
-    let pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+    let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+    pipe.set_memory_budget(3 << 30);
     Ok((pipe, cache))
 }
 
@@ -500,7 +501,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        transform.apply_in_place_serial(&mut image.data)?;
+        lx_par::par_bands_mut(&mut image.data, 4, 1024, |_, band| {
+            transform.apply_in_place_serial(band).expect("whole RGBA pixels");
+        });
     } else {
         let transform = Transform::new(
             &input,
@@ -510,7 +513,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        transform.apply_in_place_serial(&mut image.data)?;
+        lx_par::par_bands_mut(&mut image.data, 4, 1024, |_, band| {
+            transform.apply_in_place_serial(band).expect("whole RGBA pixels");
+        });
     }
     check_cancelled(cancelled)?;
     Ok((image, icc))

@@ -19,6 +19,8 @@ pub struct ErrorStats {
     pub de_max_x100: f32,
     /// Nearest-rank p99.9 of the per-pixel OKLab ΔE × 100.
     pub de_p999_x100: f32,
+    /// Display pixels at or above the strict Oklab x100 limit.
+    pub de_ge_half: usize,
     pub worst: usize,
     pub n_lanes: usize,
 }
@@ -26,8 +28,8 @@ pub struct ErrorStats {
 impl ErrorStats {
     pub fn log(&self, label: &str) {
         eprintln!(
-            "[lx-pipe gpu] {label} max_abs={:.6e} p99.9={:.6e} dE_max_x100={:.6e} dE_p99.9_x100={:.6e} worst_lane={} n={}",
-            self.max_abs, self.p999, self.de_max_x100, self.de_p999_x100, self.worst, self.n_lanes
+            "[lx-pipe gpu] {label} max_abs={:.6e} p99.9={:.6e} dE_max_x100={:.6e} dE_p99.9_x100={:.6e} pixels_ge_0.5={} worst_lane={} n={}",
+            self.max_abs, self.p999, self.de_max_x100, self.de_p999_x100, self.de_ge_half, self.worst, self.n_lanes
         );
     }
 }
@@ -52,8 +54,8 @@ pub fn compare_linear(reference: &[f32], twin: &[f32]) -> ErrorStats {
     let mut gpu = vec![0u8; pixels * 4];
     encode_rgba8(&reference[..pixels * 4], &lut, &mut cpu);
     encode_rgba8(&twin[..pixels * 4], &lut, &mut gpu);
-    let (de_max_x100, de_p999_x100) = delta_e_displayed(&cpu, &gpu);
-    ErrorStats { max_abs, p999, de_max_x100, de_p999_x100, worst, n_lanes: n }
+    let (de_max_x100, de_p999_x100, de_ge_half) = delta_e_displayed(&cpu, &gpu);
+    ErrorStats { max_abs, p999, de_max_x100, de_p999_x100, de_ge_half, worst, n_lanes: n }
 }
 
 /// Compare two display encodes (RGBA8). `max_abs` is in code values.
@@ -70,8 +72,8 @@ pub fn compare_display(reference: &[u8], twin: &[u8]) -> ErrorStats {
         abs.push(err);
     }
     let p999 = percentile_999(&mut abs);
-    let (de_max_x100, de_p999_x100) = delta_e_displayed(&reference[..n], &twin[..n]);
-    ErrorStats { max_abs, p999, de_max_x100, de_p999_x100, worst, n_lanes: n }
+    let (de_max_x100, de_p999_x100, de_ge_half) = delta_e_displayed(&reference[..n], &twin[..n]);
+    ErrorStats { max_abs, p999, de_max_x100, de_p999_x100, de_ge_half, worst, n_lanes: n }
 }
 
 fn abs_diff(a: f32, b: f32) -> f32 {
@@ -93,8 +95,9 @@ fn percentile_999(values: &mut [f32]) -> f32 {
     values[rank]
 }
 
-fn delta_e_displayed(reference: &[u8], twin: &[u8]) -> (f32, f32) {
+fn delta_e_displayed(reference: &[u8], twin: &[u8]) -> (f32, f32, usize) {
     let pixels = reference.len().min(twin.len()) / 4;
+    let mut count = 0;
     let mut de = Vec::with_capacity(pixels);
     let mut max = 0.0_f32;
     for i in 0..pixels {
@@ -104,9 +107,10 @@ fn delta_e_displayed(reference: &[u8], twin: &[u8]) -> (f32, f32) {
         if d > max {
             max = d;
         }
+        count += usize::from(d >= 0.5);
         de.push(d);
     }
-    (max, percentile_999(&mut de))
+    (max, percentile_999(&mut de), count)
 }
 
 fn oklab_of_code(rgb: &[u8]) -> [f32; 3] {
@@ -116,4 +120,15 @@ fn oklab_of_code(rgb: &[u8]) -> [f32; 3] {
         srgb_decode(f32::from(rgb[2]) / 255.0),
     ];
     xyz_to_oklab(linear_srgb_to_xyz(lin))
+}
+
+#[test]
+fn displayed_outliers_are_counted_in_scaled_units() {
+    let black = vec![0u8; 4 * 2000];
+    let mut one_white = black.clone();
+    one_white[..3].fill(255);
+    let stats = compare_display(&black, &one_white);
+    assert!(stats.de_max_x100 > 99.0);
+    assert_eq!(stats.de_p999_x100, 0.0);
+    assert_eq!(stats.de_ge_half, 1);
 }

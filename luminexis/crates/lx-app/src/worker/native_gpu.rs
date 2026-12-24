@@ -22,7 +22,9 @@ impl PreparedGpu {
         let started = Instant::now();
         let (mut core, cache, device) = thread::scope(|scope| {
             let build_key = use_cache.then(|| scope.spawn(Cache::build_key));
-            let core = open_core().map_err(|error| error.to_string())?;
+            let core = crate::library_viewport::engine_core()
+                .map(Ok)
+                .unwrap_or_else(|| open_core().map_err(|error| error.to_string()))?;
             let device = started.elapsed();
             let cache = build_key.and_then(|task| task.join().ok().flatten())
                 .and_then(|key| Cache::open_for_build(&core, cache_dir.join("native-vulkan-pipelines"), key));
@@ -31,6 +33,7 @@ impl PreparedGpu {
         if let Some(cache) = &cache { core.pipeline_cache = Some(cache.gpu.clone()); }
         let cache_setup = started.elapsed().saturating_sub(device);
         let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+        pipe.set_memory_budget(3 << 30);
         let pipe_setup = started.elapsed() - device - cache_setup;
         let prewarm = prewarm.then(|| {
             if develop { pipe.start_native_develop_prewarm() } else { pipe.start_native_bayer_prewarm() }

@@ -1,6 +1,7 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
 mod cache;
+mod hash;
 mod color;
 mod edit_params;
 mod geometry;
@@ -10,6 +11,7 @@ mod lens;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use cache::StockCache;
+pub use hash::{cache_hash, through_camera, through_crop};
 pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{
     GpuHistoryEligibility, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache,
@@ -18,7 +20,7 @@ pub use gpu::{
 };
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
-    render_stages, render_stock, render_stock_cached,
+    render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
     render_with_colorout_input,
     stock_output,
 };
@@ -32,6 +34,7 @@ use lx_op_rawprepare as rawprepare;
 use lx_op_temperature as temperature;
 
 use crate::raw_input::{RawPixels, RawSource};
+use std::sync::Arc;
 
 #[cfg(windows)]
 #[link(name = "ucrt")]
@@ -59,7 +62,8 @@ pub struct RawPrefix {
     pub xtrans: Option<[[u8; 6]; 6]>,
     pub temperature: Option<temperature::Data>,
     pub processed_maximum: [f32; 4],
-    pub pixels: Vec<f32>,
+    /// Shared so a RAW-prefix cache hit does not copy the mosaic.
+    pub pixels: Arc<Vec<f32>>,
 }
 
 impl RawPrefix {
@@ -133,7 +137,7 @@ impl RawPrefix {
         }
         self.width = width;
         self.height = height;
-        self.pixels = output;
+        self.pixels = Arc::new(output);
         Ok(true)
     }
 }
@@ -159,7 +163,7 @@ pub fn process(
         xtrans: input.xtrans,
         temperature: None,
         processed_maximum: [1.0; 4],
-        pixels: Vec::new(),
+        pixels: Arc::new(Vec::new()),
     };
     // Stop before highlights. Any other enabled operation in this prefix must
     // be handled explicitly to preserve the input to the temperature stage.
@@ -193,12 +197,12 @@ pub fn process(
 
 fn materialize(source: &RawSource, frame: &mut RawPrefix) -> Result<(), String> {
     if frame.pixels.is_empty() {
-        frame.pixels = match &source.input.pixels {
+        frame.pixels = Arc::new(match &source.input.pixels {
             RawPixels::MosaicF32(samples) | RawPixels::LinearRgba(samples) => samples.clone(),
             RawPixels::MosaicU16(_) => return Err("uint16 input requires rawprepare".into()),
             RawPixels::FoveonRgbU16(_) => return Err("Sigma X3F: stock RAW buffer unavailable".into()),
             RawPixels::Unavailable(error) => return Err(error.to_string()),
-        };
+        });
         if frame.pixels.len() != frame.width as usize * frame.height as usize * frame.channels {
             return Err("incomplete packed RAW input".into());
         }
@@ -247,7 +251,7 @@ fn prepare(
         );
         cfa.as_flattened_mut().copy_from_slice(&shifted);
     }
-    frame.pixels = output;
+    frame.pixels = Arc::new(output);
     Ok(())
 }
 
@@ -312,20 +316,22 @@ fn white_balance(state: &ModuleDefaults, frame: &mut RawPrefix) -> Result<(), St
     if frame.filters == 9 && cfa.is_none() {
         return Err("missing X-Trans CFA for temperature".into());
     }
-    let mut output = vec![0.0; frame.pixels.len()];
-    temperature::process(
-        &data,
-        frame.filters,
-        cfa.unwrap_or(&[0; 36]),
-        frame.width as usize,
-        &frame.pixels,
-        &mut output,
-    );
+    if frame.filters != 0 && frame.filters != 9 {
+        temperature::process_bayer_in_place(
+            &data, frame.filters, frame.width as usize, Arc::make_mut(&mut frame.pixels).as_mut_slice(),
+        );
+    } else {
+        let mut output = vec![0.0; frame.pixels.len()];
+        temperature::process(
+            &data, frame.filters, cfa.unwrap_or(&[0; 36]), frame.width as usize,
+            &frame.pixels, &mut output,
+        );
+        frame.pixels = Arc::new(output);
+    }
     for (maximum, coefficient) in frame.processed_maximum.iter_mut().zip(data.coeffs) {
         *maximum *= coefficient;
     }
     frame.temperature = Some(data);
-    frame.pixels = output;
     Ok(())
 }
 
@@ -390,15 +396,23 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, &mut Vec::new(), observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
-struct FrameDimensions {
+pub(super) struct FrameDimensions {
     sensor: (i64, i64),
     prepared: [u32; 2],
     temperature: [f32; 4],
     processed_maximum: [f32; 4],
+}
+
+// Only for kernels that replace every lane, including alpha.
+fn overwrite_buffer(spare: &mut Vec<Vec<f32>>, len: usize) -> Vec<f32> {
+    match spare.iter().position(|buf| buf.len() == len) {
+        Some(i) => spare.swap_remove(i),
+        None => vec![0.0; len],
+    }
 }
 
 fn pre_color_suffix(
@@ -413,6 +427,7 @@ fn pre_color_suffix(
     mut masks: Option<&mut HistoryMasks>,
     camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
     mut presence: Option<&mut stock::PresenceReplay<'_>>,
+    spare: &mut Vec<Vec<f32>>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
 ) -> Result<(), String> {
@@ -464,7 +479,7 @@ fn pre_color_suffix(
             )
             .map_err(|error| error.to_string())?;
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("toneequal", frame);
             continue;
         }
@@ -484,7 +499,7 @@ fn pre_color_suffix(
                 );
             }
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("hazeremoval", frame);
             continue;
         }
@@ -492,11 +507,13 @@ fn pre_color_suffix(
             let dimensions = dimensions.ok_or("profiled denoise requires unscaled dimensions")?;
             output.resize(frame.pixels.len(), 0.0);
             denoise(source, &state, dimensions, frame, &mut output)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            let original = std::sync::Arc::clone(&frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("denoiseprofile-unblended", frame);
-            std::mem::swap(&mut output, &mut frame.pixels);
+            output = frame.pixels.as_ref().clone();
+            frame.pixels = original;
             blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-            std::mem::swap(&mut output, &mut frame.pixels);
+            frame.replace_pixels(std::mem::take(&mut output));
             observe("denoiseprofile", frame);
             continue;
         }
@@ -516,10 +533,19 @@ fn pre_color_suffix(
                 highlight_preservation
             },
         )?;
-        output.resize(frame.pixels.len(), 0.0);
+        let exposure_started = std::time::Instant::now();
+        output = overwrite_buffer(spare, frame.pixels.len());
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
         blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
-        std::mem::swap(&mut output, &mut frame.pixels);
+        frame.replace_pixels(std::mem::take(&mut output));
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-pipe stage exposure {}x{} {:.2} ms",
+                frame.roi.width,
+                frame.roi.height,
+                exposure_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
         observe_exposure(instance, &data, frame);
         observe("exposure", frame);
     }
@@ -641,4 +667,34 @@ fn require_unblended(state: &ModuleDefaults, instance: &Instance) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// Only point operations may follow a windowed RCD replay. The app supplies
+/// the halo for its separate capture sharpener and aligns its block grid.
+pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
+    use lx_op_demosaic_rcd as rcd;
+    if matches!(source.input.filters, 0 | 9) || source.metadata.four_bayer { return false; }
+    // Opposed reduces over the full sensor before packing the requested
+    // rectangle. Other highlight modes do not all honour a nonzero origin.
+    let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };
+    if !hl.enabled || !highlights::Params::from_bytes(&hl.params)
+        .is_some_and(|params| params.mode == highlights::mode::OPPOSED) { return false; }
+    for id in history.order().entries() {
+        let Ok(state) = history.effective(id) else { return false };
+        if !state.enabled { continue; }
+        match id.operation.as_str() {
+            "colorout" => return true,
+            "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
+            | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
+            | "finalscale" => {}
+            "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
+            "demosaic" => {
+                let Some(d) = rcd::Params::from_bytes(&state.params) else { return false };
+                if d.demosaicing_method != rcd::method::RCD || d.cs_enabled
+                    || d.color_smoothing != rcd::smooth::OFF { return false; }
+            }
+            _ => return false,
+        }
+    }
+    false
 }

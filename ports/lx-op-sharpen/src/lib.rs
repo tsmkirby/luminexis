@@ -58,13 +58,22 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
         // One scratch line per band, reused down the band. Rows do not share it.
         let mut temp = vec![0.0f32; width];
         for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
-            sharpen_row(d, input, row, &mut temp, y0 + r, width, height, rad, &kernel, wd, end_bulk);
+            // Expose fixed loop bounds for the common Fit and 1:1 radii.
+            let mut run = |radius, taps| sharpen_row(d, input, row, &mut temp, y0 + r,
+                width, height, radius, &kernel, taps, end_bulk);
+            match rad {
+                1 => run(1, 3),
+                2 => run(2, 5),
+                3 => run(3, 7),
+                _ => run(rad, wd),
+            }
         }
     });
 }
 
 /// One output row. Vertical products are summed in ascending `k` (the bulk
 /// path) or through `red4` (the leftover columns). The horizontal mix is `red4`.
+#[inline(always)]
 fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], y: usize,
                width: usize, height: usize, rad: usize, kernel: &[f32], wd: usize, end_bulk: usize) {
     if y < rad || y >= height - rad {

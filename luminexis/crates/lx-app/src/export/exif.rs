@@ -57,6 +57,7 @@ pub(super) struct Value {
 
 pub(super) type Ifd = BTreeMap<u16, Value>;
 
+#[derive(Clone)]
 pub(super) struct Exif {
     pub image: Ifd,
     pub photo: Ifd,
@@ -190,6 +191,14 @@ fn from_datum(datum: &lx_exiv2::metadata::ExifDatum) -> Option<Value> {
     }
     Some(Value { kind, bytes })
 }
+
+/// Maker notes are copied verbatim, so an oversized note cannot fit a JPEG
+/// APP1 segment. darktable writes a rewritten, smaller note; the export must
+/// never fail on a source whose note is simply too large.
+const MAKER_NOTE: u16 = 0x927c;
+
+/// The largest EXIF payload a JPEG APP1 segment can carry, less "Exif\0\0".
+pub(super) const JPEG_EXIF_BUDGET: usize = 65_533 - 6;
 
 fn decode_export_ifds(bytes: &[u8]) -> Option<(Ifd, Ifd, Ifd, Ifd)> {
     let decoded = decode_exif(bytes).ok()?;
@@ -529,7 +538,27 @@ impl Exif {
         })
     }
 
-    pub fn packet(mut self, big_endian: bool) -> Vec<u8> {
+    pub fn packet(self, big_endian: bool) -> Vec<u8> {
+        self.packet_within(big_endian, usize::MAX)
+    }
+
+    /// Serialize the packet, dropping the maker note if it alone would not fit
+    /// `budget`. darktable rewrites the note with Exiv2 and stays small; a
+    /// verbatim copy of a large vendor note cannot fit a JPEG APP1 segment, and
+    /// a missing note is far better than a failed export.
+    pub fn packet_within(self, big_endian: bool, budget: usize) -> Vec<u8> {
+        let bytes = self.clone().write(big_endian);
+        if bytes.len() <= budget {
+            return bytes;
+        }
+        let mut without_note = self;
+        if without_note.photo.remove(&MAKER_NOTE).is_none() {
+            return bytes;
+        }
+        without_note.write(big_endian)
+    }
+
+    fn write(mut self, big_endian: bool) -> Vec<u8> {
         let order = if big_endian {
             Order::Big
         } else {

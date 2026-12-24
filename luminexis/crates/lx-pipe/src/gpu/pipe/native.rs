@@ -69,12 +69,22 @@ pub(super) struct NativeInput {
 
 pub(super) struct GroupedCamera {
     mosaic: wgpu::Buffer,
-    stages: [lx_history::ModuleDefaults; 4],
+    key: u64,
+    stages: Option<[lx_history::ModuleDefaults; 4]>,
     roi: Option<Roi>,
     pixels: wgpu::Buffer,
     width: u32,
     height: u32,
     scale: f32,
+}
+
+/// Pre-colorin GPU checkpoint: exposure, tone equalizer and crop already applied.
+pub(super) struct NativePrefix {
+    pub key: u64,
+    pub buf: wgpu::Buffer,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
 }
 
 impl NativeInput {
@@ -334,20 +344,46 @@ impl GpuPipe {
     /// Request the export-type Bayer Fit path, which resamples full RCD.
     pub(crate) fn set_native_bayer_export_fit(&mut self, roi: Roi) -> Result<(), GpuError> {
         let native = self.native.as_mut().ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
-        native.bayer_export_fit = Some(roi);
-        self.plan.touch(Stage::Demosaic);
+        if native.bayer_export_fit != Some(roi) {
+            native.bayer_export_fit = Some(roi);
+            self.plan.touch(Stage::Demosaic);
+        }
         Ok(())
     }
 
     /// Clear optional controls before replacing the graph state from history.
     pub fn reset_native_history_controls(&mut self) {
         self.twins.live.fill(false);
-        self.sharpening = None;
+        self.reset_native_optional_controls();
+        self.plan.touch(Stage::Demosaic);
+    }
+
+    /// Drop later-stage overlays without dirtying RAW or demosaic.
+    pub fn reset_native_optional_controls(&mut self) {
+        // Live flags decide whether a stage runs or copies. A reused mosaic must
+        // still drop them so a reset control returns to the load kernel.
+        self.twins.live.fill(false);
         self.set_grade(Default::default());
         self.disable_toneequal();
         self.disable_filmic();
         self.binds = None;
-        self.plan.touch(Stage::Demosaic);
+    }
+
+    pub fn native_source_ready(&self) -> bool {
+        self.native.as_ref().is_some_and(|native| native.raw.is_some())
+    }
+
+    pub fn set_native_cache_keys(&mut self, camera: u64, prefix: u64) {
+        self.native_camera_key = camera;
+        self.native_prefix_key = prefix;
+    }
+
+    pub fn native_camera_key(&self) -> u64 {
+        self.native_camera_key
+    }
+
+    pub fn native_camera_renders(&self) -> u64 {
+        self.native_camera_renders
     }
 
     pub(crate) fn set_native_history_sigmoid(&mut self, enabled: bool) {
@@ -385,8 +421,21 @@ impl GpuPipe {
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }
 
-    /// Return floating-point linear Rec.2020 after native finalscale.
-    pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+    /// Encode the resident linear Fit frame for display without a CPU readback.
+    pub fn ensure_native_display(&mut self) -> Result<(), GpuError> {
+        let scaled = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
+        let gamma = self.native.as_ref().map(|native| native.options.gamma).unwrap_or_default();
+        let mut times = Vec::new();
+        self.finish_native_display(&scaled, &gamma, &mut times)
+    }
+
+    /// Fit size of the resident native frame, without a CPU readback.
+    pub fn native_frame_size(&self) -> Result<(u32, u32), GpuError> {
+        let frame = self.native_scaled.as_ref().ok_or_else(|| GpuError::Message("no native frame".into()))?;
+        Ok((frame.width, frame.height))
+    }
+
+    fn native_linear_buffer(&mut self, snapshot: bool) -> Result<(wgpu::Buffer, u32, u32), GpuError> {
         let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
         let [w, h] = [frame.width, frame.height];
         let bytes = u64::from(w) * u64::from(h) * 16;
@@ -397,15 +446,54 @@ impl GpuPipe {
             self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
             lab
         };
-        let rgb = self.pooled("native linear colorout RGB", bytes);
+        // A snapshot can outlive this pipe, so it must not be charged to its
+        // scratch pool or returned there while another revision still owns it.
+        let rgb = if snapshot {
+            self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("live Fit linear snapshot"), size: bytes,
+                usage: IMAGE, mapped_at_creation: false,
+            })
+        } else {
+            self.pooled("native linear colorout RGB", bytes)
+        };
         self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
-        let output = super::with_readback(&self.core, &rgb, bytes, |mapped| {
-            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
-        });
         if !frame.lab {
             self.pool.recycle(lab, bytes, IMAGE);
         }
+        Ok((rgb, w, h))
+    }
+
+    /// Give a live Fit frame exclusive ownership of its converted buffer.
+    /// No pipe slot or worker rendezvous is needed when sampling it later.
+    pub fn snapshot_native_linear(&mut self)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    {
+        let (rgb, w, h) = self.native_linear_buffer(true)?;
+        let core = self.core.clone();
+        Ok(move || {
+            let bytes = u64::from(w) * u64::from(h) * 16;
+            let staging = super::readback_buffer(&core, bytes);
+            let output = super::copy_readback(&core, &rgb, &staging, bytes, |mapped| {
+                bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
+            })?;
+            ImageF32::new(w, h, 4, output).map_err(|error| GpuError::Message(error.to_string()))
+        })
+    }
+
+    /// Return floating-point linear Rec.2020 after native finalscale.
+    pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+        let (rgb, w, h) = self.native_linear_buffer(false)?;
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        if self.linear_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
+            self.linear_readback = Some(super::readback_buffer(&self.core, bytes));
+        }
+        let staging = self.linear_readback.as_ref().unwrap();
+        let output = super::copy_readback(&self.core, &rgb, staging, bytes, |mapped| {
+            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
+        });
         self.pool.recycle(rgb, bytes, IMAGE);
+        self.memory_trace("linear", bytes as usize);
+        if bytes > 192 << 20 { self.linear_readback = None; }
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }
 
@@ -415,8 +503,16 @@ impl GpuPipe {
             .native
             .as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
-        native.options = options;
-        self.plan.touch(Stage::Flip);
+        let changed = native.options.orientation != options.orientation
+            || native.options.crop != options.crop
+            || native.options.finalscale != options.finalscale
+            || native.options.gamma.mask_display != options.gamma.mask_display
+            || native.options.gamma.channel_display != options.gamma.channel_display
+            || native.options.gamma.mask_mix != options.gamma.mask_mix;
+        if changed {
+            native.options = options;
+            self.plan.touch(Stage::Flip);
+        }
         Ok(())
     }
 
@@ -450,6 +546,9 @@ impl GpuPipe {
         let native = self.native.as_mut()
             .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
         let enable = setup.is_some();
+        if setup.is_none() && native.denoiseprofile.is_none() {
+            return Ok(());
+        }
         if let Some((settings, geometry)) = setup {
             if (geometry.width, geometry.height) != (native.width as usize, native.height as usize) {
                 return Err(GpuError::Message("profiled denoise ROI does not match the native mosaic".into()));
@@ -619,6 +718,18 @@ impl GpuPipe {
             let size = scaled.buf.size();
             self.pool.recycle(scaled.buf, size, IMAGE);
         }
+        if let Some(prefix) = self.native_prefix.take() {
+            let size = prefix.buf.size();
+            self.pool.recycle(prefix.buf, size, IMAGE);
+        }
+        if let Some(pre_tail) = self.native_pre_tail.take() {
+            let size = pre_tail.size();
+            self.pool.recycle(pre_tail, size, IMAGE);
+        }
+        self.sensor_key = None;
+        self.native_camera_key = 0;
+        self.native_prefix_key = 0;
+        self.native_suffix_ready = false;
     }
     fn replace_graph_source(
         &mut self,
@@ -678,6 +789,7 @@ impl GpuPipe {
         }
         // The frame is read back only on demand. A display-only or clean run
         // has no intermediate at this boundary to read back.
+        self.native_suffix_ready = false;
         self.plan.touch(Stage::ColorIn);
         let mut checkpoint = None;
         self.run_native_capture(Some(&mut checkpoint))?;
@@ -696,6 +808,9 @@ impl GpuPipe {
                 gpu_total: None,
                 stage_gpu: Vec::new(),
             });
+        }
+        for stage in &dirty {
+            self.plan.touch(*stage);
         }
         if dirty == [Stage::Display] {
             if let Some(scaled) = self.native_scaled.clone() {
@@ -724,6 +839,7 @@ impl GpuPipe {
         native: &NativeInput,
         checkpoint: Option<&mut Option<(ImageF32, f32)>>,
     ) -> Result<RunReport, GpuError> {
+        crate::cancel::check_gpu()?;
         let started = Instant::now();
         let mut times = Vec::new();
         let demosaic_roi = native.bayer_export_fit.map(|output| {
@@ -731,9 +847,170 @@ impl GpuPipe {
                 lens.input_roi(native.pre_lens_dimensions(), output)
             })
         });
-        let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, &mut times)?;
+        let prefix_hit = self.native_prefix.as_ref().is_some_and(|prefix| {
+            self.native_prefix_key != 0
+                && prefix.key == self.native_prefix_key
+                && prefix.width > 0
+                && prefix.height > 0
+        });
+        // A later-stage edit keeps the colour-in prefix and the resident graph.
+        // Restoring the prefix would copy camera RGB back over ColorIn and force
+        // every colour stage to run again. The tail ping must still be resident:
+        // a later render whose plan is empty reuses that ping, and a missing ping
+        // used to panic after instruments, variation or compare recycled it.
+        let ping_ready = self
+            .images
+            .as_ref()
+            .is_some_and(|images| images.ping.is_some());
+        let size_ready = self.native_prefix.as_ref().is_some_and(|prefix| {
+            prefix.width == self.width && prefix.height == self.height
+        });
+        let dirty_later = self
+            .plan
+            .dirty_from()
+            .is_some_and(|stage| stage >= Stage::ColorEqual);
+        let pre_tail_ready = self.native_pre_tail.as_ref().is_some_and(|pre_tail| {
+            self.images
+                .as_ref()
+                .is_some_and(|images| images.exposure.size() == pre_tail.size())
+        });
+        let later_hit = prefix_hit
+            && self.native_suffix_ready
+            && ping_ready
+            && size_ready
+            && pre_tail_ready
+            && dirty_later;
+        let (cw, ch, scale) = if later_hit {
+            let (cw, ch, scale) = {
+                let prefix = self.native_prefix.as_ref().expect("native prefix cache");
+                (prefix.width, prefix.height, prefix.scale)
+            };
+            self.restore_native_pre_tail()?;
+            // Colorbalance and rgbcurve overwrite the exposure buffer. Replay
+            // from colorequal, which still expects the sharpened image.
+            self.plan.touch(Stage::ColorEqual);
+            (cw, ch, scale)
+        } else if prefix_hit {
+            self.native_suffix_ready = false;
+            self.restore_native_prefix()?
+        } else {
+            self.native_suffix_ready = false;
+            self.run_native_prefix(native, demosaic_roi, &mut times)?
+        };
+        crate::cancel::check_gpu()?;
+        if !later_hit {
+            self.plan.take();
+            self.plan.touch(Stage::ColorIn);
+        }
+        let cs = super::super::layout::row_stride(cw);
+        let sharpening = self.sharpening.filter(|settings| settings.active());
+        let use_lab = native.shadhi.is_some()
+            || native.local_contrast.is_some()
+            || sharpening.is_some()
+            || !self.grade.is_identity();
+        let mut pre_mixer = None;
+        let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
+        if let Some(checkpoint) = checkpoint {
+            *checkpoint = pre_mixer.map(|frame| (frame, scale));
+        }
+        times.extend(
+            report
+                .stage_gpu
+                .into_iter()
+                .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
+        );
+        if self.images.as_ref().is_none_or(|images| images.ping.is_none()) {
+            self.native_suffix_ready = false;
+            self.restore_native_prefix()?;
+            self.plan.touch(Stage::ColorIn);
+            self.run_graph(use_lab, native.linear_output, None)?;
+        }
+        let mapped = self
+            .images
+            .as_ref()
+            .and_then(|images| images.ping.as_ref())
+            .ok_or_else(|| GpuError::Message("native tail ping is missing".into()))?
+            .clone();
+        let mut fit_lab = None;
+        if use_lab {
+            fit_lab = self.run_native_lab(
+                &mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(),
+                sharpening, native.linear_fit && native.options.finalscale.is_none() && self.grade.is_identity(),
+                native.linear_output,
+                &mut times,
+            )?;
+            if fit_lab.is_none() && sharpening.is_none_or(|settings| !settings.is_preview()) {
+                let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
+                times.extend(grade);
+            }
+        }
+        let (ro, k) = native.options.finalscale.map_or(
+            (Roi::new(0, 0, cw as i32, ch as i32, 1.0), Interpolator::Bilinear),
+            |(mut roi, kernel)| {
+                roi.scale /= scale;
+                (roi, kernel)
+            },
+        );
+        let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
+        let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
+        let lab = fit_lab.is_some();
+        if let Some(buffer) = fit_lab {
+            let size = buffer.size();
+            self.pool.recycle(buffer, size, IMAGE);
+        }
+        times.push((Stage::Finalscale, self.last_twin_time));
+        let scaled = NativeDisplay { buf: scaled?, width: ro.width as u32, height: ro.height as u32, lab };
+        if !native.linear_output {
+            if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
+                let size = scaled.buf.size();
+                self.pool.recycle(scaled.buf, size, IMAGE);
+                return Err(error);
+            }
+        }
+        if let Some(old) = self.native_scaled.replace(scaled) {
+            let size = old.buf.size();
+            self.pool.recycle(old.buf, size, IMAGE);
+        }
+        if native.linear_output {
+            if let Some(display) = self.native_display.take() {
+                let size = display.buf.size();
+                self.pool.recycle(display.buf, size, IMAGE);
+            }
+        }
+        // Keep the tail ping resident so the next later-stage edit can resume
+        // from the graph output without rebuilding ColorIn.
+        self.native_suffix_ready = true;
+        let first = if native.raw.is_some() && native.ai_denoised.is_none() {
+            Stage::RawPrepare
+        } else {
+            Stage::Demosaic
+        };
+        let stages = Stage::NATIVE_ALL
+            .into_iter()
+            .filter(|s| *s >= first && *s <= if native.linear_output { Stage::Finalscale } else { Stage::Gamma })
+            .flat_map(|stage| {
+                let denoise = (stage == Stage::Demosaic && native.denoiseprofile.is_some())
+                    .then_some(Stage::DenoiseProfile);
+                let rotate = (stage == Stage::Demosaic && native.rotatepixels.is_some())
+                    .then_some(Stage::RotatePixels);
+                std::iter::once(stage).chain(denoise).chain(rotate)
+            })
+            .collect();
+        Ok(self.native_report(stages, started, times))
+    }
+
+    fn run_native_prefix(
+        &mut self,
+        native: &NativeInput,
+        demosaic_roi: Option<Roi>,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(u32, u32, f32), GpuError> {
+        crate::cancel::check_gpu()?;
+        let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
+        crate::cancel::check_gpu()?;
         self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
-        let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, &mut times)?;
+        let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, times)?;
+        crate::cancel::check_gpu()?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
             let ri = Roi::new(0, 0, w as i32, h as i32, scale);
             let [ow, oh] = native.pre_lens_dimensions().map(|n| (n as f32 * scale) as i32);
@@ -748,7 +1025,9 @@ impl GpuPipe {
         };
         let input_roi = demosaic_roi.unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale));
         let output_roi = native.bayer_export_fit.unwrap_or(input_roi);
-        let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, &mut times)?;
+        crate::cancel::check_gpu()?;
+        let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
+        crate::cancel::check_gpu()?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
@@ -835,90 +1114,48 @@ impl GpuPipe {
             times.push((Stage::Crop, self.last_twin_time));
             drop(exposed);
             self.replace_graph_source(cropped, cw, ch)?;
-            // The cropped toneequal output is the input to colorin.
             if let Some(tone) = self.images.as_mut().unwrap().tone.take() {
                 let size = tone.size();
                 self.pool.recycle(tone, size, IMAGE);
             }
             self.restore_native_exposure_queued();
         }
-        self.plan.take();
-        self.plan.touch(Stage::ColorIn);
-        let sharpening = self.sharpening.filter(|settings| settings.active());
-        let use_lab = native.shadhi.is_some()
-            || native.local_contrast.is_some()
-            || sharpening.is_some()
-            || !self.grade.is_identity();
-        let mut pre_mixer = None;
-        let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
-        if let Some(checkpoint) = checkpoint {
-            *checkpoint = pre_mixer.map(|frame| (frame, scale));
-        }
-        times.extend(
-            report
-                .stage_gpu
-                .into_iter()
-                .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
-        );
-        let mapped = self.images.as_ref().unwrap().ping.as_ref().unwrap().clone();
-        let mut fit_lab = None;
-        if use_lab {
-            fit_lab = self.run_native_lab(
-                &mapped, [cw, ch, cs], native.shadhi.as_ref(), native.local_contrast.as_ref(),
-                sharpening, native.linear_fit && native.options.finalscale.is_none() && self.grade.is_identity(),
-                native.linear_output,
-                &mut times,
-            )?;
-            if fit_lab.is_none() && sharpening.is_none_or(|settings| !settings.is_preview()) {
-                let (_, grade) = self.submit(&[Stage::Grade], &[Stage::Grade])?;
-                times.extend(grade);
-            }
-        }
-        let (ro, k) = native.options.finalscale.map_or(
-            (Roi::new(0, 0, cw as i32, ch as i32, 1.0), Interpolator::Bilinear),
-            |(mut roi, kernel)| {
-                roi.scale /= scale;
-                (roi, kernel)
-            },
-        );
-        let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
-        let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
-        let lab = fit_lab.is_some();
-        if let Some(buffer) = fit_lab {
-            let size = buffer.size();
-            self.pool.recycle(buffer, size, IMAGE);
-        }
-        times.push((Stage::Finalscale, self.last_twin_time));
-        let scaled = NativeDisplay { buf: scaled?, width: ro.width as u32, height: ro.height as u32, lab };
-        if !native.linear_output {
-            if let Err(error) = self.finish_native_display(&scaled, &native.options.gamma, &mut times) {
-                let size = scaled.buf.size();
-                self.pool.recycle(scaled.buf, size, IMAGE);
-                return Err(error);
-            }
-        }
-        if let Some(old) = self.native_scaled.replace(scaled) {
-            let size = old.buf.size();
-            self.pool.recycle(old.buf, size, IMAGE);
-        }
-        self.free_ping();
-        let first = if native.raw.is_some() && native.ai_denoised.is_none() {
-            Stage::RawPrepare
-        } else {
-            Stage::Demosaic
+        self.store_native_prefix(cw, ch, scale);
+        Ok((cw, ch, scale))
+    }
+
+    fn restore_native_prefix(&mut self) -> Result<(u32, u32, f32), GpuError> {
+        let (width, height, scale, buf) = {
+            let prefix = self.native_prefix.as_ref().expect("native prefix cache");
+            (prefix.width, prefix.height, prefix.scale, prefix.buf.clone())
         };
-        let stages = Stage::NATIVE_ALL
-            .into_iter()
-            .filter(|s| *s >= first && *s <= if native.linear_output { Stage::Finalscale } else { Stage::Gamma })
-            .flat_map(|stage| {
-                let denoise = (stage == Stage::Demosaic && native.denoiseprofile.is_some())
-                    .then_some(Stage::DenoiseProfile);
-                let rotate = (stage == Stage::Demosaic && native.rotatepixels.is_some())
-                    .then_some(Stage::RotatePixels);
-                std::iter::once(stage).chain(denoise).chain(rotate)
-            })
-            .collect();
-        Ok(self.native_report(stages, started, times))
+        let work = self.copy_grouped_camera(&buf);
+        self.replace_graph_source(work, width, height)?;
+        if let Some(tone) = self.images.as_mut().unwrap().tone.take() {
+            let size = tone.size();
+            self.pool.recycle(tone, size, IMAGE);
+        }
+        self.restore_native_exposure();
+        Ok((width, height, scale))
+    }
+
+    fn store_native_prefix(&mut self, width: u32, height: u32, scale: f32) {
+        if self.native_prefix_key == 0 {
+            return;
+        }
+        let source = self.colorin_source();
+        let buf = self.copy_grouped_camera(&source);
+        if let Some(stale) = self.native_prefix.take() {
+            let bytes = stale.buf.size();
+            self.pool.recycle(stale.buf, bytes, IMAGE);
+        }
+        self.native_prefix = Some(NativePrefix {
+            key: self.native_prefix_key,
+            buf,
+            width,
+            height,
+            scale,
+        });
     }
 
     fn native_camera_replay(
@@ -927,11 +1164,16 @@ impl GpuPipe {
         roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
-        let Some(stages) = &native.grouped_camera_key else {
+        let stages = native.grouped_camera_key.clone();
+        let keyed = self.native_camera_key != 0 || stages.is_some();
+        if !keyed {
+            self.native_camera_renders += 1;
             return self.native_camera_input(native, roi, times);
-        };
+        }
         if let Some(cache) = &self.grouped_camera {
-            if cache.mosaic == native.mosaic && cache.stages == *stages && cache.roi == roi {
+            let key_hit = self.native_camera_key != 0 && cache.key == self.native_camera_key;
+            let stage_hit = stages.as_ref().is_some_and(|stages| cache.stages.as_ref() == Some(stages));
+            if cache.mosaic == native.mosaic && cache.roi == roi && (key_hit || (self.native_camera_key == 0 && stage_hit)) {
                 let (pixels, w, h, scale) = (cache.pixels.clone(), cache.width, cache.height, cache.scale);
                 let work = self.copy_grouped_camera(&pixels);
                 return Ok((work, w, h, scale));
@@ -941,10 +1183,18 @@ impl GpuPipe {
             let bytes = stale.pixels.size();
             self.pool.recycle(stale.pixels, bytes, IMAGE);
         }
+        self.native_camera_renders += 1;
         let (image, width, height, scale) = self.native_camera_input(native, roi, times)?;
         let pixels = self.copy_grouped_camera(&image);
         self.grouped_camera = Some(GroupedCamera {
-            mosaic: native.mosaic.clone(), stages: stages.clone(), roi, pixels, width, height, scale,
+            mosaic: native.mosaic.clone(),
+            key: self.native_camera_key,
+            stages,
+            roi,
+            pixels,
+            width,
+            height,
+            scale,
         });
         Ok((image, width, height, scale))
     }
@@ -956,6 +1206,50 @@ impl GpuPipe {
         encoder.copy_buffer_to_buffer(source, 0, &dest, 0, size);
         self.core.queue.submit([encoder.finish()]);
         dest
+    }
+
+    fn copy_buffer(&self, source: &wgpu::Buffer, dest: &wgpu::Buffer) {
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(source, 0, dest, 0, source.size());
+        self.core.queue.submit([encoder.finish()]);
+    }
+
+    pub(super) fn store_native_pre_tail(&mut self) {
+        let Some(source) = self.images.as_ref().map(|images| images.exposure.clone()) else {
+            return;
+        };
+        let size = source.size();
+        if self
+            .native_pre_tail
+            .as_ref()
+            .is_none_or(|held| held.size() != size)
+        {
+            if let Some(old) = self.native_pre_tail.take() {
+                let bytes = old.size();
+                self.pool.recycle(old, bytes, IMAGE);
+            }
+            self.native_pre_tail = Some(self.pooled("native pre-tail", size));
+        }
+        let dest = self.native_pre_tail.as_ref().expect("native pre-tail").clone();
+        self.copy_buffer(&source, &dest);
+    }
+
+    fn restore_native_pre_tail(&mut self) -> Result<(), GpuError> {
+        let source = self
+            .native_pre_tail
+            .clone()
+            .ok_or_else(|| GpuError::Message("native pre-tail checkpoint is missing".into()))?;
+        let dest = self
+            .images
+            .as_ref()
+            .ok_or_else(|| GpuError::Message("upload a working image before running".into()))?
+            .exposure
+            .clone();
+        if source.size() != dest.size() {
+            return Err(GpuError::Message("native pre-tail size changed".into()));
+        }
+        self.copy_buffer(&source, &dest);
+        Ok(())
     }
 
     fn native_camera_input(
@@ -982,9 +1276,23 @@ impl GpuPipe {
             {
                 return Err(GpuError::Message("invalid native demosaic input ROI".into()));
             }
-            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, roi)?;
-            times.extend(prefix);
-            Some(buf)
+            // Opposed computes global statistics. Keep its full mosaic once,
+            // then crop at the RCD input, including for a nonzero detail origin.
+            if let Some(key) = self.sensor_key {
+                if let Some((_, pixels)) = &self.recovered_sensor {
+                    Some(pixels.clone())
+                } else {
+                    let full = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
+                    let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, full)?;
+                    times.extend(prefix);
+                    self.recovered_sensor = Some((key, buf.clone()));
+                    Some(buf)
+                }
+            } else {
+                let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, roi)?;
+                times.extend(prefix);
+                Some(buf)
+            }
         } else {
             None
         };
@@ -1014,7 +1322,7 @@ impl GpuPipe {
                 native.ppg_threshold, native.lmmse_refine, native.bayer_dual,
             ).map(|buf| (buf, iw, ih, 1.0)),
         };
-        if let Some(buf) = prepared {
+        if self.sensor_key.is_none() && let Some(buf) = prepared {
             let size = buf.size();
             self.pool.recycle(buf, size, IMAGE);
         }
@@ -1033,7 +1341,7 @@ impl GpuPipe {
         let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
-        let (x, y) = if native.raw.is_some() { (0, 0) } else { (input_roi.x, input_roi.y) };
+        let (x, y) = if native.raw.is_some() && self.sensor_key.is_none() { (0, 0) } else { (input_roi.x, input_roi.y) };
         let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
             None
         } else {
@@ -1132,7 +1440,20 @@ impl GpuPipe {
     fn finish_native_display(&mut self, scaled: &NativeDisplay, gamma: &lx_op_gamma::Ctx,
         times: &mut Vec<(Stage, Duration)>) -> Result<(), GpuError> {
         let (w, h) = (scaled.width, scaled.height);
-        let encoded = self.native_colorout_buffer(&scaled.buf, w, h)?;
+        // Fit keeps the scaled frame in Lab. Display encoding expects linear RGB.
+        let rgb = if scaled.lab {
+            let bytes = scaled.buf.size();
+            let rgb = self.pooled("native display RGB", bytes);
+            self.native_lab_convert(&scaled.buf, &rgb, [w, h, w], true, true);
+            Some(rgb)
+        } else {
+            None
+        };
+        let encoded = self.native_colorout_buffer(rgb.as_ref().unwrap_or(&scaled.buf), w, h)?;
+        if let Some(rgb) = rgb {
+            let size = rgb.size();
+            self.pool.recycle(rgb, size, IMAGE);
+        }
         times.push((Stage::ColorOut, self.last_twin_time));
         let display = self.gamma_buffer(&encoded, w, h, w, gamma, 255, true);
         let size = encoded.size();

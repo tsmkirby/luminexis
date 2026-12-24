@@ -1,7 +1,6 @@
 //! The engine worker owns the selected renderer and its document state.
-//! Rendering runs off the UI thread. Queued renders are coalesced to the newest (cancellation);
-//! an in-flight render cannot be aborted, so its result is dropped by the UI's
-//! `RevisionGate` if a newer frame has already been shown.
+//! Rendering runs off the UI thread. Queued renders are coalesced to the newest.
+//! An in-flight walk gives way between stages when a newer revision arrives.
 
 use crate::display::{encode_rgba8, EncodeLut};
 use crate::photo::{luma, tone_control};
@@ -14,9 +13,9 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod hybrid;
 mod geometry;
@@ -45,10 +44,38 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
     native::Document::open(path).map(|document| document.baseline)
 }
 
+/// Library tiles render on the thumbnail thread so a filmstrip refresh cannot
+/// stall Develop or Export on the engine worker.
+pub(crate) fn library_thumbnail(
+    path: &std::path::Path, edge: u32,
+) -> lx_library::Result<image::DynamicImage> {
+    let mut doc = native::Document::open(path)?;
+    let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
+    lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
+}
+
+pub(crate) fn edited_thumbnail(
+    path: &std::path::Path, edge: u32, state: &SemanticState,
+) -> lx_library::Result<image::RgbaImage> {
+    let mut doc = native::Document::open(path)?;
+    let lut = EncodeLut::new();
+    let frame = doc.frame(state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
+    image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
+        .ok_or_else(|| "Invalid edited thumbnail".into())
+}
+
 fn native_adjustments(state: &SemanticState) -> bool {
     state.geometry().changes_pixels()
         || lx_semantic::presence::active(state)
         || crate::masks::native::needed(&state.mask_layers)
+}
+
+/// Window replay supports capture sharpening with its full processing halo.
+pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
+    !native_adjustments(state)
+        && !crate::masks::active(&state.mask_layers)
+        && !crate::masks::has_defringe(state)
+        && state.live_grade().is_identity()
 }
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
@@ -101,6 +128,75 @@ type PreparedGrade = JoinHandle<Result<(
     Result<lx_pipe::gpu::AnalysisGpu, lx_pipe::gpu::GpuError>,
 ), lx_pipe::gpu::GpuError>>;
 
+/// What the worker should render for Zoom or Loupe.
+///
+/// Zoom is described by the view itself (centre, screen pixels per photo pixel,
+/// stage size), not by the laid-out photo rectangle: the first zoom happens
+/// before any full-resolution frame has told the UI the photo size, and the
+/// region must still be exact. The worker clamps it to the photo and reports the
+/// region it actually rendered, so the UI crops by the returned numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailView {
+    /// Loupe centre in normalized oriented coordinates. `None` for Zoom.
+    pub loupe: Option<[f32; 2]>,
+    /// Zoom centre in normalized oriented coordinates.
+    pub center: [f32; 2],
+    /// Screen pixels per photo pixel.
+    pub scale: f32,
+    /// Stage size in physical pixels.
+    pub stage: [f32; 2],
+}
+
+/// The region a [`DetailView`] render covered, in normalized oriented
+/// coordinates, and the pixels it produced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DetailRegion {
+    pub norm: [f32; 4],
+    pub visible: [f32; 4],
+    pub extent: [u32; 2],
+}
+
+impl DetailRegion {
+    /// True when this render already holds every pixel `visible` needs.
+    pub fn contains(&self, visible: [f32; 4]) -> bool {
+        let [x, y, w, h] = self.norm;
+        let [vx, vy, vw, vh] = visible;
+        let eps = 2.0 * f32::EPSILON;
+        vx >= x - eps && vy >= y - eps
+            && vx + vw <= x + w + eps && vy + vh <= y + h + eps
+    }
+}
+
+/// Fraction of the visible extent added on each side for Zoom, so a small pan
+/// crops the resident texture instead of running the graph again.
+pub const DETAIL_MARGIN: f32 = 0.25;
+/// Loupe radius in normalized oriented coordinates.
+pub const LOUPE_RADIUS: f32 = 0.08;
+/// Loupe render size in pixels.
+pub const LOUPE_PIXELS: u32 = 256;
+
+impl DetailView {
+    /// The photo region this view shows, in normalized oriented coordinates.
+    /// `full` is the processed photo extent in pixels, which only the worker
+    /// knows before the first full-resolution frame exists.
+    pub fn visible(&self, full: [f32; 2]) -> [f32; 4] {
+        if let Some([cx, cy]) = self.loupe {
+            let mut rect = [0.0; 4];
+            for (axis, center) in [cx, cy].into_iter().enumerate() {
+                let half = (self.stage[axis] * 0.5 + 2.0) / full[axis].max(1.0);
+                rect[axis] = (center - half).max(0.0);
+                rect[axis + 2] = (center + half).min(1.0) - rect[axis];
+            }
+            return rect;
+        }
+        let w = (self.stage[0] / self.scale.max(1e-4) / full[0].max(1.0)).clamp(1e-4, 1.0);
+        let h = (self.stage[1] / self.scale.max(1e-4) / full[1].max(1.0)).clamp(1e-4, 1.0);
+        let x = (self.center[0] - w * 0.5).clamp(0.0, (1.0 - w).max(0.0));
+        let y = (self.center[1] - h * 0.5).clamp(0.0, (1.0 - h).max(0.0));
+        [x, y, w, h]
+    }
+}
+
 pub enum Req {
     PrepareGrade(PreparedGrade),
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
@@ -111,7 +207,7 @@ pub enum Req {
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
     Before,
-    Loupe { token: u64, state: Box<SemanticState> },
+    Loupe { token: u64, state: Box<SemanticState>, view: Option<DetailView> },
     MaskAi { token: u64, kind: AiKind, point: Option<[f32; 2]>, consent: Option<String> },
     MaskThumbnails { revision: u64, frame: Arc<PhotoFrame>, layers: Vec<lx_semantic::masks::Layer> },
     Variants { rev: u64, states: Vec<SemanticState> },
@@ -130,7 +226,7 @@ pub struct Frame {
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub texture: Option<slint::wgpu_30::wgpu::Texture>,
     pub render_ms: f64,
-    /// Render fingerprint for CPU-visible frames; zero for GPU-only textures.
+    /// Render fingerprint. Resident native frames hash the packed device display.
     pub hash: u64,
     pub(crate) photo: Arc<PhotoFrame>,
     pub info: FrameInfo,
@@ -168,7 +264,10 @@ pub struct FrameInfo {
     pub demosaic_renders: u64,
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
+    /// Display pixels copied to the host for presentation.
     pub readback_bytes: u64,
+    pub hash_readback_bytes: u64,
+    pub linear_snapshot_bytes: u64,
     /// Fit mask preview's image and coverage transfers. Brush segment parameters are separate.
     pub mask_upload_bytes: u64,
     pub mask_dirty_pixels: u64,
@@ -189,7 +288,7 @@ pub enum Msg {
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
     Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
     LoadFailed(String),
-    Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> },
+    Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
     MaskThumbnails { revision: u64, thumbnails: MaskThumbnails },
     Frame(Frame),
@@ -231,7 +330,8 @@ pub fn wb_menu_for(data: &lx_pipe::wb_menu::WbMenuData) -> lx_semantic::WbMenu {
     lx_semantic::WbMenu::from_rows(rows, data.reference)
 }
 
-pub struct VariantFrame {    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+pub struct VariantFrame {
+    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub hash: u64,
     pub(crate) photo: Option<Arc<PhotoFrame>>,
 }
@@ -242,6 +342,9 @@ pub struct Worker {
     pub strip_rev: Arc<AtomicU64>,
     pub range_rev: Arc<AtomicU64>,
     pub harmony_rev: Arc<AtomicU64>,
+    pub(crate) edits: lx_pipe::cancel::Generation,
+    pub(crate) commits: lx_pipe::cancel::Generation,
+    pub(crate) detail: lx_pipe::cancel::Generation,
     native: bool,
     fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
@@ -275,11 +378,17 @@ impl Worker {
         let advice = harmony_rev.clone();
         let fit = Arc::new(AtomicU64::new(pack_fit((fit_px(), fit_px()))));
         let worker_fit = fit.clone();
+        let edits = lx_pipe::cancel::Generation::default();
+        let commits = lx_pipe::cancel::Generation::default();
+        let detail = lx_pipe::cancel::Generation::default();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
-            .spawn(move || run(paths, vulkan, wrx, wtx, worker_rev, range, advice, worker_fit))
+            .spawn({
+                let (edit, commit, loupe) = (edits.clone(), commits.clone(), detail.clone());
+                move || run(paths, vulkan, wrx, wtx, edit, commit, loupe, worker_rev, range, advice, worker_fit)
+            })
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, harmony_rev, native: true, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, commits, detail, native: true, fit, join: Some(join) }
     }
 
     pub(crate) fn is_native(&self) -> bool {
@@ -334,12 +443,30 @@ fn render_at_fit(engine: &lx_dtbridge::Engine, id: lx_dtbridge::ImageId, fit: Fi
     engine.preview_render(id, lx_dtbridge::RenderSize::Fit(fit.0, fit.1)).map_err(|e| e.to_string())
 }
 
+/// Fingerprint of a rendered frame. Bands are fixed so the value is identical at
+/// any thread count (LX_THREADS, 1 or 8), and the scan runs in parallel because a
+/// 4K frame is 46 M floats and the serial chain cost 40–70 ms per presented frame.
 fn fnv(data: &[f32]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for v in data {
-        h = (h ^ v.to_bits() as u64).wrapping_mul(0x100000001b3);
+    const BAND: usize = 1 << 15;
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let hash_band = |band: &[f32]| {
+        let mut h = OFFSET;
+        for v in band {
+            h = (h ^ u64::from(v.to_bits())).wrapping_mul(PRIME);
+        }
+        h
+    };
+    let bands = data.len().div_ceil(BAND);
+    let mut h = OFFSET;
+    if bands <= 1 {
+        h = hash_band(data);
+    } else {
+        for band in lx_par::par_map_index(bands, 8, |i| hash_band(&data[i * BAND..((i + 1) * BAND).min(data.len())])) {
+            h = (h ^ band).wrapping_mul(PRIME);
+        }
     }
-    h
+    (h ^ data.len() as u64).wrapping_mul(PRIME)
 }
 
 /// Brings the engine's history in line with a semantic state (CONTROLS.md caller protocol):
@@ -534,8 +661,46 @@ impl Applier {
 
 fn encode_frame(img: &ImageF32, lut: &EncodeLut) -> VariantFrame {
     let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(img.w, img.h);
+    let encode_started = Instant::now();
     encode_rgba8(img, lut, pixels.make_mut_bytes());
-    VariantFrame { pixels, hash: fnv(&img.data), photo: None }
+    let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
+    let hash_started = Instant::now();
+    // Hash the packed display bytes. They are a quarter of the linear float
+    // frame and already identify the picture the canvas shows.
+    let hash = fnv_bytes(pixels.as_bytes());
+    if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+        eprintln!(
+            "lx-app gap encode-only {}x{} {:.2} ms hash {:.2} ms",
+            img.w,
+            img.h,
+            encode_ms,
+            hash_started.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    VariantFrame { pixels, hash, photo: None }
+}
+
+fn fnv_bytes(data: &[u8]) -> u64 {
+    const BAND: usize = 1 << 16;
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let hash_band = |band: &[u8]| {
+        let mut h = OFFSET;
+        for v in band {
+            h = (h ^ u64::from(*v)).wrapping_mul(PRIME);
+        }
+        h
+    };
+    let bands = data.len().div_ceil(BAND);
+    let mut h = OFFSET;
+    if bands <= 1 {
+        h = hash_band(data);
+    } else {
+        for band in lx_par::par_map_index(bands, 8, |i| hash_band(&data[i * BAND..((i + 1) * BAND).min(data.len())])) {
+            h = (h ^ band).wrapping_mul(PRIME);
+        }
+    }
+    (h ^ data.len() as u64).wrapping_mul(PRIME)
 }
 
 // Classify the press frame once. The mask stays fixed while live renders change.
@@ -600,63 +765,29 @@ fn colour_mask(frame: &ImageF32, locked: &[f64; 8]) -> SharedPixelBuffer<Rgba8Pi
     let h = frame.h as usize;
     let ch = frame.channels as usize;
     let mut response = vec![0.0_f32; w.saturating_mul(h)];
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    let rows_per = (h / threads).max(1);
-    std::thread::scope(|scope| {
-        let mut rest = response.as_mut_slice();
-        let mut y0 = 0;
-        while y0 < h {
-            let rows = (h - y0).min(rows_per);
-            let (chunk, tail) = rest.split_at_mut(rows * w);
-            rest = tail;
-            let data = &frame.data;
-            let y_start = y0;
-            scope.spawn(move || {
-                for row in 0..rows {
-                    let y = y_start + row;
-                    for x in 0..w {
-                        let i = (y * w + x) * ch;
-                        let src = &data[i..i + 3];
-                        chunk[row * w + x] = if has_colour(src) {
-                            range_response(sample_ucs(src).hue, locked) as f32
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-            });
-            y0 += rows;
+    lx_par::par_bands_mut(&mut response, 1, 1024, |start, band| {
+        for (i, dst) in band.iter_mut().enumerate() {
+            let offset = (start + i) * ch;
+            let src = &frame.data[offset..offset + 3];
+            if has_colour(src) {
+                *dst = range_response(sample_ucs(src).hue, locked) as f32;
+            }
         }
     });
     let response = box_blur(&response, w, h, OUTLINE_BLUR);
-
     let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
-    let out = pixels.make_mut_slice();
-    std::thread::scope(|scope| {
-        let response = response.as_slice();
-        let mut rest = out;
-        let mut y0 = 0;
-        while y0 < h {
-            let rows = (h - y0).min(rows_per);
-            let (dst, tail) = rest.split_at_mut(rows * w);
-            rest = tail;
-            let y_start = y0;
-            scope.spawn(move || {
-                for row in 0..rows {
-                    let y = y_start + row;
-                    for x in 0..w {
-                        let dst = &mut dst[row * w + x];
-                        if colour_outline(response, w, h, x, y) {
-                            *dst = Rgba8Pixel { r: 236, g: 232, b: 220, a: 220 };
-                            continue;
-                        }
-                        let gain = COLOUR_DIM + (1.0 - COLOUR_DIM) * f64::from(response[y * w + x]);
-                        let alpha = ((1.0 - gain) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        *dst = Rgba8Pixel { r: 0, g: 0, b: 0, a: alpha };
-                    }
+    lx_par::par_bands_mut(pixels.make_mut_slice(), w, 4, |first, band| {
+        for (row, line) in band.chunks_exact_mut(w).enumerate() {
+            let y = first + row;
+            for (x, dst) in line.iter_mut().enumerate() {
+                if colour_outline(&response, w, h, x, y) {
+                    *dst = Rgba8Pixel { r: 236, g: 232, b: 220, a: 220 };
+                    continue;
                 }
-            });
-            y0 += rows;
+                let gain = COLOUR_DIM + (1.0 - COLOUR_DIM) * f64::from(response[y * w + x]);
+                let alpha = ((1.0 - gain) * 255.0).round().clamp(0.0, 255.0) as u8;
+                *dst = Rgba8Pixel { r: 0, g: 0, b: 0, a: alpha };
+            }
         }
     });
     pixels
@@ -665,32 +796,69 @@ fn colour_mask(frame: &ImageF32, locked: &[f64; 8]) -> SharedPixelBuffer<Rgba8Pi
 /// Separable box blur. The window shrinks at the frame edge so the rim is not
 /// pulled toward zero.
 fn box_blur(src: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> {
-    let mut horizontal = vec![0.0_f32; w.saturating_mul(h)];
-    for y in 0..h {
-        let row = y * w;
-        let mut prefix = vec![0.0_f32; w + 1];
-        for x in 0..w {
-            prefix[x + 1] = prefix[x] + src[row + x];
-        }
-        for x in 0..w {
-            let x0 = (x as i32 - radius).max(0) as usize;
-            let x1 = ((x as i32 + radius + 1).min(w as i32)) as usize;
-            horizontal[row + x] = (prefix[x1] - prefix[x0]) / (x1 - x0) as f32;
-        }
-    }
     let mut out = vec![0.0_f32; w.saturating_mul(h)];
-    for x in 0..w {
-        let mut prefix = vec![0.0_f32; h + 1];
-        for y in 0..h {
-            prefix[y + 1] = prefix[y] + horizontal[y * w + x];
+    if out.is_empty() { return out; }
+    lx_par::par_bands_mut(&mut out, w, 4, |first, band| {
+        let mut prefix = vec![0.0_f32; w + 1];
+        for (row, line) in band.chunks_exact_mut(w).enumerate() {
+            let start = (first + row) * w;
+            for x in 0..w {
+                prefix[x + 1] = prefix[x] + src[start + x];
+            }
+            for (x, dst) in line.iter_mut().enumerate() {
+                let x0 = (x as i32 - radius).max(0) as usize;
+                let x1 = (x as i32 + radius + 1).min(w as i32) as usize;
+                *dst = (prefix[x1] - prefix[x0]) / (x1 - x0) as f32;
+            }
         }
-        for y in 0..h {
-            let y0 = (y as i32 - radius).max(0) as usize;
-            let y1 = ((y as i32 + radius + 1).min(h as i32)) as usize;
-            out[y * w + x] = (prefix[y1] - prefix[y0]) / (y1 - y0) as f32;
+    });
+    // Give each job disjoint column strips. Walk adjacent columns together
+    // while preserving the original top-to-bottom f32 addition order.
+    const STRIP: usize = 32;
+    let mut strips: Vec<Vec<_>> = (0..w.div_ceil(STRIP)).map(|_| Vec::with_capacity(h)).collect();
+    for row in out.chunks_exact_mut(w) {
+        for (strip, part) in strips.iter_mut().zip(row.chunks_mut(STRIP)) {
+            strip.push(part);
         }
     }
+    lx_par::par_bands_mut(&mut strips, 1, 1, |_, jobs| {
+        let mut prefix = vec![0.0_f32; (h + 1) * STRIP];
+        for rows in jobs {
+            for (y, row) in rows.iter().enumerate() {
+                for (x, value) in row.iter().enumerate() {
+                    prefix[(y + 1) * STRIP + x] = prefix[y * STRIP + x] + value;
+                }
+            }
+            for (y, row) in rows.iter_mut().enumerate() {
+                let y0 = (y as i32 - radius).max(0) as usize;
+                let y1 = (y as i32 + radius + 1).min(h as i32) as usize;
+                for (x, dst) in row.iter_mut().enumerate() {
+                    *dst = (prefix[y1 * STRIP + x] - prefix[y0 * STRIP + x]) / (y1 - y0) as f32;
+                }
+            }
+        }
+    });
     out
+}
+
+#[test]
+fn colour_blur_keeps_serial_prefix_order_across_partial_strips() {
+    let (w, h) = (1031usize, 19usize);
+    let src: Vec<_> = (0..w * h).map(|i| (i % 37) as f32 / 37.0).collect();
+    let mut expected = src.clone();
+    for (lines, len, stride, step) in [(h, w, w, 1), (w, h, 1, w)] {
+        for line in 0..lines {
+            let mut sums = vec![0.0_f32; len + 1];
+            for i in 0..len {
+                sums[i + 1] = sums[i] + expected[line * stride + i * step];
+            }
+            for i in 0..len {
+                let (a, b) = (i.saturating_sub(8), (i + 9).min(len));
+                expected[line * stride + i * step] = (sums[b] - sums[a]) / (b - a) as f32;
+            }
+        }
+    }
+    assert_eq!(box_blur(&src, w, h, 8), expected);
 }
 
 /// A pixel just outside the edited colour: itself below the contour, with an
@@ -718,7 +886,9 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
+    edits: lx_pipe::cancel::Generation, commits: lx_pipe::cancel::Generation,
+    detail: lx_pipe::cancel::Generation, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
@@ -727,6 +897,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
         eprintln!("P522 engine startup={startup_ms:.2} ms");
     }
     let mut hybrid = Hybrid::new();
+    let mut finish_next_fit = false;
+    let trace_fit = std::env::var_os("LX_FIT_TIMELINE").is_some();
+    let mut previous_finish = Instant::now();
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
@@ -742,6 +915,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
     let mut mask_ai_job: Option<thread::JoinHandle<()>> = None;
     let mut mask_thumbnails = mask_thumbnails::Thumbnails::default();
     let mut pending: Vec<Req> = Vec::new();
+    // Advice searches stay off the worker until Fit has been idle, so the first
+    // colour-touch, zoom or Loupe is not stuck behind a post-load solve.
+    const ADVICE_IDLE: Duration = Duration::from_millis(180);
+    let mut last_edit = Instant::now();
     loop {
         if pending.is_empty() {
             match rx.recv() {
@@ -752,7 +929,23 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
         while let Ok(r) = rx.try_recv() {
             pending.push(r);
         }
+        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)));
+        if advice_only && last_edit.elapsed() < ADVICE_IDLE {
+            match rx.recv_timeout(ADVICE_IDLE.saturating_sub(last_edit.elapsed())) {
+                Ok(r) => pending.push(r),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            continue;
+        }
         let mut batch = std::mem::take(&mut pending);
+        // Fit edits stay ahead of a queued Loupe prefetch or detail request.
+        batch.sort_by_key(|r| match r {
+            Req::ExportFrame { .. } => 0,
+            Req::Render(_, _) => 1,
+            Req::LibraryThumbnail { .. } | Req::EditedThumbnail { .. } => 3,
+            _ => 2,
+        });
         let renders: Vec<RenderReq> = batch
             .iter()
             .filter_map(|r| if let Req::Render(q, _) = r { Some(*q) } else { None })
@@ -764,7 +957,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
         // Advice searches render several Fit frames. Keep them behind a waiting
         // Develop frame so a strip, touch or slider release is not stuck behind
         // harmony verification that started when the histograms finished.
-        if !renders.is_empty() {
+        let export_waiting = batch.iter().any(|r| matches!(r, Req::ExportFrame { .. }));
+        if !renders.is_empty() || export_waiting {
             let mut kept = Vec::with_capacity(batch.len());
             for r in batch {
                 if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)) {
@@ -775,6 +969,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
             }
             batch = kept;
         }
+        // Only one detail token can be accepted by the controller.
+        let newest_detail = batch.iter().rev().find_map(|req| match req {
+            Req::Loupe { token, .. } => Some(*token),
+            _ => None,
+        });
         let mut thumbnail_request = None;
         for r in batch {
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
@@ -789,21 +988,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     return;
                 }
                 Req::LibraryThumbnail { path, edge, reply } => {
-                    let result = (|| -> lx_library::Result<_> {
-                        let mut doc = native::Document::open(&path)?;
-                        let frame = doc.ungraded(&doc.baseline.clone(), Some((edge, edge)))?;
-                        lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
-                    })();
-                    let _ = reply.send(result);
+                    let _ = reply.send(library_thumbnail(&path, edge));
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
-                    let result = (|| -> lx_library::Result<image::RgbaImage> {
-                        let mut doc = native::Document::open(&path)?;
-                        let frame = doc.frame(&state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
-                        image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
-                            .ok_or_else(|| "Invalid edited thumbnail".into())
-                    })();
-                    let _ = reply.send(result);
+                    let _ = reply.send(edited_thumbnail(&path, edge, &state));
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
                     let result = if loaded_path.as_ref() == Some(&path) {
@@ -865,13 +1053,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     let _ = tx.send(Msg::Amount { rev, amount, result });
                 }
                 Req::Harmony(request) => {
+                    let _walk = edits.begin();
                     let mut request = *request;
                     let rev = request.rev;
                     let incoming = RefCell::new(Vec::new());
                     let interrupted = Cell::new(false);
                     let current = || {
                         while let Ok(msg) = rx.try_recv() {
-                            if matches!(msg, Req::Render(_, _)) {
+                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. } | Req::ExportFrame { .. }) {
                                 interrupted.set(true);
                             }
                             incoming.borrow_mut().push(msg);
@@ -901,6 +1090,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 return Err("Superseded advice".into());
                             }
                             let source = doc.ungraded(&request.baseline, Some(bounds))?;
+                            if !current() {
+                                return Err("Superseded advice".into());
+                            }
                             harmony::solve(&request, &source, None, &lut, &current, |state| {
                                 doc.fit_readback(&mut hybrid, gpu.as_mut(), state, q, &lut, bounds)
                             })
@@ -996,6 +1188,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         })
                     })();
                     let _ = tx.send(result.unwrap_or_else(Msg::LoadFailed));
+                    last_edit = Instant::now();
                     if let Some(request) = early_request { pending.push(Req::Harmony(Box::new(request))); }
                 }
                 Req::Before => {
@@ -1021,26 +1214,48 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         let _ = reply.send(Msg::MaskAi { token, result });
                     }));
                 }
-                Req::Loupe { token, state } => {
+                Req::Loupe { token, state, view } => {
+                    if Some(token) != newest_detail { continue; }
+                    last_edit = Instant::now();
+                    let _walk = detail.begin();
+                    while let Ok(extra) = rx.try_recv() {
+                        pending.push(extra);
+                    }
+                    if pending.iter().any(|r| matches!(r, Req::Loupe { .. })) {
+                        continue;
+                    }
+                    if pending.iter().any(|r| matches!(r, Req::Render(_, _) | Req::ExportFrame { .. })) {
+                        pending.push(Req::Loupe { token, state, view });
+                        continue;
+                    }
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
                         let doc = document.as_mut().ok_or("Open a photo first")?;
-                        if gpu.is_none()
+                        if view.is_none()
+                            && gpu.is_none()
                             && std::env::var("LX_GPU").as_deref() != Ok("off")
                             && sharpen::Edit::new(&state).active() && !crate::masks::active(&state.mask_layers)
                             && !crate::masks::has_defringe(&state)
                             && !native_adjustments(&state)
                         {
-                            match hybrid.native_sharpened_full(&state, core.clone(), || doc.ungraded(&state, None)) {
-                                Ok(frame) => return Ok(frame),
+                            match hybrid.native_sharpened_full(&state, core.clone(), doc.extent(), || doc.ungraded_shared(&state, None)) {
+                                Ok((texture, photo)) => return Ok((texture, photo, None)),
                                 Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                             }
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
-                        let photo = doc.develop_full(gpu.as_mut(), &state)?;
+                        let view = view.filter(|_| {
+                            doc.source.metadata.orientation <= 0 && detail_region_eligible(&state)
+                        });
+                        let (photo, region) = if let Some(view) = view {
+                            doc.develop_view(gpu.as_mut(), &state, view)?
+                        } else {
+                            (doc.develop_full(gpu.as_mut(), &state)?, None)
+                        };
                         let rendered = started.elapsed();
+                        lx_pipe::cancel::check()?;
                         let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
                         if profile {
                             eprintln!(
@@ -1048,7 +1263,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                                 photo.w, photo.h, rendered, started.elapsed() - rendered,
                             );
                         }
-                        Ok((texture, photo))
+                        Ok((texture, photo, region))
                     })();
                     let _ = tx.send(Msg::Loupe { token, result });
                 }
@@ -1062,10 +1277,21 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                     }
                 }
                 Req::Render(q, state) => {
+                    last_edit = Instant::now();
                     if Some(q) != newest {
                         continue; // cancelled above
                     }
                     let Some(doc) = document.as_mut() else { continue };
+                    // Guarantee progress under continuous input. After yielding
+                    // once, complete the newest coalesced frame unconditionally.
+                    // A mouse sample is not a reason to throw away a live
+                    // frame. Coalesce queued samples after each completion.
+                    // Release can still preempt it, and a new drag can
+                    // interrupt an older committed render.
+                    let _walk = (!finish_next_fit).then(|| {
+                        if q.full { edits.begin() } else { commits.begin() }
+                    });
+                    let started = Instant::now();
                     let result = (|| {
                         if before_fit.is_some_and(|cached| cached != bounds) {
                             let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
@@ -1074,8 +1300,18 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, strip_rev
                         }
                         doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
                     })();
+                    finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
+                    if trace_fit {
+                        let now = Instant::now();
+                        eprintln!("fit-worker rev={} full={} queued={} gap_ms={:.2} work_ms={:.2} cancelled={} gpu={}",
+                            q.rev, q.full, renders.len(), (started - previous_finish).as_secs_f64() * 1e3,
+                            (now - started).as_secs_f64() * 1e3, finish_next_fit,
+                            result.as_ref().is_ok_and(|f| f.info.gpu));
+                        previous_finish = now;
+                    }
                     let _ = tx.send(match result {
                         Ok(frame) => { main_state = *state; Msg::Frame(frame) }
+                        Err(_) if finish_next_fit => Msg::Cancelled(vec![q.rev]),
                         Err(error) => Msg::RenderFailed { rev: q.rev, error },
                     });
                 }

@@ -152,8 +152,7 @@ fn daylight_preset_selects_and_matches_darktable_on_three_cameras() {
         // The frame matches darktable's render of the same coefficients. darktable-cli's `--width/--height` is an
         // export box that floors the scale, so at the app's 1169x782 canvas it can land one row short and resample
         // the photo on a slightly different grid. Both frames are therefore reduced to the same coarse grid before
-        // comparing, which removes the resampler and leaves the white balance: the owner's perceptual rule is
-        // ΔE2000 < 0.5 on real photos (`docs/PRIORITIES.md`).
+        // comparing. This grid uses displayed Oklab distance x100 with a strict 0.5 limit.
         let native = h.ctrl.last_float().expect("float frame");
         if let Some(cli) = &oracle {
             let (w, hh, data) = oracle_fit(cli, &camera.path, wb.gains, wb.position, (native.w, native.h));
@@ -162,13 +161,14 @@ fn daylight_preset_selects_and_matches_darktable_on_three_cameras() {
             let app = downsample(&native.data, native.w, native.h, grid);
             let oracle_grid = downsample(&data, w, hh, grid);
             let stats = lx_pipe::gpu::compare_linear(&app, &oracle_grid);
-            let de = stats.de_max_x100 / 100.0;
+            stats.log(camera.name);
+            let de = stats.de_max_x100;
             let codes = max_code16(&app, &oracle_grid);
             report.push_str(&format!(
-                "{}: {} {}x{} vs darktable on a {grid}x{grid} grid: dE2000 max {de:.4}, max code16 {codes}\n",
-                camera.name, camera.preset, native.w, native.h
+                "{}: {} {}x{} vs darktable on a {grid}x{grid} grid: Oklab x100 max {de:.4}, p99.9 {:.4}, pixels >= 0.5 {}, max code16 {codes}\n",
+                camera.name, camera.preset, native.w, native.h, stats.de_p999_x100, stats.de_ge_half
             ));
-            assert!(de < 0.5, "{}: dE2000 {de} exceeds perceptual parity", camera.name);
+            assert!(de < 0.5, "{}: Oklab x100 {de} exceeds perceptual parity", camera.name);
         }
 
         // Undo returns the load exactly, and redo brings the preset back.

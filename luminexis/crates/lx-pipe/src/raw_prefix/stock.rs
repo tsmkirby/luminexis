@@ -1,3 +1,5 @@
+mod strips;
+
 use lx_core::ImageF32;
 use lx_blend::{ColorSpace, Roi as MaskRoi, mask_profile::MaskProfile, rgb_mask::RgbMaskSpace};
 use lx_history::{BlendParams, History, Instance, IopOrder, ModuleDefaults, StoredForm, modules};
@@ -7,12 +9,14 @@ use lx_op_finalscale::{self as finalscale, Interpolator, Roi, Sampling};
 use lx_op_sigmoid as sigmoid;
 use crate::gpu::GpuPipe;
 use crate::masks::{MaskGeometry, MaskStage, history::{BlendStage, HistoryBlendSpace, HistoryMasks}};
+use std::sync::Arc;
+use std::time::Instant;
 
 use super::{
     CameraRgb, FrameDimensions, RawSource,
     bayer::{camera_rgb_roi, fit_roi},
-    color::lab_to_working,
-    color::mix_channels,
+    color::{lab_to_working, lab_to_working_into},
+    color::mix_channels_into,
     colorin_lab, edit_params,
     geometry::{Geometry, as_crop_roi},
     lens::{LensStage, demosaic_roi},
@@ -39,7 +43,18 @@ pub fn render_stock_cached(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, |_, _| {}, |_| {}, Some(cache), None)
+    Ok(Arc::unwrap_or_clone(render_stock_cached_shared(cache, source, history, fit)?))
+}
+
+/// Same pixels as [`render_stock_cached`], sharing the cached frame instead of
+/// cloning it for the caller.
+pub fn render_stock_cached_shared(
+    cache: &mut super::StockCache,
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+) -> Result<Arc<ImageF32>, String> {
+    render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None)
 }
 
 /// Render with an observer for the packed color stages in history order.
@@ -49,7 +64,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, observe, |_| {}, None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None)?))
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -59,7 +74,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    render(source, history, fit, None, |_, _| {}, adjust, None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None)?))
 }
 
 /// Evaluate the high-quality export graph through the Lab input to colorout.
@@ -92,7 +107,7 @@ pub fn render_export_lab_stages_with_resize_policy(
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights };
-    render(source, history, None, Some(export), observe, |_| {}, None, None)
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None)?))
 }
 
 struct ExportPlan<'a> {
@@ -123,6 +138,7 @@ struct ColorCheckpoint {
 
 #[derive(PartialEq, Eq)]
 struct CheckpointKey {
+    source_id: u64,
     bounds: Option<[u32; 2]>,
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
@@ -152,6 +168,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            source_id: source.cache_id,
             bounds: fit,
             order: order.clone(),
             modules: order.entries().iter()
@@ -172,9 +189,9 @@ impl PresencePreview {
             pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color,
         };
         replay.pipe.select_presence_resolution(fit.is_none());
-        let image = render(source, history, fit, None, |_, _| {}, adjust_colorout, None, Some(&mut replay));
+        let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay));
         replay.pipe.select_presence_resolution(false);
-        Ok((image?, replay.readback))
+        Ok((Arc::unwrap_or_clone(image?), replay.readback))
     }
 }
 
@@ -184,14 +201,15 @@ fn render(
     fit: Option<[u32; 2]>,
     export: Option<ExportPlan<'_>>,
     mut observe: impl FnMut(&str, &[f32]),
-    adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    mut adjust_colorout: Option<impl FnOnce(&mut Vec<f32>)>,
     mut cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
-) -> Result<ImageF32, String> {
+) -> Result<Arc<ImageF32>, String> {
+    if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
     let fit_key = fit;
     if presence.is_none() {
         if let Some(cache) = cache.as_deref() {
-            if let Some(image) = cache.cached_stock(history, fit_key)? {
+            if let Some(image) = cache.cached_stock_shared(history, fit_key)? {
                 return Ok(image);
             }
         }
@@ -205,23 +223,56 @@ fn render(
         .cloned();
     let color = presence_cached.and_then(|entry| entry.color.as_ref())
         .filter(|color| Some(&color.instance) == color_target.as_ref())
-        .map(|color| (color.roi, color.pixels.clone()));
+        .map(|color| (color.roi, Arc::new(color.pixels.clone())));
     let resume = color.is_some();
+    let color_cached = resume;
+    let needs_masks = history.active_rows().iter().any(|row| {
+        row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
+    });
+    // Later-stage and camera hits do not need the mosaic. Fetching it here used
+    // to clone the full RAW prefix on every Fit drag.
+    let later_hit_ready = presence.is_none() && !needs_masks && cache.as_deref().is_some_and(|cache| {
+        cache.cached_dimensions().is_some()
+            && (cache.cached_colorin(history, fit_key).ok().flatten().is_some()
+                || history.order().entries().iter().any(|instance| {
+                    if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
+                        return false;
+                    }
+                    history.effective(instance).ok().is_some_and(|state| state.enabled)
+                        && super::cache::stage_hash(history, fit_key, instance)
+                            .ok()
+                            .and_then(|hash| cache.cached_stage(hash))
+                            .is_some()
+                }))
+    });
+    let camera_hit_ready = presence.is_none()
+        && cache.as_deref().is_some_and(|cache| {
+            cache.cached_dimensions().is_some()
+                && cache.cached_camera(history, fit_key).ok().flatten().is_some()
+        });
     let (input, mut dimensions) = match presence_cached {
         Some(entry) => (None, entry.dimensions),
+        None if later_hit_ready || camera_hit_ready => {
+            let dimensions = cache
+                .as_deref()
+                .and_then(|cache| cache.cached_dimensions())
+                .expect("cached dimensions");
+            (None, dimensions)
+        }
         None => {
             let cached_raw = match cache.as_deref() {
-                Some(cache) => cache.cached_raw(history)?,
+                Some(cache) => cache.cached_raw_shared(history)?,
                 None => None,
             };
             let input = if let Some(cached) = cached_raw {
                 cached
             } else {
                 let input = process(source, history, |name, frame| observe(name, &frame.pixels))?;
+                let shared = Arc::new(input);
                 if let Some(cache) = cache.as_mut() {
-                    cache.store_raw(history, input.clone())?;
+                    cache.store_raw_shared(history, Arc::clone(&shared))?;
                 }
-                input
+                shared
             };
             // dt_dev_pixelpipe_create_nodes uses the original pipe input extent for
             // piece->iwidth/iheight, before rawprepare removes the sensor margins.
@@ -249,7 +300,13 @@ fn render(
         }
         _ => 1,
     };
-    let output = if let Some(destination) = export_destination {
+    let window = cache.as_deref().and_then(|cache| cache.window);
+    let output = if let Some([x, y, w, h]) = window {
+        if w == 0 || h == 0 || x.saturating_add(w) > extent[0] || y.saturating_add(h) > extent[1] {
+            return Err("detail window outside the photo".into());
+        }
+        Roi::new(x as i32, y as i32, w as i32, h as i32, 1.0)
+    } else if let Some(destination) = export_destination {
         if destination.x != 0
             || destination.y != 0
             || destination.width <= 0
@@ -273,16 +330,52 @@ fn render(
         Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
     };
     let (geometry, camera_roi) = geometry.plan(output);
-    let mut lens = LensStage::commit(
-        source,
-        history,
-        dimensions.prepared.map(|n| n as i32),
-        camera_roi,
-    )?;
-    let mut camera = if let Some(entry) = presence_cached {
+    // A later-stage edit keeps colour-in and every matching suffix checkpoint.
+    // Resume from that picture instead of cloning camera RGB and replaying exposure.
+    let later_hit = if presence.is_none() && !needs_masks {
+        cache.as_deref().and_then(|cache| {
+            let mut hit = cache.cached_colorin(history, fit_key).ok().flatten();
+            for instance in history.order().entries() {
+                if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
+                    continue;
+                }
+                if history.effective(instance).ok().is_some_and(|state| state.enabled) {
+                    if let Ok(hash) = super::cache::stage_hash(history, fit_key, instance) {
+                        if let Some(frame) = cache.cached_stage(hash) {
+                            hit = Some(frame);
+                        }
+                    }
+                }
+            }
+            hit.filter(|_| cache.cached_dimensions().is_some())
+        })
+    } else {
+        None
+    };
+    let mut lens = if later_hit.is_some() {
+        None
+    } else {
+        LensStage::commit(
+            source,
+            history,
+            dimensions.prepared.map(|n| n as i32),
+            camera_roi,
+        )?
+    };
+    let mut camera = if later_hit.is_some() {
+        CameraRgb {
+            roi: later_hit.as_ref().expect("later checkpoint").roi,
+            pixels: std::sync::Arc::new(Vec::new()),
+            processed_maximum: dimensions.processed_maximum,
+        }
+    } else if let Some(entry) = presence_cached {
         CameraRgb {
             roi: entry.camera.roi,
-            pixels: if resume { Vec::new() } else { entry.camera.pixels.clone() },
+            pixels: if resume {
+                std::sync::Arc::new(Vec::new())
+            } else {
+                std::sync::Arc::clone(&entry.camera.pixels)
+            },
             processed_maximum: entry.camera.processed_maximum,
         }
     } else {
@@ -291,26 +384,59 @@ fn render(
             None => None,
         };
         if let Some(cached) = cached_camera {
-            cached
+            (*cached).clone()
         } else {
-            let camera = camera_rgb_roi(
-                source,
-                history,
-                input.expect("uncached camera input"),
-                lens.as_ref()
-                    .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input)),
-                reference_workers,
-                lx_op_finalscale::Interpolator::FRESH_CONFIG,
-                |frame| observe("highlights", &frame.pixels),
-                |_, _| {},
-            )?;
-            if let Some(cache) = cache.as_mut() {
+            let raw = input.expect("uncached camera input");
+            let requested = lens.as_ref()
+                .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));
+            let key = super::cache_hash(history, None, super::through_camera)?;
+            let reusable = cache.as_deref().and_then(|c| {
+                if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
+                    && [requested.width as u32, requested.height as u32] == dimensions.prepared)
+                {
+                    c.sensor_window(key, requested, dimensions.prepared)
+                } else { None }
+            });
+            let camera = if let Some(sensor) = reusable {
+                sensor
+            } else {
+                let mut sensor = None;
+                let camera = camera_rgb_roi(
+                    source, history,
+                    Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
+                    requested, reference_workers, lx_op_finalscale::Interpolator::FRESH_CONFIG,
+                    |frame| observe("highlights", &frame.pixels),
+                    |roi, pixels| {
+                        if cache.is_some() && fit.is_some() && roi.x == 0 && roi.y == 0
+                            && geometry.crop.is_none() && lens.is_none() && !source.metadata.four_bayer
+                            && source.input.filters != 9 && source.input.filters != 0
+                        {
+                            sensor = Some((*roi, Arc::clone(pixels)));
+                        }
+                    },
+                )?;
+                if let Some(cache) = cache.as_deref_mut() {
+                    if let Some((roi, pixels)) = sensor {
+                        cache.sensor = Some((key, CameraRgb {
+                            roi, pixels, processed_maximum: camera.processed_maximum,
+                        }));
+                    }
+                }
+                camera
+            };
+            if window.is_none() && let Some(cache) = cache.as_mut() {
                 cache.store_camera(history, fit_key, camera.clone())?;
+                cache.store_dimensions(dimensions);
             }
             camera
         }
     };
     dimensions.processed_maximum = camera.processed_maximum;
+    if later_hit.is_none() {
+        if let Some(cache) = cache.as_mut() {
+            cache.store_dimensions(dimensions);
+        }
+    }
     if presence_cached.is_none() {
         if let Some(replay) = presence.as_mut() {
             *replay.checkpoint = Some(CameraCheckpoint {
@@ -325,10 +451,9 @@ fn render(
             });
         }
     }
-    observe("demosaic", &camera.pixels);
-    let needs_masks = history.active_rows().iter().any(|row| {
-        row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
-    });
+    if later_hit.is_none() {
+        observe("demosaic", &camera.pixels);
+    }
     // Lens processing mutates its vignette scratch. The transport needs only the
     // committed geometry, which stays available across that processing call.
     let mask_lens = if needs_masks && lens.is_some() {
@@ -364,7 +489,30 @@ fn render(
     } else {
         None
     };
-    let (roi, mut pixels, mut in_lab) = if let Some((roi, pixels)) = color {
+    let mut spare = Vec::new();
+    let mut current = Vec::new();
+    if presence.is_none() {
+        if let Some(cache) = cache.as_deref_mut() {
+            for instance in history.order().entries() {
+                if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
+                    continue;
+                }
+                if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
+                    continue;
+                }
+                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                current.push((instance.clone(), hash));
+            }
+            let keys: Vec<_> = current.iter().map(|(_, hash)| *hash).collect();
+            spare = cache.retain_stages(&keys);
+        }
+    }
+    let (roi, mut src, mut in_lab) = if let Some(frame) = later_hit {
+        if let Some(dimensions_cached) = cache.as_deref().and_then(|cache| cache.cached_dimensions()) {
+            dimensions = dimensions_cached;
+        }
+        (frame.roi, Arc::clone(&frame.pixels), frame.in_lab)
+    } else if let Some((roi, pixels)) = color {
         (roi, pixels, true)
     } else {
         let mut in_lab = true;
@@ -383,10 +531,10 @@ fn render(
                 needs_rgb |= history.effective(instance).map_err(|error| error.to_string())?.enabled;
             }
             if needs_rgb {
-                camera.pixels = lab_to_working(&lab);
+                camera.replace_pixels(lab_to_working(&lab));
                 in_lab = false;
             } else {
-                camera.pixels = lab;
+                camera.replace_pixels(lab);
             }
         }
         let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
@@ -402,19 +550,47 @@ fn render(
             masks.as_mut(),
             if raster { Some(&working_profile) } else { camera_profile.as_ref() },
             presence.as_deref_mut(),
+            &mut spare,
             |_, _, _| {},
             |name, frame| {
                 observe(name, &frame.pixels);
             },
         )?;
         let roi = camera.roi;
-        let pixels = if raster {
+        let cached_colorin = if !needs_masks && presence.is_none() && !color_cached {
+            cache.as_deref().and_then(|cache| cache.cached_colorin(history, fit_key).ok().flatten())
+        } else {
+            None
+        };
+        let pixels = if let Some(frame) = cached_colorin {
+            in_lab = frame.in_lab;
+            Arc::clone(&frame.pixels)
+        } else if raster {
             camera.pixels
         } else {
+            if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
+                && let Some(cache) = cache.as_deref_mut()
+                && let Some(image) = strips::render_default(
+                    source, history, fit_key, &camera, cache, &mut spare,
+                )?
+            {
+                return Ok(image);
+            }
+            let colorin_started = Instant::now();
             let lab = colorin_lab(source, history, &camera)?;
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!(
+                    "lx-pipe stage colorin {}x{} {:.2} ms",
+                    camera.roi.width,
+                    camera.roi.height,
+                    colorin_started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             observe("colorin", &lab);
-            drop(camera);
-            lab
+            if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(camera.pixels) {
+                spare.push(buf);
+            }
+            Arc::new(lab)
         };
         (roi, pixels, in_lab)
     };
@@ -429,6 +605,54 @@ fn render(
     let mut width = roi.width as usize;
     let mut height = roi.height as usize;
     let mut samples = width * height;
+    if !needs_masks && presence.is_none() {
+        if let Some(frame) = cache.as_deref().and_then(|cache| {
+            cache.cached_colorin(history, fit_key).ok().flatten()
+        }) {
+            width = frame.w as usize;
+            height = frame.h as usize;
+            samples = width * height;
+        }
+    }
+    if !needs_masks && presence.is_none() && !color_cached {
+        if let Some(cache) = cache.as_mut() {
+            if cache.cached_colorin(history, fit_key)?.is_none() {
+                cache.store_colorin_shared(
+                    history,
+                    fit_key,
+                    Arc::clone(&src),
+                    width as u32,
+                    height as u32,
+                    in_lab,
+                    roi,
+                )?;
+            }
+        }
+    }
+    let mut resume_stage = None;
+    // A pixel-only checkpoint cannot republish the upstream raster masks
+    // consumed by a later blend. A complete stock hit remains safe.
+    if !needs_masks && let Some(cache) = cache.as_deref() {
+        for (instance, hash) in current {
+            if let Some(frame) = cache.cached_stage(hash) {
+                resume_stage = Some((instance, frame));
+            }
+        }
+    }
+    let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone());
+    if let Some((last, frame)) = resume_stage {
+        if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
+            && let Some(cache) = cache.as_deref_mut()
+            && let Some(image) = strips::render_balance(history, fit_key, &last, &frame, cache, &mut spare)?
+        {
+            return Ok(image);
+        }
+        src = Arc::clone(&frame.pixels);
+        in_lab = frame.in_lab;
+        width = frame.w as usize;
+        height = frame.h as usize;
+        samples = width * height;
+    }
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -438,12 +662,18 @@ fn render(
         .skip_while(|instance| instance.operation != first)
         .skip(usize::from(!raster))
         .skip_while(|instance| resume && Some(*instance) != color_target.as_ref())
+        .skip_while(|instance| {
+            resume_last.as_ref().is_some_and(|last| *instance != last)
+        })
+        .skip(usize::from(resume_last.is_some()))
     {
         let state = history.effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
             continue;
         }
+        crate::cancel::check()?;
         let operation = instance.operation.as_str();
+        let stage_started = Instant::now();
         let needs_lab = match operation {
             "finalscale" if fit.is_some() => continue,
             "finalscale" => false,
@@ -458,16 +688,28 @@ fn render(
             }
         };
         if needs_lab != in_lab {
-            pixels = if needs_lab {
-                let mut lab = vec![0.0; pixels.len()];
-                lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, &pixels, &mut lab);
-                observe("working-to-lab", &lab);
-                lab
+            let convert_started = Instant::now();
+            let mut converted = super::overwrite_buffer(&mut spare, src.len());
+            if needs_lab {
+                lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, &src, &mut converted);
+                observe("working-to-lab", &converted);
             } else {
-                let rgb = lab_to_working(&pixels);
-                observe("lab-to-working", &rgb);
-                rgb
-            };
+                lab_to_working_into(&src, &mut converted);
+                observe("lab-to-working", &converted);
+            }
+            let retired = std::mem::replace(&mut src, Arc::new(converted));
+            if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(retired) {
+                spare.push(buf);
+            }
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!(
+                    "lx-pipe stage {} {}x{} {:.2} ms",
+                    if needs_lab { "working-to-lab" } else { "lab-to-working" },
+                    width,
+                    height,
+                    convert_started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             in_lab = needs_lab;
         }
         if !resume && Some(instance) == color_target.as_ref()
@@ -476,7 +718,7 @@ fn render(
             checkpoint.color = Some(ColorCheckpoint {
                 instance: instance.clone(),
                 roi,
-                pixels: pixels.clone(),
+                pixels: src.as_ref().clone(),
             });
         }
         if operation == "finalscale" {
@@ -501,22 +743,42 @@ fn render(
                         Sampling::Export,
                         &mut output,
                         &destination,
-                        &pixels,
+                        src.as_slice(),
                         &input,
                     )
                     .map_err(|error| format!("Finalscale: {error:?}"))?;
-                    std::mem::swap(&mut pixels, &mut output);
+                    src = Arc::new(std::mem::take(&mut output));
                 }
             }
             // Unity finalscale still requests RGB, even when the preceding
             // module (such as shadhi) produced Lab.
-            observe(operation, &pixels);
+            observe(operation, src.as_slice());
+            if !needs_masks && presence.is_none() {
+                if let Some(cache) = cache.as_mut() {
+                    let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                    cache.store_stage_shared(
+                        hash,
+                        src.clone(),
+                        width as u32,
+                        height as u32,
+                        in_lab,
+                        roi,
+                    );
+                }
+            }
             continue;
         }
-        output.resize(pixels.len(), 0.0);
+        // The export Lab return below needs no RGB destination.
+        if operation != "colorout" || export.is_none() {
+            output = match operation {
+                "channelmixerrgb" | "sigmoid" | "colorbalancergb" | "colorout" =>
+                    super::overwrite_buffer(&mut spare, src.len()),
+                _ => vec![0.0; src.len()],
+            };
+        }
         match operation {
             "channelmixerrgb" => {
-                output = mix_channels(source, history, instance, &pixels)?;
+                mix_channels_into(source, history, instance, src.as_slice(), &mut output)?;
             }
             "sharpen" => {
                 let bytes: &[u8; 12] = state
@@ -530,10 +792,9 @@ fn render(
                     threshold: f32::from_bits(word(bytes, 8)),
                 };
                 // The shipped kernel leaves the interior fourth lane unwritten.
-                output.fill(0.0);
                 lx_op_sharpen::process(
                     &lx_op_sharpen::commit(&params),
-                    &pixels,
+                    src.as_slice(),
                     width,
                     height,
                     roi.scale,
@@ -542,12 +803,12 @@ fn render(
                 );
             }
             "shadhi" => {
-                observe("shadhi-input", &pixels);
+                observe("shadhi-input", src.as_slice());
                 let params = lx_op_shadhi::params_from_history(5, &state.params)
                     .ok_or("invalid shadhi v5 parameters")?;
                 lx_op_shadhi::process(
                     &lx_op_shadhi::commit(&params),
-                    &pixels,
+                    src.as_slice(),
                     width,
                     height,
                     roi.scale,
@@ -557,8 +818,9 @@ fn render(
             }
             "colorbalancergb" => {
                 let params = edit_params::color_balance(&state.params)?;
-                output = lx_op_colorbalancergb::process(
-                    &pixels,
+                lx_op_colorbalancergb::process_into(
+                    src.as_slice(),
+                    &mut output,
                     width,
                     height,
                     &params,
@@ -572,7 +834,7 @@ fn render(
                 if !lx_op_colorequal::process(
                     &data,
                     profile,
-                    &pixels,
+                    src.as_slice(),
                     &mut output,
                     width as i32,
                     height as i32,
@@ -586,7 +848,7 @@ fn render(
                 let params = sigmoid_params(&state.params)?;
                 sigmoid::process(
                     &sigmoid::commit_params(&params),
-                    &pixels,
+                    src.as_slice(),
                     samples,
                     &mut output,
                 );
@@ -596,15 +858,21 @@ fn render(
                 lx_op_agx::process(
                     &lx_op_agx::commit_params(&params),
                     lx_op_agx::WORK_REC2020,
-                    &pixels,
+                    src.as_slice(),
                     samples,
                     &mut output,
                 );
             }
             "rgbcurve" => {
                 let params = edit_params::rgbcurve(&state.params)?;
-                output =
-                    lx_op_rgbcurve::process(&pixels, width, height, &params, &Default::default());
+                lx_op_rgbcurve::process_into(
+                    src.as_slice(),
+                    &mut output,
+                    width,
+                    height,
+                    &params,
+                    &Default::default(),
+                );
             }
             "atrous" => {
                 let params = lx_op_atrous::Params::from_history(2, &state.params)
@@ -617,12 +885,12 @@ fn render(
                     input_scale: 1.0,
                 };
                 let gpu = presence_output(presence.as_deref_mut(), instance, "Texture", |pipe| {
-                    pipe.develop_atrous(&pixels, &params, frame)
+                    pipe.develop_atrous(src.as_slice(), &params, frame)
                 });
                 if let Some(gpu) = gpu {
                     output = gpu;
                 } else {
-                    lx_op_atrous::process(&pixels, &mut output, &params, frame);
+                    lx_op_atrous::process(src.as_slice(), &mut output, &params, frame);
                 }
             }
             "hazeremoval" => {
@@ -630,24 +898,24 @@ fn render(
                     .ok_or("invalid hazeremoval parameters")?;
                 if let Some(gpu) = presence_haze(
                     presence.as_deref_mut(), instance,
-                    &pixels, [width as u32, height as u32], params, roi.scale,
+                    src.as_slice(), [width as u32, height as u32], params, roi.scale,
                 ) {
                     output = gpu;
                 } else {
-                    lx_op_hazeremoval::process(&pixels, &mut output, width, height, params, roi.scale, 1.0);
+                    lx_op_hazeremoval::process(src.as_slice(), &mut output, width, height, params, roi.scale, 1.0);
                 }
             }
             "bilat" => {
                 let params = edit_params::local_contrast(&state.params)?;
                 let gpu = presence_output(presence.as_deref_mut(), instance, "Clarity", |pipe| {
-                    pipe.develop_clarity(&pixels, [width as u32, height as u32], &params, roi.scale)
+                    pipe.develop_clarity(src.as_slice(), [width as u32, height as u32], &params, roi.scale)
                 });
                 if let Some(gpu) = gpu {
                     output = gpu;
                 } else {
                     output.fill(0.0);
                     lx_op_bilat::process_single_thread_reference(
-                        &pixels, &mut output, width, height, &params, 1.0, roi.scale,
+                        src.as_slice(), &mut output, width, height, &params, 1.0, roi.scale,
                     );
                 }
             }
@@ -656,7 +924,7 @@ fn render(
                 let profile = lx_op_basecurve::rec2020_profile();
                 lx_op_basecurve::process(
                     &lx_op_basecurve::commit_params(&params),
-                    &pixels,
+                    src.as_slice(),
                     width,
                     height,
                     roi.scale,
@@ -682,7 +950,7 @@ fn render(
                 lx_op_filmicrgb::pixels::process(
                     &lx_op_filmicrgb::commit_params(&params),
                     &context,
-                    &pixels,
+                    src.as_slice(),
                     samples,
                     &mut output,
                 );
@@ -694,16 +962,39 @@ fn render(
                     }) {
                         return Err("native export did not reach finalscale before colorout".into());
                     }
-                    return ImageF32::new(width as u32, height as u32, 4, pixels)
+                    return ImageF32::new(width as u32, height as u32, 4, Arc::unwrap_or_clone(src))
+                        .map(Arc::new)
                         .map_err(|error| error.to_string());
                 }
-                adjust_colorout(&mut pixels);
-                linear_rec2020_output(&pixels, &mut output)?;
+                let adjusted;
+                let lab = if let Some(adjust) = adjust_colorout.take() {
+                    let mut buf = Arc::try_unwrap(src).unwrap_or_else(|shared| shared.as_ref().clone());
+                    adjust(&mut buf);
+                    adjusted = buf;
+                    adjusted.as_slice()
+                } else {
+                    src.as_slice()
+                };
+                if output.len() != lab.len() {
+                    output.clear();
+                    output.resize(lab.len(), 0.0);
+                }
+                linear_rec2020_output(lab, &mut output)?;
                 observe(operation, &output);
-                let image = ImageF32::new(width as u32, height as u32, 4, output)
-                    .map_err(|error| error.to_string())?;
+                if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                    eprintln!(
+                        "lx-pipe stage {operation} {}x{} {:.2} ms",
+                        width,
+                        height,
+                        stage_started.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                let image = Arc::new(
+                    ImageF32::new(width as u32, height as u32, 4, output)
+                        .map_err(|error| error.to_string())?,
+                );
                 if let Some(cache) = cache.as_mut() {
-                    cache.store_stock(history, fit_key, image.clone())?;
+                    cache.store_stock_shared(history, fit_key, Arc::clone(&image))?;
                 }
                 return Ok(image);
             }
@@ -717,12 +1008,12 @@ fn render(
                     HistoryBlendSpace::Raw => return Err("color stage cannot blend RAW".into()),
                 };
                 if blend_lab != in_lab {
-                    pixels = convert_blend_space(blend_lab, &pixels);
+                    src = Arc::new(convert_blend_space(blend_lab, src.as_slice()));
                     output = convert_blend_space(blend_lab, &output);
                     in_lab = blend_lab;
                 }
                 masks.apply(instance, BlendStage {
-                    input: &pixels,
+                    input: src.as_slice(),
                     output: &mut output,
                     input_scale: 1.0,
                     scene: RgbMaskSpace::Scene(Some(&working_profile)),
@@ -731,8 +1022,32 @@ fn render(
                 }).map_err(|error| error.to_string())?;
             }
         }
-        std::mem::swap(&mut pixels, &mut output);
-        observe(operation, &pixels);
+        let retired = std::mem::replace(&mut src, Arc::new(std::mem::take(&mut output)));
+        if spare.len() < 3 && let Ok(buf) = Arc::try_unwrap(retired) {
+            spare.push(buf);
+        }
+        observe(operation, src.as_slice());
+        if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!(
+                "lx-pipe stage {operation} {}x{} {:.2} ms",
+                width,
+                height,
+                stage_started.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        if !needs_masks && presence.is_none() {
+            if let Some(cache) = cache.as_mut() {
+                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                cache.store_stage_shared(
+                    hash,
+                    src.clone(),
+                    width as u32,
+                    height as u32,
+                    in_lab,
+                    roi,
+                );
+            }
+        }
     }
     Err("missing native colorout".into())
 }
