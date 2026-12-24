@@ -57,6 +57,16 @@ fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
     })
 }
 
+fn region_rect([x, y, w, h]: [f32; 4], [u, v, du, dv]: [f32; 4]) -> [f32; 4] {
+    [x + u * w, y + v * h, du * w, dv * h]
+}
+
+#[test]
+fn zoom_region_preserves_the_panned_photo_position() {
+    assert_eq!(region_rect([-300., -200., 800., 600.], [0.25, 0.25, 0.5, 0.5]),
+        [-100., -50., 400., 300.]);
+}
+
 impl Controller {
     pub(super) fn set_navigator_mode(&self, ui: &MainWindow, mode: i32) {
         let mode = if mode == -1 { if ui.get_navigator_active() { 2 } else { 1 } } else { mode };
@@ -111,6 +121,7 @@ impl Controller {
     }
 
     pub(super) fn reset_loupe(&self, raw: &std::path::Path) {
+        self.worker.detail.bump();
         if let Some(ui) = self.ui.upgrade() {
             let mut l = self.loupe.borrow_mut();
             if let Some(path) = l.path.take() {
@@ -190,19 +201,12 @@ impl Controller {
                 if !keep_full {
                     *slot = Some(frame);
                 }
-                // A visible-region render already knows the full photo extent:
-                // its pixel size divided by the normalized crop. Publish that
-                // extent so the region can serve Zoom before the full frame
-                // prefetch finishes. Without this, `serves` rejects every
-                // region while detail-width is still 0 and first Zoom never
-                // becomes ready.
+                // A scaled crop can lose pixels to rounding. Use the original
+                // extent rather than reconstructing it from the texture.
                 if let Some(ui) = self.ui.upgrade() {
                     if let Some(frame) = slot.as_ref() {
                         let (full_w, full_h) = if let Some(region) = frame.region {
-                            (
-                                (frame.photo.w as f32 / region.norm[2].max(1e-4)).round().max(1.0) as i32,
-                                (frame.photo.h as f32 / region.norm[3].max(1e-4)).round().max(1.0) as i32,
-                            )
+                            (region.extent[0] as i32, region.extent[1] as i32)
                         } else {
                             (frame.photo.w as i32, frame.photo.h as i32)
                         };
@@ -237,8 +241,8 @@ impl Controller {
         let l = self.loupe.try_borrow().ok()?;
         l.source
             .as_ref()
-            .filter(|f| same_frame(&f.state, &state))
-            .or_else(|| l.baseline.as_ref().filter(|f| same_frame(&f.state, &state)))
+            .filter(|f| f.region.is_none() && same_frame(&f.state, &state))
+            .or_else(|| l.baseline.as_ref().filter(|f| f.region.is_none() && same_frame(&f.state, &state)))
             .map(|f| f.photo.clone())
     }
 
@@ -271,12 +275,12 @@ impl Controller {
             // the idle wait. After a full frame exists, both wait until Fit
             // is idle so a slider drag is not interleaved with another graph.
             let cpu = std::env::var("LX_GPU").as_deref() == Ok("off");
+            if !inner.gate.settled() || !inner.last_full {
+                if let Ok(mut l) = self.loupe.try_borrow_mut() { l.idle_since = None; }
+                return;
+            }
             if cpu || have_full {
                 let Ok(mut l) = self.loupe.try_borrow_mut() else { return };
-                if !inner.gate.settled() {
-                    l.idle_since = None;
-                    return;
-                }
                 if l.idle_since.get_or_insert_with(std::time::Instant::now).elapsed()
                     < std::time::Duration::from_millis(180)
                 {
@@ -331,15 +335,13 @@ impl Controller {
             same_frame(&frame.state, &state)
                 && match (&frame.region, wanted_visible) {
                     (None, _) => true,
-                    (Some(_), None) => true,
-                    (Some(region), Some(visible)) => region.contains(visible),
+                    (Some(_), None) => false,
+                    (Some(region), Some(visible)) => !ui.get_loupe_active() && region.contains(visible),
                 }
         };
         let full_ready = l.source.as_ref().is_some_and(|f| f.region.is_none() && same_frame(&f.state, &state))
             || l.baseline.as_ref().is_some_and(|f| f.region.is_none() && same_frame(&f.state, &state));
-        if l.pending.as_ref().is_some_and(|(_, pending_state, _)| !same_frame(pending_state, &state)) {
-            l.pending = None;
-        }
+
         // A prefetched full-resolution frame already contains every visible
         // Zoom/Loupe pixel. Crop it in the existing lens renderer.
         let cached = l
@@ -349,6 +351,12 @@ impl Controller {
             .or_else(|| l.baseline.as_ref().filter(|f| serves(f)))
             .map(|f| (f.token, f.texture.clone(), f.region));
         let Some((token, source, source_region)) = cached else {
+            // A cached foreground may have a split-view baseline in flight.
+            // Only supersede it when the foreground itself needs a render.
+            if l.pending.as_ref().is_some_and(|(_, pending, _)| !same_frame(pending, &state)) {
+                self.worker.detail.bump();
+                l.pending = None;
+            }
             ui.set_loupe_ready(false);
             ui.set_zoom_ready(false);
             if l.failed.as_ref().is_some_and(|s| same_frame(s, &state)) {
@@ -364,6 +372,7 @@ impl Controller {
                     && !ui.get_loupe_active()
                     && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())
                 {
+                    self.worker.detail.bump();
                     l.pending = None;
                 }
                 if l.pending.is_none() && crate::library_viewport::has_shared_device() {
@@ -401,29 +410,15 @@ impl Controller {
                 (ui.get_loupe_stage_w() * scale).round().max(1.) as u32,
                 (ui.get_loupe_stage_h() * scale).round().max(1.) as u32,
             ];
-            // The stage shows the part of the resident frame under it. A
-            // visible-region render covers exactly its own photo region, so the
-            // rect is that sub-rectangle in source texels.
+            // zoom.wgsl consumes a destination rectangle in stage pixels.
             let photo_rect = [
                 (ui.get_photo_x() - ui.get_stage_left()) * scale,
                 (ui.get_photo_y() - ui.get_stage_top()) * scale,
                 ui.get_photo_w() * scale,
                 ui.get_photo_h() * scale,
             ];
-            let region_rect = |region: &crate::worker::DetailRegion, region_w: f32, region_h: f32| {
-                // Pan can stay inside the rendered margin. Crop the current
-                // view, not the visible rect stored when the region arrived.
-                let [vx, vy, vw, vh] = wanted_visible.unwrap_or(region.visible);
-                let [nx, ny, nw, nh] = region.norm;
-                [
-                    ((vx - nx) / nw * region_w).max(0.0),
-                    ((vy - ny) / nh * region_h).max(0.0),
-                    (vw / nw * region_w).min(region_w),
-                    (vh / nh * region_h).min(region_h),
-                ]
-            };
             let rect = if let (true, Some(region)) = (view_frame, source_region) {
-                region_rect(&region, source.width() as f32, source.height() as f32)
+                region_rect(photo_rect, region.norm)
             } else {
                 photo_rect
             };
@@ -478,13 +473,10 @@ impl Controller {
                 });
             }
             if ui.get_split_active() && !ui.get_before_view() {
-                if let Some(frame) = l.baseline.as_ref().filter(|f| f.region.is_none() || serves(f)) {
+                if let Some(frame) = l.baseline.as_ref().filter(|f| f.region.is_none()
+                    || f.region.zip(wanted_visible).is_some_and(|(region, view)| region.contains(view))) {
                     let before_rect = if let Some(region) = frame.region {
-                        region_rect(
-                            &region,
-                            frame.texture.width() as f32,
-                            frame.texture.height() as f32,
-                        )
+                        region_rect(photo_rect, region.norm)
                     } else {
                         photo_rect
                     };

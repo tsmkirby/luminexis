@@ -1050,7 +1050,9 @@ impl GpuPipe {
             label: Some("display hash"),
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: display.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &display, offset: 0, size: std::num::NonZeroU64::new(u64::from(count) * 4),
+                }) },
                 wgpu::BindGroupEntry { binding: 1, resource: acc.as_entire_binding() },
             ],
         });
@@ -1059,7 +1061,7 @@ impl GpuPipe {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&pipeline);
             pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(count.div_ceil(256), 1, 1);
+            pass.dispatch_workgroups(count.div_ceil(256).min(256), 1, 1);
         }
         self.core.queue.submit([encoder.finish()]);
         let staging = self.display_hash_readback.as_ref().unwrap();

@@ -4,26 +4,20 @@
 //! contract by column or row: one worker owns one column (or one row) and
 //! walks it in the serial recurrence order.
 
-pub(crate) struct SyncBuf {
-    ptr: *mut f32,
-    len: usize,
-}
+pub(crate) struct SyncBuf<'a>(&'a [std::cell::UnsafeCell<f32>]);
 
-unsafe impl Sync for SyncBuf {}
-unsafe impl Send for SyncBuf {}
+// All access requires the caller to own the indexed element for the pass.
+unsafe impl Sync for SyncBuf<'_> {}
 
-impl SyncBuf {
-    pub(crate) fn from_mut(buf: &mut [f32]) -> Self {
-        Self { ptr: buf.as_mut_ptr(), len: buf.len() }
+impl<'a> SyncBuf<'a> {
+    pub(crate) fn from_mut(buf: &'a mut [f32]) -> Self {
+        // SAFETY: UnsafeCell has the same layout as f32. The exclusive borrow
+        // of the original slice lasts for the lifetime of this view.
+        Self(unsafe { &*(buf as *mut [f32] as *const [std::cell::UnsafeCell<f32>]) })
     }
 
-    /// SAFETY: the caller writes only indices that no other worker writes.
-    pub(crate) unsafe fn write(&self) -> &mut [f32] {
-        std::slice::from_raw_parts_mut(self.ptr, self.len)
-    }
-
-    /// SAFETY: used only while no worker is writing this buffer.
-    pub(crate) unsafe fn read(&self) -> &[f32] {
-        std::slice::from_raw_parts(self.ptr, self.len)
+    /// SAFETY: no other access to this element while the reference is live.
+    pub(crate) unsafe fn at(&self, index: usize) -> &mut f32 {
+        unsafe { &mut *self.0[index].get() }
     }
 }

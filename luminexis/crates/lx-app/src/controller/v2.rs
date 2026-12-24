@@ -526,7 +526,8 @@ impl Controller {
         i.last_sent = Some(state.clone());
         i.shown_state = None;
         drop(i);
-        lx_pipe::cancel::bump();
+        self.worker.edits.bump();
+        self.worker.detail.bump();
         let _ = self
             .worker
             .tx

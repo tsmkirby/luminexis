@@ -500,9 +500,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        let mut converted = vec![0.0; image.data.len()];
-        transform.apply(&image.data, &mut converted)?;
-        image.data = converted;
+        lx_par::par_bands_mut(&mut image.data, 4, 1024, |_, band| {
+            transform.apply_in_place_serial(band).expect("whole RGBA pixels");
+        });
     } else {
         let transform = Transform::new(
             &input,
@@ -512,9 +512,9 @@ pub fn finish_linear_rec2020(
             intent,
             Flags::NONE,
         )?;
-        let mut converted = vec![0.0; image.data.len()];
-        transform.apply(&image.data, &mut converted)?;
-        image.data = converted;
+        lx_par::par_bands_mut(&mut image.data, 4, 1024, |_, band| {
+            transform.apply_in_place_serial(band).expect("whole RGBA pixels");
+        });
     }
     check_cancelled(cancelled)?;
     Ok((image, icc))

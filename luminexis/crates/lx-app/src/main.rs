@@ -41,6 +41,14 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_v2_screenshots(&dir, &raw_of(2))?);
             Ok(())
         }
+        Some("--bench-export") => {
+            let [_, raw, output] = args else {
+                return Err("usage: lx-app --bench-export RAW OUTPUT-FOLDER".into());
+            };
+            println!("{}", headless::run_export_bench(raw.as_ref(), output.as_ref())
+                .map_err(|error| error.to_string())?);
+            Ok(())
+        }
         Some("--bench-zoom") => {
             let shots = args.get(2).map(PathBuf::from);
             print!("{}", headless::run_zoom_bench(&raw_of(1), shots.as_deref())?);
@@ -72,7 +80,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("--help") | Some("-h") => {
-            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-interaction [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
+            println!("lx-app [raw …]\nlx-app --screenshot out.png [raw]   (offscreen, no window)\nlx-app --screenshot-v2 output-dir [raw]  (offscreen, no window)\nlx-app --self-test PHOTO-FOLDER OUTPUT-FOLDER  (offscreen import, develop, mask and export)\nlx-app --bench-export RAW OUTPUT-FOLDER  (offscreen, full-size JPEG 95)\nlx-app --bench-strips [raw]        (offscreen, no window)\nlx-app --bench-interaction [raw]   (offscreen, no window)\nlx-app --bench-latency [raw]       (offscreen, no window)\nlx-app --bench-fit-drag [raw]      (offscreen, no window)");
             Ok(())
         }
         Some(MAP_WORKSPACE_LINK) => run_gui(Vec::new(), Some(MAP_WORKSPACE_LINK)),

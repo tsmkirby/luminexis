@@ -169,6 +169,10 @@ impl StockCache {
         Ok(())
     }
 
+    pub(super) fn retain_stages(&mut self, current: &[u64]) {
+        self.stages.retain(|hash, _| current.contains(hash));
+    }
+
     pub fn store_stage(&mut self, hash: u64, image: ImageF32, in_lab: bool, roi: Roi) {
         self.store_stage_shared(hash, Arc::new(image.data), image.w, image.h, in_lab, roi);
     }
@@ -231,5 +235,23 @@ pub(super) fn stage_hash(
     fit: Option<[u32; 2]>,
     last: &lx_history::Instance,
 ) -> Result<u64, String> {
-    cache_hash(history, fit, super::hash::through_stage(history, last))
+    // Duplicate instances share an operation name but produce distinct pixels.
+    let prefix = cache_hash(history, fit, super::hash::through_stage(history, last))?;
+    let prefix = super::hash::mix_bytes(prefix, last.operation.as_bytes());
+    Ok(super::hash::mix_u64(prefix, last.priority as u32 as u64))
+}
+
+#[test]
+fn retiring_checkpoints_releases_only_obsolete_frames() {
+    let mut cache = StockCache::default();
+    let pixels = Arc::new(vec![0.0; 4]);
+    for hash in 0..64 {
+        cache.store_stage_shared(hash, pixels.clone(), 1, 1, false, Roi::new(0, 0, 1, 1));
+    }
+    let shown = cache.cached_stage(1).unwrap();
+    cache.retain_stages(&[0, 63]);
+    assert_eq!(cache.stages.len(), 2);
+    assert!(cache.cached_stage(1).is_none());
+    assert!(Arc::ptr_eq(&shown.pixels, &pixels));
+    assert_eq!(Arc::strong_count(&pixels), 4);
 }

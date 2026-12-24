@@ -10,7 +10,9 @@ use lx_core::ImageF32;
 #[cfg(test)]
 use lx_dtbridge::{Engine, ImageId, ProcessOutcome, RenderSize};
 use lx_op_exposure::Data as Exposure;
-use lx_op_sigmoid::{Data as Sigmoid, Params as SigmoidParams};
+use lx_op_sigmoid::Data as Sigmoid;
+#[cfg(test)]
+use lx_op_sigmoid::Params as SigmoidParams;
 use lx_pipe::gpu::GpuPipe;
 #[cfg(test)]
 use lx_pipe::gpu::{ErrorStats, compare_display};
@@ -19,8 +21,7 @@ use lx_semantic::{RenderingCharacter, SemanticState, WbPreset};
 use lx_semantic::ControlId;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -40,54 +41,8 @@ pub struct PhotoFrame {
     pub(crate) brush_overlays: Vec<BrushOverlay>,
 }
 
-/// A live GPU Fit frame whose linear pixels stay on the device until analysis
-/// or a committed frame asks for them.
-pub(crate) struct GpuLinearFill {
-    tx: Sender<super::Req>,
-    state: Mutex<GpuFillState>,
-    cv: Condvar,
-}
-
-enum GpuFillState {
-    Idle,
-    Requested,
-    Ready,
-    Failed(String),
-}
-
-impl GpuLinearFill {
-    fn new(tx: Sender<super::Req>) -> Self {
-        Self { tx, state: Mutex::new(GpuFillState::Idle), cv: Condvar::new() }
-    }
-
-    fn request(&self) {
-        let mut state = self.state.lock().unwrap();
-        if matches!(*state, GpuFillState::Idle) {
-            *state = GpuFillState::Requested;
-            let _ = self.tx.send(super::Req::FillLinear);
-        }
-    }
-
-    fn wait(&self) {
-        let mut state = self.state.lock().unwrap();
-        while matches!(*state, GpuFillState::Idle | GpuFillState::Requested) {
-            state = self.cv.wait(state).unwrap();
-        }
-    }
-
-    pub(crate) fn take_request(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), GpuFillState::Requested)
-    }
-
-    pub(crate) fn finish(&self, result: Result<(), String>) {
-        let mut state = self.state.lock().unwrap();
-        *state = match result {
-            Ok(()) => GpuFillState::Ready,
-            Err(error) => GpuFillState::Failed(error),
-        };
-        self.cv.notify_all();
-    }
-}
+// OnceLock serializes materialization. Drop the device buffer after the first read.
+type GpuLinearFill = Mutex<Option<Box<dyn FnOnce() -> Arc<ImageF32> + Send>>>;
 
 impl PhotoFrame {
     pub(crate) fn defringe_sample(&self, x: f32, y: f32) -> Option<f32> {
@@ -139,12 +94,12 @@ impl PhotoFrame {
         Self { mask_guide, ..Self::bridge_shared(image) }
     }
 
-    pub(super) fn native_resident(w: u32, h: u32, tx: Sender<super::Req>) -> Self {
+    pub(super) fn native_resident(w: u32, h: u32, read: impl FnOnce() -> Arc<ImageF32> + Send + 'static) -> Self {
         Self {
             w,
             h,
             linear: OnceLock::new(),
-            gpu_fill: Some(Arc::new(GpuLinearFill::new(tx))),
+            gpu_fill: Some(Arc::new(Mutex::new(Some(Box::new(read))))),
             source: None,
             sharpening: None,
             mask_guide: None,
@@ -154,16 +109,8 @@ impl PhotoFrame {
         }
     }
 
-    pub(crate) fn gpu_fill(&self) -> Option<Arc<GpuLinearFill>> {
-        self.gpu_fill.clone()
-    }
-
-    pub(crate) fn store_linear(&self, image: Arc<ImageF32>) {
-        let _ = self.linear.set(image);
-    }
-
-    pub(crate) fn has_linear(&self) -> bool {
-        self.linear.get().is_some()
+    pub(super) fn is_resident(&self) -> bool {
+        self.gpu_fill.is_some()
     }
 
     pub(super) fn bridge_shared(image: Arc<ImageF32>) -> Self {
@@ -238,16 +185,12 @@ impl PhotoFrame {
         if let Some(image) = self.linear.get() {
             return image.clone();
         }
-        if let Some(fill) = &self.gpu_fill {
-            fill.request();
-            fill.wait();
-            if let Some(image) = self.linear.get() {
-                return image.clone();
-            }
-            eprintln!("GPU Fit linear fill did not produce pixels");
-        }
         self.linear
             .get_or_init(|| {
+                if let Some(fill) = &self.gpu_fill {
+                    let read = fill.lock().unwrap().take().expect("first linear read");
+                    return read();
+                }
                 if let Some(guide) = &self.mask_guide {
                     return match crate::masks::apply(guide, &self.mask_layers) {
                         Ok(image) => Arc::new(image),
@@ -788,7 +731,7 @@ impl Hybrid {
                 (full.w, full.h)
             }
         };
-        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), || render_at_fit(engine, id, fit))
+        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), || render_at_fit(engine, id, fit).map(Arc::new))
     }
 
     /// Present an already finished Native GPU Fit frame on the shared device.
@@ -799,6 +742,9 @@ impl Hybrid {
             return Err("shared GPU presentation is unavailable".into());
         }
         let image = photo.linear();
+        // The presentation upload replaces the sharpening input on this pipe.
+        self.mapped = None;
+        if let Some(prefix) = &mut self.prefix { prefix.uploaded = false; }
         self.pipe.as_mut().unwrap().upload_mapped_image(&image).map_err(|e| e.to_string())?;
         self.pipe.as_mut().unwrap().set_sharpening(None, 1.0, lx_pipe::sharpening::Output::Image)
             .map_err(|e| e.to_string())?;
@@ -1381,6 +1327,18 @@ fn passes_display_gate(diff: &ErrorStats) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resident_frames_materialize_their_own_pixels_once_in_any_order() {
+        let frame = |value| PhotoFrame::native_resident(1, 1, move || {
+            Arc::new(ImageF32::new(1, 1, 4, vec![value; 4]).unwrap())
+        });
+        let older = frame(0.25);
+        let newer = frame(0.75);
+        assert_eq!(newer.rgb((0, 0)), [0.75; 3]);
+        assert_eq!(older.rgb((0, 0)), [0.25; 3]);
+        assert!(Arc::ptr_eq(&older.linear(), &older.linear()));
+    }
 
     #[test]
     fn mapped_checkpoint_is_keyed_by_upstream_edits() {

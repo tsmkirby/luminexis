@@ -215,10 +215,10 @@ pub fn process(
             let uv_k = ucs::xyy_to_uv(xyy);
             // SAFETY: each pixel index is written by one worker.
             unsafe {
-                sat_sync.write()[k] = ucs::saturation_of(&pix);
-                uv_sync.write()[2 * k] = uv_k[0];
-                uv_sync.write()[2 * k + 1] = uv_k[1];
-                l_sync.write()[k] = ucs::y_to_l(xyy[2]);
+                *sat_sync.at(k) = ucs::saturation_of(&pix);
+                *uv_sync.at(2 * k) = uv_k[0];
+                *uv_sync.at(2 * k + 1) = uv_k[1];
+                *l_sync.at(k) = ucs::y_to_l(xyy[2]);
             }
         });
     }
@@ -240,30 +240,29 @@ pub fn process(
             let col = (k % wu) as i32;
             // SAFETY: this worker reads its own L sample before overwriting it
             // with the Scharr gradient. Other workers own other indices.
-            let l = unsafe { l_sync.read()[k] };
+            let l = unsafe { *l_sync.at(k) };
             let (hsb, chroma) = ucs::luv_to_hsb(l, white, [uv[2 * k], uv[2 * k + 1]], data.use_filter);
             unsafe {
-                let out = out_sync.write();
-                out[k * 4] = hsb[0];
-                out[k * 4 + 1] = hsb[1];
-                out[k * 4 + 2] = hsb[2];
-                out[k * 4 + 3] = input[k * 4 + 3];
+                *out_sync.at(k * 4) = hsb[0];
+                *out_sync.at(k * 4 + 1) = hsb[1];
+                *out_sync.at(k * 4 + 2) = hsb[2];
+                *out_sync.at(k * 4 + 3) = input[k * 4 + 3];
                 if data.use_filter && scharr_ok {
                     let vrow = crt::gmin_i(height - 2, crt::gmax_i(1, row));
                     let vcol = crt::gmin_i(width - 2, crt::gmax_i(1, col));
                     let kk = (vrow as usize) * wu + vcol as usize;
                     let g = ucs::scharr(&saturation, kk, width);
-                    l_sync.write()[k] = gradient_amp * crt::sqrf(crt::gmax(0.0, g - 0.02));
+                    *l_sync.at(k) = gradient_amp * crt::sqrf(crt::gmax(0.0, g - 0.02));
                 }
                 if chroma > crt::NORM_MIN {
                     let hue = hsb[0];
-                    corr_sync.write()[2 * k] = ucs::lookup(&data.lut_hue, hue);
-                    corr_sync.write()[2 * k + 1] = ucs::lookup(&data.lut_saturation, hue);
-                    b_sync.write()[k] = hsb[1] * (ucs::lookup(&data.lut_brightness, hue) - 1.0);
+                    *corr_sync.at(2 * k) = ucs::lookup(&data.lut_hue, hue);
+                    *corr_sync.at(2 * k + 1) = ucs::lookup(&data.lut_saturation, hue);
+                    *b_sync.at(k) = hsb[1] * (ucs::lookup(&data.lut_brightness, hue) - 1.0);
                 } else {
-                    corr_sync.write()[2 * k] = 0.0;
-                    corr_sync.write()[2 * k + 1] = 1.0;
-                    b_sync.write()[k] = 0.0;
+                    *corr_sync.at(2 * k) = 0.0;
+                    *corr_sync.at(2 * k + 1) = 1.0;
+                    *b_sync.at(k) = 0.0;
                 }
             }
         });

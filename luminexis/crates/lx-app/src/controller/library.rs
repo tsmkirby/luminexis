@@ -67,7 +67,7 @@ fn corrupt_raster_thumbnail_does_not_enter_bridge() {
 
 #[cfg(test)]
 #[test]
-fn native_raster_thumbnails_use_the_worker() {
+fn native_raster_thumbnails_preserve_small_dimensions() {
     let scratch = crate::test_support::scratch("native-thumbnail-");
     for extension in ["jpg", "tiff"] {
         let source = scratch.path().join("source").with_extension(extension);
@@ -76,6 +76,8 @@ fn native_raster_thumbnails_use_the_worker() {
         let image = renderer.render(&source, 256).unwrap();
         assert_eq!(image.width(), 4);
         assert_eq!(image.height(), 4);
+        let small = renderer.render(&source, 2).unwrap();
+        assert_eq!((small.width(), small.height()), (2, 2));
     }
 }
 
@@ -116,8 +118,6 @@ pub(super) struct LibraryController {
     filmstrip: Vec<PhotoId>,
     filmstrip_visible: Vec<PhotoId>,
     cache: ThumbnailCache,
-    #[allow(dead_code)]
-    worker: mpsc::Sender<Req>,
     edit_epochs: HashMap<PhotoId, u64>,
     edits_changed: bool,
     catalogue_changed: bool,
@@ -143,7 +143,7 @@ impl LibraryController {
         self.images.get(&id).cloned()
     }
 
-    fn new(catalogue: Catalogue, worker: mpsc::Sender<Req>) -> lx_library::Result<Self> {
+    fn new(catalogue: Catalogue) -> lx_library::Result<Self> {
         let cache = ThumbnailCache::new(&catalogue, exiv2(), Arc::new(Renderer));
         let (tx, rx) = mpsc::channel();
         Ok(Self {
@@ -160,7 +160,6 @@ impl LibraryController {
             filmstrip: Vec::new(),
             filmstrip_visible: Vec::new(),
             cache,
-            worker,
             edit_epochs: HashMap::new(),
             edits_changed: false,
             catalogue_changed: false,
@@ -1001,7 +1000,7 @@ impl Controller {
         { self.map.borrow_mut().index_revision = None; }
         let store = catalogue.store().to_owned();
         *self.library.borrow_mut() =
-            Some(LibraryController::new(catalogue, self.worker.tx.clone())?);
+            Some(LibraryController::new(catalogue)?);
         *self.library_store.borrow_mut() = Some(store);
         if let Some(ui) = self.ui.upgrade() {
             if let Some(lib) = self.library.borrow().as_ref() {
@@ -1627,8 +1626,7 @@ fn old_edited_thumbnail_is_rejected_after_reimport() {
         metadata: lx_library::PhotoMetadata::default(),
     };
     let id = catalogue.import_records(&source, std::slice::from_ref(&record)).unwrap()[0];
-    let (worker, _requests) = mpsc::channel();
-    let mut library = LibraryController::new(catalogue, worker).unwrap();
+    let mut library = LibraryController::new(catalogue).unwrap();
     let original_hash = record.hash;
     assert!(library.thumbnail_is_current(id, 0, original_hash));
 

@@ -435,8 +435,7 @@ impl GpuPipe {
         Ok((frame.width, frame.height))
     }
 
-    /// Return floating-point linear Rec.2020 after native finalscale.
-    pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+    fn native_linear_buffer(&mut self, snapshot: bool) -> Result<(wgpu::Buffer, u32, u32), GpuError> {
         let frame = self.native_scaled.clone().ok_or_else(|| GpuError::Message("no native frame".into()))?;
         let [w, h] = [frame.width, frame.height];
         let bytes = u64::from(w) * u64::from(h) * 16;
@@ -447,8 +446,44 @@ impl GpuPipe {
             self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
             lab
         };
-        let rgb = self.pooled("native linear colorout RGB", bytes);
+        // A snapshot can outlive this pipe, so it must not be charged to its
+        // scratch pool or returned there while another revision still owns it.
+        let rgb = if snapshot {
+            self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("live Fit linear snapshot"), size: bytes,
+                usage: IMAGE, mapped_at_creation: false,
+            })
+        } else {
+            self.pooled("native linear colorout RGB", bytes)
+        };
         self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
+        if !frame.lab {
+            self.pool.recycle(lab, bytes, IMAGE);
+        }
+        Ok((rgb, w, h))
+    }
+
+    /// Give a live Fit frame exclusive ownership of its converted buffer.
+    /// No pipe slot or worker rendezvous is needed when sampling it later.
+    pub fn snapshot_native_linear(&mut self)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    {
+        let (rgb, w, h) = self.native_linear_buffer(true)?;
+        let core = self.core.clone();
+        Ok(move || {
+            let bytes = u64::from(w) * u64::from(h) * 16;
+            let staging = super::readback_buffer(&core, bytes);
+            let output = super::copy_readback(&core, &rgb, &staging, bytes, |mapped| {
+                bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
+            })?;
+            ImageF32::new(w, h, 4, output).map_err(|error| GpuError::Message(error.to_string()))
+        })
+    }
+
+    /// Return floating-point linear Rec.2020 after native finalscale.
+    pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
+        let (rgb, w, h) = self.native_linear_buffer(false)?;
+        let bytes = u64::from(w) * u64::from(h) * 16;
         if self.linear_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
             self.linear_readback = Some(super::readback_buffer(&self.core, bytes));
         }
@@ -456,9 +491,6 @@ impl GpuPipe {
         let output = super::copy_readback(&self.core, &rgb, staging, bytes, |mapped| {
             bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
         });
-        if !frame.lab {
-            self.pool.recycle(lab, bytes, IMAGE);
-        }
         self.pool.recycle(rgb, bytes, IMAGE);
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }

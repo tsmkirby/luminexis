@@ -145,6 +145,7 @@ pub struct DetailView {
 pub struct DetailRegion {
     pub norm: [f32; 4],
     pub visible: [f32; 4],
+    pub extent: [u32; 2],
 }
 
 impl DetailRegion {
@@ -205,8 +206,6 @@ pub enum Req {
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
-    /// Read back the resident GPU Fit frame for analysis after a live present.
-    FillLinear,
     Quit,
 }
 
@@ -217,7 +216,7 @@ pub struct Frame {
     pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub texture: Option<slint::wgpu_30::wgpu::Texture>,
     pub render_ms: f64,
-    /// Render fingerprint for CPU-visible frames; zero for GPU-only textures.
+    /// Render fingerprint. Resident native frames hash the packed device display.
     pub hash: u64,
     pub(crate) photo: Arc<PhotoFrame>,
     pub info: FrameInfo,
@@ -255,7 +254,10 @@ pub struct FrameInfo {
     pub demosaic_renders: u64,
     pub gpu_resident_bytes: u64,
     pub gpu_peak_bytes: u64,
+    /// Display pixels copied to the host for presentation.
     pub readback_bytes: u64,
+    pub hash_readback_bytes: u64,
+    pub linear_snapshot_bytes: u64,
     /// Fit mask preview's image and coverage transfers. Brush segment parameters are separate.
     pub mask_upload_bytes: u64,
     pub mask_dirty_pixels: u64,
@@ -318,7 +320,8 @@ pub fn wb_menu_for(data: &lx_pipe::wb_menu::WbMenuData) -> lx_semantic::WbMenu {
     lx_semantic::WbMenu::from_rows(rows, data.reference)
 }
 
-pub struct VariantFrame {    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
+pub struct VariantFrame {
+    pub pixels: SharedPixelBuffer<Rgba8Pixel>,
     pub hash: u64,
     pub(crate) photo: Option<Arc<PhotoFrame>>,
 }
@@ -329,6 +332,8 @@ pub struct Worker {
     pub strip_rev: Arc<AtomicU64>,
     pub range_rev: Arc<AtomicU64>,
     pub harmony_rev: Arc<AtomicU64>,
+    pub(crate) edits: lx_pipe::cancel::Generation,
+    pub(crate) detail: lx_pipe::cancel::Generation,
     native: bool,
     fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
@@ -362,14 +367,16 @@ impl Worker {
         let advice = harmony_rev.clone();
         let fit = Arc::new(AtomicU64::new(pack_fit((fit_px(), fit_px()))));
         let worker_fit = fit.clone();
+        let edits = lx_pipe::cancel::Generation::default();
+        let detail = lx_pipe::cancel::Generation::default();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
             .spawn({
-                let req = tx.clone();
-                move || run(paths, vulkan, wrx, wtx, req, worker_rev, range, advice, worker_fit)
+                let (edit, loupe) = (edits.clone(), detail.clone());
+                move || run(paths, vulkan, wrx, wtx, edit, loupe, worker_rev, range, advice, worker_fit)
             })
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, harmony_rev, native: true, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, detail, native: true, fit, join: Some(join) }
     }
 
     pub(crate) fn is_native(&self) -> bool {
@@ -746,63 +753,29 @@ fn colour_mask(frame: &ImageF32, locked: &[f64; 8]) -> SharedPixelBuffer<Rgba8Pi
     let h = frame.h as usize;
     let ch = frame.channels as usize;
     let mut response = vec![0.0_f32; w.saturating_mul(h)];
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    let rows_per = (h / threads).max(1);
-    std::thread::scope(|scope| {
-        let mut rest = response.as_mut_slice();
-        let mut y0 = 0;
-        while y0 < h {
-            let rows = (h - y0).min(rows_per);
-            let (chunk, tail) = rest.split_at_mut(rows * w);
-            rest = tail;
-            let data = &frame.data;
-            let y_start = y0;
-            scope.spawn(move || {
-                for row in 0..rows {
-                    let y = y_start + row;
-                    for x in 0..w {
-                        let i = (y * w + x) * ch;
-                        let src = &data[i..i + 3];
-                        chunk[row * w + x] = if has_colour(src) {
-                            range_response(sample_ucs(src).hue, locked) as f32
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-            });
-            y0 += rows;
+    lx_par::par_bands_mut(&mut response, 1, 1024, |start, band| {
+        for (i, dst) in band.iter_mut().enumerate() {
+            let offset = (start + i) * ch;
+            let src = &frame.data[offset..offset + 3];
+            if has_colour(src) {
+                *dst = range_response(sample_ucs(src).hue, locked) as f32;
+            }
         }
     });
     let response = box_blur(&response, w, h, OUTLINE_BLUR);
-
     let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
-    let out = pixels.make_mut_slice();
-    std::thread::scope(|scope| {
-        let response = response.as_slice();
-        let mut rest = out;
-        let mut y0 = 0;
-        while y0 < h {
-            let rows = (h - y0).min(rows_per);
-            let (dst, tail) = rest.split_at_mut(rows * w);
-            rest = tail;
-            let y_start = y0;
-            scope.spawn(move || {
-                for row in 0..rows {
-                    let y = y_start + row;
-                    for x in 0..w {
-                        let dst = &mut dst[row * w + x];
-                        if colour_outline(response, w, h, x, y) {
-                            *dst = Rgba8Pixel { r: 236, g: 232, b: 220, a: 220 };
-                            continue;
-                        }
-                        let gain = COLOUR_DIM + (1.0 - COLOUR_DIM) * f64::from(response[y * w + x]);
-                        let alpha = ((1.0 - gain) * 255.0).round().clamp(0.0, 255.0) as u8;
-                        *dst = Rgba8Pixel { r: 0, g: 0, b: 0, a: alpha };
-                    }
+    lx_par::par_bands_mut(pixels.make_mut_slice(), w, 4, |first, band| {
+        for (row, line) in band.chunks_exact_mut(w).enumerate() {
+            let y = first + row;
+            for (x, dst) in line.iter_mut().enumerate() {
+                if colour_outline(&response, w, h, x, y) {
+                    *dst = Rgba8Pixel { r: 236, g: 232, b: 220, a: 220 };
+                    continue;
                 }
-            });
-            y0 += rows;
+                let gain = COLOUR_DIM + (1.0 - COLOUR_DIM) * f64::from(response[y * w + x]);
+                let alpha = ((1.0 - gain) * 255.0).round().clamp(0.0, 255.0) as u8;
+                *dst = Rgba8Pixel { r: 0, g: 0, b: 0, a: alpha };
+            }
         }
     });
     pixels
@@ -811,32 +784,69 @@ fn colour_mask(frame: &ImageF32, locked: &[f64; 8]) -> SharedPixelBuffer<Rgba8Pi
 /// Separable box blur. The window shrinks at the frame edge so the rim is not
 /// pulled toward zero.
 fn box_blur(src: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> {
-    let mut horizontal = vec![0.0_f32; w.saturating_mul(h)];
-    for y in 0..h {
-        let row = y * w;
-        let mut prefix = vec![0.0_f32; w + 1];
-        for x in 0..w {
-            prefix[x + 1] = prefix[x] + src[row + x];
-        }
-        for x in 0..w {
-            let x0 = (x as i32 - radius).max(0) as usize;
-            let x1 = ((x as i32 + radius + 1).min(w as i32)) as usize;
-            horizontal[row + x] = (prefix[x1] - prefix[x0]) / (x1 - x0) as f32;
-        }
-    }
     let mut out = vec![0.0_f32; w.saturating_mul(h)];
-    for x in 0..w {
-        let mut prefix = vec![0.0_f32; h + 1];
-        for y in 0..h {
-            prefix[y + 1] = prefix[y] + horizontal[y * w + x];
+    if out.is_empty() { return out; }
+    lx_par::par_bands_mut(&mut out, w, 4, |first, band| {
+        let mut prefix = vec![0.0_f32; w + 1];
+        for (row, line) in band.chunks_exact_mut(w).enumerate() {
+            let start = (first + row) * w;
+            for x in 0..w {
+                prefix[x + 1] = prefix[x] + src[start + x];
+            }
+            for (x, dst) in line.iter_mut().enumerate() {
+                let x0 = (x as i32 - radius).max(0) as usize;
+                let x1 = (x as i32 + radius + 1).min(w as i32) as usize;
+                *dst = (prefix[x1] - prefix[x0]) / (x1 - x0) as f32;
+            }
         }
-        for y in 0..h {
-            let y0 = (y as i32 - radius).max(0) as usize;
-            let y1 = ((y as i32 + radius + 1).min(h as i32)) as usize;
-            out[y * w + x] = (prefix[y1] - prefix[y0]) / (y1 - y0) as f32;
+    });
+    // Give each job disjoint column strips. Walk adjacent columns together
+    // while preserving the original top-to-bottom f32 addition order.
+    const STRIP: usize = 32;
+    let mut strips: Vec<Vec<_>> = (0..w.div_ceil(STRIP)).map(|_| Vec::with_capacity(h)).collect();
+    for row in out.chunks_exact_mut(w) {
+        for (strip, part) in strips.iter_mut().zip(row.chunks_mut(STRIP)) {
+            strip.push(part);
         }
     }
+    lx_par::par_bands_mut(&mut strips, 1, 1, |_, jobs| {
+        let mut prefix = vec![0.0_f32; (h + 1) * STRIP];
+        for rows in jobs {
+            for (y, row) in rows.iter().enumerate() {
+                for (x, value) in row.iter().enumerate() {
+                    prefix[(y + 1) * STRIP + x] = prefix[y * STRIP + x] + value;
+                }
+            }
+            for (y, row) in rows.iter_mut().enumerate() {
+                let y0 = (y as i32 - radius).max(0) as usize;
+                let y1 = (y as i32 + radius + 1).min(h as i32) as usize;
+                for (x, dst) in row.iter_mut().enumerate() {
+                    *dst = (prefix[y1 * STRIP + x] - prefix[y0 * STRIP + x]) / (y1 - y0) as f32;
+                }
+            }
+        }
+    });
     out
+}
+
+#[test]
+fn colour_blur_keeps_serial_prefix_order_across_partial_strips() {
+    let (w, h) = (1031usize, 19usize);
+    let src: Vec<_> = (0..w * h).map(|i| (i % 37) as f32 / 37.0).collect();
+    let mut expected = src.clone();
+    for (lines, len, stride, step) in [(h, w, w, 1), (w, h, 1, w)] {
+        for line in 0..lines {
+            let mut sums = vec![0.0_f32; len + 1];
+            for i in 0..len {
+                sums[i + 1] = sums[i] + expected[line * stride + i * step];
+            }
+            for i in 0..len {
+                let (a, b) = (i.saturating_sub(8), (i + 9).min(len));
+                expected[line * stride + i * step] = (sums[b] - sums[a]) / (b - a) as f32;
+            }
+        }
+    }
+    assert_eq!(box_blur(&src, w, h, 8), expected);
 }
 
 /// A pixel just outside the edited colour: itself below the contour, with an
@@ -864,7 +874,8 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
     false
 }
 
-fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: Sender<Req>, strip_rev: Arc<AtomicU64>,
+fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
+    edits: lx_pipe::cancel::Generation, detail: lx_pipe::cancel::Generation, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
@@ -873,6 +884,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
         eprintln!("P522 engine startup={startup_ms:.2} ms");
     }
     let mut hybrid = Hybrid::new();
+    let mut finish_next_fit = false;
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
@@ -942,6 +954,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
             }
             batch = kept;
         }
+        // Only one detail token can be accepted by the controller.
+        let newest_detail = batch.iter().rev().find_map(|req| match req {
+            Req::Loupe { token, .. } => Some(*token),
+            _ => None,
+        });
         let mut thumbnail_request = None;
         for r in batch {
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
@@ -962,7 +979,6 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     let _ = reply.send(edited_thumbnail(&path, edge, &state));
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
-                    lx_pipe::cancel::begin();
                     let result = if loaded_path.as_ref() == Some(&path) {
                         if let Some(doc) = document.as_mut() {
                             doc.export_opened(
@@ -999,11 +1015,6 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     }
                 }
                 Req::ToneMask { .. } | Req::ColourMask { .. } => {}
-                Req::FillLinear => {
-                    if let Some(doc) = document.as_mut() {
-                        doc.fill_resident_linear(gpu.as_mut());
-                    }
-                }
                 Req::Amount(mut request) => {
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
@@ -1027,7 +1038,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     let _ = tx.send(Msg::Amount { rev, amount, result });
                 }
                 Req::Harmony(request) => {
-                    lx_pipe::cancel::begin();
+                    let _walk = edits.begin();
                     let mut request = *request;
                     let rev = request.rev;
                     let incoming = RefCell::new(Vec::new());
@@ -1148,7 +1159,6 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                             });
                         mixer.use_source(doc.source.clone());
                         let menu = doc.wb_menu();
-                        doc.set_req_tx(req_tx.clone());
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -1190,15 +1200,19 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                     }));
                 }
                 Req::Loupe { token, state, view } => {
+                    if Some(token) != newest_detail { continue; }
                     last_edit = Instant::now();
+                    let _walk = detail.begin();
                     while let Ok(extra) = rx.try_recv() {
                         pending.push(extra);
+                    }
+                    if pending.iter().any(|r| matches!(r, Req::Loupe { .. })) {
+                        continue;
                     }
                     if pending.iter().any(|r| matches!(r, Req::Render(_, _) | Req::ExportFrame { .. })) {
                         pending.push(Req::Loupe { token, state, view });
                         continue;
                     }
-                    lx_pipe::cancel::begin();
                     let result = (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
@@ -1217,6 +1231,18 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
+                        // A region replay replaces crop and bypasses the finishing
+                        // passes. Keep the full graph for edits it cannot represent.
+                        let view = view.filter(|_| {
+                            doc.source.metadata.orientation <= 0
+                                && !state.geometry().changes_pixels()
+                                && !crate::masks::active(&state.mask_layers)
+                                && !crate::masks::native::needed(&state.mask_layers)
+                                && !crate::masks::has_defringe(&state)
+                                && !lx_semantic::presence::active(&state)
+                                && !sharpen::Edit::new(&state).active()
+                                && state.live_grade().is_identity()
+                        });
                         let (photo, region) = if let Some(view) = view {
                             let (photo, region) = doc.develop_view(gpu.as_mut(), &state, view)?;
                             (photo, Some(region))
@@ -1251,8 +1277,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                         continue; // cancelled above
                     }
                     let Some(doc) = document.as_mut() else { continue };
-                    lx_pipe::cancel::begin();
-                    doc.fill_resident_linear(gpu.as_mut());
+                    // Guarantee progress under continuous input. After yielding
+                    // once, complete the newest coalesced frame unconditionally.
+                    let _walk = (!finish_next_fit).then(|| edits.begin());
                     let result = (|| {
                         if before_fit.is_some_and(|cached| cached != bounds) {
                             let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
@@ -1261,9 +1288,10 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>, req_tx: S
                         }
                         doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
                     })();
+                    finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
                     let _ = tx.send(match result {
                         Ok(frame) => { main_state = *state; Msg::Frame(frame) }
-                        Err(error) if error.contains("superseded") => Msg::Cancelled(vec![q.rev]),
+                        Err(_) if finish_next_fit => Msg::Cancelled(vec![q.rev]),
                         Err(error) => Msg::RenderFailed { rev: q.rev, error },
                     });
                 }

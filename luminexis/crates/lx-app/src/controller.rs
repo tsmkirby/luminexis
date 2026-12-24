@@ -54,6 +54,7 @@ struct Inner {
     loaded_hash: u64,
     last_float: Option<Arc<PhotoFrame>>,
     last_full: bool,
+    committed_rev: Option<u64>,
     shown_state: Option<SemanticState>,
     inputs: HashMap<u64, (Instant, SemanticState)>,
     before_float: Option<Arc<PhotoFrame>>,
@@ -334,6 +335,7 @@ impl Controller {
                 loaded_hash: 0,
                 last_float: None,
                 last_full: false,
+                committed_rev: None,
                 last_frame_info: FrameInfo::default(),
                 first_frame_times: (0.0, 0.0, 0.0),
                 inputs: HashMap::new(),
@@ -644,6 +646,10 @@ impl Controller {
     pub fn latencies(&self) -> Vec<f64> {
         self.inner.borrow().latencies.clone()
     }
+    pub(crate) fn live_frame_count(&self) -> usize {
+        self.inner.borrow().lat_interactive.len()
+    }
+
     /// (interactive, full) input -> image-set milliseconds.
     pub fn latencies_split(&self) -> (Vec<f64>, Vec<f64>) {
         let i = self.inner.borrow();
@@ -1067,6 +1073,8 @@ impl Controller {
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
         if i.shown_state.as_ref().is_some_and(|shown| same_frame(shown, &st)) {
+            let promote = full && !i.last_full;
+            i.last_full |= full;
             i.gate.keep_shown();
             i.inputs.clear();
             i.last_sent = Some(st);
@@ -1075,7 +1083,7 @@ impl Controller {
                 ui.set_render_state("Ready".into());
             }
             if full { self.recompute_mixer_auto(); }
-            if full && self.mask_scope_active() {
+            if promote || (full && self.mask_scope_active()) {
                 self.refresh_instruments();
             }
             return;
@@ -1085,6 +1093,9 @@ impl Controller {
             // cleared or the worker cancelled it. Re-issue rather than leaving
             // the gate unsettled while the UI reports Ready.
             if i.gate.settled() || !i.inputs.is_empty() {
+                if full && !i.gate.settled() {
+                    i.committed_rev = Some(i.gate.issued());
+                }
                 drop(i);
                 if full { self.recompute_mixer_auto(); }
                 return;
@@ -1094,7 +1105,8 @@ impl Controller {
         i.inputs.insert(rev, (origin, st.clone()));
         i.last_sent = Some(st.clone());
         drop(i);
-        lx_pipe::cancel::bump();
+        self.worker.edits.bump();
+        self.worker.detail.bump();
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
         if full { self.recompute_mixer_auto(); }
         if let Some(ui) = self.ui.upgrade() {
@@ -1469,7 +1481,7 @@ impl Controller {
             i.last_frame_px = px;
             i.last_hash = f.hash;
             i.last_float = Some(f.photo);
-            i.last_full = f.full;
+            i.last_full = f.full || i.committed_rev == Some(rev);
             i.last_frame_info = f.info;
         }
         if let Some(ui) = self.ui.upgrade() {

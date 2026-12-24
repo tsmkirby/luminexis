@@ -650,10 +650,10 @@ fn pointer_drag_samples(
     let mut last = h.ctrl.last_frame_info();
     for i in 1..=n {
         let (x, y) = at(i);
+        let n0 = h.ctrl.live_frame_count();
         let t0 = Instant::now();
-        let n0 = h.ctrl.latencies_split().0.len();
         h.pointer_move(x, y);
-        h.wait(timeout, |h| h.ctrl.latencies_split().0.len() > n0)?;
+        h.wait(timeout, |h| h.ctrl.live_frame_count() > n0)?;
         h.repaint();
         visible.push(t0.elapsed().as_secs_f64() * 1e3);
         last = h.ctrl.last_frame_info();
@@ -664,7 +664,7 @@ fn pointer_drag_samples(
     // Strip/plot refresh is measured after release so histogram analysis does
     // not sit between pointer-move samples or delay the commit.
     let t1 = Instant::now();
-    let _ = h.wait(Duration::from_secs(5), |h| h.ctrl.live_instruments_current());
+    h.wait(Duration::from_secs(5), |h| h.ctrl.live_instruments_current())?;
     h.repaint();
     redraw.push(t1.elapsed().as_secs_f64() * 1e3);
     h.ctrl.undo();
@@ -957,10 +957,7 @@ fn stats(v: &[f64]) -> String {
     format!("p50={:.1} ms p95={:.1} ms min={:.1} max={:.1}", pct(&s, 0.5), pct(&s, 0.95), s[0], s[s.len() - 1])
 }
 
-/// Eight colour-touch steps on a saturated pixel, each waited until the frame
-/// is shown. The samples are the controller's input-to-image times (the same
-/// metric as the P4-08 debug line). One undo restores the loaded grade before
-/// the slider timings run.
+/// Time each pointer move through software presentation, including the repaint.
 fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
     use crate::photo::pixel;
     use lx_semantic::mixer::has_colour;
@@ -981,18 +978,16 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
     let (_, px, py) = pick.ok_or("no coloured pixel for the colour-touch bench")?;
     let x = h.ui.get_photo_x() + (px as f32 + 0.5) * h.ui.get_photo_w() / frame.w as f32;
     let y = h.ui.get_photo_y() + (py as f32 + 0.5) * h.ui.get_photo_h() / frame.h as f32;
-    let logged = h.ctrl.latencies_split().0.len();
     h.pointer_move(x, y);
     h.pointer_down(x, y);
+    let mut fresh = Vec::with_capacity(8);
     for step in 1..=8 {
+        let before = h.ctrl.live_frame_count();
+        let start = Instant::now();
         h.pointer_move(x + 16.0 * step as f32, y);
-        let need = logged + step;
-        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() >= need && h.ctrl.settled())?;
-    }
-    let samples = h.ctrl.latencies_split().0;
-    let fresh = samples.get(logged..).ok_or("colour-touch latency samples missing")?.to_vec();
-    if fresh.len() < 8 {
-        return Err(format!("colour-touch frames: {}", fresh.len()));
+        h.wait(Duration::from_secs(60), |h| h.ctrl.live_frame_count() > before && h.ctrl.settled())?;
+        h.repaint();
+        fresh.push(start.elapsed().as_secs_f64() * 1e3);
     }
     let size = h.ctrl.last_frame_px();
     h.pointer_up(x + 128.0, y);
@@ -1017,15 +1012,15 @@ fn drag_visible_samples(
 ) -> Result<(Vec<f64>, crate::worker::FrameInfo), String> {
     apply(h, 0);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    h.render();
+    h.repaint();
     let mut samples = Vec::with_capacity(n);
     let mut last = h.ctrl.last_frame_info();
     for i in 1..=n {
+        let n0 = h.ctrl.live_frame_count();
         let t0 = Instant::now();
-        let n0 = h.ctrl.latencies_split().0.len();
         apply(h, i);
-        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
-        h.render();
+        h.wait(Duration::from_secs(60), |h| h.ctrl.live_frame_count() > n0)?;
+        h.repaint();
         samples.push(t0.elapsed().as_secs_f64() * 1e3);
         last = h.ctrl.last_frame_info();
     }
@@ -1039,7 +1034,7 @@ pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
     use lx_semantic::ControlId;
     let mut h = Headless::new()?;
     h.load_and_wait(raw, Duration::from_secs(180))?;
-    h.render();
+    h.repaint();
     let first = h.ctrl.last_frame_info();
     let px = h.ctrl.last_frame_px();
     let expo = control_index(ControlId::Exposure);
@@ -1107,10 +1102,10 @@ pub fn run_fit_drag_gpu_bench(raw: &Path) -> Result<String, String> {
         let mut paints = Vec::with_capacity(n);
         let mut last = h.ctrl.last_frame_info();
         for i in 1..=n {
+            let n0 = h.ctrl.live_frame_count();
             let t0 = Instant::now();
-            let n0 = h.ctrl.latencies_split().0.len();
             apply(h, i);
-            h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
+            h.wait(Duration::from_secs(60), |h| h.ctrl.live_frame_count() > n0)?;
             let ready = t0.elapsed();
             let timing = h.repaint_timed()?;
             paints.push((t0.elapsed() - ready).as_secs_f64() * 1e3);
@@ -1149,8 +1144,9 @@ pub fn run_fit_drag_gpu_bench(raw: &Path) -> Result<String, String> {
     }))?;
     let row = |label: &str, times: &[f64], paint: &[f64], info: crate::worker::FrameInfo| {
         format!(
-            "{label}\t{}x{}\t{}\t{}\tpaint {}\treadback={}\tgpu={}",
-            px.0, px.1, times.len(), stats(times), stats(paint), info.readback_bytes, info.gpu
+            "{label}\t{}x{}\t{}\t{}\tpaint {}\treadback={}\tgpu={}\thash_readback_bytes={}\tlinear_snapshot_bytes={}",
+            px.0, px.1, times.len(), stats(times), stats(paint), info.readback_bytes, info.gpu,
+            info.hash_readback_bytes, info.linear_snapshot_bytes
         )
     };
     Ok(format!(
@@ -1171,7 +1167,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut h = Headless::new()?;
     let first_start = Instant::now();
     h.load_and_wait(raw, Duration::from_secs(180))?;
-    h.render();
+    h.repaint();
     let first_visible = first_start.elapsed().as_secs_f64() * 1e3;
     let first = h.ctrl.last_frame_info();
     let (init_ms, load_ms, render_ms) = h.ctrl.first_frame_times();
@@ -1183,7 +1179,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
     h.ctrl.control_commit(EXPO, base + 0.05);
     h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
-    h.render();
+    h.repaint();
     let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
     let mut int_px = (0, 0);
     let mut full_px = (0, 0);
@@ -1193,11 +1189,11 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
     let mut memory = first;
     for i in 0..20 {
         let ev = base + (i as f64 - 10.0) * 0.2 + 0.07;
+        let n0 = h.ctrl.live_frame_count();
         let t0 = Instant::now();
-        let n0 = h.ctrl.latencies_split().0.len();
         h.ctrl.control_live(EXPO, ev);
-        h.wait(Duration::from_secs(60), |h| h.ctrl.latencies_split().0.len() > n0)?;
-        h.render();
+        h.wait(Duration::from_secs(60), |h| h.ctrl.live_frame_count() > n0)?;
+        h.repaint();
         let visible_ms = t0.elapsed().as_secs_f64() * 1e3;
         a.push(visible_ms);
         let info = h.ctrl.last_frame_info();
@@ -1230,10 +1226,10 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key("v", true);
         h.key("v", false);
         h.wait(Duration::from_secs(60), |h| h.ctrl.variation_hashes()[0].is_some())?;
-        h.render();
+        h.repaint();
         first_tile.push(start.elapsed().as_secs_f64() * 1e3);
         h.wait(Duration::from_secs(60), |h| h.ctrl.variation_hashes().iter().all(Option::is_some))?;
-        h.render();
+        h.repaint();
         all_tiles.push(start.elapsed().as_secs_f64() * 1e3);
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
@@ -1247,10 +1243,10 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
         h.key("R", false);
         h.key_special(slint::platform::Key::Shift, false);
         h.wait(Duration::from_secs(60), |h| h.ctrl.compare_hashes().iter().any(Option::is_some))?;
-        h.render();
+        h.repaint();
         compare_first.push(start.elapsed().as_secs_f64() * 1e3);
         h.wait(Duration::from_secs(60), |h| h.ctrl.compare_hashes().iter().all(Option::is_some))?;
-        h.render();
+        h.repaint();
         compare_all.push(start.elapsed().as_secs_f64() * 1e3);
         h.key_special(slint::platform::Key::Escape, true);
         h.key_special(slint::platform::Key::Escape, false);
@@ -1265,7 +1261,7 @@ pub fn run_bench(raw: &Path) -> Result<String, String> {
 {}
 {}
 first_frame path={} fit={}x{} input_to_visible_ms={first_visible:.1} engine_init_ms={init_ms:.1} load_and_render_ms={load_ms:.1} render_ms={render_ms:.1} prefix_taps={} prefix_uploads={}
-gpu_resident_bytes={} gpu_peak_bytes={} rgba8_readback_bytes={}
+gpu_resident_bytes={} gpu_peak_bytes={} pixel_readback_bytes={}
 slider input -> first visible frame (live drag frame {}x{}, full-window software render, n=20): {}
          slider input -> committed frame ({}x{}, drag held until the live frame shows, then release): {}
          release -> committed visible frame: {}
@@ -1280,4 +1276,49 @@ slider input -> first visible frame (live drag frame {}x{}, full-window software
         int_px.0, int_px.1, stats(&a), full_px.0, full_px.1, stats(&b), stats(&c),
         stats(&first_tile), stats(&all_tiles), stats(&compare_first), stats(&compare_all), colour_touch
     ))
+}
+
+
+/// Submit a fresh photo through the normal queue without opening it in Develop.
+/// The timer includes RAW decode, processing, encoding, sync and publication.
+pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result<String> {
+    use crate::export::queue::{Batch, PhotoJob, Queue, Source, Status};
+    use crate::export::{Format, Settings};
+    let worker = crate::worker::Worker::spawn_offscreen(default_paths());
+    let queue = Queue::new(worker.tx.clone());
+    let (ready, fence) = std::sync::mpsc::channel();
+    ready.send(())?;
+    let batch = Batch {
+        store: None,
+        fence,
+        settings: Settings {
+            destination: destination.to_owned(),
+            format: Format::Jpeg { quality: 95, subsampling: Default::default() },
+            open_folder: false,
+            add_to_library: false,
+            ..Default::default()
+        },
+        preferences: Default::default(),
+        photos: vec![PhotoJob {
+            id: 0, source: Source::Photo(raw.to_owned()), cancelled: Default::default(),
+        }],
+    };
+    let start = Instant::now();
+    queue.submit.as_ref().ok_or("export queue closed")?.send(batch)
+        .map_err(|_| "export queue stopped")?;
+    let mut size = None;
+    loop {
+        match queue.events.recv_timeout(Duration::from_secs(540))?.1 {
+            Status::Finishing(_, w, h) => size = Some((w, h)),
+            Status::Finished(path, _) => {
+                let elapsed = start.elapsed();
+                let (w, h) = size.ok_or("missing output dimensions")?;
+                return Ok(format!("export_ms={:.2} {w}x{h} JPEG q95 sRGB threads={} {}",
+                    elapsed.as_secs_f64() * 1000.0, lx_par::threads(), path.display()));
+            }
+            Status::Cancelled => return Err("export cancelled".into()),
+            Status::Failed(reason) => return Err(reason.into()),
+            Status::Rendering | Status::Encoding => {}
+        }
+    }
 }

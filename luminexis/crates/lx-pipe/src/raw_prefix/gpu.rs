@@ -108,8 +108,10 @@ pub struct NativeGpuSession<'a> {
 /// Retained Fit pixels and mosaic upload for one source on one GPU pipe.
 #[derive(Default)]
 pub struct NativeGpuSourceCache {
-    fit: Option<(FitKey, Option<Arc<ImageF32>>)>,
-    full: Option<(FitKey, Option<Arc<ImageF32>>)>,
+    fit: Option<(FitKey, Arc<ImageF32>)>,
+    // Loupe owns its displayed frame. Do not pin an extra full-size export
+    // or force a deep copy when the encoder takes sole ownership.
+    full: Option<(FitKey, std::sync::Weak<ImageF32>)>,
     mosaic: Option<wgpu::Buffer>,
     mosaic_uploads: u64,
     camera_renders: u64,
@@ -246,25 +248,9 @@ impl NativeGpuSourceCache {
         gpu_masks: bool,
         display: NativeGpuDisplay,
     ) -> Result<(u32, u32), String> {
-        let order = history.order();
-        let modules = order
-            .entries()
-            .iter()
-            .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let bounds = fit.unwrap_or([0, 0]);
-        let key = FitKey {
-            bounds,
-            order: order.clone(),
-            modules,
-            forms: history.active_forms().to_vec(),
-            gpu_masks,
-            display,
-        };
-        let cached = if fit.is_some() { &self.fit } else { &self.full };
-        if cached.as_ref().is_some_and(|(cached_key, _)| *cached_key == key) {
-            return pipe.native_frame_size().map_err(|error| error.to_string());
-        }
+        // The pipe has a single mutable display slot. A matching CPU cache
+        // key says nothing about its contents after detail, export or abort.
+        // Let the graph's dirty plan decide which stages are still resident.
         let uploaded = self.mosaic.is_none();
         run_gpu_with_mosaic(
             pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
@@ -274,8 +260,6 @@ impl NativeGpuSourceCache {
         }
         self.camera_renders = pipe.native_camera_renders();
         let size = pipe.native_frame_size().map_err(|error| error.to_string())?;
-        let slot = if fit.is_some() { &mut self.fit } else { &mut self.full };
-        *slot = Some((key, None));
         Ok(size)
     }
 
@@ -306,12 +290,7 @@ impl NativeGpuSourceCache {
                     display,
                 };
                 if let Some((cached_key, image)) = &self.full {
-                    if *cached_key == key {
-                        if let Some(image) = image {
-                            return Ok(image.clone());
-                        }
-                        let image = Arc::new(pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?);
-                        self.full = Some((key, Some(image.clone())));
+                    if *cached_key == key && let Some(image) = image.upgrade() {
                         return Ok(image);
                     }
                 }
@@ -324,7 +303,7 @@ impl NativeGpuSourceCache {
                     self.mosaic_uploads += 1;
                 }
                 self.camera_renders = pipe.native_camera_renders();
-                self.full = Some((key, Some(image.clone())));
+                self.full = Some((key, Arc::downgrade(&image)));
                 return Ok(image);
             }
             pipe.set_native_stage_trace(trace);
@@ -355,12 +334,12 @@ impl NativeGpuSourceCache {
         };
         if let Some((cached_key, image)) = &self.fit {
             if *cached_key == key {
-                if let Some(image) = image {
-                    return Ok(image.clone());
-                }
-                let image = Arc::new(pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?);
-                self.fit = Some((key, Some(image.clone())));
-                return Ok(image);
+                // The caller can present the device texture as well as the
+                // cached pixels. Restore the matching graph before returning.
+                run_gpu_with_mosaic(
+                    pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
+                )?;
+                return Ok(image.clone());
             }
         }
         let uploaded = self.mosaic.is_none();
@@ -371,7 +350,7 @@ impl NativeGpuSourceCache {
             self.mosaic_uploads += 1;
         }
         self.camera_renders = pipe.native_camera_renders();
-        self.fit = Some((key, Some(image.clone())));
+        self.fit = Some((key, image.clone()));
         Ok(image)
     }
 

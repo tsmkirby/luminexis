@@ -45,7 +45,7 @@ pub fn bilinear(input: &[f32], w_in: usize, h_in: usize, output: &mut [f32], w_o
                 let q_sw = input[(y_next * w_in + x_prev) * ch + c];
                 // SAFETY: each output row is written by one worker.
                 unsafe {
-                    out_sync.write()[(i * w_out + j) * ch + c] =
+                    *out_sync.at((i * w_out + j) * ch + c) =
                         dy_prev * (q_sw * dx_next + q_se * dx_prev) + dy_next * (q_nw * dx_next + q_ne * dx_prev);
                 }
             }
@@ -62,11 +62,10 @@ fn init_covariance(uv: &[f32]) -> Vec<f32> {
         let v = uv[2 * k + 1];
         // SAFETY: each pixel writes a disjoint 4-wide covariance slot.
         unsafe {
-            let cov = cov_sync.write();
-            cov[4 * k] = u * u;
-            cov[4 * k + 1] = u * v;
-            cov[4 * k + 2] = u * v;
-            cov[4 * k + 3] = v * v;
+            *cov_sync.at(4 * k) = u * u;
+            *cov_sync.at(4 * k + 1) = u * v;
+            *cov_sync.at(4 * k + 2) = u * v;
+            *cov_sync.at(4 * k + 3) = v * v;
         }
     });
     cov
@@ -80,11 +79,10 @@ fn finish_covariance(uv: &[f32], cov: &mut [f32]) {
         let v = uv[2 * k + 1];
         // SAFETY: each pixel updates a disjoint 4-wide covariance slot.
         unsafe {
-            let cov = cov_sync.write();
-            cov[4 * k] -= u * u;
-            cov[4 * k + 1] -= u * v;
-            cov[4 * k + 2] -= u * v;
-            cov[4 * k + 3] -= v * v;
+            *cov_sync.at(4 * k) -= u * u;
+            *cov_sync.at(4 * k + 1) -= u * v;
+            *cov_sync.at(4 * k + 2) -= u * v;
+            *cov_sync.at(4 * k + 3) -= v * v;
         }
     });
 }
@@ -132,14 +130,12 @@ fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Opti
         };
         // SAFETY: each pixel writes disjoint a and b slots.
         unsafe {
-            let a = a_sync.write();
-            a[4 * k] = a0;
-            a[4 * k + 1] = a1;
-            a[4 * k + 2] = a2;
-            a[4 * k + 3] = a3;
-            let b = b_sync.write();
-            b[2 * k] = if tu.is_none() { u * (1.0 - a0) - a1 * v } else { (t0 - a1 * v) - a0 * u };
-            b[2 * k + 1] = t1 - (a2 * u + a3 * v);
+            *a_sync.at(4 * k) = a0;
+            *a_sync.at(4 * k + 1) = a1;
+            *a_sync.at(4 * k + 2) = a2;
+            *a_sync.at(4 * k + 3) = a3;
+            *b_sync.at(2 * k) = if tu.is_none() { u * (1.0 - a0) - a1 * v } else { (t0 - a1 * v) - a0 * u };
+            *b_sync.at(2 * k + 1) = t1 - (a2 * u + a3 * v);
         }
     });
     (a, b)
@@ -192,14 +188,13 @@ fn apply_prefilter(uv: &mut [f32], saturation: &[f32], a: &[f32], b: &[f32], sat
     lx_par::par_index(pixels, 1_024, |k| {
         // SAFETY: each pixel reads and writes its own UV pair.
         unsafe {
-            let uv = uv_sync.write();
-            let u = uv[2 * k];
-            let v = uv[2 * k + 1];
+            let u = *uv_sync.at(2 * k);
+            let v = *uv_sync.at(2 * k + 1);
             let delta0 = ((a[4 * k] * u + b[2 * k]) - u) + a[4 * k + 1] * v;
             let delta1 = ((a[4 * k + 2] * u + b[2 * k + 1]) + a[4 * k + 3] * v) - v;
             let w = satweight(weights, saturation[k] - sat_shift);
-            uv[2 * k] = delta0 * w + u;
-            uv[2 * k + 1] = delta1 * w + v;
+            *uv_sync.at(2 * k) = delta0 * w + u;
+            *uv_sync.at(2 * k + 1) = delta1 * w + v;
         }
     });
 }
@@ -259,8 +254,8 @@ pub fn guide(
         let gradient_weight = 1.0 - clip01(gradients[k]);
         // SAFETY: each pixel writes its own saturation-correction lane and brightness lane.
         unsafe {
-            corr_sync.write()[2 * k + 1] = 1.0 + cv0 * satweight(weights, saturation[k] - sat_shift);
-            b_sync.write()[k] = (cv1 * gradient_weight) * satweight(weights, saturation[k] - bright_shift);
+            *corr_sync.at(2 * k + 1) = 1.0 + cv0 * satweight(weights, saturation[k] - sat_shift);
+            *b_sync.at(k) = (cv1 * gradient_weight) * satweight(weights, saturation[k] - bright_shift);
         }
     });
 }
@@ -277,11 +272,10 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             let sat = ds_corr[2 * k + 1];
             // SAFETY: each pixel writes a disjoint 4-wide correlation slot.
             unsafe {
-                let corr = corr_sync.write();
-                corr[4 * k] = u * sat;
-                corr[4 * k + 1] = v * sat;
-                corr[4 * k + 2] = u * ds_b[k];
-                corr[4 * k + 3] = v * ds_b[k];
+                *corr_sync.at(4 * k) = u * sat;
+                *corr_sync.at(4 * k + 1) = v * sat;
+                *corr_sync.at(4 * k + 2) = u * ds_b[k];
+                *corr_sync.at(4 * k + 3) = v * ds_b[k];
             }
         });
     }
@@ -298,11 +292,10 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
         let sat = ds_corr[2 * k + 1];
         // SAFETY: each pixel updates a disjoint 4-wide correlation slot.
         unsafe {
-            let corr = corr_sync.write();
-            corr[4 * k] -= u * sat;
-            corr[4 * k + 1] -= v * sat;
-            corr[4 * k + 2] -= u * ds_b[k];
-            corr[4 * k + 3] -= v * ds_b[k];
+            *corr_sync.at(4 * k) -= u * sat;
+            *corr_sync.at(4 * k + 1) -= v * sat;
+            *corr_sync.at(4 * k + 2) -= u * ds_b[k];
+            *corr_sync.at(4 * k + 3) -= v * ds_b[k];
         }
     });
     let mut t_sat = vec![0.0f32; pixels];
@@ -310,7 +303,7 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
     lx_par::par_index(pixels, 1_024, |k| {
         // SAFETY: each pixel writes its own saturation target.
         unsafe {
-            t_sync.write()[k] = ds_corr[2 * k + 1];
+            *t_sync.at(k) = ds_corr[2 * k + 1];
         }
     });
     let (mut a, mut b) = solve_ab(&cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps);

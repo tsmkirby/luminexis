@@ -14,44 +14,22 @@ pub(super) struct Document {
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
     presence_preview: raw_prefix::PresencePreview,
-    req_tx: Option<std::sync::mpsc::Sender<super::Req>>,
-    resident_photo: Option<Arc<PhotoFrame>>,
 }
 
 impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let source = Arc::new(open_source(path)?);
+        Self::from_source(source)
+    }
+
+    fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
         Ok(Self {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             presence_preview: Default::default(),
-            req_tx: None, resident_photo: None,
         })
-    }
-
-    pub fn set_req_tx(&mut self, tx: std::sync::mpsc::Sender<super::Req>) {
-        self.req_tx = Some(tx);
-    }
-
-    pub fn fill_resident_linear(&mut self, gpu: Option<&mut native_gpu::PreparedGpu>) {
-        let Some(photo) = self.resident_photo.clone() else { return };
-        let Some(fill) = photo.gpu_fill() else { return };
-        if photo.has_linear() {
-            fill.finish(Ok(()));
-            return;
-        }
-        if !fill.take_request() {
-            return;
-        }
-        let result = (|| {
-            let gpu = gpu.ok_or_else(|| "GPU pipe is not ready for linear fill".to_string())?;
-            let image = gpu.pipe.read_native_linear_rec2020().map_err(|error| error.to_string())?;
-            photo.store_linear(Arc::new(image));
-            Ok(())
-        })();
-        fill.finish(result);
     }
 
     pub fn cache_counts(&self) -> (u64, u64, u64) {
@@ -231,6 +209,10 @@ impl Document {
             }
             log_cpu_fallback("Fit readback Presence", "Presence GPU path unavailable");
         }
+        if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
+            // The GPU history alone omits raster-only overlays on advice tiles.
+            return self.frame(state, q, lut, fit);
+        }
         if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
             let frame = Self::encode_vulkan(photo, q, lut, start);
             return Ok(self.stamp_cache(frame));
@@ -262,7 +244,7 @@ impl Document {
             }
             log_cpu_fallback("Fit Presence", "Presence GPU path unavailable");
         }
-        let overlay = !crate::masks::native::needed(&state.mask_layers)
+        let overlay = !self.uses_mask_history(state)?
             && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
         if overlay {
             let start = Instant::now();
@@ -300,17 +282,14 @@ impl Document {
                 && !crate::masks::has_defringe(state);
             if resident_live {
                 if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
-                    match Self::present_native_resident(gpu, photo.clone(), q, start) {
-                        Ok(frame) => {
-                            self.resident_photo = Some(photo);
-                            return Ok(self.stamp_cache(frame));
-                        }
+                    match Self::present_native_resident(gpu, photo, q, start) {
+                        Ok(frame) => return Ok(self.stamp_cache(frame)),
                         Err(error) => log_cpu_fallback("Fit resident presentation", &error),
                     }
                 }
             }
             if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
-                if crate::library_viewport::has_shared_device() {
+                if !crate::masks::has_defringe(state) && crate::library_viewport::has_shared_device() {
                     match Self::present_native_resident(gpu, photo.clone(), q, start) {
                         Ok(frame) => return Ok(self.stamp_cache(frame)),
                         Err(error) => log_cpu_fallback("Fit resident presentation", &error),
@@ -344,7 +323,9 @@ impl Document {
         gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
         let texture = gpu.pipe.display_texture().map_err(|error| error.to_string())?;
         crate::library_viewport::check_shared_device()?;
-        let hash = if photo.gpu_fill().is_some() {
+        let resident = photo.is_resident();
+        let bytes = u64::from(photo.w) * u64::from(photo.h) * 16;
+        let hash = if resident {
             gpu.pipe.display_hash().map_err(|error| error.to_string())?
         } else {
             super::fnv(&photo.linear().data)
@@ -356,6 +337,8 @@ impl Document {
             render_ms, hash, photo,
             info: FrameInfo {
                 path: RenderPath::Native, render_ms, gpu: true, readback_bytes: 0,
+                hash_readback_bytes: if resident { 8 } else { 0 },
+                linear_snapshot_bytes: if resident { bytes } else { 0 },
                 ..FrameInfo::default()
             },
         })
@@ -399,6 +382,18 @@ impl Document {
     ) -> Result<Arc<PhotoFrame>, String> {
         if lx_semantic::presence::active(state) {
             return self.presence_full(gpu.map(|gpu| &mut gpu.pipe), state);
+        }
+        if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
+            let mut global = state.clone();
+            global.mask_layers.clear();
+            if let Some(photo) = self.vulkan(gpu, &global, None)? {
+                let source = photo.linear();
+                let image = crate::masks::apply_cached(
+                    &source, &state.mask_layers, 1.0, &mut Default::default(),
+                )?;
+                return Ok(Arc::new(PhotoFrame::native(image, Some(source))));
+            }
+            return self.full(state);
         }
         match self.vulkan(gpu, state, None)? {
             Some(photo) => Ok(photo),
@@ -476,6 +471,7 @@ impl Document {
                 &mut gpu.pipe, &self.source, &history, fit.map(|(w, h)| [w, h]), display,
             ) {
                 Ok(image) => Arc::new(PhotoFrame::native_shared(image, None)),
+                Err(_) if lx_pipe::cancel::superseded_here() => return Err("superseded".into()),
                 Err(_) => Arc::new(PhotoFrame::native(
                     raw_prefix::render_stock_cached(
                         &mut self.stock_cache, &self.source, &history, fit.map(|(w, h)| [w, h]),
@@ -491,12 +487,12 @@ impl Document {
                 None,
             ))
         };
-        Ok((photo, DetailRegion { norm: [cx, cy, cw - cx, ch - cy], visible }))
+        Ok((photo, DetailRegion { norm: [cx, cy, cw - cx, ch - cy], visible, extent: [full_w, full_h] }))
     }
 
     fn try_gpu_export_linear(
         &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
-    ) -> Result<Option<Arc<PhotoFrame>>, String> {
+    ) -> Result<Option<Arc<ImageF32>>, String> {
         if lx_semantic::presence::active(state) {
             log_cpu_fallback("Export", "Presence stays on the CPU export path");
             return Ok(None);
@@ -541,13 +537,10 @@ impl Document {
         match rendered {
             Ok(image) => {
                 eprintln!("Native Export: backend=gpu {}x{}", image.w, image.h);
-                Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
+                Ok(Some(image))
             }
             Err(error) => {
                 let reason = crate::errors::readable_gpu(&error);
-                if reason.contains("superseded") {
-                    return Err("superseded".into());
-                }
                 log_cpu_fallback("Export", &reason);
                 Ok(None)
             }
@@ -640,7 +633,6 @@ impl Document {
         if lx_semantic::presence::active(state) {
             return Ok(None);
         }
-        let Some(tx) = self.req_tx.clone() else { return Ok(None) };
         let masked = self.uses_mask_history(state)?;
         self.applier.apply_history(&mut self.history, state)?;
         let bounds = fit.map(|(w, h)| [w, h]);
@@ -653,7 +645,24 @@ impl Document {
         match self.gpu_cache.render_resident_display(
             &mut gpu.pipe, &self.source, &history, bounds, masked, display,
         ) {
-            Ok((w, h)) => Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, tx)))),
+            Ok((w, h)) => {
+                let read = gpu.pipe.snapshot_native_linear().map_err(|error| error.to_string())?;
+                let source = self.source.clone();
+                let state = state.clone();
+                Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
+                    match read() {
+                        Ok(image) => Arc::new(image),
+                        Err(error) => {
+                            log_cpu_fallback("Fit sampling", &error.to_string());
+                            // Sampling an already displayed frame is independent of a newer walk.
+                            let _recovery = lx_pipe::cancel::Generation::default().begin();
+                            Self::from_source(source).and_then(|mut doc| doc.render(&state, fit, false))
+                                .map(|photo| photo.linear())
+                                .expect("CPU recovery after device loss")
+                        }
+                    }
+                }))))
+            }
             Err(error) => {
                 let reason = crate::errors::readable_gpu(&error);
                 if reason.contains("superseded") {
@@ -697,12 +706,17 @@ impl Document {
         };
         match rendered {
             Ok(image) => {
-                let photo = PhotoFrame::native_shared(image, None);
                 if crate::masks::has_defringe(state) {
-                    let linear = photo.linear();
-                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(linear), state)?)))
+                    if masked {
+                        // Native history already applied these layers.
+                        let corrected = crate::masks::apply_defringe(
+                            &image, state, self.scale(&image), &mut Default::default(),
+                        )?;
+                        return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(image)))));
+                    }
+                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(image), state)?)))
                 } else {
-                    Ok(Some(Arc::new(photo)))
+                    Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
                 }
             }
             Err(error) => {
@@ -761,15 +775,13 @@ impl Document {
         let state = exported.as_ref().unwrap_or(&baseline);
         let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
-        let overlay = !crate::masks::native::needed(&state.mask_layers)
-            && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
+        let overlay = !masked && crate::masks::active(&state.mask_layers);
         if sharpened || crate::masks::has_defringe(state) || overlay {
             if !crate::masks::has_defringe(state) {
                 if overlay {
                     let mut global = state.clone();
                     global.mask_layers.clear();
-                    if let Some(photo) = self.try_gpu_export_linear(&global, gpu)? {
-                        let source = photo.linear();
+                    if let Some(source) = self.try_gpu_export_linear(&global, gpu)? {
                         let mut coverage = crate::masks::CoverageCache::default();
                         let image = crate::masks::apply_cached(
                             &source, &state.mask_layers, 1.0, &mut coverage,
@@ -778,17 +790,17 @@ impl Document {
                             image, settings, None, &Default::default(),
                         );
                     }
-                } else if let Some(photo) = self.try_gpu_export_linear(state, gpu)? {
+                } else if let Some(image) = self.try_gpu_export_linear(state, gpu)? {
                     return crate::export::finish_linear_rec2020(
-                        Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+                        Arc::unwrap_or_clone(image), settings, None, &Default::default(),
                     );
                 }
             } else {
                 log_cpu_fallback("Export", "defringe stays on the CPU export path");
             }
-            let photo = self.render(state, None, true)?;
+            let image = self.render(state, None, true)?.linear();
             return crate::export::finish_linear_rec2020(
-                Arc::unwrap_or_clone(photo.linear()), settings, None, &Default::default(),
+                Arc::unwrap_or_clone(image), settings, None, &Default::default(),
             );
         }
         self.applier.apply_history(&mut self.history, state)?;

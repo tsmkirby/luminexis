@@ -565,7 +565,8 @@ fn render(
     }
     let mut resume_stage = None;
     if presence.is_none() {
-        if let Some(cache) = cache.as_deref() {
+        if let Some(cache) = cache.as_deref_mut() {
+            let mut current = Vec::new();
             for instance in history.order().entries() {
                 if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
                     continue;
@@ -574,10 +575,13 @@ fn render(
                     continue;
                 }
                 let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                current.push(hash);
                 if let Some(frame) = cache.cached_stage(hash) {
                     resume_stage = Some((instance.clone(), frame));
                 }
             }
+            // A drag can create hundreds of distinct hashes for a single stage.
+            cache.retain_stages(&current);
         }
     }
     let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone());
@@ -893,7 +897,7 @@ fn render(
                     }) {
                         return Err("native export did not reach finalscale before colorout".into());
                     }
-                    return ImageF32::new(width as u32, height as u32, 4, src.as_ref().clone())
+                    return ImageF32::new(width as u32, height as u32, 4, Arc::unwrap_or_clone(src))
                         .map(Arc::new)
                         .map_err(|error| error.to_string());
                 }
