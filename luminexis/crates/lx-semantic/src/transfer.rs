@@ -51,13 +51,14 @@ impl Group {
     }
 }
 
+/// Crop and masks belong to one photo, so a batch copies them only when ticked
+/// (LUMINEXIS_README.md, batch sync defaults).
 pub const DEFAULT_GROUPS: u16 = Group::Light.bit()
     | Group::TonePresence.bit()
     | Group::Colour.bit()
     | Group::Detail.bit()
     | Group::Optics.bit()
-    | Group::Rendering.bit()
-    | Group::CropGeometry.bit();
+    | Group::Rendering.bit();
 
 impl SemanticState {
     pub fn same_transfer_bases(&self, other: &Self) -> bool {
@@ -285,7 +286,7 @@ fn presence_controls_travel_with_tone_and_presence() {
 fn crop_and_geometry_is_available_and_transfers() {
     use geometry::{Aspect, Edit};
     assert!(Group::CropGeometry.available());
-    assert_ne!(DEFAULT_GROUPS & Group::CropGeometry.bit(), 0);
+    assert_eq!(DEFAULT_GROUPS & Group::CropGeometry.bit(), 0);
     let mut edit = Edit::default();
     edit.set_crop([0.125, 0.25, 0.875, 0.75]);
     edit.aspect = Aspect::FourFive;
@@ -306,10 +307,10 @@ fn crop_and_geometry_is_available_and_transfers() {
     moved.set_geometry(turned);
     let mut destination = SemanticState::default();
     destination.set_geometry(edit);
-    destination.transfer_from(&moved, DEFAULT_GROUPS, Some(&before));
+    destination.transfer_from(&moved, Group::CropGeometry.bit(), Some(&before));
     assert_eq!(destination.geometry(), turned);
     let unchanged = destination.clone();
-    destination.transfer_from(&before, DEFAULT_GROUPS, Some(&before));
+    destination.transfer_from(&before, Group::CropGeometry.bit(), Some(&before));
     assert_eq!(destination.geometry(), unchanged.geometry());
 }
 
