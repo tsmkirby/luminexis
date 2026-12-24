@@ -190,7 +190,9 @@ pub(crate) fn offscreen_core() -> Result<(wgpu::Instance, lx_pipe::gpu::Core), S
 pub(crate) fn poll_shared_device() -> Result<(), String> {
     if let Some(gpu) = GUI_DEVICE.get() {
         gpu.check()?;
-        gpu.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
+            gpu.fault.lock().unwrap().get_or_insert_with(|| error.to_string());
+        }
         gpu.check()?;
     }
     Ok(())

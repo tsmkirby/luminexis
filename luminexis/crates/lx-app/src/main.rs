@@ -123,8 +123,17 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     {
         let c = ctrl.clone();
         let weak = ui.as_weak();
+        let mut last_redraw = std::time::Instant::now();
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
             c.pump();
+            // PreventDefault bypasses WinitWindowAdapter::draw, including
+            // its pending-redraw reset. Drive the native window directly.
+            if last_redraw.elapsed() >= Duration::from_millis(33) {
+                last_redraw = std::time::Instant::now();
+                if lx_app::software_present::loss_latched() && let Some(ui) = weak.upgrade() {
+                    ui.window().with_winit_window(|window| window.request_redraw());
+                }
+            }
             if close_after_import.get()
                 && weak.upgrade().is_some_and(|ui| !ui.global::<ImportState>().get_working())
             {
@@ -139,8 +148,15 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let mut control = false;
     let mut phased_scroll = false;
     let mut menu_input = lx_app::WinitMenuInput::default();
+    let mut software = lx_app::software_present::SoftwarePaint::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        if matches!(event, WindowEvent::RedrawRequested) && lx_app::software_present::lost() {
+            if let Err(error) = software.present(&ui) {
+                eprintln!("Software presentation failed: {error}");
+            }
+            return EventResult::PreventDefault;
+        }
         if let WindowEvent::DroppedFile(path) = event {
             if let Some(path) = path.to_str() {
                 ui.global::<ImportState>().invoke_drop_path(path.into());

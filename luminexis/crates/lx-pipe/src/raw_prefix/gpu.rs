@@ -197,6 +197,26 @@ impl NativeGpuSourceCache {
         }
     }
 
+    // A full-width band begins on both the RCD and capture tile grids.
+    // Neighbouring bands overlap by two halos. Only publish their interiors.
+    fn render_bands(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        display: NativeGpuDisplay, w: u32, h: u32,
+    ) -> Result<ImageF32, String> {
+        let stride = w as usize * 4;
+        let mut data = Vec::with_capacity(stride * h as usize);
+        for (y, height, first, rows) in sensor_bands(h) {
+            crate::cancel::check()?;
+            let band = self.render_window(pipe, source, history, [0, y, w, height], display)?;
+            if (band.w, band.h, band.channels) != (w, height, 4) {
+                return Err("unexpected native band extent".into());
+            }
+            data.extend_from_slice(&band.data[first as usize * stride..(first + rows) as usize * stride]);
+            pipe.memory_trace("band", (data.len() + band.data.len()) * 4);
+        }
+        ImageF32::new(w, h, 4, data).map_err(|e| e.to_string())
+    }
+
     /// A 1:1 sensor window, including the caller's processing halo.
     pub fn render_window(
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
@@ -295,6 +315,7 @@ impl NativeGpuSourceCache {
         }
         self.camera_renders = pipe.native_camera_renders();
         let size = pipe.native_frame_size().map_err(|error| error.to_string())?;
+        pipe.memory_trace("resident", 0);
         Ok(size)
     }
 
@@ -331,6 +352,20 @@ impl NativeGpuSourceCache {
                     }
                 }
                 pipe.set_native_stage_trace(None);
+                let [l, t, r, b] = source.input.crop;
+                let (w, h) = (source.input.width - l - r, source.input.height - t - b);
+                if u64::from(w) * u64::from(h) > 16_000_000 && !gpu_masks
+                    && display.scale == NativeGpuDisplay::PHOTO_SCALE
+                    && history.active_forms().is_empty() && super::supports_detail_window(source, history)
+                    && key.modules.iter().all(|row| !row.enabled || row.blend.is_empty() || row.blend.get(..4) == Some(&[0; 4]))
+                {
+                    if std::env::var_os("LX_PIPE_MEMORY").is_some() {
+                        eprintln!("native full render {w}x{h}: sensor bands");
+                    }
+                    let image = Arc::new(self.render_bands(pipe, source, history, display, w, h)?);
+                    self.full = Some((key, Arc::downgrade(&image)));
+                    return Ok(image);
+                }
                 let uploaded = self.mosaic.is_none();
                 let image = Arc::new(render_gpu_with_mosaic(
                     pipe, source, history, None, Some(&mut self.mosaic), gpu_masks, display, true,
@@ -745,6 +780,12 @@ fn prepare_gpu_with_mosaic(
         roi_key(cache_hash(history, fit, |op| through_crop(op) || op == "colorin")?),
         u64::from(gpu_masks),
     );
+    let sensor_key = if mosaic.is_some() && input.filters != 9 && highlights_params.mode == highlights::mode::OPPOSED
+        && demo.demosaicing_method == demosaic::method::RCD
+    {
+        Some(super::hash::mix_u64(cache_hash(history, None, |op|
+            matches!(op, "rawprepare" | "temperature" | "highlights"))?, source.cache_id))
+    } else { None };
     let reuse = mosaic.as_ref().and_then(|buffer| buffer.as_ref()).is_some()
         && pipe.native_source_ready()
         && pipe.native_camera_key() == camera_key;
@@ -767,6 +808,7 @@ fn prepare_gpu_with_mosaic(
         )
         .map_err(map_error)?;
     }
+    pipe.set_sensor_key(sensor_key);
     pipe.set_native_cache_keys(camera_key, prefix_key);
     let _ = pipe.set_native_denoiseprofile(None);
     let _ = pipe.set_native_rotatepixels(None);
@@ -1003,4 +1045,32 @@ fn commit_denoise(
             processed_maximum,
         },
     ))
+}
+
+// lcm(92, 32) = 736. Keep at least one complete RCD tile and
+// one capture block on both sides of a seam.
+fn sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+    const STEP: u32 = 1472;
+    const HALO: u32 = 160;
+    (0..h).step_by(STEP as usize).filter_map(move |y| {
+        let first = if y == 0 { 0 } else { HALO };
+        let end = (y + STEP + HALO).min(h);
+        let height = (end + HALO).min(h) - y;
+        (y + first < end).then(|| (y, height, first, end - y - first))
+    })
+}
+
+#[test]
+fn sensor_bands_partition_every_row_with_phase_and_halo() {
+    for h in [1, 1472, 1473, 1632, 1633, 4032, 5520, 10000] {
+        let mut next = 0;
+        for (y, height, first, rows) in sensor_bands(h) {
+            assert_eq!((y % 92, y % 32), (0, 0));
+            assert_eq!(y + first, next);
+            assert!(y == 0 || first >= 144);
+            assert!(y + height == h || height >= first + rows + 144);
+            next += rows;
+        }
+        assert_eq!(next, h);
+    }
 }

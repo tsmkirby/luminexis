@@ -1105,6 +1105,7 @@ impl Controller {
         i.last_sent = Some(st.clone());
         drop(i);
         self.worker.edits.bump();
+        if full { self.worker.commits.bump(); }
         self.worker.detail.bump();
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
         if full { self.recompute_mixer_auto(); }
@@ -1528,6 +1529,11 @@ impl Controller {
             self.refresh_instruments();
         }
         self.inner.borrow_mut().last_frame_info.ui_ms = ui_start.elapsed().as_secs_f64() * 1e3;
+        if std::env::var_os("LX_FIT_TIMELINE").is_some() {
+            let info = self.last_frame_info();
+            eprintln!("fit-ui rev={rev} input_ms={ms:?} render_ms={:.2} handoff_ms={:.2} ui_ms={:.2}",
+                f.render_ms, info.image_handoff_ms, info.ui_ms);
+        }
         self.log_line(&format!(
             "rev={rev} {} {}x{} path={} prefix_taps={} prefix_uploads={} input_to_image_ms={} render_ms={:.1}",
             if full { "full" } else { "interactive" },

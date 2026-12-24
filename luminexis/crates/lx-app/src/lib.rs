@@ -17,6 +17,7 @@ pub mod edit;
 mod edit_storage;
 pub mod export;
 pub mod headless;
+pub mod software_present;
 mod instruments;
 mod masks;
 mod menu_input;

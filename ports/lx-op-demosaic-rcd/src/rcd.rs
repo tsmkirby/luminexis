@@ -946,6 +946,7 @@ fn rcd_demosaic_tiled(
     filters: u32,
     scaler: f32,
 ) {
+    let timing = std::env::var_os("LX_RCD_TIMELINE").map(|_| std::time::Instant::now());
     demosaic_ppg(out, input, width, height, filters, 0.0, BORDER as i32);
     // rcd.c:127-128: below two borders the PPG result is the whole answer.
     if width < 2 * BORDER || height < 2 * BORDER {
@@ -1003,20 +1004,34 @@ fn rcd_demosaic_tiled(
         }
     }
     let workers = lx_par::threads().min(jobs.len());
-    let queue = std::sync::Mutex::new(jobs);
-    lx_par::par_index(workers, 1, |_| {
+    // Partition the flattened grid statically as in rcd.c:149. Keep each
+    // stripe owned by exactly one batch and allocate one scratch per batch.
+    let count = jobs.len();
+    let mut tail = jobs.as_mut_slice();
+    let mut batches = Vec::with_capacity(workers);
+    for index in 0..workers {
+        let size = count / workers + usize::from(index < count % workers);
+        let (batch, rest) = tail.split_at_mut(size);
+        batches.push(batch);
+        tail = rest;
+    }
+    let setup = timing.map(|start| start.elapsed());
+    lx_par::par_bands_mut(&mut batches, 1, 1, |_, batch| {
         let mut s = Scratch::new();
-        loop {
-            let job = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-            let Some((tv, columns, left, mut rows)) = job else { break };
-            for th in columns {
+        for (tv, columns, left, rows) in batch.iter_mut().flat_map(|b| b.iter_mut()) {
+            let (tv, left) = (*tv, *left);
+            for th in columns.clone() {
                 run_tile(
-                    &mut s, &mut rows, bands[tv].0, left, input, width, height, filters,
+                    &mut s, rows, bands[tv].0, left, input, width, height, filters,
                     scaler, revscaler, tv, th, num_vertical, num_horizontal, NoTrace, kernel,
                 );
             }
         }
     });
+    if let (Some(start), Some(setup)) = (timing, setup) {
+        eprintln!("RCD {width}x{height} workers={workers} groups={count} simd={} border+setup={setup:?} tiles={:?}",
+                  kernel.is_some(), start.elapsed() - setup);
+    }
 }
 
 /// One tile of `rcd_demosaic`.

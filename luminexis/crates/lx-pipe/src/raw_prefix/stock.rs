@@ -424,7 +424,7 @@ fn render(
                 }
                 camera
             };
-            if let Some(cache) = cache.as_mut() {
+            if window.is_none() && let Some(cache) = cache.as_mut() {
                 cache.store_camera(history, fit_key, camera.clone())?;
                 cache.store_dimensions(dimensions);
             }

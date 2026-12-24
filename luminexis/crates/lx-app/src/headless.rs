@@ -178,6 +178,7 @@ pub struct GpuHeadless {
     pub ctrl: Rc<Controller>,
     pub core: lx_pipe::gpu::Core,
     window: Rc<GpuWindow>,
+    software: RefCell<crate::software_present::SoftwarePaint>,
     output: slint::wgpu_30::wgpu::Texture,
     menu_alt: RefCell<AltTap<slint::SharedString, PointerEventButton>>,
 }
@@ -256,7 +257,7 @@ impl GpuHeadless {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        Ok(Self { ui, ctrl, core, window, output, menu_alt: RefCell::new(AltTap::new()) })
+        Ok(Self { ui, ctrl, core, window, output, software: Default::default(), menu_alt: RefCell::new(AltTap::new()) })
     }
 
     pub fn load_and_wait(&self, raw: &Path, timeout: Duration) -> Result<(), String> {
@@ -301,12 +302,21 @@ impl GpuHeadless {
         probe();
         let layout_probe = start.elapsed();
         let start = Instant::now();
-        self.window.renderer.render_to_texture(&self.output).map_err(|e| e.to_string())?;
-        let render_and_submit = start.elapsed();
-        let start = Instant::now();
-        self.core.wait();
-        let completion_wait = start.elapsed();
-        crate::library_viewport::check_shared_device()?;
+        let mut completion_wait = Duration::ZERO;
+        if !crate::software_present::lost() {
+            let result = self.window.renderer.render_to_texture(&self.output);
+            if crate::library_viewport::check_shared_device().is_ok() {
+                result.map_err(|e| e.to_string())?;
+                let wait = Instant::now();
+                self.core.wait();
+                completion_wait = wait.elapsed();
+            }
+        }
+        if crate::library_viewport::check_shared_device().is_err() {
+            let (w, h) = self.window.size.get();
+            self.software.borrow_mut().draw(&self.ui, w as usize, h as usize);
+        }
+        let render_and_submit = start.elapsed().saturating_sub(completion_wait);
         Ok(GpuPaintTiming { timers, layout_probe, render_and_submit, completion_wait })
     }
 }
@@ -321,6 +331,9 @@ impl GpuHeadless {
     /// Capture a completed frame so callers can save it without repainting.
     pub fn capture_rgb(&self) -> Result<Vec<u8>, String> {
         self.repaint()?;
+        if crate::library_viewport::check_shared_device().is_err() {
+            return Ok(self.software.borrow().pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect());
+        }
         let rgba = crate::loupe::readback(&self.core, &self.output)?;
         Ok(rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
     }

@@ -19,6 +19,9 @@ local-defringe = []
 map-workspace = []
 
 [dependencies]
+# Same versions already used by Slint Winit. The renderer adapter hook is version-specific.
+i-slint-core = { version = "=1.19.1", default-features = false }
+softbuffer = { version = "0.4.8", default-features = false }
 lx-library = { path = "../lx-library" }
 lx-exiv2 = { path = "../../../ports/lx-exiv2" }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }

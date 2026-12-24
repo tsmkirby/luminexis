@@ -154,7 +154,8 @@ fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cac
     if let Some(cache) = &cache {
         core.pipeline_cache = Some(cache.gpu.clone());
     }
-    let pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+    let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+    pipe.set_memory_budget(3 << 30);
     Ok((pipe, cache))
 }
 

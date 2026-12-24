@@ -232,7 +232,19 @@ pub fn commit_params(p: &Params, profile: &WorkProfile) -> Committed {
     let input_matrix = gamut_input_matrix(profile.matrix_in);
     let gamut_lut = match p.saturation_formula {
         SaturationFormula::JzAzBz => jzazbz_build_gamut_lut(input_matrix),
-        SaturationFormula::DtUcs => ucs_22_build_gamut_lut(input_matrix),
+        SaturationFormula::DtUcs => {
+            // The 25,600 samples depend on the input matrix alone. Retain
+            // only the shipped profile and leave custom matrices uncached.
+            static REC2020: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+            let standard = WorkProfile::linear_rec2020().matrix_in;
+            if profile.matrix_in.iter().flatten().zip(standard.iter().flatten())
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+            {
+                REC2020.get_or_init(|| ucs_22_build_gamut_lut(input_matrix)).clone()
+            } else {
+                ucs_22_build_gamut_lut(input_matrix)
+            }
+        },
     };
     Committed {
         global,
@@ -275,6 +287,7 @@ struct Pipe<'a> {
     /// Default Develop drags leave vibrance at 0 and, off the contrast slider,
     /// leave contrast and midtone Y at 1. Those `powf` calls are identities on
     /// this CRT (`powf(x, 1) == x`, `powf(x, 0) == 1` for finite `x > 0`).
+    masks_idle: bool,
     vibrance_idle: bool,
     contrast_one: bool,
     midtones_y_one: bool,
@@ -300,6 +313,10 @@ fn pipe_from<'a>(committed: &'a Committed, profile: &WorkProfile) -> Pipe<'a> {
         hue_r11: committed.hue_angle.cos(),
         l_white: y_to_dt_ucs_l_star(committed.white_fulcrum),
         gamut,
+        masks_idle: committed.shadows[..3] == [1.0; 3]
+            && committed.highlights[..3] == [1.0; 3]
+            && committed.chroma == [0.0; 4] && committed.saturation == [0.0; 4]
+            && committed.brilliance == [0.0; 4],
         vibrance_idle: committed.vibrance == 0.0,
         contrast_one: committed.contrast == 1.0,
         midtones_y_one: committed.midtones_y == 1.0,
@@ -318,13 +335,14 @@ fn pixel_front(px: Pix, pipe: &Pipe<'_>) -> Front {
     let mut ych = yrg_to_ych(yrg);
     ych[0] = maxf(ych[0], 0.0);
 
-    let (opacities, opacities_comp) = opacity_masks(
-        ych[0].powf(MASK_GAMMA),
-        d.shadows_weight,
-        d.highlights_weight,
-        d.midtones_weight,
-        d.mask_grey_fulcrum,
-    );
+    // A global-only edit has no zone-weighted terms. For alpha and
+    // beta in [0,1], (1-a)+a rounds to 1 at the neutral gains.
+    let (opacities, opacities_comp) = if pipe.masks_idle {
+        ([0.0; 4], [1.0; 4])
+    } else {
+        opacity_masks(ych[0].powf(MASK_GAMMA), d.shadows_weight, d.highlights_weight,
+            d.midtones_weight, d.mask_grey_fulcrum)
+    };
 
     let cos_h = ych[2];
     let sin_h = ych[3];
@@ -630,5 +648,23 @@ pub fn profile_stages(input: &[f32], w: usize, h: usize, params: &Params, profil
         yrg_grade_ms: yrg * 1e3,
         perceptual_ms: perceptual * 1e3,
         project_ms: project * 1e3,
+    }
+}
+
+#[test]
+fn global_sliders_match_explicit_zone_masks() {
+    let profile = WorkProfile::linear_rec2020();
+    for (contrast, saturation_global) in [(0.2, 0.0), (0.0, -0.35)] {
+        let params = Params { contrast, saturation_global, ..Default::default() };
+        let committed = commit_params(&params, &profile);
+        let fast = pipe_from(&committed, &profile);
+        let mut reference = pipe_from(&committed, &profile);
+        reference.masks_idle = false;
+        for i in 0..1024 {
+            let x = i as f32 / 511.0;
+            let px = [x, 1.0 - x, x * x, 1.0];
+            assert_eq!(process_pixel(px, &fast).map(f32::to_bits),
+                       process_pixel(px, &reference).map(f32::to_bits));
+        }
     }
 }

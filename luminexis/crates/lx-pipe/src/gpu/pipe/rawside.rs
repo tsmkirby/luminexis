@@ -2013,6 +2013,22 @@ impl super::GpuPipe {
         out
     }
 
+    // RAW preparation, WB and RCD borders feed the next dispatch directly.
+    // Queue order protects their results. Retain explicit waits for probes,
+    // readbacks and the independently timed RCD batch watchdog.
+    pub(super) fn submit_prefix(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
+        if !self.native_running || self.native_trace.is_some()
+            || std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some()
+            || std::env::var_os("LX_PIPELINE_PROBE_STAGE_TIMINGS").is_some()
+        {
+            return self.time_encoder(f);
+        }
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        f(self, &mut encoder);
+        self.core.queue.submit([encoder.finish()]);
+        Duration::ZERO
+    }
+
     pub(in crate::gpu::pipe) fn time_encoder(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
         let wall = std::time::Instant::now();
         let mut encoder = self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2619,6 +2635,9 @@ impl super::GpuPipe {
         } else {
             let start = std::time::Instant::now();
             let src = self.pooled("native RAW source", bytes);
+            if std::env::var_os("LX_PIPE_MEMORY").is_some() {
+                eprintln!("lx-memory raw host_input={} queue_upload_aligned={bytes}", len * if packed { 2 } else { 4 });
+            }
             match input {
                 Src::F32(input) => self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input)),
                 Src::U16(input) => {
@@ -2633,6 +2652,9 @@ impl super::GpuPipe {
             }
             if let Some(buffer) = resident {
                 *buffer = Some(src.clone());
+                // The source cache now owns the lifetime, including after
+                // the graph switches documents. Report it separately.
+                self.pool.transfer_out(bytes);
                 // Flush the first transfer while the remaining graph is
                 // committed and its lazy pipelines compile on the host.
                 self.core.queue.submit([]);
@@ -2674,7 +2696,7 @@ impl super::GpuPipe {
         let pipe=self.raw.rp.clone();
         let group=bind_n(&self.core.device,&pipe.layout,&[src,&a,&self.raw.rp_params,&self.raw.gain]);
         let (nx,ny)=grid32(width,height);
-        let t1=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let t1=self.submit_prefix(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
         self.trace_native_stage("rawprepare", &a, [width, height, width, 1])?;
         let tp=tp_params(width,height,width,u32::from(filters == 9),[0,0],filters,state.temperature.coeffs);
         self.core.queue.write_buffer(&self.raw.tp_params,0,bytemuck::bytes_of(&tp));
@@ -2683,7 +2705,7 @@ impl super::GpuPipe {
         }
         let pipe=self.raw.tp.clone();
         let group=bind_n(&self.core.device,&pipe.layout,&[&a,&b,&self.raw.tp_params,&self.raw.xt]);
-        let t2=self.time_encoder(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let t2=self.submit_prefix(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
         self.trace_native_stage("temperature", &b, [width, height, width, 1])?;
         let geom=&state.highlights;
         let profile = std::env::var_os("LX_PIPELINE_PROBE_STAGE_TIMINGS").is_some();

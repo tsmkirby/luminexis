@@ -40,17 +40,34 @@ pub(super) fn render_default(
         .map_err(|e| e.to_string())?;
     let len = camera.pixels.len();
     let mut allocate = || super::super::overwrite_buffer(spare, len);
-    let (mut lab, mut mixed, mut mapped, mut output) = (allocate(), allocate(), allocate(), allocate());
+    // A detail or one-shot full render never resumes an intermediate stage.
+    // Keep its three checkpoint planes in worker scratch only.
+    let transient = cache.window.is_some();
+    let mut checkpoint = || if transient { Vec::new() } else { allocate() };
+    let (mut lab, mut mixed, mut mapped) = (checkpoint(), checkpoint(), checkpoint());
+    let mut output = allocate();
+    if std::env::var_os("LX_PIPE_MEMORY").is_some() {
+        eprintln!("lx-memory stock camera={} checkpoints={} output={} transient={transient}",
+            camera.pixels.len() * 4, (lab.len() + mixed.len() + mapped.len()) * 4, output.len() * 4);
+    }
     // 16 KiB per plane. Each operation receives a complete strip small
     // enough to stay on its current worker in the ported kernels.
-    let mut strips: Vec<_> = camera.pixels.chunks(LANES)
-        .zip(lab.chunks_mut(LANES)).zip(mixed.chunks_mut(LANES))
-        .zip(mapped.chunks_mut(LANES)).zip(output.chunks_mut(LANES)).collect();
+    let mut inputs = lab.chunks_mut(LANES).zip(mixed.chunks_mut(LANES)).zip(mapped.chunks_mut(LANES));
+    let mut strips: Vec<_> = camera.pixels.chunks(LANES).zip(output.chunks_mut(LANES))
+        .map(|(src, dst)| (src, dst, inputs.next())).collect();
     let error = std::sync::OnceLock::new();
     let cancelled = crate::cancel::strip_cancelled();
     lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
         let mut scratch = [0.0; LANES];
-        for ((((src, lab), rgb), tone), dst) in batch {
+        let mut local = if transient { vec![0.0; 3 * LANES] } else { Vec::new() };
+        for (src, dst, saved) in batch {
+            let (lab, rgb, tone) = if let Some(((lab, rgb), tone)) = saved {
+                (&mut **lab, &mut **rgb, &mut **tone)
+            } else {
+                let (lab, rest) = local.split_at_mut(src.len());
+                let (rgb, tone) = rest.split_at_mut(src.len());
+                (lab, rgb, &mut tone[..src.len()])
+            };
             if cancelled() || error.get().is_some() { return; }
             let temp = &mut scratch[..src.len()];
             if !colorin.process(src, lab, correction) {
@@ -75,6 +92,7 @@ pub(super) fn render_default(
     let roi = camera.roi;
     let (w, h) = (roi.width as u32, roi.height as u32);
     let image = Arc::new(ImageF32::new(w, h, 4, output).map_err(|e| e.to_string())?);
+    if transient { return Ok(Some(image)); }
     let mix_key = super::super::cache::stage_hash(history, fit, mix)?;
     let tone_key = super::super::cache::stage_hash(history, fit, tone)?;
     cache.store_colorin_shared(history, fit, Arc::new(lab), w, h, true, roi)?;

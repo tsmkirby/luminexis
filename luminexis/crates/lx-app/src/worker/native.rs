@@ -80,7 +80,12 @@ impl Document {
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
-        let image = if !lx_semantic::presence::active(state) && !state.geometry().changes_pixels() {
+        let image = if fit.is_none() && detail_region_eligible(state)
+            && raw_prefix::supports_detail_window(&self.source, &self.history)
+        {
+            let (w, h) = self.extent();
+            self.stock_cache.render_window(&self.source, &self.history, [0, 0, w, h])?
+        } else if !lx_semantic::presence::active(state) && !state.geometry().changes_pixels() {
             raw_prefix::render_stock_cached_shared(
                 &mut self.stock_cache, &self.source, &self.history, fit.map(|(w, h)| [w, h]),
             )?
@@ -338,6 +343,7 @@ impl Document {
                 self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
                 Err(error) => log_cpu_fallback("Fit sharpening", &error),
             }
         }

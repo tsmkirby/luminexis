@@ -271,7 +271,7 @@ impl GpuPipe {
                 this.record(encoder, &median.pipeline, &median_group, width.div_ceil(16), height.div_ceil(16), Some(0), Some(1));
             });
         }
-        self.last_twin_time = median_time + self.time_encoder(|this, encoder| {
+        self.last_twin_time = median_time + self.submit_prefix(|this, encoder| {
             this.record(
                 encoder,
                 &border.pipeline,

@@ -41,6 +41,32 @@ impl Sharpening {
         if self.amount == 0.0 && output == Output::Image {
             return image.clone();
         }
+        let (w, h) = (image.w as usize, image.h as usize);
+        let data = if w * h > 16_000_000 {
+            self.render_bands(&image.data, w, h, scale, output)
+        } else {
+            self.render_rows(&image.data, w, h, scale, output)
+        };
+        lx_core::ImageF32 { w: image.w, h: image.h, channels: 4, data }
+    }
+
+    fn render_bands(self, src: &[f32], w: usize, h: usize, scale: f32, output: Output) -> Vec<f32> {
+        // Preserve the 32-row early-stop phase and real top/bottom edges.
+        // One block covers USM, Scharr + smoothing and capture dependencies.
+        const ROWS: usize = 1024;
+        let stride = w * 4;
+        let mut out = Vec::with_capacity(src.len());
+        for y in (0..h).step_by(ROWS) {
+            let top = y.saturating_sub(capture::BLOCK);
+            let end = (y + ROWS).min(h);
+            let bottom = (end + capture::BLOCK).min(h);
+            let band = self.render_rows(&src[top * stride..bottom * stride], w, bottom - top, scale, output);
+            out.extend_from_slice(&band[(y - top) * stride..(end - top) * stride]);
+        }
+        out
+    }
+
+    fn render_rows(self, src: &[f32], w: usize, h: usize, scale: f32, output: Output) -> Vec<f32> {
         use lx_op_filmicrgb::color::LIN_REC2020;
         const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
         const KAPPA: f32 = 24389.0 / 27.0;
@@ -53,9 +79,9 @@ impl Sharpening {
         fn inverse(v: f32) -> f32 {
             if v > 6.0 / 29.0 { v * v * v } else { (116.0 * v - 16.0) / KAPPA }
         }
-        let mut lab = vec![0.0; image.data.len()];
+        let mut lab = vec![0.0; src.len()];
         lx_par::par_bands_mut(&mut lab, 4, 4096, |start, band| {
-            for (p, q) in image.data[start * 4..][..band.len()].chunks_exact(4)
+            for (p, q) in src[start * 4..][..band.len()].chunks_exact(4)
                 .zip(band.chunks_exact_mut(4))
             {
                 let xyz = matrix(&LIN_REC2020.matrix_in, p);
@@ -66,7 +92,7 @@ impl Sharpening {
                 q.copy_from_slice(&[116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z), p[3]]);
             }
         });
-        let mut data = self.render(&lab, image.w as usize, image.h as usize, scale, output, None);
+        let mut data = self.render(&lab, w, h, scale, output, None);
         lx_par::par_bands_mut(&mut data, 4, 4096, |_, band| {
             for p in band.chunks_exact_mut(4) {
                 let y = (p[0] + 16.0) / 116.0;
@@ -80,7 +106,7 @@ impl Sharpening {
                 p[..3].copy_from_slice(&rgb);
             }
         });
-        lx_core::ImageF32 { w: image.w, h: image.h, channels: 4, data }
+        data
     }
 }
 
@@ -230,25 +256,18 @@ impl Committed {
         if self.masking == 0.0 {
             return None;
         }
-        let local;
-        let gradient = match scharr {
-            Some(gradient) => gradient,
-            None => {
-                local = scharr_luminance(lab, w, h);
-                &local
-            }
-        };
         let inverse = self.mask_inverse();
-        let mut response = vec![0.0; gradient.len()];
-        lx_par::par_bands_mut(&mut response, 1, 4_096, |i0, band| {
-            for (i, dst) in band.iter_mut().enumerate() {
-                let g = gradient[i0 + i];
-                let exponent = 16.0 - inverse * g.clamp(0.0, 1.0);
-                let bits =
-                    (0x3f800000 as f32 + exponent * ((0x402df854 - 0x3f800000) as f32)) as i32;
-                *dst = 1.0 / (1.0 + f32::from_bits(bits.max(0) as u32));
-            }
-        });
+        let response = if let Some(gradient) = scharr {
+            let mut response = vec![0.0; gradient.len()];
+            lx_par::par_bands_mut(&mut response, 1, 4096, |i0, band| {
+                for (i, dst) in band.iter_mut().enumerate() {
+                    *dst = mask_response(gradient[i0 + i], inverse);
+                }
+            });
+            response
+        } else {
+            scharr_response(lab, w, h, inverse)
+        };
         let mut mask = lx_op_demosaic_xtrans::smooth_detail_mask(&response, w, h);
         let weight = (4.0 * self.masking).min(1.0);
         if weight < 1.0 {
@@ -349,9 +368,17 @@ impl Committed {
     }
 }
 
-fn scharr_luminance(lab: &[f32], w: usize, h: usize) -> Vec<f32> {
+#[inline]
+fn mask_response(g: f32, inverse: f32) -> f32 {
+    let exponent = 16.0 - inverse * g.clamp(0.0, 1.0);
+    let bits = (0x3f800000 as f32 + exponent * ((0x402df854 - 0x3f800000) as f32)) as i32;
+    1.0 / (1.0 + f32::from_bits(bits.max(0) as u32))
+}
+
+fn scharr_response(lab: &[f32], w: usize, h: usize, inverse: f32) -> Vec<f32> {
     let mut gradient = vec![0.0; w * h];
     if w < 3 || h < 3 {
+        gradient.fill(mask_response(0.0, inverse));
         return gradient;
     }
     let mut luma = vec![0.0; w * h];
@@ -375,7 +402,7 @@ fn scharr_luminance(lab: &[f32], w: usize, h: usize) -> Vec<f32> {
                     + (162.0 / 255.0) * (luma[i - 1] - luma[i + 1]);
                 let gy = (47.0 / 255.0) * ((nw + ne) - (sw + se))
                     + (162.0 / 255.0) * (luma[i - w] - luma[i + w]);
-                *value = ((gx * gx + gy * gy).sqrt() * (1.0 / 16.0)).min(1.0);
+                *value = mask_response(((gx * gx + gy * gy).sqrt() * (1.0 / 16.0)).min(1.0), inverse);
             }
         }
     });
@@ -389,4 +416,17 @@ fn compose_reuses_usm_luminance_but_restores_lab_and_alpha() {
     let usm = vec![51.0, 0.0, 0.0, 0.0, 59.0, 0.0, 0.0, 0.0];
     let result = controls.compose(&lab, 2, 1, Output::Image, Some(usm), None, Some(&[1.0, 0.0]));
     assert_eq!(result, [51.0, -3.0, 2.0, 0.75, 60.0, 5.0, 6.0, 0.25]);
+}
+
+#[test]
+fn sharpen_bands_preserve_partial_blocks_and_seams() {
+    let (w, h) = (73, 2113);
+    let src: Vec<_> = (0..w * h * 4).map(|i| ((i * 5917) % 997) as f32 / 997.0).collect();
+    let edit = Sharpening { radius: 3.0, ..Default::default() };
+    for mode in [Output::Image, Output::Masking, Output::Detail] {
+        let full = edit.render_rows(&src, w, h, 1.0, mode);
+        let bands = edit.render_bands(&src, w, h, 1.0, mode);
+        assert_eq!(bands.len(), full.len());
+        assert!(bands.iter().zip(full).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 }

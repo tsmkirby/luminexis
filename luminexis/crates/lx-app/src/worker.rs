@@ -343,6 +343,7 @@ pub struct Worker {
     pub range_rev: Arc<AtomicU64>,
     pub harmony_rev: Arc<AtomicU64>,
     pub(crate) edits: lx_pipe::cancel::Generation,
+    pub(crate) commits: lx_pipe::cancel::Generation,
     pub(crate) detail: lx_pipe::cancel::Generation,
     native: bool,
     fit: Arc<AtomicU64>,
@@ -378,15 +379,16 @@ impl Worker {
         let fit = Arc::new(AtomicU64::new(pack_fit((fit_px(), fit_px()))));
         let worker_fit = fit.clone();
         let edits = lx_pipe::cancel::Generation::default();
+        let commits = lx_pipe::cancel::Generation::default();
         let detail = lx_pipe::cancel::Generation::default();
         let join = thread::Builder::new()
             .name("lx-app-worker".into())
             .spawn({
-                let (edit, loupe) = (edits.clone(), detail.clone());
-                move || run(paths, vulkan, wrx, wtx, edit, loupe, worker_rev, range, advice, worker_fit)
+                let (edit, commit, loupe) = (edits.clone(), commits.clone(), detail.clone());
+                move || run(paths, vulkan, wrx, wtx, edit, commit, loupe, worker_rev, range, advice, worker_fit)
             })
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, detail, native: true, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, commits, detail, native: true, fit, join: Some(join) }
     }
 
     pub(crate) fn is_native(&self) -> bool {
@@ -885,7 +887,8 @@ fn colour_outline(response: &[f32], w: usize, h: usize, x: usize, y: usize) -> b
 }
 
 fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
-    edits: lx_pipe::cancel::Generation, detail: lx_pipe::cancel::Generation, strip_rev: Arc<AtomicU64>,
+    edits: lx_pipe::cancel::Generation, commits: lx_pipe::cancel::Generation,
+    detail: lx_pipe::cancel::Generation, strip_rev: Arc<AtomicU64>,
     range_rev: Arc<AtomicU64>, harmony_rev: Arc<AtomicU64>, fit: Arc<AtomicU64>) {
     let lut = EncodeLut::new();
     let startup = Instant::now();
@@ -895,6 +898,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
     }
     let mut hybrid = Hybrid::new();
     let mut finish_next_fit = false;
+    let trace_fit = std::env::var_os("LX_FIT_TIMELINE").is_some();
+    let mut previous_finish = Instant::now();
     let mut main_state = SemanticState::default();
     let mut baseline_state = SemanticState::default();
     let mut mixer = mixer::Session::default();
@@ -1279,7 +1284,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let Some(doc) = document.as_mut() else { continue };
                     // Guarantee progress under continuous input. After yielding
                     // once, complete the newest coalesced frame unconditionally.
-                    let _walk = (!finish_next_fit).then(|| edits.begin());
+                    // A mouse sample is not a reason to throw away a live
+                    // frame. Coalesce queued samples after each completion.
+                    // Release can still preempt it, and a new drag can
+                    // interrupt an older committed render.
+                    let _walk = (!finish_next_fit).then(|| {
+                        if q.full { edits.begin() } else { commits.begin() }
+                    });
+                    let started = Instant::now();
                     let result = (|| {
                         if before_fit.is_some_and(|cached| cached != bounds) {
                             let frame = doc.canvas(&mut hybrid, gpu.as_mut(), &baseline_state, q, &lut, bounds)?;
@@ -1289,6 +1301,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
                     })();
                     finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
+                    if trace_fit {
+                        let now = Instant::now();
+                        eprintln!("fit-worker rev={} full={} queued={} gap_ms={:.2} work_ms={:.2} cancelled={} gpu={}",
+                            q.rev, q.full, renders.len(), (started - previous_finish).as_secs_f64() * 1e3,
+                            (now - started).as_secs_f64() * 1e3, finish_next_fit,
+                            result.as_ref().is_ok_and(|f| f.info.gpu));
+                        previous_finish = now;
+                    }
                     let _ = tx.send(match result {
                         Ok(frame) => { main_state = *state; Msg::Frame(frame) }
                         Err(_) if finish_next_fit => Msg::Cancelled(vec![q.rev]),

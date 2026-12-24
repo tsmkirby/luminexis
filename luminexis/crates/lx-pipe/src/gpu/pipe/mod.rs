@@ -312,6 +312,8 @@ pub struct GpuPipe {
     grouped_camera: Option<native::GroupedCamera>,
     native_prefix: Option<native::NativePrefix>,
     native_camera_key: u64,
+    sensor_key: Option<u64>,
+    recovered_sensor: Option<(u64, wgpu::Buffer)>,
     native_prefix_key: u64,
     native_camera_renders: u64,
     /// True after a native colour graph has left later-stage images resident.
@@ -484,6 +486,8 @@ impl GpuPipe {
             grouped_camera: None,
             native_prefix: None,
             native_camera_key: 0,
+            sensor_key: None,
+            recovered_sensor: None,
             native_prefix_key: 0,
             native_camera_renders: 0,
             native_suffix_ready: false,
@@ -1147,6 +1151,27 @@ impl GpuPipe {
         }
     }
 
+    pub(crate) fn set_sensor_key(&mut self, key: Option<u64>) {
+        let key = key.filter(|_| self.native_trace.is_none());
+        self.sensor_key = key;
+        if self.recovered_sensor.as_ref().is_some_and(|(old, _)| Some(*old) != key) {
+            let (_, old) = self.recovered_sensor.take().unwrap();
+            let bytes = old.size();
+            self.pool.recycle(old, bytes, IMAGE);
+        }
+    }
+
+    pub(crate) fn memory_trace(&self, point: &str, host_bytes: usize) {
+        if std::env::var_os("LX_PIPE_MEMORY").is_none() { return; }
+        let stats = self.memory();
+        eprintln!("lx-memory {point} {}x{} host_output={} upload_source={} readback={} display_staging={} sensor={} pool_live={} pool_idle={} pool_peak={} allocator={:?}",
+            self.width, self.height, host_bytes, self.native.as_ref().map_or(0, |n| n.mosaic.size()),
+            self.linear_readback.as_ref().map_or(0, |b| b.size()),
+            self.display_readback.as_ref().map_or(0, |b| b.size()),
+            self.recovered_sensor.as_ref().map_or(0, |(_, b)| b.size()),
+            self.pool.steady(), self.pool.idle_bytes(), self.pool.peak(), stats.allocator_bytes);
+    }
+
     /// Evict idle buffers once `bytes` more would pass this cap. Exact-size
     /// reuse still does not allocate. `u64::MAX` removes the cap. The previous
     /// image size is always freed before a different size is created.
@@ -1243,6 +1268,7 @@ impl GpuPipe {
         }
         if let Some(old) = self.images.take() {
             self.display_readback = None;
+            self.linear_readback = None;
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();

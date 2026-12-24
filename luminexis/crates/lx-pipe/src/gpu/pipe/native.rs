@@ -492,6 +492,8 @@ impl GpuPipe {
             bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
         });
         self.pool.recycle(rgb, bytes, IMAGE);
+        self.memory_trace("linear", bytes as usize);
+        if bytes > 192 << 20 { self.linear_readback = None; }
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }
 
@@ -724,6 +726,7 @@ impl GpuPipe {
             let size = pre_tail.size();
             self.pool.recycle(pre_tail, size, IMAGE);
         }
+        self.sensor_key = None;
         self.native_camera_key = 0;
         self.native_prefix_key = 0;
         self.native_suffix_ready = false;
@@ -1273,9 +1276,23 @@ impl GpuPipe {
             {
                 return Err(GpuError::Message("invalid native demosaic input ROI".into()));
             }
-            let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, roi)?;
-            times.extend(prefix);
-            Some(buf)
+            // Opposed computes global statistics. Keep its full mosaic once,
+            // then crop at the RCD input, including for a nonzero detail origin.
+            if let Some(key) = self.sensor_key {
+                if let Some((_, pixels)) = &self.recovered_sensor {
+                    Some(pixels.clone())
+                } else {
+                    let full = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
+                    let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, full)?;
+                    times.extend(prefix);
+                    self.recovered_sensor = Some((key, buf.clone()));
+                    Some(buf)
+                }
+            } else {
+                let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, roi)?;
+                times.extend(prefix);
+                Some(buf)
+            }
         } else {
             None
         };
@@ -1305,7 +1322,7 @@ impl GpuPipe {
                 native.ppg_threshold, native.lmmse_refine, native.bayer_dual,
             ).map(|buf| (buf, iw, ih, 1.0)),
         };
-        if let Some(buf) = prepared {
+        if self.sensor_key.is_none() && let Some(buf) = prepared {
             let size = buf.size();
             self.pool.recycle(buf, size, IMAGE);
         }
@@ -1324,7 +1341,7 @@ impl GpuPipe {
         let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
-        let (x, y) = if native.raw.is_some() { (0, 0) } else { (input_roi.x, input_roi.y) };
+        let (x, y) = if native.raw.is_some() && self.sensor_key.is_none() { (0, 0) } else { (input_roi.x, input_roi.y) };
         let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
             None
         } else {

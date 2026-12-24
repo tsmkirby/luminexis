@@ -33,6 +33,7 @@ impl PreparedGpu {
         if let Some(cache) = &cache { core.pipeline_cache = Some(cache.gpu.clone()); }
         let cache_setup = started.elapsed().saturating_sub(device);
         let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+        pipe.set_memory_budget(3 << 30);
         let pipe_setup = started.elapsed() - device - cache_setup;
         let prewarm = prewarm.then(|| {
             if develop { pipe.start_native_develop_prewarm() } else { pipe.start_native_bayer_prewarm() }
