@@ -1,8 +1,16 @@
 //! Transfer editable settings while keeping the destination photo's defaults.
 
 use super::*;
+use super::transfer_selection::{SettingKind, TransferSelection, catalog, rendering_params};
 
-#[derive(Clone, Copy)]
+pub use super::transfer_selection::{catalog as transfer_catalog};
+
+/// Settings carried by **Paste Previous** and **Reset Settings**.
+pub fn paste_previous_selection() -> TransferSelection {
+    TransferSelection::paste_previous()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Light,
     TonePresence,
@@ -51,15 +59,6 @@ impl Group {
     }
 }
 
-/// Crop and masks belong to one photo, so a batch copies them only when ticked
-/// (LUMINEXIS_README.md, batch sync defaults).
-pub const DEFAULT_GROUPS: u16 = Group::Light.bit()
-    | Group::TonePresence.bit()
-    | Group::Colour.bit()
-    | Group::Detail.bit()
-    | Group::Optics.bit()
-    | Group::Rendering.bit();
-
 impl SemanticState {
     pub fn same_transfer_bases(&self, other: &Self) -> bool {
         self.copied_exposure_base == other.copied_exposure_base
@@ -92,20 +91,14 @@ impl SemanticState {
     }
 
     /// `before` limits Auto Sync to settings changed by the committed edit.
-    pub fn transfer_from(&mut self, source: &Self, groups: u16, before: Option<&Self>) {
-        let selected = |group: Group| groups & group.bit() != 0;
-        for (group, ids) in [
-            (
-                Group::Light,
-                &[Exposure, Highlights, Shadows, Whites, Blacks][..],
-            ),
-            (
-                Group::TonePresence,
-                &[Contrast, Vibrance, Saturation, Texture, Clarity, Dehaze][..],
-            ),
-        ] {
-            if selected(group) {
-                for &id in ids {
+    pub fn transfer_from(&mut self, source: &Self, selection: TransferSelection, before: Option<&Self>) {
+        let previous = self.clone();
+        for (i, d) in catalog().iter().enumerate() {
+            if !selection.get(i) {
+                continue;
+            }
+            match d.kind {
+                SettingKind::Control(id) => {
                     if before.is_none_or(|old| {
                         old.get(id) != source.get(id)
                             || (id == Exposure
@@ -124,73 +117,82 @@ impl SemanticState {
                         }
                     }
                 }
-            }
-        }
-        let previous = self.clone();
-        if selected(Group::Colour) {
-            if before.is_none_or(|old| {
-                old.wb_preset != source.wb_preset
-                    || old.copied_wb_base != source.copied_wb_base
-                    || old.get(Temp) != source.get(Temp)
-                    || old.get(Tint) != source.get(Tint)
-            }) {
-                self.wb_preset = source.wb_preset.clone();
-                self.values[idx(Temp)] = source.get(Temp);
-                self.values[idx(Tint)] = source.get(Tint);
-                // The target keeps its own loaded temperature params, so pasting a camera preset and then
-                // returning to As Shot restores this photo's coefficients, not the source photo's.
-                self.copied_wb_base = match &source.wb_preset {
-                    WbPreset::AsShot | WbPreset::Auto => {
-                        let base = source.copied_wb_base.unwrap_or_else(|| {
-                            source.wb_preset.xy(source.as_shot_xy, source.auto_xy)
-                        });
-                        let target = self.wb_preset.xy(self.as_shot_xy, self.auto_xy);
-                        (base != target).then_some(base)
+                SettingKind::WhiteBalance => {
+                    if before.is_none_or(|old| {
+                        old.wb_preset != source.wb_preset
+                            || old.copied_wb_base != source.copied_wb_base
+                            || old.get(Temp) != source.get(Temp)
+                            || old.get(Tint) != source.get(Tint)
+                    }) {
+                        self.wb_preset = source.wb_preset.clone();
+                        self.values[idx(Temp)] = source.get(Temp);
+                        self.values[idx(Tint)] = source.get(Tint);
+                        // The target keeps its own loaded temperature params, so pasting a camera preset and then
+                        // returning to As Shot restores this photo's coefficients, not the source photo's.
+                        self.copied_wb_base = match &source.wb_preset {
+                            WbPreset::AsShot | WbPreset::Auto => {
+                                let base = source.copied_wb_base.unwrap_or_else(|| {
+                                    source.wb_preset.xy(source.as_shot_xy, source.auto_xy)
+                                });
+                                let target = self.wb_preset.xy(self.as_shot_xy, self.auto_xy);
+                                (base != target).then_some(base)
+                            }
+                            _ => None,
+                        };
                     }
-                    _ => None,
-                };
-            }
-            for id in mixer::IDS {
-                if before.is_none_or(|old| old.mixer(id) != source.mixer(id)) {
-                    self.set_mixer(id, source.mixer(id));
+                }
+                SettingKind::MixerHue
+                | SettingKind::MixerSaturation
+                | SettingKind::MixerLuminance => {
+                    let channel = super::transfer_selection::mixer_channel(d.kind).unwrap();
+                    for &id in mixer::IDS.iter().filter(|id| id.channel == channel) {
+                        if before.is_none_or(|old| old.mixer(id) != source.mixer(id)) {
+                            self.set_mixer(id, source.mixer(id));
+                        }
+                    }
+                }
+                SettingKind::Grading => {
+                    if before.is_none_or(|old| !old.same_grading(source)) {
+                        self.grades = source.grades;
+                        self.live = source.live;
+                        self.wheel = source.wheel;
+                    }
+                }
+                SettingKind::Sharpening => {
+                    for id in sharpening::Control::ALL {
+                        if before.is_none_or(|old| old.sharpening.get(id) != source.sharpening.get(id)) {
+                            self.sharpening.set(id, source.sharpening.get(id));
+                        }
+                    }
+                }
+                SettingKind::Defringe => {
+                    for id in defringe::Control::ALL {
+                        if before.is_none_or(|old| old.defringe.get(id) != source.defringe.get(id)) {
+                            self.defringe.set(id, source.defringe.get(id));
+                        }
+                    }
+                }
+                SettingKind::RenderingCharacter => {
+                    if before.is_none_or(|old| old.character != source.character) {
+                        self.character = source.character;
+                    }
+                    for p in rendering_params() {
+                        if before.is_none_or(|old| old.rendering_value(p) != source.rendering_value(p)) {
+                            self.set_rendering(p, source.rendering_value(p));
+                        }
+                    }
+                }
+                SettingKind::Masks => {
+                    if before.is_none_or(|old| old.mask_layers != source.mask_layers) {
+                        self.mask_layers.clone_from(&source.mask_layers);
+                    }
+                }
+                SettingKind::CropGeometry => {
+                    if before.is_none_or(|old| old.geometry != source.geometry) {
+                        self.set_geometry(source.geometry);
+                    }
                 }
             }
-            if before.is_none_or(|old| !old.same_grading(source)) {
-                self.grades = source.grades;
-                self.live = source.live;
-                self.wheel = source.wheel;
-            }
-        }
-        if selected(Group::Detail) {
-            for id in sharpening::Control::ALL {
-                if before.is_none_or(|old| old.sharpening.get(id) != source.sharpening.get(id)) {
-                    self.sharpening.set(id, source.sharpening.get(id));
-                }
-            }
-        }
-        if selected(Group::Optics) {
-            for id in defringe::Control::ALL {
-                if before.is_none_or(|old| old.defringe.get(id) != source.defringe.get(id)) {
-                    self.defringe.set(id, source.defringe.get(id));
-                }
-            }
-        }
-        if selected(Group::Rendering) {
-            if before.is_none_or(|old| old.character != source.character) {
-                self.character = source.character;
-            }
-            for p in RenderingCharacter::ALL.into_iter().flat_map(|c| c.params()) {
-                if before.is_none_or(|old| old.rendering_value(p) != source.rendering_value(p)) {
-                    self.set_rendering(p, source.rendering_value(p));
-                }
-            }
-        }
-        if selected(Group::Masks) && before.is_none_or(|old| old.mask_layers != source.mask_layers)
-        {
-            self.mask_layers.clone_from(&source.mask_layers);
-        }
-        if selected(Group::CropGeometry) && before.is_none_or(|old| old.geometry != source.geometry) {
-            self.set_geometry(source.geometry);
         }
         if *self != previous && self.version == previous.version {
             self.version += 1;
@@ -205,7 +207,11 @@ fn neutral_source_settings_keep_absolute_white_balance_and_exposure() {
     source.as_shot_xy = (0.3, 0.32);
     let root = SemanticState::default();
     let mut target = root.clone();
-    target.transfer_from(&source, Group::Light.bit() | Group::Colour.bit(), None);
+    target.transfer_from(
+        &source,
+        TransferSelection::from_group_mask(Group::Light.bit() | Group::Colour.bit()),
+        None,
+    );
     let saved = target.encode_edit(Some(&root)).unwrap();
     let mut restored = SemanticState::decode_edit(&saved, Some(&root)).unwrap();
     assert_eq!(
@@ -249,7 +255,7 @@ fn auto_sync_applies_changed_fields_only() {
     let mut target = SemanticState::default();
     target.set(Highlights, 15.0);
     target.mask_layers.push(masks::Layer::new(1));
-    target.transfer_from(&source, DEFAULT_GROUPS, Some(&before));
+    target.transfer_from(&source, TransferSelection::paste_previous(), Some(&before));
     assert_eq!(target.get(Highlights), 15.0);
     assert_eq!(target.get(Exposure), 2.0);
     assert_eq!(target.mask_layers.len(), 1);
@@ -265,7 +271,7 @@ fn presence_controls_travel_with_tone_and_presence() {
     source.set(Clarity, -20.0);
     source.set(Dehaze, 60.0);
     let mut target = SemanticState::default();
-    target.transfer_from(&source, Group::TonePresence.bit(), None);
+    target.transfer_from(&source, TransferSelection::from_group_mask(Group::TonePresence.bit()), None);
     assert_eq!(target.get(Texture), 35.0);
     assert_eq!(target.get(Clarity), -20.0);
     assert_eq!(target.get(Dehaze), 60.0);
@@ -276,7 +282,7 @@ fn presence_controls_travel_with_tone_and_presence() {
     assert_eq!(modules, ["atrous", "bilat", "hazeremoval"]);
     // Another group leaves them alone.
     let mut other = SemanticState::default();
-    other.transfer_from(&source, Group::Detail.bit(), None);
+    other.transfer_from(&source, TransferSelection::from_group_mask(Group::Detail.bit()), None);
     assert_eq!(other.get(Texture), 0.0);
 }
 
@@ -288,8 +294,9 @@ fn presence_controls_travel_with_tone_and_presence() {
 fn crop_and_geometry_is_available_and_transfers() {
     use geometry::{Aspect, Edit};
     assert!(Group::CropGeometry.available());
-    assert_eq!(DEFAULT_GROUPS & Group::CropGeometry.bit(), 0);
-    assert_eq!(DEFAULT_GROUPS & Group::Masks.bit(), 0);
+    let paste = TransferSelection::paste_previous();
+    assert!(!paste.group_all(Group::CropGeometry));
+    assert!(!paste.group_all(Group::Masks));
     let mut edit = Edit::default();
     edit.set_crop([0.125, 0.25, 0.875, 0.75]);
     edit.aspect = Aspect::FourFive;
@@ -300,7 +307,7 @@ fn crop_and_geometry_is_available_and_transfers() {
     source.set_geometry(edit);
     let mut target = SemanticState::default();
     assert_ne!(target.geometry(), edit);
-    target.transfer_from(&source, Group::CropGeometry.bit(), None);
+    target.transfer_from(&source, TransferSelection::from_group_mask(Group::CropGeometry.bit()), None);
     assert_eq!(target.geometry(), edit);
     // Auto Sync only moves a geometry that the committed edit changed.
     let before = target.clone();
@@ -310,10 +317,18 @@ fn crop_and_geometry_is_available_and_transfers() {
     moved.set_geometry(turned);
     let mut destination = SemanticState::default();
     destination.set_geometry(edit);
-    destination.transfer_from(&moved, Group::CropGeometry.bit(), Some(&before));
+    destination.transfer_from(
+        &moved,
+        TransferSelection::from_group_mask(Group::CropGeometry.bit()),
+        Some(&before),
+    );
     assert_eq!(destination.geometry(), turned);
     let unchanged = destination.clone();
-    destination.transfer_from(&before, Group::CropGeometry.bit(), Some(&before));
+    destination.transfer_from(
+        &before,
+        TransferSelection::from_group_mask(Group::CropGeometry.bit()),
+        Some(&before),
+    );
     assert_eq!(destination.geometry(), unchanged.geometry());
 }
 
@@ -337,7 +352,7 @@ fn a_default_paste_leaves_the_destination_crop_alone() {
 
     // Plain paste.
     let mut pasted = destination.clone();
-    pasted.transfer_from(&source, DEFAULT_GROUPS, None);
+    pasted.transfer_from(&source, TransferSelection::paste_previous(), None);
     assert_eq!(pasted.geometry(), own, "a default paste moved the crop");
     assert_eq!(pasted.get(ControlId::Exposure), 0.75, "the default paste dropped Exposure");
 
@@ -347,13 +362,18 @@ fn a_default_paste_leaves_the_destination_crop_alone() {
     before.set_geometry(Edit::default());
     before.set(ControlId::Exposure, 0.25);
     let mut synced = destination.clone();
-    synced.transfer_from(&source, DEFAULT_GROUPS, Some(&before));
+    synced.transfer_from(&source, TransferSelection::paste_previous(), Some(&before));
     assert_eq!(synced.geometry(), own, "Auto Sync with the default groups moved the crop");
     assert_eq!(synced.get(ControlId::Exposure), 0.75);
 
     // Ticking the group is the only way it moves.
     let mut ticked = destination.clone();
-    ticked.transfer_from(&source, DEFAULT_GROUPS | Group::CropGeometry.bit(), None);
+    ticked.transfer_from(
+        &source,
+        TransferSelection::from_group_mask(TransferSelection::paste_previous().group_mask()
+            | Group::CropGeometry.bit()),
+        None,
+    );
     assert_eq!(ticked.geometry(), theirs);
 }
 
@@ -399,7 +419,7 @@ fn camera_preset_survives_copy_paste_and_resets_to_the_loaded_temperature() {
     // Copy/paste into a fresh target carries the preset, and the target keeps its own loaded temperature.
     let mut target = SemanticState::default();
     target.temperature_baseline = TemperatureParams { gains: [1.1, 1.0, 1.2, 0.0], preset: 0 };
-    target.transfer_from(&source, Group::Colour.bit(), None);
+    target.transfer_from(&source, TransferSelection::from_group_mask(Group::Colour.bit()), None);
     assert_eq!(target.wb_preset, tuned);
     assert_eq!(target.temperature_baseline.gains, [1.1, 1.0, 1.2, 0.0]);
     assert_eq!(target.compose(), source.compose());
@@ -445,4 +465,151 @@ fn stored_edit_round_trips_a_camera_preset() {
     assert_eq!(restored.temperature_baseline, state.temperature_baseline);
     assert_eq!(restored.wb_menu, state.wb_menu);
     assert_eq!(restored.compose(), state.compose());
+}
+
+fn transfer_fixture_source() -> SemanticState {
+    use mixer::{Band, MixerChannel, MixerId};
+    let mut s = SemanticState::default();
+    s.set(Exposure, 1.1);
+    s.set(Highlights, -11.0);
+    s.set(Shadows, 12.0);
+    s.set(Whites, 5.0);
+    s.set(Blacks, -6.0);
+    s.set(Contrast, 41.0);
+    s.set(Vibrance, 21.0);
+    s.set(Saturation, 18.0);
+    s.set(Texture, 14.0);
+    s.set(Clarity, -19.0);
+    s.set(Dehaze, 61.0);
+    s.set(Temp, 9.0);
+    s.set(Tint, 4.0);
+    s.set_mixer(MixerId::new(Band::Red, MixerChannel::Hue), 3.0);
+    s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Sat), 7.0);
+    s.set_mixer(MixerId::new(Band::Green, MixerChannel::Lum), 2.0);
+    s.set_live_wheel_grade(
+        GradeRange::Shadows,
+        Grade {
+            hue: 12.0,
+            chroma: 0.08,
+            luminance: -0.03,
+        },
+    );
+    s.set_sharpening(sharpening::Control::Amount, 45.0);
+    s.set_sharpening(sharpening::Control::Radius, 1.2);
+    s.set_defringe(defringe::Control::PurpleAmount, 0.4);
+    s.set_character(RenderingCharacter::AgX);
+    if let Some(p) = RenderingCharacter::AgX.params().first() {
+        s.set_rendering(p, 0.75);
+    }
+    s.mask_layers.push(masks::Layer::new(7));
+    let mut geo = geometry::Edit::default();
+    geo.set_crop([0.11, 0.12, 0.88, 0.87]);
+    geo.turn(true);
+    s.set_geometry(geo);
+    s
+}
+
+fn transfer_fixture_target() -> SemanticState {
+    use mixer::{Band, MixerChannel, MixerId};
+    let mut t = SemanticState::default();
+    t.set(Exposure, 0.3);
+    t.set(Highlights, 5.0);
+    t.set(Shadows, -8.0);
+    t.set(Whites, -3.0);
+    t.set(Blacks, 4.0);
+    t.set(Contrast, -12.0);
+    t.set(Vibrance, -6.0);
+    t.set(Saturation, 11.0);
+    t.set(Texture, -9.0);
+    t.set(Clarity, 7.0);
+    t.set(Dehaze, -4.0);
+    t.set(Temp, -5.0);
+    t.set(Tint, -2.0);
+    t.set_mixer(MixerId::new(Band::Orange, MixerChannel::Hue), -4.0);
+    t.set_mixer(MixerId::new(Band::Cyan, MixerChannel::Sat), 2.0);
+    t.set_mixer(MixerId::new(Band::Magenta, MixerChannel::Lum), 1.0);
+    t.set_live_wheel_grade(
+        GradeRange::Highlights,
+        Grade {
+            hue: -8.0,
+            chroma: 0.02,
+            luminance: 0.04,
+        },
+    );
+    t.set_sharpening(sharpening::Control::Amount, 12.0);
+    t.set_sharpening(sharpening::Control::Radius, 0.6);
+    t.set_defringe(defringe::Control::PurpleAmount, 0.1);
+    t.set_character(RenderingCharacter::Filmic);
+    if let Some(p) = RenderingCharacter::Filmic.params().first() {
+        t.set_rendering(p, 0.2);
+    }
+    t.mask_layers.push(masks::Layer::new(3));
+    let mut geo = geometry::Edit::default();
+    geo.set_crop([0.2, 0.25, 0.7, 0.75]);
+    t.set_geometry(geo);
+    t
+}
+
+/// Every stored setting that belongs to one row, read directly from the state.
+#[cfg(test)]
+fn stored(s: &SemanticState, kind: SettingKind) -> String {
+    let mixer = |channel| -> Vec<f64> {
+        mixer::IDS.iter().filter(|id| id.channel == channel).map(|&id| s.mixer(id)).collect()
+    };
+    match kind {
+        SettingKind::Control(id) => format!("{}", s.get(id)),
+        SettingKind::WhiteBalance => format!("{:?} {} {}", s.wb_preset, s.get(Temp), s.get(Tint)),
+        SettingKind::MixerHue => format!("{:?}", mixer(mixer::MixerChannel::Hue)),
+        SettingKind::MixerSaturation => format!("{:?}", mixer(mixer::MixerChannel::Sat)),
+        SettingKind::MixerLuminance => format!("{:?}", mixer(mixer::MixerChannel::Lum)),
+        SettingKind::Grading => format!("{:?} {:?} {:?}", s.grades, s.live, s.wheel),
+        SettingKind::Sharpening => format!("{:?}", sharpening::Control::ALL.map(|id| s.sharpening.get(id))),
+        SettingKind::Defringe => format!("{:?}", defringe::Control::ALL.map(|id| s.defringe.get(id))),
+        SettingKind::RenderingCharacter => format!(
+            "{:?} {:?}",
+            s.character,
+            rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
+        ),
+        SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::CropGeometry => format!("{:?}", s.geometry),
+    }
+}
+
+#[test]
+fn each_row_setting_transfers_alone() {
+    let source = transfer_fixture_source();
+    let mut target = transfer_fixture_target();
+    target.wb_preset = WbPreset::Auto;
+    for (i, row) in catalog().iter().enumerate() {
+        assert_ne!(stored(&source, row.kind), stored(&target, row.kind), "{} fixture", row.label);
+        let mut selection = TransferSelection::empty();
+        selection.set(i, true);
+        let mut result = target.clone();
+        result.transfer_from(&source, selection, None);
+        for other in catalog() {
+            let from = if other.kind == row.kind { &source } else { &target };
+            assert_eq!(stored(&result, other.kind), stored(from, other.kind), "copying {} / {}", row.label, other.label);
+        }
+    }
+}
+
+#[test]
+fn auto_sync_with_only_exposure_selected_ignores_contrast() {
+    let mut before = SemanticState::default();
+    before.set(Contrast, -10.0);
+    let mut source = before.clone();
+    source.set(Exposure, 1.5);
+    source.set(Contrast, 30.0);
+    let mut target = SemanticState::default();
+    target.set(Contrast, -10.0);
+    let mut sel = TransferSelection::empty();
+    for (i, d) in catalog().iter().enumerate() {
+        if matches!(d.kind, SettingKind::Control(Exposure)) {
+            sel.set(i, true);
+            break;
+        }
+    }
+    target.transfer_from(&source, sel, Some(&before));
+    assert_eq!(target.get(Exposure), 1.5);
+    assert_eq!(target.get(Contrast), -10.0);
 }

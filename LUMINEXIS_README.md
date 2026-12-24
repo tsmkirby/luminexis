@@ -188,7 +188,7 @@ Calibrate each mapping with synthetic ramps and representative portraits, landsc
 
 Use native masks initially. Provide a unified masking panel with independent named masks, selection overlays and local tone/color controls. Define mask coordinate spaces, crop/rotate transforms, feathering and evaluation stage. Test image-edge behavior and preview/export parity. Add local subject, sky, people and object detection only with optional locally run, suitably licensed models and explicit privacy controls. Store versioned mask results or reproducible model identifiers; never make an existing edit depend on a remote model being available.
 
-Presets are selective semantic parameter sets, not opaque destructive image transforms. Provide amount only where interpolation semantics are well defined. Batch sync excludes per-image corrections (WB, exposure, crop, masks) by default unless explicitly selected. Use virtual copies and snapshots for alternative grades. Undo/redo must group a gesture or applied recipe into one transaction; export never changes the edit history.
+Presets are selective semantic parameter sets, not opaque destructive image transforms. Provide amount only where interpolation semantics are well defined. Copy, sync and auto sync open with nothing selected; the user ticks what to copy (owner decision, 24 December 2026). Use virtual copies and snapshots for alternative grades. Undo/redo must group a gesture or applied recipe into one transaction; export never changes the edit history.
 
 ## 8. ChromaScope integration — no changes to the original
 

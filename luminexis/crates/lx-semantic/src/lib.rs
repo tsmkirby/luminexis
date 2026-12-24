@@ -5,6 +5,8 @@
 mod command;
 mod stored_edit;
 pub mod transfer;
+pub mod transfer_selection;
+pub use transfer_selection::TransferSelection;
 pub mod grading;
 pub mod wheel_map;
 pub mod mixer;

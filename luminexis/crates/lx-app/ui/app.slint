@@ -1,7 +1,7 @@
 import { NavigatorMap } from "navigator.slint";
 import { AboutDialog } from "about.slint";
-import { EditGroupRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
-export { EditGroupRow, EditSyncState }
+import { EditSyncRow, EditSyncState, EditSyncDialog } from "edit-sync.slint";
+export { EditSyncRow, EditSyncState }
 import { CropOverlay, GeometryPanel } from "geometry.slint";
 import { LibrarySpace, LibraryState } from "library.slint";
 export { LibraryState }
@@ -905,7 +905,10 @@ export component MainWindow inherits Window {
         visible: !root.slideshow-mode;
         key-pressed(e) => {
             if EditSyncState.busy { return accept; }
-            if EditSyncState.open { if e.text == Key.Escape { EditSyncState.cancel(); } return accept; }
+            if EditSyncState.open {
+                if e.text == Key.Escape { EditSyncState.cancel(); return accept; }
+                return reject;
+            }
             if e.modifiers.control && !e.modifiers.alt && !LibraryState.delete-open &&
                 (e.text == "k" || e.text == "K" || e.text == "\u{b}") {
                 root.cmd-open = true;

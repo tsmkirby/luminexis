@@ -98,6 +98,9 @@ A failure in the middle of a repaint or of a background job (zoom, mask, Texture
 dropped, the job runs again on the CPU and later edits still render and save. The Slint renderer is a patched copy (`luminexis/vendor`).
 Not proven: a real window on a real driver reset, Linux and macOS, and a loss that lands inside the export upload itself.
 
+Copy Settings, Sync Settings and Auto Sync list 21 settings one by one and open with nothing ticked (P8-41). Paste Previous has no window
+and is unchanged: it copies everything except masks and crop.
+
 **Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
 - CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
 - The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.

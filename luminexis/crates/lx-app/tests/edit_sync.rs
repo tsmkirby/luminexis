@@ -1,4 +1,4 @@
-use lx_app::headless::{EXPO, Headless, write_png};
+use lx_app::headless::{EXPO, Headless, encode_png};
 use lx_app::{
     EditSyncState, ExportState, LibraryState,
     controller::{CmdOutcome, same_edit},
@@ -17,6 +17,13 @@ use std::{
 
 #[path = "../../../test-support/mod.rs"]
 mod test_support;
+mod edit_sync_helpers;
+
+use edit_sync_helpers::{
+    assert_dialog_empty, dialog_rows, row_by_label, tick_group, tick_paste_previous_groups,
+    tick_setting,
+};
+use lx_semantic::TransferSelection;
 
 fn run_isolated() -> bool {
     // The Native renderer supports editing these self-contained JPEG fixtures.
@@ -41,11 +48,37 @@ fn chord(scene: &Headless, modifier: Key, key: &str) {
     scene.key_special(Key::Control, false);
 }
 
+fn bench_physical_size() -> (u32, u32) {
+    let width: u32 = std::env::var("LX_BENCH_W")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1920);
+    let height: u32 = std::env::var("LX_BENCH_H")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1080);
+    let scale: f32 = std::env::var("LX_BENCH_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(1.0)
+        .max(0.5_f32);
+    (
+        ((width as f32) * scale).round().max(32.0) as u32,
+        ((height as f32) * scale).round().max(32.0) as u32,
+    )
+}
+
 fn capture(scene: &mut Headless, name: &str) {
     if let Some(dir) = std::env::var_os("LX_EDIT_SYNC_SCREENSHOTS") {
-        let path = PathBuf::from(dir).join(name);
+        let stem = std::env::var("LX_BENCH_LABEL")
+            .map(|label| format!("{label}-{name}"))
+            .unwrap_or_else(|_| name.into());
+        let path = PathBuf::from(dir).join(stem).with_extension("png");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        write_png(&path, &scene.render()).unwrap();
+        let size = bench_physical_size();
+        let frame = scene.render();
+        let file = fs::File::create(&path).unwrap();
+        encode_png(std::io::BufWriter::new(file), &frame, size).unwrap();
     }
 }
 
@@ -176,29 +209,20 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
         scene.ui.invoke_focus_keys();
         chord(&scene, Key::Shift, "C");
         let dialog = ui.global::<EditSyncState>();
-        assert!(dialog.get_open());
+        assert_dialog_empty(&dialog);
+        let masks = row_by_label(&dialog, "Masks");
+        assert!(!masks.checked);
         assert!(
-            !dialog
-                .get_groups()
-                .row_data(Group::Masks as usize)
-                .unwrap()
-                .checked
-        );
-        let crop_row = dialog
-            .get_groups()
-            .row_data(Group::CropGeometry as usize)
-            .unwrap();
-        assert!(crop_row.available, "Crop and geometry must be offered");
-        assert!(
-            !crop_row.checked,
-            "Crop and geometry must open unticked: a batch copies it only when ticked"
+            dialog_rows(&dialog)
+                .iter()
+                .any(|r| r.label == "Crop and geometry"),
+            "Crop and geometry must be offered"
         );
         if matches!(group, Group::Light) {
             capture(&mut scene, "copy-settings.png");
         }
-        for candidate in Group::ALL {
-            dialog.invoke_toggle(candidate as i32, candidate.bit() == group.bit());
-        }
+        tick_group(&dialog, group);
+        assert!(dialog.get_confirm_enabled());
         dialog.invoke_confirm();
         scene
             .load_and_wait(&records[1].path, test_support::COMPLETION)
@@ -213,7 +237,7 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
             group.name()
         );
         let mut expected = before.clone();
-        expected.transfer_from(&state, group.bit(), None);
+        expected.transfer_from(&state, TransferSelection::from_group_mask(group.bit()), None);
         assert!(
             same_edit(&after, &expected),
             "{} changed an unrelated setting",
@@ -288,21 +312,9 @@ fn default_copy_and_auto_sync_leave_the_destination_crop_alone() {
     scene.ui.invoke_focus_keys();
     chord(&scene, Key::Shift, "C");
     let dialog = ui.global::<EditSyncState>();
-    let checked: Vec<bool> = dialog
-        .get_groups()
-        .iter()
-        .map(|row| row.checked)
-        .collect();
-    assert_eq!(
-        checked,
-        Group::ALL
-            .into_iter()
-            .map(|group| lx_semantic::transfer::DEFAULT_GROUPS & group.bit() != 0)
-            .collect::<Vec<_>>(),
-        "the chooser does not open with the batch defaults"
-    );
-    assert!(!checked[Group::CropGeometry as usize]);
-    assert!(!checked[Group::Masks as usize]);
+    assert_dialog_empty(&dialog);
+    tick_paste_previous_groups(&dialog);
+    assert!(dialog.get_confirm_enabled());
     dialog.invoke_confirm();
     settle(&mut scene);
     scene
@@ -323,6 +335,9 @@ fn default_copy_and_auto_sync_leave_the_destination_crop_alone() {
         .unwrap();
     scene.ui.invoke_roll_select_modified(1, true, false);
     command(&scene, "Auto Sync");
+    let dialog = ui.global::<EditSyncState>();
+    assert_dialog_empty(&dialog);
+    tick_paste_previous_groups(&dialog);
     dialog.invoke_confirm();
     assert!(dialog.get_auto_sync());
     let source_crop = scene.ctrl.state().geometry();
@@ -338,6 +353,198 @@ fn default_copy_and_auto_sync_leave_the_destination_crop_alone() {
     assert_eq!(synced.state.geometry(), own_geometry, "Auto Sync with the default groups moved the crop");
     for record in records {
         assert_eq!(hash_file(&record.path).unwrap(), record.hash);
+    }
+}
+
+fn open_copy_dialog(scene: &mut Headless, records: &[FileRecord]) {
+    scene
+        .load_and_wait(&records[0].path, test_support::COMPLETION)
+        .unwrap();
+    scene.ui.invoke_focus_keys();
+    chord(scene, Key::Shift, "C");
+}
+
+fn capture_sync_dialog_shot(mode: &str) {
+    let sources = lx_app::data_dir().join("sources");
+    let records = fixture(&sources, 1);
+    let mut catalogue = Catalogue::open_default().unwrap();
+    catalogue.import_records(&sources, &records).unwrap();
+    let mut scene = Headless::new().unwrap();
+    scene
+        .ctrl
+        .install_library(Catalogue::open_default().unwrap())
+        .unwrap();
+    open_copy_dialog(&mut scene, &records);
+    let dialog = scene.ui.global::<EditSyncState>();
+    match mode {
+        "empty" => {
+            assert_dialog_empty(&dialog);
+            capture(&mut scene, "copy-empty");
+        }
+        "all" => {
+            assert_dialog_empty(&dialog);
+            dialog.invoke_check_all();
+            capture(&mut scene, "copy-all");
+        }
+        "mixed" => {
+            let exposure_index = lx_semantic::transfer_selection::catalog()
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row.kind,
+                        lx_semantic::transfer_selection::SettingKind::Control(ControlId::Exposure)
+                    )
+                })
+                .expect("exposure row");
+            tick_setting(&dialog, exposure_index);
+            assert!(row_by_label(&dialog, "Light").mixed);
+            for _ in 0..3 {
+                scene.key_special(Key::Tab, true);
+                scene.key_special(Key::Tab, false);
+                scene.repaint();
+            }
+            capture(&mut scene, "mixed-group-focused");
+        }
+        other => panic!("unknown shot mode {other}"),
+    }
+}
+
+#[test]
+fn sync_dialog_screenshots() {
+    if std::env::var_os("LX_EDIT_SYNC_SCREENSHOTS").is_none() {
+        return;
+    }
+    if run_isolated() {
+        return;
+    }
+    let shots_dir = std::env::var_os("LX_EDIT_SYNC_SCREENSHOTS").unwrap();
+    if std::env::var_os("LX_SYNC_SHOT_CHILD").is_none() {
+        let runs: [(&str, u32, u32, f32, &str); 9] = [
+            ("empty", 1280, 720, 1.0, "1280x720-100"),
+            ("all", 1280, 720, 1.0, "1280x720-100"),
+            ("empty", 1280, 720, 1.5, "1280x720-150"),
+            ("all", 1280, 720, 1.5, "1280x720-150"),
+            ("empty", 1920, 1080, 1.0, "1920x1080-100"),
+            ("all", 1920, 1080, 1.0, "1920x1080-100"),
+            ("empty", 1920, 1080, 1.5, "1920x1080-150"),
+            ("all", 1920, 1080, 1.5, "1920x1080-150"),
+            ("mixed", 1920, 1080, 1.0, "1920x1080-100"),
+        ];
+        for (mode, width, height, scale, label) in runs {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "sync_dialog_screenshots", "--nocapture"])
+                .env("LX_EDIT_SYNC_SCREENSHOTS", &shots_dir)
+                .env("LX_SYNC_SHOT_CHILD", "1")
+                .env("LX_SYNC_SHOT_MODE", mode)
+                .env("LX_BENCH_W", width.to_string())
+                .env("LX_BENCH_H", height.to_string())
+                .env("LX_BENCH_SCALE", scale.to_string())
+                .env("LX_BENCH_LABEL", label)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{label} {mode}");
+        }
+        return;
+    }
+    let mode = std::env::var("LX_SYNC_SHOT_MODE").expect("LX_SYNC_SHOT_MODE");
+    capture_sync_dialog_shot(&mode);
+}
+
+#[test]
+fn sync_dialog_keyboard() {
+    if run_isolated() {
+        return;
+    }
+    let sources = lx_app::data_dir().join("sources");
+    let records = fixture(&sources, 1);
+    let mut catalogue = Catalogue::open_default().unwrap();
+    catalogue.import_records(&sources, &records).unwrap();
+    let mut scene = Headless::new().unwrap();
+    scene
+        .ctrl
+        .install_library(Catalogue::open_default().unwrap())
+        .unwrap();
+    let ui = scene.ui.clone_strong();
+    open_copy_dialog(&mut scene, &records);
+    let dialog = ui.global::<EditSyncState>();
+    assert_dialog_empty(&dialog);
+    scene.key_special(Key::Return, true);
+    scene.key_special(Key::Return, false);
+    scene.repaint();
+    assert!(dialog.get_open(), "Return with nothing ticked must not confirm");
+    let focused_before = dialog.get_focused_row_index();
+    scene.key_special(Key::Space, true);
+    scene.key_special(Key::Space, false);
+    scene.repaint();
+    assert_eq!(
+        dialog.get_focused_row_index(),
+        focused_before,
+        "Space must keep focus on the row"
+    );
+    assert!(dialog.get_confirm_enabled());
+    scene.key_special(Key::Return, true);
+    scene.key_special(Key::Return, false);
+    scene.repaint();
+    assert!(
+        !dialog.get_open(),
+        "Return must confirm when the button is enabled"
+    );
+    open_copy_dialog(&mut scene, &records);
+    scene.key_special(Key::Escape, true);
+    scene.key_special(Key::Escape, false);
+    scene.repaint();
+    assert!(!ui.global::<EditSyncState>().get_open(), "Escape must cancel");
+    open_copy_dialog(&mut scene, &records);
+    let start = ui.global::<EditSyncState>().get_focused_row_index();
+    let mut landed = start;
+    for _ in 0..12 {
+        scene.key_special(Key::Tab, true);
+        scene.key_special(Key::Tab, false);
+        scene.repaint();
+        landed = ui.global::<EditSyncState>().get_focused_row_index();
+        if landed != start {
+            break;
+        }
+    }
+    assert_ne!(landed, start, "Tab must reach another checkbox row");
+    // A full round reaches every row and never leaves the dialog.
+    let count = dialog_rows(&ui.global::<EditSyncState>()).len();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..3 * count {
+        seen.insert(ui.global::<EditSyncState>().get_focused_row_index());
+        scene.key_special(Key::Tab, true);
+        scene.key_special(Key::Tab, false);
+        scene.repaint();
+    }
+    assert_eq!(seen.len(), count, "Tab must reach every row: {seen:?}");
+    scene.key_special(Key::Escape, true);
+    scene.key_special(Key::Escape, false);
+    scene.repaint();
+    assert!(!ui.global::<EditSyncState>().get_open(), "focus left the dialog");
+}
+
+#[test]
+fn chooser_reopens_with_nothing_ticked() {
+    if run_isolated() {
+        return;
+    }
+    let sources = lx_app::data_dir().join("sources");
+    let records = fixture(&sources, 1);
+    let mut catalogue = Catalogue::open_default().unwrap();
+    catalogue.import_records(&sources, &records).unwrap();
+    let mut scene = Headless::new().unwrap();
+    scene
+        .ctrl
+        .install_library(Catalogue::open_default().unwrap())
+        .unwrap();
+    scene
+        .load_and_wait(&records[0].path, test_support::COMPLETION)
+        .unwrap();
+    scene.ui.invoke_focus_keys();
+    for _ in 0..2 {
+        chord(&scene, Key::Shift, "C");
+        assert_dialog_empty(&scene.ui.global::<EditSyncState>());
+        scene.ui.global::<EditSyncState>().invoke_cancel();
     }
 }
 
@@ -376,7 +583,10 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
     library.invoke_select(0);
     scene.wait(test_support::COMPLETION, |_| library.get_preview().size().width > 0).unwrap();
     command(&scene, "Copy Settings");
-    scene.ui.global::<EditSyncState>().invoke_confirm();
+    let sync = scene.ui.global::<EditSyncState>();
+    assert_dialog_empty(&sync);
+    sync.invoke_check_all();
+    sync.invoke_confirm();
     settle(&mut scene);
     library.invoke_key("select-all".into());
     assert_eq!(library.get_selection_count(), 21);
@@ -385,7 +595,10 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
     assert!(scene.ui.global::<EditSyncState>().get_open());
     capture(&mut scene, "sync-settings.png");
     let commit = Instant::now();
-    scene.ui.global::<EditSyncState>().invoke_confirm();
+    let sync = scene.ui.global::<EditSyncState>();
+    assert_dialog_empty(&sync);
+    sync.invoke_check_all();
+    sync.invoke_confirm();
     settle(&mut scene);
     eprintln!(
         "20 photo sync completed in {:?} after chooser confirmation ({:?} including chooser)",
@@ -420,8 +633,10 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
         .unwrap();
     scene.ui.invoke_roll_select_modified(20, true, false);
     command(&scene, "Auto Sync");
-    scene.ui.global::<EditSyncState>().invoke_confirm();
-    assert!(scene.ui.global::<EditSyncState>().get_auto_sync());
+    let sync = scene.ui.global::<EditSyncState>();
+    sync.invoke_check_all();
+    sync.invoke_confirm();
+    assert!(sync.get_auto_sync());
     let start = Instant::now();
     scene.ctrl.control_commit(EXPO, 1.4);
     settle(&mut scene);

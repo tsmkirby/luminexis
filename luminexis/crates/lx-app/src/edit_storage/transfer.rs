@@ -10,7 +10,7 @@ pub(crate) enum BatchAction {
     Copy(SettingsSource),
     Apply {
         source: SettingsSource,
-        groups: u16,
+        selection: lx_semantic::TransferSelection,
         before: Option<SemanticState>,
         active_edit: Option<SemanticState>,
     },
@@ -119,12 +119,12 @@ pub(super) fn run(
         }
         BatchAction::Apply {
             source,
-            groups,
+            selection,
             before,
             active_edit,
         } => BatchAction::Apply {
             source: SettingsSource::Snapshot(source.load(catalogue)?),
-            groups,
+            selection,
             before,
             active_edit,
         },
@@ -179,7 +179,7 @@ pub(super) fn run(
             let state = match &action {
                 BatchAction::Apply {
                     source: SettingsSource::Snapshot(source),
-                    groups,
+                    selection,
                     before,
                     active_edit,
                 } => {
@@ -187,7 +187,7 @@ pub(super) fn run(
                         state.clone()
                     } else {
                         let mut state = history.current();
-                        state.transfer_from(source, *groups, before.as_ref());
+                        state.transfer_from(source, *selection, before.as_ref());
                         state
                     }
                 }

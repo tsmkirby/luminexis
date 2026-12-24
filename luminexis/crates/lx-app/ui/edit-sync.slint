@@ -1,7 +1,16 @@
-import { Button, CheckBox, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, VerticalBox, HorizontalBox, ScrollView } from "std-widgets.slint";
 import { Tokens } from "tokens.slint";
 
-export struct EditGroupRow { label: string, checked: bool, available: bool }
+export struct EditSyncRow {
+    row-index: int,
+    label: string,
+    depth: int,
+    checked: bool,
+    mixed: bool,
+    is-header: bool,
+    setting-index: int,
+    group-index: int,
+}
 
 export global EditSyncState {
     in-out property <bool> open;
@@ -12,25 +21,166 @@ export global EditSyncState {
     in property <string> title;
     in property <string> confirm-label;
     in property <string> message;
-    in property <[EditGroupRow]> groups;
-    callback toggle(int, bool);
+    in property <bool> confirm-enabled;
+    in-out property <[EditSyncRow]> rows-left;
+    in-out property <[EditSyncRow]> rows-right;
+    in-out property <int> focused-row-index: -1;
+    callback toggle(int);
+    callback check-all();
+    callback check-none();
     callback confirm();
     callback cancel();
+}
+
+component SyncCheck inherits Rectangle {
+    in property <string> text;
+    in property <bool> checked;
+    in property <bool> mixed;
+    in property <int> depth;
+    in property <bool> is-header;
+    in property <int> row-index;
+    // Rises each time the dialog asks for the focus, so reopening asks again.
+    in property <int> focus-request;
+    callback activated();
+    height: is-header ? 28px : 26px;
+    accessible-role: checkbox;
+    accessible-checked: checked;
+    accessible-label: root.text;
+    changed focus-request => {
+        if root.row-index == 0 {
+            focus-scope.focus();
+        }
+    }
+    focus-scope := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Space {
+                root.activated();
+                return accept;
+            }
+            if event.text == Key.Return && EditSyncState.confirm-enabled {
+                EditSyncState.confirm();
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => {
+            if self.has-focus {
+                EditSyncState.focused-row-index = root.row-index;
+            }
+        }
+        HorizontalBox {
+            padding: 0px;
+            padding-left: root.depth * 14px;
+            spacing: 8px;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                border-width: 1px;
+                border-color: focus-scope.has-focus ? Tokens.focus : Tokens.border-strong;
+                border-radius: 3px;
+                background: checked ? Tokens.text : mixed ? Tokens.bg-raised : Tokens.bg-input;
+                if mixed && !checked: Rectangle {
+                    width: 8px;
+                    height: 2px;
+                    x: 3px;
+                    y: 6px;
+                    background: Tokens.text;
+                }
+                if checked: Path {
+                    width: 10px;
+                    height: 8px;
+                    x: 2px;
+                    y: 3px;
+                    stroke: Tokens.bg-panel;
+                    stroke-width: 2px;
+                    commands: "M 0 4 L 3 7 L 9 0";
+                }
+            }
+            Text {
+                text: root.text;
+                color: Tokens.text;
+                font-size: root.is-header ? Tokens.fs + 1px : Tokens.fs;
+                font-weight: root.is-header ? 600 : 400;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-height: 22px;
+            }
+        }
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            border-radius: Tokens.radius;
+            border-width: 1px;
+            border-color: Tokens.focus;
+            visible: focus-scope.has-focus;
+        }
+        TouchArea {
+            clicked => {
+                focus-scope.focus();
+                root.activated();
+            }
+        }
+    }
+}
+
+component RowList inherits VerticalBox {
+    in property <[EditSyncRow]> model;
+    in property <int> focus-request;
+    padding: 0px;
+    spacing: 1px;
+    for row[i] in root.model: SyncCheck {
+        text: row.label;
+        depth: row.depth;
+        checked: row.checked;
+        mixed: row.mixed;
+        is-header: row.is-header;
+        row-index: row.row-index;
+        focus-request: root.focus-request;
+        activated => { EditSyncState.toggle(row.row-index); }
+    }
 }
 
 export component EditSyncDialog inherits Rectangle {
     visible: EditSyncState.open;
     background: #0008;
-    public function focus-dialog() { cancel-button.focus(); }
+    property <length> panel-w: min(root.width - 48px, 640px);
+    property <length> panel-h: min(500px, root.height - 56px);
+    property <bool> two-cols: EditSyncState.rows-right.length > 0;
+    // The focused row's place in its own column; both columns scroll together.
+    property <int> focused-line: EditSyncState.focused-row-index < EditSyncState.rows-left.length
+        ? EditSyncState.focused-row-index : EditSyncState.focused-row-index - EditSyncState.rows-left.length;
+    property <int> focus-request;
+    public function focus-dialog() {
+        dialog-keys.focus();
+        root.focus-request += 1;
+    }
+    changed focused-line => {
+        // Rows are at most 29px apart. Scroll only when the row is out of view.
+        list-scroll.content-y = min(0px, max(list-scroll.visible-height - list-scroll.content-height,
+            clamp(list-scroll.content-y, -root.focused-line * 27px, list-scroll.visible-height - (root.focused-line + 1) * 29px)));
+    }
     TouchArea {}
-    FocusScope {
+    dialog-keys := FocusScope {
+        focus-on-tab-navigation: false;
+        width: parent.width;
+        height: parent.height;
         key-pressed(event) => {
-            if event.text == Key.Escape { EditSyncState.cancel(); return accept; }
-            reject
+            if event.text == Key.Escape {
+                EditSyncState.cancel();
+                return accept;
+            }
+            if event.text == Key.Return && EditSyncState.confirm-enabled {
+                EditSyncState.confirm();
+                return accept;
+            }
+            return reject;
         }
         Rectangle {
-            width: min(396px, parent.width - 32px);
-            height: contents.preferred-height;
+            width: root.panel-w;
+            height: root.panel-h;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: Tokens.bg-panel;
@@ -38,22 +188,72 @@ export component EditSyncDialog inherits Rectangle {
             border-width: 1px;
             border-radius: Tokens.radius;
             TouchArea {}
-            contents := VerticalBox {
-                padding: 20px;
-                spacing: 8px;
-                Text { text: EditSyncState.title; color: Tokens.text; font-size: 20px; }
-                for group[i] in EditSyncState.groups: CheckBox {
-                    text: group.available ? group.label : group.label + " (unavailable)";
-                    checked: group.checked;
-                    enabled: group.available;
-                    toggled => { EditSyncState.toggle(i, self.checked); }
+            // Tab stays inside the dialog.
+            FocusScope {
+                width: 0px; height: 0px;
+                changed has-focus => { if self.has-focus { cancel-btn.focus(); } }
+            }
+            VerticalBox {
+                padding: 16px;
+                spacing: 10px;
+                Text {
+                    text: EditSyncState.title;
+                    color: Tokens.text;
+                    font-size: 18px;
+                }
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+                    list-scroll := ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-scrollbar-policy: always-off;
+                        if !two-cols: RowList {
+                            model: EditSyncState.rows-left;
+                            focus-request: root.focus-request;
+                        }
+                        if two-cols: HorizontalBox {
+                            spacing: 24px;
+                            padding: 0px;
+                            RowList {
+                                horizontal-stretch: 1;
+                                model: EditSyncState.rows-left;
+                                focus-request: root.focus-request;
+                            }
+                            RowList {
+                                horizontal-stretch: 1;
+                                model: EditSyncState.rows-right;
+                                focus-request: root.focus-request;
+                            }
+                        }
+                    }
                 }
                 HorizontalBox {
                     padding: 0px;
+                    spacing: 8px;
+                    check-all-btn := Button {
+                        text: "Check All";
+                        clicked => { EditSyncState.check-all(); }
+                    }
+                    check-none-btn := Button {
+                        text: "Check None";
+                        clicked => { EditSyncState.check-none(); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
-                    cancel-button := Button { text: "Cancel"; clicked => { EditSyncState.cancel(); } }
-                    Button { text: EditSyncState.confirm-label; clicked => { EditSyncState.confirm(); } }
+                    cancel-btn := Button {
+                        text: "Cancel";
+                        clicked => { EditSyncState.cancel(); }
+                    }
+                    confirm-btn := Button {
+                        text: EditSyncState.confirm-label;
+                        enabled: EditSyncState.confirm-enabled;
+                        clicked => { EditSyncState.confirm(); }
+                    }
                 }
+            }
+            FocusScope {
+                width: 0px; height: 0px;
+                changed has-focus => { if self.has-focus { root.focus-dialog(); } }
             }
         }
     }

@@ -1,8 +1,10 @@
-use super::{Controller, MainWindow, SemanticState, same_edit, v2::model};
+use super::{Controller, MainWindow, SemanticState, same_edit};
 use crate::edit_storage::{BatchAction, BatchRequest, BatchResult, CursorMove, SettingsSource};
-use crate::{EditGroupRow, EditSyncState, LibraryState};
-use lx_semantic::transfer::{DEFAULT_GROUPS, Group};
-use slint::{ComponentHandle, Model};
+use crate::{EditSyncRow, EditSyncState, LibraryState};
+use lx_semantic::transfer::Group;
+use lx_semantic::transfer_selection::{TransferSelection, catalog};
+use lx_semantic::transfer::paste_previous_selection;
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{path::PathBuf, rc::Rc};
 
 #[derive(Clone, Copy)]
@@ -17,9 +19,14 @@ pub(super) enum Command {
 
 #[derive(Default)]
 pub(super) struct EditSync {
-    clipboard: Option<(SemanticState, u16)>,
-    auto: Option<u16>,
+    clipboard: Option<(SemanticState, TransferSelection)>,
+    auto: Option<TransferSelection>,
     chooser: Option<Command>,
+    dialog_selection: TransferSelection,
+    dialog_rows: Vec<EditSyncRow>,
+    dialog_split: usize,
+    rows_left: Option<Rc<VecModel<EditSyncRow>>>,
+    rows_right: Option<Rc<VecModel<EditSyncRow>>>,
     pending: Option<Pending>,
     undo: Vec<Batch>,
     redo: Vec<Batch>,
@@ -35,9 +42,147 @@ struct Batch {
 }
 
 enum Pending {
-    Copy(u16),
+    Copy(TransferSelection),
     Apply(&'static str),
     Move { undo: bool },
+}
+
+fn group_index(group: Group) -> i32 {
+    Group::ALL.iter().position(|&g| g == group).unwrap_or(0) as i32
+}
+
+fn catalog_indices(group: Group) -> Vec<usize> {
+    catalog()
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.group == group)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn build_dialog_rows(selection: TransferSelection) -> (Vec<EditSyncRow>, usize) {
+    let mut rows = Vec::new();
+    let available: Vec<_> = Group::ALL.into_iter().filter(|g| g.available()).collect();
+    for group in available {
+        let settings = catalog_indices(group);
+        if settings.is_empty() {
+            continue;
+        }
+        if settings.len() > 1 {
+            let row_index = rows.len() as i32;
+            rows.push(EditSyncRow {
+                row_index,
+                label: group.name().into(),
+                depth: 0,
+                checked: selection.group_all(group),
+                mixed: selection.group_mixed(group),
+                is_header: true,
+                setting_index: -1,
+                group_index: group_index(group),
+            });
+            for setting_index in settings {
+                let d = &catalog()[setting_index];
+                let row_index = rows.len() as i32;
+                rows.push(EditSyncRow {
+                    row_index,
+                    label: d.label.as_str().into(),
+                    depth: 1,
+                    checked: selection.get(setting_index),
+                    mixed: false,
+                    is_header: false,
+                    setting_index: setting_index as i32,
+                    group_index: group_index(group),
+                });
+            }
+        } else {
+            let setting_index = settings[0];
+            let d = &catalog()[setting_index];
+            let row_index = rows.len() as i32;
+            rows.push(EditSyncRow {
+                row_index,
+                label: d.label.as_str().into(),
+                depth: 0,
+                checked: selection.get(setting_index),
+                mixed: false,
+                is_header: false,
+                setting_index: setting_index as i32,
+                group_index: group_index(group),
+            });
+        }
+    }
+    let split = rows
+        .iter()
+        .position(|row| Group::ALL[row.group_index as usize] == Group::Colour)
+        .unwrap_or(rows.len());
+    (rows, split)
+}
+
+fn refresh_dialog_rows(rows: &mut [EditSyncRow], selection: TransferSelection) {
+    for row in rows.iter_mut() {
+        if row.setting_index < 0 {
+            let group = Group::ALL[row.group_index as usize];
+            row.checked = selection.group_all(group);
+            row.mixed = selection.group_mixed(group);
+        } else {
+            row.checked = selection.get(row.setting_index as usize);
+            row.mixed = false;
+        }
+    }
+}
+
+fn ensure_dialog_models(sync: &mut EditSync, ui: &MainWindow) {
+    if sync.rows_left.is_some() {
+        return;
+    }
+    let left = Rc::new(VecModel::<EditSyncRow>::default());
+    let right = Rc::new(VecModel::<EditSyncRow>::default());
+    let dialog = ui.global::<EditSyncState>();
+    dialog.set_rows_left(ModelRc::from(left.clone()));
+    dialog.set_rows_right(ModelRc::from(right.clone()));
+    sync.rows_left = Some(left);
+    sync.rows_right = Some(right);
+}
+
+fn write_model(model: &VecModel<EditSyncRow>, rows: &[EditSyncRow]) {
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (index, row) in rows.iter().enumerate() {
+        if index >= model.row_count() {
+            model.push(row.clone());
+        } else {
+            model.set_row_data(index, row.clone());
+        }
+    }
+}
+
+fn install_dialog_rows(sync: &mut EditSync, ui: &MainWindow, rows: &[EditSyncRow], split: usize) {
+    ensure_dialog_models(sync, ui);
+    let left = sync.rows_left.as_ref().unwrap();
+    let right = sync.rows_right.as_ref().unwrap();
+    let (left_rows, right_rows) = rows.split_at(split.min(rows.len()));
+    write_model(left, left_rows);
+    write_model(right, right_rows);
+}
+
+fn patch_dialog_rows(sync: &EditSync) {
+    let Some(left) = &sync.rows_left else {
+        return;
+    };
+    let Some(right) = &sync.rows_right else {
+        return;
+    };
+    let split = sync.dialog_split;
+    for (index, row) in sync.dialog_rows.iter().enumerate() {
+        let (model, model_index) = if index < split {
+            (left, index)
+        } else {
+            (right, index - split)
+        };
+        if model.row_data(model_index).as_ref() != Some(row) {
+            model.set_row_data(model_index, row.clone());
+        }
+    }
 }
 
 impl Controller {
@@ -50,35 +195,87 @@ impl Controller {
     }
 
     pub(super) fn wire_edit_sync(self: &Rc<Self>, ui: &MainWindow) {
-        let weak = ui.as_weak();
-        ui.global::<EditSyncState>()
-            .on_toggle(move |index, checked| {
-                if let Some(ui) = weak.upgrade() {
-                    let rows = ui.global::<EditSyncState>().get_groups();
-                    if let Some(mut row) = rows.row_data(index as usize).filter(|row| row.available)
-                    {
-                        row.checked = checked;
-                        rows.set_row_data(index as usize, row);
-                    }
+        let c = self.clone();
+        ui.global::<EditSyncState>().on_toggle({
+            let c = c.clone();
+            let weak = ui.as_weak();
+            move |row_index| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let row = c
+                    .edit_sync
+                    .borrow()
+                    .dialog_rows
+                    .iter()
+                    .find(|r| r.row_index == row_index)
+                    .cloned();
+                let Some(row) = row else {
+                    return;
+                };
+                let mut sync = c.edit_sync.borrow_mut();
+                let mut selection = sync.dialog_selection;
+                if row.setting_index < 0 {
+                    let group = Group::ALL[row.group_index as usize];
+                    selection.set_group(group, !selection.group_all(group));
+                } else {
+                    let si = row.setting_index as usize;
+                    selection.set(si, !selection.get(si));
                 }
-            });
+                sync.dialog_selection = selection;
+                refresh_dialog_rows(&mut sync.dialog_rows, selection);
+                let selection = sync.dialog_selection;
+                patch_dialog_rows(&sync);
+                drop(sync);
+                ui.global::<EditSyncState>().set_confirm_enabled(selection.any());
+            }
+        });
+        let c = self.clone();
+        ui.global::<EditSyncState>().on_check_all({
+            let c = c.clone();
+            let weak = ui.as_weak();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let selection = TransferSelection::all_available();
+                let mut sync = c.edit_sync.borrow_mut();
+                sync.dialog_selection = selection;
+                refresh_dialog_rows(&mut sync.dialog_rows, selection);
+                patch_dialog_rows(&sync);
+                drop(sync);
+                ui.global::<EditSyncState>().set_confirm_enabled(true);
+            }
+        });
+        let c = self.clone();
+        ui.global::<EditSyncState>().on_check_none({
+            let c = c.clone();
+            let weak = ui.as_weak();
+            move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let selection = TransferSelection::empty();
+                let mut sync = c.edit_sync.borrow_mut();
+                sync.dialog_selection = selection;
+                refresh_dialog_rows(&mut sync.dialog_rows, selection);
+                patch_dialog_rows(&sync);
+                drop(sync);
+                ui.global::<EditSyncState>().set_confirm_enabled(false);
+            }
+        });
         let c = self.clone();
         ui.global::<EditSyncState>().on_confirm(move || {
             let Some(ui) = c.ui.upgrade() else {
                 return;
             };
-            let dialog = ui.global::<EditSyncState>();
-            let groups = dialog
-                .get_groups()
-                .iter()
-                .zip(Group::ALL)
-                .filter(|(row, g)| row.checked && g.available())
-                .fold(0, |bits, (_, group)| bits | group.bit());
+            let selection = c.edit_sync.borrow().dialog_selection;
             let command = c.edit_sync.borrow_mut().chooser.take();
+            let dialog = ui.global::<EditSyncState>();
             dialog.set_open(false);
             ui.invoke_focus_keys();
-            if let Some(command) = command.filter(|_| groups != 0) {
-                c.apply_settings_command(command, groups);
+            if let Some(command) = command.filter(|_| selection.any()) {
+                c.apply_settings_command(command, selection);
             }
         });
         let c = self.clone();
@@ -113,7 +310,7 @@ impl Controller {
             Command::Sync => "Sync Settings",
             Command::Auto => "Enable Auto Sync",
             _ => {
-                self.apply_settings_command(command, DEFAULT_GROUPS);
+                self.apply_settings_command(command, paste_previous_selection());
                 return;
             }
         };
@@ -127,16 +324,21 @@ impl Controller {
             }
             .into(),
         );
-        dialog.set_groups(model(
-            Group::ALL
-                .into_iter()
-                .map(|group| EditGroupRow {
-                    label: group.name().into(),
-                    checked: DEFAULT_GROUPS & group.bit() != 0,
-                    available: group.available(),
-                })
-                .collect(),
-        ));
+        {
+            let mut sync = self.edit_sync.borrow_mut();
+            if sync.dialog_rows.is_empty() {
+                let (built, split) = build_dialog_rows(TransferSelection::empty());
+                sync.dialog_rows = built.clone();
+                sync.dialog_split = split;
+                install_dialog_rows(&mut sync, &ui, &built, split);
+            } else {
+                sync.dialog_selection = TransferSelection::empty();
+                refresh_dialog_rows(&mut sync.dialog_rows, TransferSelection::empty());
+                patch_dialog_rows(&sync);
+            }
+        }
+        dialog.set_confirm_enabled(false);
+        dialog.set_focused_row_index(0);
         dialog.set_open(true);
     }
 
@@ -155,7 +357,7 @@ impl Controller {
         (current, paths)
     }
 
-    fn apply_settings_command(&self, command: Command, groups: u16) {
+    fn apply_settings_command(&self, command: Command, selection: TransferSelection) {
         let Some(ui) = self.ui.upgrade() else {
             return;
         };
@@ -178,26 +380,26 @@ impl Controller {
             Command::Copy => {
                 let state = source_state();
                 if let SettingsSource::Snapshot(state) = state {
-                    self.edit_sync.borrow_mut().clipboard = Some((state, groups));
+                    self.edit_sync.borrow_mut().clipboard = Some((state, selection));
                     self.settings_feedback("Settings copied");
                 } else {
                     self.submit_settings(
                         BatchAction::Copy(state),
                         Vec::new(),
-                        Pending::Copy(groups),
+                        Pending::Copy(selection),
                         "Copy Settings",
                     );
                 }
             }
             Command::Paste => {
                 let clipboard = self.edit_sync.borrow().clipboard.clone();
-                let Some((state, groups)) = clipboard else {
+                let Some((state, selection)) = clipboard else {
                     self.settings_feedback("Copy settings first");
                     return;
                 };
                 self.transfer_settings(
                     SettingsSource::Snapshot(state),
-                    groups,
+                    selection,
                     targets,
                     "Paste Settings",
                 );
@@ -217,7 +419,7 @@ impl Controller {
                 };
                 self.transfer_settings(
                     SettingsSource::Photo(previous),
-                    groups,
+                    selection,
                     targets,
                     "Paste Previous",
                 );
@@ -228,10 +430,10 @@ impl Controller {
                     self.settings_feedback("Select at least two photos to sync");
                     return;
                 }
-                self.transfer_settings(source_state(), groups, targets, "Sync Settings");
+                self.transfer_settings(source_state(), selection, targets, "Sync Settings");
             }
             Command::Auto => {
-                self.edit_sync.borrow_mut().auto = Some(groups);
+                self.edit_sync.borrow_mut().auto = Some(selection);
                 ui.global::<EditSyncState>().set_auto_sync(true);
                 self.settings_feedback("Auto Sync on");
             }
@@ -247,14 +449,14 @@ impl Controller {
     fn transfer_settings(
         &self,
         source: SettingsSource,
-        groups: u16,
+        selection: TransferSelection,
         targets: Vec<PathBuf>,
         label: &'static str,
     ) {
         self.submit_settings(
             BatchAction::Apply {
                 source,
-                groups,
+                selection,
                 before: None,
                 active_edit: None,
             },
@@ -265,7 +467,7 @@ impl Controller {
     }
 
     pub(super) fn commit_auto_sync(&self, before: &SemanticState, next: &SemanticState) -> bool {
-        let Some(groups) = self.edit_sync.borrow().auto else {
+        let Some(selection) = self.edit_sync.borrow().auto else {
             return false;
         };
         if same_edit(before, next) {
@@ -282,7 +484,7 @@ impl Controller {
         self.submit_settings(
             BatchAction::Apply {
                 source: SettingsSource::Snapshot(next.clone()),
-                groups,
+                selection,
                 before: Some(before.clone()),
                 active_edit: Some(next.clone()),
             },
@@ -445,8 +647,8 @@ impl Controller {
         let count = result.changes.len();
         let mut sync = self.edit_sync.borrow_mut();
         let message = match pending {
-            Some(Pending::Copy(groups)) => {
-                sync.clipboard = result.copied.map(|state| (state, groups));
+            Some(Pending::Copy(selection)) => {
+                sync.clipboard = result.copied.map(|state| (state, selection));
                 "Settings copied".to_owned()
             }
             Some(Pending::Apply(label)) => {
