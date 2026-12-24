@@ -273,6 +273,337 @@ fn png_uses_darktable_compression_not_fast() {
     assert_eq!(before, hash(&source));
 }
 
+/// One gradient-and-noise frame of the requested size, the kind of data the
+/// block splitter has to handle: smooth runs across the block boundary and
+/// incompressible noise inside it.
+fn sample_image(w: u32, h: u32) -> ImageF32 {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    ImageF32 {
+        w,
+        h,
+        channels: 4,
+        data: (0..w * h)
+            .flat_map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let noise = (state >> 56) as f32 / 255.0 / 64.0;
+                let x = (i % w) as f32 / w as f32;
+                let y = (i / w) as f32 / h as f32;
+                [
+                    (x * 0.8 + y * 0.1 + noise).clamp(0.0, 1.0),
+                    (y * 0.7 + noise).clamp(0.0, 1.0),
+                    ((x + y) * 0.4 + noise).clamp(0.0, 1.0),
+                    0.0,
+                ]
+            })
+            .collect(),
+    }
+}
+
+/// The pixels a PNG file decodes to, through the `png` crate.
+fn decode_png(path: &Path) -> (u32, u32, png::BitDepth, Vec<u8>) {
+    let decoder = png::Decoder::new(fs::File::open(path).unwrap());
+    let mut reader = decoder.read_info().unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut bytes).unwrap();
+    bytes.truncate(frame.buffer_size());
+    (frame.width, frame.height, frame.bit_depth, bytes)
+}
+
+/// The same pixels through a second, independent decoder: libpng as darktable
+/// itself is built against, called through a tiny C shim compiled on demand.
+/// Returns `None` when no C toolchain is available, so the test never blocks a
+/// machine that has none; the `png` crate check above still runs there.
+/// `P834_REQUIRE_LIBPNG=1` turns a missing toolchain into a failure.
+fn decode_with_libpng(path: &Path) -> Option<(u32, u32, u16, Vec<u8>)> {
+    let folder = scratch();
+    let shim = folder.path().join("libpng_decode.c");
+    fs::write(&shim, LIBPNG_SHIM).unwrap();
+    let exe = folder.path().join("libpng_decode.exe");
+    // The toolchain that ships with the Python the gates use; `CC` overrides it.
+    let compiler = std::env::var_os("CC").unwrap_or_else(|| {
+        let bundled = std::path::Path::new(r"C:\msys64\ucrt64\bin\gcc.exe");
+        if bundled.is_file() {
+            bundled.as_os_str().to_owned()
+        } else {
+            "gcc".into()
+        }
+    });
+    let include = std::path::Path::new(r"C:\msys64\ucrt64\include");
+    let library = std::path::Path::new(r"C:\msys64\ucrt64\lib");
+    // gcc's own helper programs (`cc1`, `collect2`) live beside it and are found
+    // through PATH, not through the executable's directory.
+    let tool_path = match compiler.as_os_str().to_str().and_then(|text| {
+        std::path::Path::new(text).parent()
+    }) {
+        Some(bin) => format!("{};{}", bin.display(), std::env::var("PATH").unwrap_or_default()),
+        None => std::env::var("PATH").unwrap_or_default(),
+    };
+    let mut command = std::process::Command::new(&compiler);
+    command.env("PATH", &tool_path);
+    command.args(["-O1", "-o"]).arg(&exe).arg(&shim);
+    if include.is_dir() {
+        command.arg(format!("-I{}", include.display()));
+    }
+    // Libraries come after the source that needs them.
+    command.args(["-lpng16", "-lz"]);
+    if library.is_dir() {
+        command.arg(format!("-L{}", library.display()));
+    }
+    let built = command
+        .env("TMP", folder.path())
+        .env("TEMP", folder.path())
+        .env("TMPDIR", folder.path())
+        .output();
+    let built = match built {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            let message = String::from_utf8_lossy(&output.stderr);
+            eprintln!("libpng decoder unavailable: {}", message.trim());
+            if std::env::var_os("P834_REQUIRE_LIBPNG").is_some() {
+                panic!("libpng decoder could not be built: {}", message.trim());
+            }
+            return None;
+        }
+        Err(error) => {
+            eprintln!("libpng decoder unavailable: {error}");
+            if std::env::var_os("P834_REQUIRE_LIBPNG").is_some() {
+                panic!("libpng decoder could not be built: {error}");
+            }
+            return None;
+        }
+    };
+    assert!(built.status.success());
+    let raw = folder.path().join("decoded.raw");
+    let status = std::process::Command::new(&exe)
+        .arg(&path)
+        .arg(&raw)
+        .env("PATH", &tool_path)
+        .status()
+        .expect("run the libpng decoder");
+    assert!(status.success(), "libpng could not decode {path:?}");
+    let bytes = fs::read(&raw).unwrap();
+    // Header: width, height, bit depth, then the packed samples.
+    let width = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    let depth = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+    Some((width, height, depth, bytes[12..].to_vec()))
+}
+
+/// A minimal libpng reader: writes width, height, bit depth, two padding bytes
+/// and the RGB samples in the file's own byte order.
+const LIBPNG_SHIM: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <png.h>
+int main(int argc, char **argv) {
+  if (argc < 3) return 2;
+  FILE *in = fopen(argv[1], "rb");
+  if (!in) return 3;
+  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+  png_infop info = png_create_info_struct(png);
+  if (!png || !info) return 4;
+  if (setjmp(png_jmpbuf(png))) return 5;
+  png_init_io(png, in);
+  png_read_info(png, info);
+  png_uint_32 width = png_get_image_width(png, info);
+  png_uint_32 height = png_get_image_height(png, info);
+  int depth = png_get_bit_depth(png, info);
+  int color = png_get_color_type(png, info);
+  if (color != PNG_COLOR_TYPE_RGB) return 6;
+  size_t row = (size_t)width * 3 * (size_t)(depth / 8);
+  png_bytep *rows = malloc(sizeof(png_bytep) * height);
+  for (png_uint_32 y = 0; y < height; y++) rows[y] = malloc(row);
+  png_read_image(png, rows);
+  FILE *out = fopen(argv[2], "wb");
+  if (!out) return 7;
+  fwrite(&width, 4, 1, out);
+  fwrite(&height, 4, 1, out);
+  fwrite(&depth, 2, 1, out);
+  fwrite("\0\0", 2, 1, out);
+  for (png_uint_32 y = 0; y < height; y++) fwrite(rows[y], 1, row, out);
+  fclose(out);
+  return 0;
+}
+"#;
+
+/// Every size the block splitter has to handle, at both depths, decoded by the
+/// `png` crate and by libpng, pixel for pixel against the source.
+#[test]
+fn png_round_trips_at_every_size_and_depth() {
+    let folder = scratch();
+    let source = folder.path().join("roundtrip.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    // 1x1, an image far smaller than one block, an odd width, and one large
+    // enough to span several blocks (6032 * 3 * 8 bytes per row).
+    for (w, h) in [(1u32, 1u32), (3, 2), (7, 5), (601, 43), (6032, 17)] {
+        let image = sample_image(w, h);
+        for sixteen_bit in [false, true] {
+            let settings = Settings {
+                destination: folder.path().into(),
+                format: Format::Png { sixteen_bit },
+                metadata: MetadataMode::None,
+                filename: format!("rt-{w}x{h}-{sixteen_bit}"),
+                ..Settings::default()
+            };
+            let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &cancelled)
+                .unwrap();
+            let expected = if sixteen_bit {
+                super::encode::pack_rgb16_be(&image)
+            } else {
+                super::encode::pack_rgb8(&image)
+            };
+            let (dw, dh, depth, bytes) = decode_png(&output);
+            assert_eq!((dw, dh), (w, h), "{w}x{h} sixteen={sixteen_bit}");
+            assert_eq!(depth, if sixteen_bit { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
+            assert_eq!(bytes, expected, "{w}x{h} sixteen={sixteen_bit}: png crate pixels");
+
+            if let Some((lw, lh, ldepth, lbytes)) = decode_with_libpng(&output) {
+                assert_eq!((lw, lh), (w, h), "libpng {w}x{h}");
+                assert_eq!(ldepth, if sixteen_bit { 16 } else { 8 }, "libpng depth {w}x{h}");
+                assert_eq!(lbytes, expected, "libpng pixels {w}x{h} sixteen={sixteen_bit}");
+            }
+        }
+    }
+    assert_eq!(before, hash(&source));
+}
+
+/// The same pixels must come out byte for byte at any thread count: the block
+/// boundaries are fixed, so the pool width cannot change the stream.
+#[test]
+fn png_output_is_identical_at_every_thread_count() {
+    let folder = scratch();
+    let source = folder.path().join("threads.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let image = sample_image(3001, 199);
+    let mut streams = Vec::new();
+    // `LX_THREADS` is read on every call, so one process can sweep it.
+    for threads in ["1", "2", "7", "32"] {
+        // SAFETY: this test owns the process; no other test reads the variable.
+        unsafe { std::env::set_var("LX_THREADS", threads) };
+        let settings = Settings {
+            destination: folder.path().into(),
+            format: Format::Png { sixteen_bit: true },
+            metadata: MetadataMode::None,
+            filename: format!("threads-{threads}"),
+            ..Settings::default()
+        };
+        let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &cancelled)
+            .unwrap();
+        streams.push((threads, fs::read(&output).unwrap()));
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("LX_THREADS") };
+    let (first_threads, first) = &streams[0];
+    for (threads, bytes) in &streams[1..] {
+        assert_eq!(
+            bytes, first,
+            "PNG differs between {first_threads} and {threads} threads"
+        );
+    }
+    assert_eq!(before, hash(&source));
+}
+
+/// A cancel before the encoder starts leaves no file, and the PNG writer checks
+/// again after filtering.
+#[test]
+fn cancelled_png_leaves_no_file() {
+    let folder = scratch();
+    let source = folder.path().join("cancel.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let image = sample_image(400, 300);
+    let settings = Settings {
+        destination: folder.path().into(),
+        format: Format::Png { sixteen_bit: false },
+        metadata: MetadataMode::None,
+        ..Settings::default()
+    };
+    assert!(
+        publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &AtomicBool::new(true))
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+    assert_eq!(before, hash(&source));
+}
+
+/// Compressed TIFF must decode to the source pixels: the horizontal predictor
+/// is an encoding detail, not a change to the samples.
+#[test]
+fn compressed_tiff_round_trips_with_the_predictor() {    let folder = scratch();
+    let source = folder.path().join("tiff.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let cancelled = AtomicBool::new(false);
+    for (w, h) in [(1u32, 1u32), (5, 3), (6032, 3)] {
+        let image = sample_image(w, h);
+        for (depth, compression) in [
+            (TiffDepth::Eight, TiffCompression::Deflate),
+            (TiffDepth::Sixteen, TiffCompression::Deflate),
+            (TiffDepth::Float, TiffCompression::Deflate),
+            (TiffDepth::Eight, TiffCompression::Lzw),
+        ] {
+            let settings = Settings {
+                destination: folder.path().into(),
+                format: Format::Tiff { depth, compression },
+                metadata: MetadataMode::None,
+                filename: format!("tiff-{w}x{h}-{depth:?}-{compression:?}"),
+                ..Settings::default()
+            };
+            let output =
+                publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &cancelled)
+                    .unwrap();
+            let mut reader = tiff::decoder::Decoder::new(BufReader::new(
+                fs::File::open(&output).unwrap(),
+            ))
+            .unwrap();
+            use tiff::decoder::DecodingResult::*;
+            let decoded = reader.read_image().unwrap();
+            let expected: Vec<f32> = image
+                .data
+                .chunks_exact(4)
+                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+                .collect();
+            match (depth, decoded) {
+                (TiffDepth::Eight, U8(data)) => {
+                    let want: Vec<u8> = expected.iter().map(|v| super::encode::u8_sample(*v)).collect();
+                    assert_eq!(data, want, "{w}x{h} 8-bit");
+                }
+                (TiffDepth::Sixteen, U16(data)) => {
+                    let want: Vec<u16> =
+                        expected.iter().map(|v| super::encode::u16_sample(*v)).collect();
+                    assert_eq!(data, want, "{w}x{h} 16-bit");
+                }
+                (TiffDepth::Float, F32(data)) => {
+                    assert_eq!(data.len(), expected.len(), "{w}x{h} float");
+                    for (a, b) in data.iter().zip(&expected) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h} float");
+                    }
+                }
+                (depth, _) => panic!("unexpected TIFF sample type for {depth:?}"),
+            }
+        }
+    }
+    assert_eq!(before, hash(&source));
+}
+
 #[test]
 fn oversized_maker_note_still_exports_a_jpeg() {
     use exif::{Exif, Ifd, Value};
@@ -366,6 +697,65 @@ fn oversized_maker_note_still_exports_a_jpeg() {
         }
     }
     assert_eq!(hash(&source), before);
+}
+
+/// Compressed TIFF keeps darktable's two settings that decide its size: the
+/// horizontal predictor, and strips wide enough for deflate to see across rows.
+/// Losing either one puts the file back above darktable's.
+#[test]
+fn compressed_tiff_keeps_the_predictor_and_wide_strips() {
+    let folder = scratch();
+    let source = folder.path().join("tiff-tags.nef");
+    fs::write(&source, b"original").unwrap();
+    let before = hash(&source);
+    let icc = lx_cms::Profile::darktable_srgb_output()
+        .rgb_bytes()
+        .unwrap();
+    let image = sample_image(512, 64);
+    let settings = Settings {
+        destination: folder.path().into(),
+        format: Format::Tiff {
+            depth: TiffDepth::Sixteen,
+            compression: TiffCompression::Deflate,
+        },
+        metadata: MetadataMode::None,
+        ..Settings::default()
+    };
+    let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &AtomicBool::new(false))
+        .unwrap();
+    let mut reader =
+        tiff::decoder::Decoder::new(BufReader::new(fs::File::open(&output).unwrap())).unwrap();
+    assert_eq!(
+        reader.get_tag_u16_vec(tiff::tags::Tag::Predictor).unwrap(),
+        [2],
+        "deflate TIFF must carry the horizontal predictor (darktable's default)"
+    );
+    let rows = reader
+        .get_tag_u32_vec(tiff::tags::Tag::RowsPerStrip)
+        .unwrap()[0];
+    assert!(
+        rows > 1,
+        "one row per strip costs 2-3% of the file; darktable's own default is one row but its \
+         predictor is what we are matching, so wide strips recover the rest"
+    );
+    // Float TIFF keeps the integer predictor off: it would be a lie about the samples.
+    let settings = Settings {
+        format: Format::Tiff {
+            depth: TiffDepth::Float,
+            compression: TiffCompression::Deflate,
+        },
+        ..settings
+    };
+    let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &AtomicBool::new(false))
+        .unwrap();
+    let mut reader =
+        tiff::decoder::Decoder::new(BufReader::new(fs::File::open(&output).unwrap())).unwrap();
+    assert!(
+        reader.get_tag_u16_vec(tiff::tags::Tag::Predictor).is_err()
+            || reader.get_tag_u16_vec(tiff::tags::Tag::Predictor).unwrap() == [1],
+        "float TIFF must not claim the integer predictor"
+    );
+    assert_eq!(before, hash(&source));
 }
 
 #[test]

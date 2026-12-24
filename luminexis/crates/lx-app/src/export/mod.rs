@@ -5,6 +5,7 @@ mod exif;
 mod icc;
 mod iptc;
 mod metadata;
+mod png_data;
 pub(crate) mod queue;
 mod render;
 mod settings;
