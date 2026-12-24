@@ -698,3 +698,35 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
     }
     false
 }
+
+/// Full-size X-Trans GPU renders can reuse the Bayer sensor-band stitch when
+/// opposed highlights, an identity flip, and a GPU X-Trans demosaic are in
+/// force. Rotated Fuji sensors stay on the unbanded path.
+pub fn supports_xtrans_sensor_bands(source: &RawSource, history: &History) -> bool {
+    use lx_op_demosaic_rcd as rcd;
+    if source.input.filters != 9 || source.metadata.four_bayer { return false; }
+    let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };
+    if !hl.enabled || !highlights::Params::from_bytes(&hl.params)
+        .is_some_and(|params| params.mode == highlights::mode::OPPOSED) { return false; }
+    for id in history.order().entries() {
+        let Ok(state) = history.effective(id) else { return false };
+        if !state.enabled { continue; }
+        match id.operation.as_str() {
+            "colorout" => return true,
+            "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
+            | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
+            | "finalscale" => {}
+            "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
+            "demosaic" => {
+                let Some(d) = rcd::Params::from_bytes(&state.params) else { return false };
+                if crate::gpu::XTransMode::from_method(d.demosaicing_method).is_none()
+                    || d.cs_enabled || d.color_smoothing != rcd::smooth::OFF
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}

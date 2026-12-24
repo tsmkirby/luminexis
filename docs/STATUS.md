@@ -101,6 +101,10 @@ Not proven: a real window on a real driver reset, Linux and macOS, and a loss th
 Copy Settings, Sync Settings and Auto Sync list 21 settings one by one and open with nothing ticked (P8-41). Paste Previous has no window
 and is unchanged: it copies everything except masks and crop.
 
+Fujifilm X-Trans and rotated Fuji sensors render on the GPU in Develop and export (P8-35, P8-39). Pictures are within 1 code at 16 bit of
+the CPU's on six cameras; drags, first zoom, Loupe and export take 0.5 to 0.8 of the time they took. Large X-Trans photos render in bands,
+which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (X-S10, X-T30 III) now open.
+
 **Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
 - CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
 - The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.
@@ -108,7 +112,10 @@ and is unchanged: it copies everything except masks and crop.
 - RAW demosaic (RCD) on the CPU was 183 / 335 ms against 113 / 186 when last measured.
 - Memory of a GPU export is still far above the CPU export's.
 - Two Phase One IIQ "Sv2" files do not open; rawspeed itself does not support the format.
-- Fujifilm X-Trans and rotated Fuji sensors still render on the CPU in Develop (P8-35, working in its own branch, being tested).
+- Fujifilm on the GPU, X-T5: a drag in a 4K window takes 53 ms against darktable's 45 on OpenCL (57 on its CPU); a full-size export
+  takes 1.8 s, file writing included, against a 0.68 s (CPU) or 0.76 s (OpenCL) render in darktable.
+- Fujifilm memory on the GPU: the X-T5 export peaks at 6.4 GB (darktable 1.7 GB on its CPU, 6.9 GB on OpenCL), the X-T4 at 5.8 GB. That is
+  1.0 to 1.7 times our own CPU render, and at Fit it is about twice as much.
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
 
 ## Open items

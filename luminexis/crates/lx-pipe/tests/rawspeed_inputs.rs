@@ -210,6 +210,11 @@ fn read_record(input: &mut impl BufRead) -> Result<(String, Vec<u8>), String> {
     Ok((header, pixels))
 }
 
+const LOSSY_FUJI: &[&str] = &[
+    "Fujifilm_-_X-S10_-_14bit_14bit_compressed_(3_2).RAF",
+    "Fujifilm_-_X-T30_III_-_14bit_compressed_(3_2).RAF",
+];
+
 #[test]
 fn native_raw_input_matches_shipped_loader() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -234,7 +239,7 @@ fn native_raw_input_matches_shipped_loader() {
 
     let files = corpus_files(root);
     let mut failures = Vec::new();
-    let (mut decoded, mut rejected) = (0, 0);
+    let (mut decoded, mut rejected, mut lossy) = (0, 0, 0);
     let (mut native_time, mut oracle_time) = (Duration::ZERO, Duration::ZERO);
     for batch in files.chunks(4) {
         let hashes: Vec<_> = batch.iter().map(|file| hash(file).unwrap()).collect();
@@ -276,6 +281,23 @@ fn native_raw_input_matches_shipped_loader() {
                     (Some(&"0"), Err(error)) => {
                         return Err(format!("native decode failed: {error}"));
                     }
+                    // Lossy Fuji files the shipped loader refuses: the mosaic
+                    // must be exactly what the LibRaw port unpacks.
+                    (Some(_), Ok(raw))
+                        if LOSSY_FUJI.iter().any(|name| file.ends_with(name)) =>
+                    {
+                        let bytes = fs::read(file).map_err(|e| e.to_string())?;
+                        let raf = lx_libraw::decoders::fuji::Raf::open(&bytes)
+                            .map_err(|e| e.to_string())?;
+                        let expected = raf.unpack_with_workers(1).map_err(|e| e.to_string())?;
+                        if (raw.width as usize, raw.height as usize, raw.filters)
+                            != (raf.width, raf.height, 9)
+                        {
+                            return Err("lossy Fuji layout differs from LibRaw".into());
+                        }
+                        compare_pixels(bytemuck::cast_slice(&expected), &raw)?;
+                        lossy += 1;
+                    }
                     (Some(result), Ok(_)) => {
                         return Err(format!("native decoded, oracle rejected ({result})"));
                     }
@@ -303,7 +325,7 @@ fn native_raw_input_matches_shipped_loader() {
         }
     }
     eprintln!(
-        "{decoded} exact, {rejected} both rejected, {} differences across {} inputs; matched subsets decode totals native {native_time:?}, oracle {oracle_time:?}",
+        "{decoded} exact, {lossy} lossy Fuji exact to LibRaw, {rejected} both rejected, {} differences across {} inputs; matched subsets decode totals native {native_time:?}, oracle {oracle_time:?}",
         failures.len(),
         files.len()
     );

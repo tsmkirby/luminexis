@@ -160,7 +160,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   tests compare against.
 - **Processing:** darktable's processing modules, ported exactly, each with a GPU version:
   - every Bayer demosaic (RCD, RCD dual, PPG, VNG4, LMMSE, AMaZE and AMaZE dual, photosite passthrough), four-colour
-    sensors, and every X-Trans mode for Fujifilm;
+    sensors, and every X-Trans mode for Fujifilm. Fujifilm photos are edited and exported on the graphics card;
   - highlight reconstruction, white balance, and colour input and output;
   - exposure and the four tone mappers;
   - colour balance, colour equalizer and curves;

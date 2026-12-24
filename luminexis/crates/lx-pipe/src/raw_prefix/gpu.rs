@@ -205,7 +205,12 @@ impl NativeGpuSourceCache {
     ) -> Result<ImageF32, String> {
         let stride = w as usize * 4;
         let mut data = Vec::with_capacity(stride * h as usize);
-        for (y, height, first, rows) in sensor_bands(h) {
+        let bands: Vec<_> = if source.input.filters == 9 {
+            xtrans_sensor_bands(h).collect()
+        } else {
+            sensor_bands(h).collect()
+        };
+        for (y, height, first, rows) in bands {
             crate::cancel::check()?;
             let band = self.render_window(pipe, source, history, [0, y, w, height], display)?;
             if (band.w, band.h, band.channels) != (w, height, 4) {
@@ -356,7 +361,9 @@ impl NativeGpuSourceCache {
                 let (w, h) = (source.input.width - l - r, source.input.height - t - b);
                 if u64::from(w) * u64::from(h) > 16_000_000 && !gpu_masks
                     && display.scale == NativeGpuDisplay::PHOTO_SCALE
-                    && history.active_forms().is_empty() && super::supports_detail_window(source, history)
+                    && history.active_forms().is_empty()
+                    && (super::supports_detail_window(source, history)
+                        || super::supports_xtrans_sensor_bands(source, history))
                     && key.modules.iter().all(|row| !row.enabled || row.blend.is_empty() || row.blend.get(..4) == Some(&[0; 4]))
                 {
                     if std::env::var_os("LX_PIPE_MEMORY").is_some() {
@@ -485,18 +492,13 @@ pub fn mixer_analysis_settings(
     ))
 }
 
-/// Offscreen render with explicit CPU routing for unqualified geometries.
-/// Other device or history failures propagate to the caller.
+/// Offscreen GPU Develop render. Device or history failures propagate to the caller.
 pub fn render_gpu(
     pipe: &mut GpuPipe,
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    if let Some(reason) = cpu_geometry(source, history)? {
-        eprintln!("render_gpu backend=cpu fallback={reason}");
-        return stock::render_stock(source, history, fit);
-    }
     render_gpu_with_mosaic(pipe, source, history, fit, None, false, NativeGpuDisplay::default(), true)
 }
 
@@ -578,8 +580,18 @@ fn run_gpu_with_mosaic(
     let size = prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None, None)?;
     let mut display = display;
     if display.scale == NativeGpuDisplay::PHOTO_SCALE {
-        let [l, t, r, b] = source.input.crop;
-        let full = (source.input.width - l - r, source.input.height - t - b);
+        let rotate = history.effective(&Instance::base("rotatepixels")).map_err(|e| e.to_string())?.enabled;
+        let full = if rotate {
+            let (_, call) = commit_rawprepare(
+                source,
+                &history.effective(&Instance::base("rawprepare")).map_err(|e| e.to_string())?,
+            )?;
+            let geometry = Geometry::commit(source, history, [call.width as u32, call.height as u32], false)?;
+            (geometry.after_crop.width as u32, geometry.after_crop.height as u32)
+        } else {
+            let [l, t, r, b] = source.input.crop;
+            (source.input.width - l - r, source.input.height - t - b)
+        };
         display.scale = NativeGpuDisplay::photo_scale(size, full);
     }
     apply_native_display(pipe, display)?;
@@ -602,18 +614,6 @@ pub fn prepare_gpu(
     prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None, None).map(|_| ())
 }
 
-// Never publish an unverified device texture. Readback-only callers can use
-// stock directly. Develop and Export need their own complete CPU tails.
-fn cpu_geometry(source: &RawSource, history: &History) -> Result<Option<&'static str>, String> {
-    if source.input.filters == 9 {
-        return Ok(Some("X-Trans demosaic requires CPU parity path"));
-    }
-    if history.effective(&Instance::base("rotatepixels")).map_err(|e| e.to_string())?.enabled {
-        return Ok(Some("rotatepixels requires CPU ROI planning"));
-    }
-    Ok(None)
-}
-
 fn prepare_gpu_with_mosaic(
     pipe: &mut GpuPipe,
     source: &RawSource,
@@ -624,9 +624,6 @@ fn prepare_gpu_with_mosaic(
     exact: Option<(u32, u32, f32)>,
     window: Option<[u32; 4]>,
 ) -> Result<(u32, u32), String> {
-    if let Some(reason) = cpu_geometry(source, history)? {
-        return Err(reason.into());
-    }
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
         history
@@ -706,7 +703,8 @@ fn prepare_gpu_with_mosaic(
     // Plan the same sensor window at unity as at Fit. Cropping after
     // RCD changes its border neighbourhood and the highlights reduction.
     let fitting = fit.is_some() || exact.is_some();
-    if planned_crop && demo.demosaicing_method != demosaic::method::RCD {
+    let rotate_on = geometry.rotate.is_some();
+    if planned_crop && input.filters != 9 && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
     }
     let output = if let Some([x, y, w, h]) = window {
@@ -715,7 +713,7 @@ fn prepare_gpu_with_mosaic(
         let mut output = demosaic::Roi::new(0, 0, i64::from(width), i64::from(height));
         output.scale = scale;
         output
-    } else if planned_crop {
+    } else if planned_crop || rotate_on {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
             fit,
@@ -723,7 +721,7 @@ fn prepare_gpu_with_mosaic(
     } else {
         super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?
     };
-    let planned_camera = if planned_crop || window.is_some() {
+    let planned_camera = if planned_crop || window.is_some() || rotate_on {
         let output_roi = lx_op_finalscale::Roi::new(
             output.x as i32, output.y as i32, output.width as i32, output.height as i32, output.scale,
         );
@@ -733,7 +731,9 @@ fn prepare_gpu_with_mosaic(
     } else {
         None
     };
-    let (width, height, scale) = if let Some(camera) = planned_camera {
+    let (width, height, scale) = if rotate_on {
+        (output.width as i32, output.height as i32, output.scale)
+    } else if let Some(camera) = planned_camera {
         (camera.width, camera.height, camera.scale)
     } else {
         (output.width as i32, output.height as i32, output.scale)
@@ -780,8 +780,9 @@ fn prepare_gpu_with_mosaic(
         roi_key(cache_hash(history, fit, |op| through_crop(op) || op == "colorin")?),
         u64::from(gpu_masks),
     );
-    let sensor_key = if mosaic.is_some() && input.filters != 9 && highlights_params.mode == highlights::mode::OPPOSED
-        && demo.demosaicing_method == demosaic::method::RCD
+    let sensor_key = if mosaic.is_some() && highlights_params.mode == highlights::mode::OPPOSED
+        && ((input.filters != 9 && demo.demosaicing_method == demosaic::method::RCD)
+            || input.filters == 9)
     {
         Some(super::hash::mix_u64(cache_hash(history, None, |op|
             matches!(op, "rawprepare" | "temperature" | "highlights"))?, source.cache_id))
@@ -825,6 +826,12 @@ fn prepare_gpu_with_mosaic(
     } else if fitting || effective("lens")?.enabled {
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
+    }
+    if rotate_on {
+        let camera = planned_camera.ok_or("rotatepixels requires a planned camera ROI")?;
+        pipe.set_native_rotate_plan(Some((camera, geometry.before_flip))).map_err(map_error)?;
+    } else {
+        pipe.set_native_rotate_plan(None).map_err(map_error)?;
     }
     let sigmoid = effective("sigmoid")?.enabled;
     if effective("filmicrgb")?.enabled && (sigmoid || effective("agx")?.enabled) {
@@ -1052,10 +1059,24 @@ fn commit_denoise(
 fn sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
     const STEP: u32 = 1472;
     const HALO: u32 = 160;
-    (0..h).step_by(STEP as usize).filter_map(move |y| {
-        let first = if y == 0 { 0 } else { HALO };
-        let end = (y + STEP + HALO).min(h);
-        let height = (end + HALO).min(h) - y;
+    band_rows(h, STEP, HALO)
+}
+
+// Dual Markesteijn reaches 17 mosaic pixels; the dual mask then reads
+// Scharr ±1 and a radius-4 Gaussian, so 22. Capture sharpening decides
+// early-stop on 32-row tiles, so the published interior sits one capture
+// block past that reach. Origins stay on the 6×6 CFA and the 32-row block.
+fn xtrans_sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+    const STEP: u32 = 1536;
+    const HALO: u32 = 54;
+    band_rows(h, STEP, HALO)
+}
+
+fn band_rows(h: u32, step: u32, halo: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+    (0..h).step_by(step as usize).filter_map(move |y| {
+        let first = if y == 0 { 0 } else { halo };
+        let end = (y + step + halo).min(h);
+        let height = (end + halo).min(h) - y;
         (y + first < end).then(|| (y, height, first, end - y - first))
     })
 }
@@ -1069,6 +1090,21 @@ fn sensor_bands_partition_every_row_with_phase_and_halo() {
             assert_eq!(y + first, next);
             assert!(y == 0 || first >= 144);
             assert!(y + height == h || height >= first + rows + 144);
+            next += rows;
+        }
+        assert_eq!(next, h);
+    }
+}
+
+#[test]
+fn xtrans_sensor_bands_partition_every_row_with_cfa_phase_and_halo() {
+    for h in [1, 1536, 1537, 1632, 5152, 10000] {
+        let mut next = 0;
+        for (y, height, first, rows) in xtrans_sensor_bands(h) {
+            assert_eq!((y % 6, y % 32), (0, 0));
+            assert_eq!(y + first, next);
+            assert!(y == 0 || first >= 54);
+            assert!(y + height == h || height >= first + rows + 54);
             next += rows;
         }
         assert_eq!(next, h);

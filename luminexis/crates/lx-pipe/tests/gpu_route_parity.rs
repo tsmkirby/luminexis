@@ -58,6 +58,64 @@ fn character(history: &mut lx_history::History, mapper: &str) {
     }
 }
 
+fn fit_wide(width: u32) -> Option<[u32; 2]> {
+    Some([width, 10_000])
+}
+
+fn compare_gpu_cpu(
+    gpu: &mut GpuPipe,
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    fit: Option<[u32; 2]>,
+    name: &str,
+) {
+    match (
+        render_gpu(gpu, source, history, fit),
+        render_stock(source, history, fit),
+    ) {
+        (Ok(gpu_image), Ok(cpu_image)) => compare(name, &gpu_image, &cpu_image),
+        (Err(gpu_error), Ok(_)) => panic!("GPU route refused {name}: {gpu_error}"),
+        (Ok(_), Err(cpu_error)) => panic!("CPU stock refused {name}: {cpu_error}"),
+        (Err(gpu_error), Err(cpu_error)) => {
+            panic!("both engines refused {name}: gpu={gpu_error} cpu={cpu_error}")
+        }
+    }
+}
+
+fn fuji_matrix(gpu: &mut GpuPipe, name: &str, path: &Path, expected_hash: &str) {
+    assert_eq!(hash(path), expected_hash, "{name} hash before");
+    let source = open(path, lx_par::threads()).unwrap();
+    let history = source.history(Default::default()).unwrap();
+    for width in [1169, 1708, 2785] {
+        compare_gpu_cpu(gpu, &source, &history, fit_wide(width), &format!("{name}-fit-{width}"));
+    }
+    compare_gpu_cpu(gpu, &source, &history, None, &format!("{name}-full"));
+
+    let mut cropped = history.clone();
+    cropped.add_module("crop").unwrap();
+    cropped.set_enabled("crop", true).unwrap();
+    let _ = cropped.set_param("crop", "cx", 0.05);
+    let _ = cropped.set_param("crop", "cy", 0.05);
+    let _ = cropped.set_param("crop", "cw", 0.95);
+    let _ = cropped.set_param("crop", "ch", 0.95);
+    compare_gpu_cpu(gpu, &source, &cropped, fit_wide(1169), &format!("{name}-crop-fit"));
+    compare_gpu_cpu(gpu, &source, &cropped, None, &format!("{name}-crop-full"));
+
+    let fit = fit_wide(1169);
+    let cpu = render_stock(&source, &history, fit).unwrap();
+    let full = render_stock(&source, &history, None).unwrap();
+    let scale = cpu.w.max(cpu.h) as f32 / full.w.max(full.h).max(1) as f32;
+    let cpu_sharp = Sharpening::default().render_rec2020(&cpu, scale, Output::Image);
+    let display = NativeGpuDisplay {
+        scale: NativeGpuDisplay::PHOTO_SCALE,
+        sharpening: Some((Sharpening::default(), Output::Image)),
+        ..Default::default()
+    };
+    let gpu_sharp = render_gpu_display(gpu, &source, &history, fit, display).unwrap();
+    compare(&format!("{name}-capture-sharpen"), &gpu_sharp, &cpu_sharp);
+    assert_eq!(hash(path), expected_hash, "{name} hash after");
+}
+
 #[test]
 fn corpus_histories_match_native_cpu_on_the_gpu_route() {
     let d750 = corpus("corpus/d750.nef");
@@ -209,31 +267,31 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
         }
     }
 
-    let xtrans = open(&xt5, lx_par::threads()).unwrap();
-    let history = xtrans.history(Default::default()).unwrap();
-    let cpu = render_stock(&xtrans, &history, fit).unwrap();
-    let reason = lx_pipe::raw_prefix::prepare_gpu(&mut gpu, &xtrans, &history, fit).unwrap_err();
-    assert!(reason.contains("X-Trans"), "{reason}");
-    let rendered = render_gpu(&mut gpu, &xtrans, &history, fit).unwrap();
-    compare("xt5-default-cpu-fallback", &rendered, &cpu);
-
-    let (_, fuji_rotate) = xtrans.input.rotatepixels_defaults();
-    eprintln!("xt5 rotatepixels defaults enabled={fuji_rotate} fuji_rotation_pos={}", xtrans.input.fuji_rotation_pos);
-
-    let rotated_source = open(&s2pro, lx_par::threads()).unwrap();
-    let mut rotated = rotated_source.history(Default::default()).unwrap();
-    let _ = rotated.add_module("rotatepixels");
-    let _ = rotated.set_enabled("rotatepixels", true);
-    eprintln!(
-        "s2pro rotatepixels defaults enabled={} fuji_rotation_pos={}",
-        rotated_source.input.rotatepixels_defaults().1,
-        rotated_source.input.fuji_rotation_pos
+    fuji_matrix(
+        &mut gpu, "xt5", &xt5,
+        "B2A067E7FDA16338F15C2532CAA12B238B2415DC1C75A96A6D24D3445CFD0AE3",
     );
-    let reason = lx_pipe::raw_prefix::prepare_gpu(&mut gpu, &rotated_source, &rotated, fit).unwrap_err();
-    assert!(reason.contains("rotatepixels"), "{reason}");
-    let routed = render_gpu(&mut gpu, &rotated_source, &rotated, fit).unwrap();
-    let cpu = render_stock(&rotated_source, &rotated, fit).unwrap();
-    compare("s2pro-rotatepixels-cpu-fallback", &routed, &cpu);
+    fuji_matrix(
+        &mut gpu, "xt4",
+        &corpus("fullcorpus/rawspeed/fujifilm/Fujifilm_-_X-T4_-_14bit_14bit_lossless_compressed_(3_2).RAF"),
+        "07EA642656074834FFE5C661870A612FFA2E80FC1218A05166EE966BBE5F6FAE",
+    );
+    fuji_matrix(
+        &mut gpu, "x30",
+        &corpus("fullcorpus/rawspeed/fujifilm/Fujifilm_-_X30_-_12bit_12bit_uncompressed_(4_3).RAF"),
+        "1F65F680600C85A6F561D2B0AD7CD1F9D93EE7F733AAFE4ECD37667D984DD6C4",
+    );
+    fuji_matrix(
+        &mut gpu, "xs10",
+        &corpus("fullcorpus/rawspeed/fujifilm/Fujifilm_-_X-S10_-_14bit_14bit_compressed_(3_2).RAF"),
+        "9419D1408EBF850395E5DD563BEB96309466546252CAF541466034C9CB7E9724",
+    );
+    fuji_matrix(&mut gpu, "s2pro", &s2pro, &s2pro_hash);
+    fuji_matrix(
+        &mut gpu, "s5000",
+        &corpus("fullcorpus/rawspeed/fujifilm/Fujifilm_-_FinePix_S5000_-_4_3.RAF"),
+        "DABD5E74521A6980156BE9FD4B88D0C37B0FE4D0E0E6F5C12DB8CFFFF1B76297",
+    );
 
     assert_eq!(hash(&d750), "F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665");
     assert_eq!(hash(&xt5), "B2A067E7FDA16338F15C2532CAA12B238B2415DC1C75A96A6D24D3445CFD0AE3");

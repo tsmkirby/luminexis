@@ -144,7 +144,7 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         if format.is_some_and(|ext| ext.eq_ignore_ascii_case("cr3")) {
             decode_cr3(&bytes, workers, |cr3| (cr3_metadata(cr3), None))?
         } else {
-            match decode_rawspeed(&bytes, rawspeed_metadata) {
+            match decode_rawspeed(&bytes, workers, rawspeed_metadata) {
                 Ok(decoded) => decoded,
                 Err(error) if phase_one_without_stock_buffer(&bytes, &error) => {
                     return Ok(RawSource::without_stock_buffer(RawInput {

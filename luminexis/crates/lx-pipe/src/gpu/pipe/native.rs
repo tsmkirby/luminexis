@@ -63,6 +63,7 @@ pub(super) struct NativeInput {
     denoiseprofile: Option<NativeDenoiseProfile>,
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
+    rotate_plan: Option<(Roi, Roi)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
     grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
 }
@@ -332,6 +333,7 @@ impl GpuPipe {
             denoiseprofile: None,
             ai_denoised: None,
             rotatepixels: None,
+            rotate_plan: None,
             exposure_history: None,
             grouped_camera_key: None,
         });
@@ -347,6 +349,16 @@ impl GpuPipe {
         if native.bayer_export_fit != Some(roi) {
             native.bayer_export_fit = Some(roi);
             self.plan.touch(Stage::Demosaic);
+        }
+        Ok(())
+    }
+
+    /// Planned rotatepixels input and output ROIs from the shared geometry plan.
+    pub(crate) fn set_native_rotate_plan(&mut self, plan: Option<(Roi, Roi)>) -> Result<(), GpuError> {
+        let native = self.native.as_mut().ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        if native.rotate_plan != plan {
+            native.rotate_plan = plan;
+            self.plan.touch(Stage::RotatePixels);
         }
         Ok(())
     }
@@ -1012,9 +1024,11 @@ impl GpuPipe {
         let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, times)?;
         crate::cancel::check_gpu()?;
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
-            let ri = Roi::new(0, 0, w as i32, h as i32, scale);
-            let [ow, oh] = native.pre_lens_dimensions().map(|n| (n as f32 * scale) as i32);
-            let ro = Roi::new(0, 0, ow, oh, scale);
+            let (ri, ro) = native.rotate_plan.unwrap_or_else(|| {
+                let ri = Roi::new(0, 0, w as i32, h as i32, scale);
+                let [ow, oh] = native.pre_lens_dimensions().map(|n| (n as f32 * scale) as i32);
+                (ri, Roi::new(0, 0, ow, oh, scale))
+            });
             let rotated = self.rotatepixels_buffer(&rgba, data, ri, ro, 1.0, filter);
             let size = rgba.size();
             self.pool.recycle(rgba, size, IMAGE);
@@ -1023,8 +1037,16 @@ impl GpuPipe {
         } else {
             (rgba, w, h)
         };
-        let input_roi = demosaic_roi.unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale));
-        let output_roi = native.bayer_export_fit.unwrap_or(input_roi);
+        let input_roi = if native.rotatepixels.is_some() {
+            native.rotate_plan.map(|(_, output)| output).unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale))
+        } else {
+            demosaic_roi.unwrap_or(Roi::new(0, 0, w as i32, h as i32, scale))
+        };
+        let output_roi = if native.rotatepixels.is_some() {
+            input_roi
+        } else {
+            native.bayer_export_fit.unwrap_or(input_roi)
+        };
         crate::cancel::check_gpu()?;
         let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
         crate::cancel::check_gpu()?;
@@ -1298,20 +1320,12 @@ impl GpuPipe {
         };
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
         let rgba = match (&native.xtrans, native.bayer_preview) {
+            (Some((_, mode)), _) if demosaic_roi.is_some() => {
+                self.native_xtrans_export_buffer(input, native, demosaic_roi.unwrap(), *mode)
+            }
             (Some((cfa, mode)), _) => {
                 let demosaiced = self.xtrans_buffer(input, iw, ih, cfa, *mode)?;
-                if let Some(output_roi) = demosaic_roi {
-                    let resample_input = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
-                    let resample_output = Roi::new(0, 0, output_roi.width, output_roi.height, output_roi.scale);
-                    let scaled = self.finalscale_buffer(
-                        &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, iw,
-                    )?;
-                    let bytes = demosaiced.size();
-                    self.pool.recycle(demosaiced, bytes, IMAGE);
-                    Ok((scaled, output_roi.width as u32, output_roi.height as u32, output_roi.scale))
-                } else {
-                    Ok((demosaiced, iw, ih, 1.0))
-                }
+                Ok((demosaiced, iw, ih, 1.0))
             }
             (None, _) if demosaic_roi.is_some() => {
                 self.native_bayer_export_buffer(input, native, demosaic_roi.unwrap())
@@ -1329,6 +1343,66 @@ impl GpuPipe {
         let (rgba, w, h, scale) = rgba?;
         times.push((Stage::Demosaic, self.last_twin_time));
         Ok((rgba, w, h, scale))
+    }
+
+    fn native_xtrans_export_buffer(
+        &mut self,
+        input: &wgpu::Buffer,
+        native: &NativeInput,
+        output_roi: Roi,
+        mode: XTransMode,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let (cfa, _) = native.xtrans.ok_or_else(|| GpuError::Message("X-Trans CFA is missing".into()))?;
+        let input_roi = bayer_input_roi(output_roi);
+        let [w, h] = [input_roi.width as u32, input_roi.height as u32];
+        let ow = output_roi.width as u32;
+        let oh = output_roi.height as u32;
+        let (x, y) = if native.raw.is_some() && self.sensor_key.is_none() {
+            (0, 0)
+        } else {
+            (input_roi.x, input_roi.y)
+        };
+        let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
+            None
+        } else {
+            Some(self.geometry_buffer(
+                input, [native.width, native.height, w, h, 1, 0, x as u32, y as u32], native.width, w,
+            )?)
+        };
+        let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
+        let mut phased = cfa;
+        let flat = lx_op_rawprepare::shifted_xtrans(
+            &{
+                let mut bytes = [0u8; 36];
+                for (i, value) in cfa.iter().flatten().enumerate() {
+                    bytes[i] = *value;
+                }
+                bytes
+            },
+            input_roi.x.max(0) as usize,
+            input_roi.y.max(0) as usize,
+        );
+        phased.as_flattened_mut().copy_from_slice(&flat);
+        let demosaiced = self.xtrans_buffer(crop.as_ref().unwrap_or(input), w, h, &phased, mode);
+        if let Some(crop) = crop {
+            let bytes = crop.size();
+            self.pool.recycle(crop, bytes, IMAGE);
+        }
+        let demosaiced = demosaiced?;
+        elapsed += self.last_twin_time;
+        if [w, h] == [ow, oh] && output_roi.scale == 1.0 {
+            self.last_twin_time = elapsed;
+            return Ok((demosaiced, ow, oh, output_roi.scale));
+        }
+        let resample_input = Roi::new(0, 0, input_roi.width, input_roi.height, 1.0);
+        let resample_output = Roi::new(0, 0, output_roi.width, output_roi.height, output_roi.scale);
+        let out = self.finalscale_buffer(
+            &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, w,
+        );
+        let bytes = demosaiced.size();
+        self.pool.recycle(demosaiced, bytes, IMAGE);
+        self.last_twin_time += elapsed;
+        Ok((out?, ow, oh, output_roi.scale))
     }
 
     fn native_bayer_export_buffer(

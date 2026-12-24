@@ -48,11 +48,12 @@ pub struct RawInput {
 /// Decode with the bundled cameras.xml. A caller can handle an unsupported
 /// format separately from loading the camera database.
 pub fn decode(path: &Path) -> Result<RawInput> {
-    decode_rawspeed(&io::read_file(path)?, |_, _| ()).map(|(input, ())| input)
+    decode_rawspeed(&io::read_file(path)?, lx_par::threads(), |_, _| ()).map(|(input, ())| input)
 }
 
 fn decode_rawspeed<M>(
     bytes: &[u8],
+    workers: usize,
     metadata: impl FnOnce(&[u8], &RawImage) -> M,
 ) -> Result<(RawInput, M)> {
     static CAMERAS: OnceLock<Result<CameraMetadata>> = OnceLock::new();
@@ -63,11 +64,83 @@ fn decode_rawspeed<M>(
     let mut decoder = decoders::open(Buffer::new(bytes)?, Some(cameras))?;
     decoder.state().options.fail_on_unknown = true;
     decoder.check_support(cameras)?;
-    decoder.decode_raw()?;
+    if let Err(error) = decoder.decode_raw() {
+        if !inject_lossy_fuji_raf(&mut *decoder, bytes, workers, &error)? {
+            return Err(error);
+        }
+    }
     decoder.decode_metadata(cameras)?;
     let image = &mut decoder.state().image;
     let metadata = metadata(bytes, image);
     Ok((RawInput::from_image(image)?, metadata))
+}
+
+/// RawSpeed accepts only lossless Fuji compressed RAF (`version == 1`).
+/// Lossy files (`version == 0`, including the corpus X-S10) fail the header
+/// check; LibRaw already unpacks that layout, so keep RawSpeed metadata and
+/// fill the mosaic from the LibRaw decoder.
+fn inject_lossy_fuji_raf(
+    decoder: &mut dyn decoders::RawDecoder,
+    bytes: &[u8],
+    workers: usize,
+    error: &Error,
+) -> Result<bool> {
+    if error.message != "compressed RAF header check" || !bytes.starts_with(b"FUJIFILMCCD-RAW") {
+        return Ok(false);
+    }
+    let Ok(raf) = lx_libraw::decoders::fuji::Raf::open(bytes) else {
+        return Ok(false);
+    };
+    if raf.decoder != lx_libraw::decoders::fuji::Decoder::Compressed {
+        return Ok(false);
+    }
+    let pixels = raf.unpack_with_workers(workers.max(1)).map_err(|unpack| {
+        Error::new(
+            ErrorKind::RawDecoder,
+            format!("lossy Fuji RAF unpack failed: {unpack}"),
+        )
+    })?;
+    let width = raf.width;
+    let height = raf.height;
+    if pixels.len() != width.saturating_mul(height) {
+        return Err(Error::new(
+            ErrorKind::RawDecoder,
+            "lossy Fuji RAF mosaic size mismatch",
+        ));
+    }
+    let image = &mut decoder.state().image;
+    let cfa = image.cfa.clone();
+    let mode = image.metadata.mode.clone();
+    if !image.is_allocated()
+        || image.dimensions.x as usize != width
+        || image.dimensions.y as usize != height
+    {
+        *image = RawImage::new(RawImageType::U16);
+        image.dimensions = lx_rawspeed::adt::Point::new(width as i32, height as i32);
+        image.is_cfa = true;
+        image.cfa = cfa;
+        image.metadata.mode = mode;
+        image.create_data()?;
+    }
+    for y in 0..height {
+        image
+            .u16_row_mut(y, false)?
+            .copy_from_slice(&pixels[y * width..(y + 1) * width]);
+    }
+    let state = decoder.state();
+    if let Some(value) = state
+        .hints
+        .get("pixel_aspect_ratio")
+        .and_then(|v| v.split_ascii_whitespace().next())
+    {
+        state.image.metadata.pixel_aspect_ratio = value
+            .parse()
+            .unwrap_or(state.image.metadata.pixel_aspect_ratio);
+    }
+    if state.options.interpolate_bad_pixels {
+        state.image.fix_bad_pixels()?;
+    }
+    Ok(true)
 }
 
 /// Decode the LibRaw formats accepted by darktable's RAW input loader.
