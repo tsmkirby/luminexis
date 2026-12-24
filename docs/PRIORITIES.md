@@ -87,4 +87,4 @@ A task is done when:
 - 2026-12-23: The pipeline must meet or exceed darktable on EVERY metric (picture, CPU, GPU, zoom, Loupe, Export). Build D does not merge into main while any metric is behind. A miss is worked on until it is closed, never recorded and skipped.
 - 2026-12-23: No thread limits: tests, benchmarks and builds use all 32 threads, on both sides of a comparison.
 - 2026-12-23: Astra 6.3 reviews and fixes the pipeline code; DeepSeek runs all tests, measurements and results.
-- 2026-12-23: One Auto button like Lightroom's (white balance, tone, vibrance and saturation), not a Tone Auto button. No Midtones slider.
+- 2026-12-23: One Auto button that mirrors Lightroom's: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation. It does NOT change white balance, which has its own Auto in the WB menu. Not a Tone Auto button. No Midtones slider.
