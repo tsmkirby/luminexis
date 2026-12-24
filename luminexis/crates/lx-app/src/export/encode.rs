@@ -21,6 +21,11 @@ use tiff::{
     tags::{ResolutionUnit, Tag, Type},
 };
 
+/// Deflate level for PNG image data. darktable's PNG slider defaults to 5 and
+/// its TIFF level to 6; level 6 keeps our files at darktable's size while the
+/// blocks are spread over every thread.
+const PNG_LEVEL: u32 = 6;
+
 pub(super) fn write(
     file: &mut File,
     image: &ImageF32,
@@ -52,7 +57,7 @@ pub(super) fn write(
             const EXIF_ID: &[u8] = b"Exif\0\0";
             const XMP_ID: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
             let exif = camera_exif
-                .map(|exif| exif.packet(false))
+                .map(|exif| exif.packet_within(false, super::exif::JPEG_EXIF_BUDGET))
                 .or_else(|| metadata.exif(settings.metadata))
                 .map(|data| [EXIF_ID, &data].concat());
             let xmp = xmp.map(|data| [XMP_ID, data.as_bytes()].concat());
@@ -101,7 +106,13 @@ pub(super) fn write(
                 png::BitDepth::Eight
             };
             let mut encoder = png::Encoder::with_info(&mut writer, info)?;
-            encoder.set_compression(png::Compression::Fast);
+            // The pixels never reach libpng's own deflate: `png_data` filters the
+            // rows and compresses them across the pool, then writes the IDAT
+            // chunks itself. The setting below is only the level the reader is
+            // told about, and the two are the same number.
+            encoder.set_compression(png::Compression::Default);
+            encoder.set_filter(png::FilterType::Sub);
+            encoder.set_adaptive_filter(png::AdaptiveFilterType::NonAdaptive);
             let mut encoder = encoder.write_header()?;
             let exif = camera_exif
                 .map(|exif| exif.packet(false))
@@ -132,21 +143,64 @@ pub(super) fn write(
                 encoder.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp)?;
             }
             check_cancelled(cancelled)?;
+            let packed = std::time::Instant::now();
             let bytes = if sixteen_bit {
                 pack_rgb16_be(image)
             } else {
                 pack_rgb8(image)
             };
-            encoder.write_image_data(&bytes)?;
+            let packed_at = std::time::Instant::now();
+            // darktable 5.6.2 leaves libpng at compression level 5 with per-row
+            // Sub filtering. We compress the same filtered bytes, but split the
+            // deflate stream across the pool the way `pigz` does, so the file
+            // size stays darktable's while the time is shared by every thread.
+            let filtered = super::png_data::filter_rows(
+                &bytes,
+                image.w as usize,
+                image.h as usize,
+                if sixteen_bit { 6 } else { 3 },
+            );
+            let filtered_at = std::time::Instant::now();
+            let stream = super::png_data::zlib_stream(&filtered, PNG_LEVEL, cancelled)?;
+            drop(filtered);
+            drop(bytes);
+            let deflated_at = std::time::Instant::now();
+            for chunk in super::png_data::idat_chunks(&stream) {
+                encoder.write_chunk(png::chunk::IDAT, chunk)?;
+            }
             encoder.finish()?;
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!(
+                    "lx-export PNG pack={:?} filter={:?} deflate={:?} write={:?} ({} bytes)",
+                    packed_at - packed,
+                    filtered_at - packed_at,
+                    deflated_at - filtered_at,
+                    deflated_at.elapsed(),
+                    stream.len()
+                );
+            }
         }
         Format::Tiff { depth, compression } => {
             let compression = match compression {
                 TiffCompression::None => Compression::Uncompressed,
+                // darktable's default TIFF compression is deflate *with the
+                // horizontal predictor* (tiff.c: compress == 2), and the
+                // predictor is most of its size advantage on 16-bit rows.
+                // libtiff runs zlib at the configured level; we keep level 6,
+                // which is darktable's default, because level 9 is 5% larger
+                // on predicted 16-bit rows and more than twice as slow.
                 TiffCompression::Deflate => Compression::Deflate(DeflateLevel::Balanced),
                 TiffCompression::Lzw => Compression::Lzw,
             };
+            // The horizontal predictor only applies to integer samples. darktable
+            // writes the floating-point predictor for 32-bit float TIFF, which
+            // this encoder does not implement, so float stays unpredicted.
+            let predictor = matches!(compression, Compression::Deflate(_))
+                && !matches!(depth, TiffDepth::Float);
             let mut encoder = TiffEncoder::new(&mut writer)?.with_compression(compression);
+            if predictor {
+                encoder = encoder.with_predictor(tiff::tags::Predictor::Horizontal);
+            }
             let (photo, gps) = if let Some(exif) = &camera_exif {
                 let mut photo_ifd = exif.photo.clone();
                 if !exif.interop.is_empty() {
@@ -185,7 +239,15 @@ pub(super) fn write(
             macro_rules! write_tiff {
                 ($color:ty, $convert:expr, $sample_size:expr) => {{
                     let mut tiff = encoder.new_image::<$color>(image.w, image.h)?;
-                    let strip_rows = (8192 / (u64::from(image.w) * 3 * $sample_size)).max(1) as u32;
+                    // darktable writes one row per strip (TIFFDefaultStripSize
+                    // with no rows-per-strip hint). Wider strips give deflate
+                    // more context: at 1 MiB a 16-bit row pair costs 1.8% less
+                    // and an 8-bit one 2.7% less, which is what closes the
+                    // compressed-TIFF size gap against libtiff.
+                    let strip_rows = ((1024 * 1024) / (u64::from(image.w) * 3 * $sample_size))
+                        .max(1)
+                        .min(u64::from(image.h))
+                        as u32;
                     tiff.rows_per_strip(strip_rows)?;
                     let dir = tiff.encoder();
                     write_raw_tiff_tag(dir, Tag::IccProfile, Type::UNDEFINED, icc)?;
@@ -367,11 +429,11 @@ fn jpeg_options(quality: u8, subsampling: JpegSubsampling, ppi: u16) -> EncodeOp
     }
 }
 
-fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
+pub(super) fn pack_rgb8(image: &ImageF32) -> Vec<u8> {
     pack_tiff(image, u8_sample)
 }
 
-fn pack_rgb16_be(image: &ImageF32) -> Vec<u8> {
+pub(super) fn pack_rgb16_be(image: &ImageF32) -> Vec<u8> {
     let pixels = image.w as usize * image.h as usize;
     let mut out = vec![0u8; pixels * 6];
     pack_rows(image, |row, dest| {
@@ -410,10 +472,10 @@ fn pack_rows(image: &ImageF32, convert_row: impl Fn(&[f32], &mut [u8]) + Sync, o
     });
 }
 
-fn u8_sample(sample: f32) -> u8 {
+pub(super) fn u8_sample(sample: f32) -> u8 {
     (sample * 255.0).clamp(0.0, 255.0).round() as u8
 }
-fn u16_sample(sample: f32) -> u16 {
+pub(super) fn u16_sample(sample: f32) -> u16 {
     (sample * 65535.0).clamp(0.0, 65535.0).round() as u16
 }
 

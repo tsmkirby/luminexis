@@ -5,6 +5,7 @@ mod exif;
 mod icc;
 mod iptc;
 mod metadata;
+mod png_data;
 pub(crate) mod queue;
 mod render;
 mod settings;
@@ -17,6 +18,17 @@ pub(crate) use render::with_export_pipe;
 #[cfg(test)]
 pub use render::render_export;
 pub use settings::*;
+
+/// Measure the EXIF packet an export of `source` would embed. Diagnostic only.
+pub fn debug_exif_packet(
+    source: &Path,
+    settings: &Settings,
+    metadata: &Metadata,
+    w: u32,
+    h: u32,
+) -> Option<Vec<u8>> {
+    exif::Exif::from_source(source, settings, metadata, w, h).map(|exif| exif.packet(false))
+}
 
 use lx_core::ImageF32;
 use std::{

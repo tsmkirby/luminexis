@@ -157,6 +157,11 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     state.set_defringe(defringe::Control::PurpleCenter, 280.0);
     state.set_character(RenderingCharacter::AgX);
     state.mask_layers.push(masks::Layer::new(41));
+    let mut geometry = lx_semantic::geometry::Edit::default();
+    geometry.set_crop([0.1, 0.2, 0.9, 0.8]);
+    geometry.aspect = lx_semantic::geometry::Aspect::ThreeTwo;
+    geometry.turn(true);
+    state.set_geometry(geometry);
     seed(&mut catalogue, ids[0], &records[0].path, &root, &state);
     let mut scene = Headless::new().unwrap();
     let ui = scene.ui.clone_strong();
@@ -179,12 +184,14 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
                 .unwrap()
                 .checked
         );
+        let crop_row = dialog
+            .get_groups()
+            .row_data(Group::CropGeometry as usize)
+            .unwrap();
+        assert!(crop_row.available, "Crop and geometry must be offered");
         assert!(
-            !dialog
-                .get_groups()
-                .row_data(Group::CropGeometry as usize)
-                .unwrap()
-                .available
+            !crop_row.checked,
+            "Crop and geometry must open unticked: a batch copies it only when ticked"
         );
         if matches!(group, Group::Light) {
             capture(&mut scene, "copy-settings.png");
@@ -236,7 +243,99 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     chord(&scene, Key::Alt, "V");
     settle(&mut scene);
     assert_eq!(scene.ctrl.state().get(ControlId::Exposure), 0.85);
-    assert_eq!(history(&catalogue, ids[1]).steps.len(), 8);
+    // The seeded root plus one committed step per available group.
+    assert_eq!(history(&catalogue, ids[1]).steps.len(), 1 + Group::ALL.iter().filter(|g| g.available()).count());
+    for record in records {
+        assert_eq!(hash_file(&record.path).unwrap(), record.hash);
+    }
+}
+
+#[test]
+fn default_copy_and_auto_sync_leave_the_destination_crop_alone() {
+    if run_isolated() {
+        return;
+    }
+    let sources = lx_app::data_dir().join("sources");
+    let records = fixture(&sources, 2);
+    let mut catalogue = Catalogue::open_default().unwrap();
+    let ids = catalogue.import_records(&sources, &records).unwrap();
+    let root = SemanticState::default();
+    let mut source = root.clone();
+    source.set(ControlId::Exposure, 0.9);
+    let mut source_geometry = lx_semantic::geometry::Edit::default();
+    source_geometry.set_crop([0.05, 0.05, 0.45, 0.55]);
+    source_geometry.turn(true);
+    source.set_geometry(source_geometry);
+    seed(&mut catalogue, ids[0], &records[0].path, &root, &source);
+    // The destination carries its own crop before either command runs.
+    let mut own = root.clone();
+    let mut own_geometry = lx_semantic::geometry::Edit::default();
+    own_geometry.set_crop([0.3, 0.2, 0.95, 0.9]);
+    own.set_geometry(own_geometry);
+    seed(&mut catalogue, ids[1], &records[1].path, &root, &own);
+
+    let mut scene = Headless::new().unwrap();
+    let ui = scene.ui.clone_strong();
+    scene
+        .ctrl
+        .install_library(Catalogue::open_default().unwrap())
+        .unwrap();
+
+    // Copy the source through the chooser's defaults, then paste.
+    scene
+        .load_and_wait(&records[0].path, test_support::COMPLETION)
+        .unwrap();
+    scene.ui.invoke_focus_keys();
+    chord(&scene, Key::Shift, "C");
+    let dialog = ui.global::<EditSyncState>();
+    let checked: Vec<bool> = dialog
+        .get_groups()
+        .iter()
+        .map(|row| row.checked)
+        .collect();
+    assert_eq!(
+        checked,
+        Group::ALL
+            .into_iter()
+            .map(|group| lx_semantic::transfer::DEFAULT_GROUPS & group.bit() != 0)
+            .collect::<Vec<_>>(),
+        "the chooser does not open with the batch defaults"
+    );
+    assert!(!checked[Group::CropGeometry as usize]);
+    assert!(!checked[Group::Masks as usize]);
+    dialog.invoke_confirm();
+    settle(&mut scene);
+    scene
+        .load_and_wait(&records[1].path, test_support::COMPLETION)
+        .unwrap();
+    chord(&scene, Key::Shift, "V");
+    settle(&mut scene);
+    let pasted = scene.ctrl.state();
+    assert_eq!(pasted.geometry(), own_geometry, "a plain paste moved the destination crop");
+    assert_eq!(pasted.get(ControlId::Exposure), 0.9, "the plain paste dropped Exposure");
+
+    // Auto Sync needs a filmstrip with the source active and the target
+    // selected, so shift-select both.
+    let paths: Vec<_> = records.iter().map(|record| record.path.clone()).collect();
+    scene.ctrl.set_photo_roll(paths);
+    scene
+        .load_and_wait(&records[0].path, test_support::COMPLETION)
+        .unwrap();
+    scene.ui.invoke_roll_select_modified(1, true, false);
+    command(&scene, "Auto Sync");
+    dialog.invoke_confirm();
+    assert!(dialog.get_auto_sync());
+    let source_crop = scene.ctrl.state().geometry();
+    command(&scene, "Rotate Right");
+    settle(&mut scene);
+    let turned = scene.ctrl.state().geometry();
+    assert_eq!(turned.quarter_turns, source_crop.quarter_turns + 1);
+    scene.ctrl.control_commit(EXPO, 1.2);
+    settle(&mut scene);
+    let target = history(&catalogue, ids[1]);
+    let synced = target.steps.iter().find(|step| step.id == target.cursor).unwrap();
+    assert_eq!(synced.state.get(ControlId::Exposure), 1.2, "Auto Sync dropped the changed control");
+    assert_eq!(synced.state.geometry(), own_geometry, "Auto Sync with the default groups moved the crop");
     for record in records {
         assert_eq!(hash_file(&record.path).unwrap(), record.hash);
     }
