@@ -47,7 +47,7 @@ impl Group {
     }
 
     pub fn available(self) -> bool {
-        !matches!(self, Self::Effects | Self::CropGeometry)
+        !matches!(self, Self::Effects)
     }
 }
 
@@ -56,7 +56,8 @@ pub const DEFAULT_GROUPS: u16 = Group::Light.bit()
     | Group::Colour.bit()
     | Group::Detail.bit()
     | Group::Optics.bit()
-    | Group::Rendering.bit();
+    | Group::Rendering.bit()
+    | Group::CropGeometry.bit();
 
 impl SemanticState {
     pub fn same_transfer_bases(&self, other: &Self) -> bool {
@@ -97,7 +98,10 @@ impl SemanticState {
                 Group::Light,
                 &[Exposure, Highlights, Shadows, Whites, Blacks][..],
             ),
-            (Group::TonePresence, &[Contrast, Vibrance, Saturation][..]),
+            (
+                Group::TonePresence,
+                &[Contrast, Vibrance, Saturation, Texture, Clarity, Dehaze][..],
+            ),
         ] {
             if selected(group) {
                 for &id in ids {
@@ -184,6 +188,9 @@ impl SemanticState {
         {
             self.mask_layers.clone_from(&source.mask_layers);
         }
+        if selected(Group::CropGeometry) && before.is_none_or(|old| old.geometry != source.geometry) {
+            self.set_geometry(source.geometry);
+        }
         if *self != previous && self.version == previous.version {
             self.version += 1;
         }
@@ -245,6 +252,65 @@ fn auto_sync_applies_changed_fields_only() {
     assert_eq!(target.get(Highlights), 15.0);
     assert_eq!(target.get(Exposure), 2.0);
     assert_eq!(target.mask_layers.len(), 1);
+}
+
+/// Presence (Texture, Clarity, Dehaze) belongs to the Tone / Presence group: the
+/// chooser has always listed it there, but the transfer skipped the three
+/// controls, so Copy Settings and Sync dropped them silently.
+#[test]
+fn presence_controls_travel_with_tone_and_presence() {
+    let mut source = SemanticState::default();
+    source.set(Texture, 35.0);
+    source.set(Clarity, -20.0);
+    source.set(Dehaze, 60.0);
+    let mut target = SemanticState::default();
+    target.transfer_from(&source, Group::TonePresence.bit(), None);
+    assert_eq!(target.get(Texture), 35.0);
+    assert_eq!(target.get(Clarity), -20.0);
+    assert_eq!(target.get(Dehaze), 60.0);
+    // Presence composes through `presence::edits` rather than the scalar table.
+    let modules: Vec<_> = super::presence::edits(&target)
+        .map(|edit| edit.operation)
+        .collect();
+    assert_eq!(modules, ["atrous", "bilat", "hazeremoval"]);
+    // Another group leaves them alone.
+    let mut other = SemanticState::default();
+    other.transfer_from(&source, Group::Detail.bit(), None);
+    assert_eq!(other.get(Texture), 0.0);
+}
+
+/// Crop and geometry is a real editable value on the state now, so the chooser
+/// offers it and a transfer carries the crop, the aspect lock and the rotation.
+#[test]
+fn crop_and_geometry_is_available_and_transfers() {
+    use geometry::{Aspect, Edit};
+    assert!(Group::CropGeometry.available());
+    assert_ne!(DEFAULT_GROUPS & Group::CropGeometry.bit(), 0);
+    let mut edit = Edit::default();
+    edit.set_crop([0.125, 0.25, 0.875, 0.75]);
+    edit.aspect = Aspect::FourFive;
+    edit.locked = true;
+    edit.turn(true);
+    edit.flip(true);
+    let mut source = SemanticState::default();
+    source.set_geometry(edit);
+    let mut target = SemanticState::default();
+    assert_ne!(target.geometry(), edit);
+    target.transfer_from(&source, Group::CropGeometry.bit(), None);
+    assert_eq!(target.geometry(), edit);
+    // Auto Sync only moves a geometry that the committed edit changed.
+    let before = target.clone();
+    let mut moved = target.clone();
+    let mut turned = edit;
+    turned.turn(false);
+    moved.set_geometry(turned);
+    let mut destination = SemanticState::default();
+    destination.set_geometry(edit);
+    destination.transfer_from(&moved, DEFAULT_GROUPS, Some(&before));
+    assert_eq!(destination.geometry(), turned);
+    let unchanged = destination.clone();
+    destination.transfer_from(&before, DEFAULT_GROUPS, Some(&before));
+    assert_eq!(destination.geometry(), unchanged.geometry());
 }
 
 /// A camera preset travels through copy/paste with its own gains, and returning to As Shot puts the loaded

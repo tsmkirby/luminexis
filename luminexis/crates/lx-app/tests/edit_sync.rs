@@ -157,6 +157,11 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     state.set_defringe(defringe::Control::PurpleCenter, 280.0);
     state.set_character(RenderingCharacter::AgX);
     state.mask_layers.push(masks::Layer::new(41));
+    let mut geometry = lx_semantic::geometry::Edit::default();
+    geometry.set_crop([0.1, 0.2, 0.9, 0.8]);
+    geometry.aspect = lx_semantic::geometry::Aspect::ThreeTwo;
+    geometry.turn(true);
+    state.set_geometry(geometry);
     seed(&mut catalogue, ids[0], &records[0].path, &root, &state);
     let mut scene = Headless::new().unwrap();
     let ui = scene.ui.clone_strong();
@@ -180,7 +185,7 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
                 .checked
         );
         assert!(
-            !dialog
+            dialog
                 .get_groups()
                 .row_data(Group::CropGeometry as usize)
                 .unwrap()
