@@ -91,6 +91,9 @@ Measured offscreen through the app's own code, 32 threads, Nikon D750 (24 MP) / 
 darktable's drag figure is its pipe without the RAW steps, because neither program repeats those while a slider moves.
 The GPU drag row uses software window presentation; the pipeline-only figures are in the report.
 
+Losing the graphics card while it still has work queued could crash the next window repaint. The loss is now seen before every
+repaint and the window switches to CPU painting. The new test fails without the fix; with it, it passed 10 of 10 runs on each engine.
+
 **Open gaps to darktable, being worked on now (P8-32 round 5), before any new module:**
 - CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
 - The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.

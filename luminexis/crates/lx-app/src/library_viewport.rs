@@ -194,6 +194,19 @@ pub(crate) fn poll_shared_device() -> Result<(), String> {
             gpu.fault.lock().unwrap().get_or_insert_with(|| error.to_string());
         }
         gpu.check()?;
+        // The device-lost callback waits for work in flight, but the device is
+        // unusable from the moment it is lost. Slint uploads glyphs through a
+        // mapped buffer and panics when that fails, so try the same thing here.
+        let probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("device loss probe"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        if let Err(error) = probe.get_mapped_range_mut(..) {
+            gpu.fault.lock().unwrap().get_or_insert_with(|| format!("Device lost: {error}"));
+        }
+        gpu.check()?;
     }
     Ok(())
 }

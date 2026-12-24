@@ -1,3 +1,4 @@
+use slint::wgpu_30::wgpu;
 use lx_app::headless::{EXPO, GpuHeadless};
 use std::time::{Duration, Instant};
 mod common;
@@ -12,7 +13,19 @@ fn paint_through_loss_and_subsequent_edits() {
     h.load_and_wait(raw.path(), test_support::COMPLETION).unwrap();
     h.ui.set_reduce_motion(true);
     h.repaint().unwrap();
+    // Keep the card busy: the device-lost callback then arrives late, and the
+    // loss must still be seen before the next paint.
+    let busy = h.core.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("busy"),
+        size: 256 << 20,
+        usage: wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = h.core.device.create_command_encoder(&Default::default());
+    for _ in 0..200 { encoder.clear_buffer(&busy, 0, None); }
+    h.core.queue.submit([encoder.finish()]);
     h.core.device.destroy();
+    assert!(lx_app::software_present::lost(), "loss seen before the next paint");
     // GpuHeadless::wait intentionally rejects a failed device. Pump the
     // controller and keep painting here, including before CPU replay lands.
     let mut previous = h.ctrl.last_hash();
