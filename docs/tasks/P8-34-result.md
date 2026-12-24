@@ -317,10 +317,12 @@ Originals: every run hashed its sources before and after. The Nikon D750 corpus 
 modified; `luminexis/runtime/dtbridge.dll` was neither rebuilt nor restaged.
 
 Disk: `D:\Dev-temp\luminexis\P8-34` held **23.2 GB** at its peak in this part (the four repeated export runs of the
-speed series), of which `target/` is 15.3 GB. The repeated renders and the darktable scratch configurations were
-deleted after their sizes and hashes were recorded; what remains under `work/speed3` is one file per format and side
-(764 MB), and `target/` is kept because the tree is shared with the next run. Final `work/` is **1.2 GB**, and the
-whole task folder **16.5 GB**, under the 20 GB budget.
+speed series), of which `target/` reached 15.3 GB. The repeated renders, the darktable scratch configurations and the
+built examples were deleted after their sizes and hashes were recorded, and `target/` was left at 14.6 GB because the
+tree is shared with the next run. Final `work/` is **0.13 GB** and the whole task folder **14.75 GB**, inside the
+20 GB budget. The format sizes and times are in `D:\Dev-temp\luminexis\P8-34\evidence\speed3\{speed,summary}.json`;
+the pixel comparisons are reproducible with `bench/p834_png_pixels.py` and `bench/p834_tiff_pixels.py` from the
+`dt/` and `lx/` outputs of `bench/p834_export_speed.py`.
 
 ## Machine gate
 
