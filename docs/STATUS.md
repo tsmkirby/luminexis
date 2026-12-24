@@ -118,6 +118,16 @@ which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (
   1.0 to 1.7 times our own CPU render, and at Fit it is about twice as much.
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
 
+**What darktable's figures measure.** They come from darktable-cli's export pipe, which demosaics the whole region at full quality and
+resizes afterwards, as we do. The gaps above are therefore not explained by lower-quality previews. The darktable application does use them:
+- A second, small preview render (at most 1440x900, or 1920x1200 with `highres_preview_mip`) replaces the demosaic with a half-size
+  (Bayer) or third-size (X-Trans) shortcut when small enough, and simplifies profiled denoise. It feeds the navigator, scopes and pickers.
+- After a zoom or a pan beyond the rendered area, the main view shows that preview, stretched, until the real render is ready
+  (`dt_view_paint_surface`). During a slider drag it keeps the previous full-quality picture instead.
+- While a crop or perspective module is in use, several modules skip steps in both renders (`IOP_FLAGS_ALLOW_FAST_PIPE`).
+
+So a zoom can feel instant in darktable before it is finished. We compare finished renders, and LUMINEXIS never shows a stretched one.
+
 ## Open items
 
 - **Speed:** every ported module is now at least as fast as darktable's best. The highlights "opposed" time is
