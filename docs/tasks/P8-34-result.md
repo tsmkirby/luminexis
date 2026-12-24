@@ -166,8 +166,14 @@ the time spent encoding and writing the file; ours is the export fixture's own e
 PNG is the one format where we are slower than darktable's libpng (2.08 s against 1.56 s at 8 bit, 8.00 against 5.58 at
 16 bit). Every other format is at least as fast, TIFF 32 float by 5.9×.
 
-Originals: every run hashed its sources before and after. The corpus manifest and both staged runtime DLLs were not
-modified; `luminexis/runtime/dtbridge.dll` was neither rebuilt nor restaged.
+Originals: every run hashed its sources before and after. The Nikon D750 corpus RAW still hashes
+`F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665`, matching the baseline recorded in
+[P8-32](P8-32-result.md). The corpus manifest and both staged runtime DLLs were not modified;
+`luminexis/runtime/dtbridge.dll` was neither rebuilt nor restaged.
+
+Disk: `D:\Dev-temp\luminexis\P8-34` is **8.39 GB** at the end, of which `target/` is **8.15 GB**; the bulky export
+dumps (7.9 GB of full-frame TIFF/PNG/JPEG) were deleted after their tags and hashes were recorded, and `work/` is
+0.24 GB.
 
 ## Machine gate
 
