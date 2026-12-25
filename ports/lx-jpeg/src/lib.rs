@@ -44,7 +44,7 @@ pub use encoder::transcode::{
 };
 pub use encoder::{
     encode, encode_12, encode_abbreviated, encode_abbreviated_12, encode_raw, encode_raw_12,
-    encode_rgb, encode_tables, quality_scale,
+    encode_rgb, encode_rgb_rows, encode_tables, quality_scale, FillRows, RunStrips,
     scale_quantization_table, ArithmeticConditioning, EncodeOptions, HuffmanTable, HuffmanTables, JfifHeader, Marker,
     Progression, RawEncodePlane, RestartInterval, Scan, SentTables,
 };

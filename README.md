@@ -200,7 +200,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 **In progress:**
 - **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS now renders faster than darktable in every
   Nikon test at 1080p, on the graphics card and on the processor alone. Fujifilm X-Trans on the processor alone is still slightly
-  behind at 100% zoom and in the Loupe, and graphics-card exports of Bayer photos use more memory. 4K windows have not been measured this way yet.
+  behind at 100% zoom and in the Loupe. JPEG exports are 22 to 29% faster than before and need about 40% less memory. 4K windows have not been measured this way yet.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour

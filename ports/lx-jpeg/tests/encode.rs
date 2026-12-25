@@ -1,5 +1,6 @@
 use lx_jpeg::{
-    decode, encode_lossless, encode_rgb, ColorSpace, DecodeOptions, EncodeOptions, ErrorKind,
+    decode, encode_lossless, encode_rgb, encode_rgb_rows, ColorSpace, DctMethod, DecodeOptions,
+    EncodeOptions, ErrorKind,
     LosslessSettings, Marker, Progression, RestartInterval, Scan,
 };
 
@@ -21,6 +22,83 @@ fn export_rejects_invalid_input_instead_of_emitting_a_partial_file() {
         encode_rgb(&[0, 1, 2], 1, 1, &options).unwrap_err().kind,
         ErrorKind::InvalidMarker,
     );
+}
+
+#[test]
+fn rows_give_the_same_bytes_as_a_packed_picture() {
+    for (width, height) in [(1, 1), (17, 15), (33, 49), (130, 97)] {
+        let pixels: Vec<u8> = (0..width * height * 3).map(|i| (i * i * 31 % 251) as u8).collect();
+        for sampling in [[1, 1], [2, 1], [1, 2], [2, 2], [4, 1], [1, 4], [3, 3]] {
+            for (quality, method, smoothing, optimize_huffman) in [
+                (95, DctMethod::Islow, 0, true),
+                (100, DctMethod::Float, 0, true),
+                (30, DctMethod::Ifast, 0, false),
+                (70, DctMethod::Islow, 20, true),
+            ] {
+                let options = EncodeOptions {
+                    quality,
+                    dct_method: method,
+                    smoothing,
+                    optimize_huffman,
+                    sampling: Some([sampling, [1, 1], [1, 1], [1, 1]]),
+                    ..EncodeOptions::default()
+                };
+                let rows = encode_rgb_rows(width, height, &options, &|first, strip| {
+                    strip.copy_from_slice(&pixels[first * width * 3..][..strip.len()]);
+                }, &|count, job| {
+                    // Any order, on more than one thread.
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| (0..count).step_by(2).rev().for_each(job));
+                        (1..count).step_by(2).for_each(job);
+                    });
+                });
+                let packed = encode_rgb(&pixels, width, height, &options);
+                assert!(rows == packed, "{width}x{height} {sampling:?} quality {quality}");
+            }
+        }
+    }
+}
+
+/// Large enough for the entropy coder to split the scan between threads.
+#[test]
+fn a_split_scan_gives_the_same_bytes_as_a_serial_one() {
+    let (width, height) = (1603, 1401);
+    let mut seed = 1u32;
+    let noise: Vec<u8> = (0..width * height * 3).map(|_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    }).collect();
+    let smooth: Vec<u8> = (0..width * height * 3).map(|i| ((i / 3 % width) / 5 + i / (width * 3) / 7) as u8).collect();
+    for pixels in [&noise, &smooth] {
+        for sampling in [[1, 1], [2, 1], [2, 2]] {
+            for (quality, restart) in [(95, RestartInterval::None), (100, RestartInterval::None), (95, RestartInterval::Rows(3))] {
+                let options = EncodeOptions {
+                    quality,
+                    restart,
+                    optimize_huffman: true,
+                    sampling: Some([sampling, [1, 1], [1, 1], [1, 1]]),
+                    ..EncodeOptions::default()
+                };
+                let rows = encode_rgb_rows(width, height, &options, &|first, strip| {
+                    strip.copy_from_slice(&pixels[first * width * 3..][..strip.len()]);
+                }, &|count, job| {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| (0..count).step_by(2).rev().for_each(job));
+                        (1..count).step_by(2).for_each(job);
+                    });
+                });
+                assert!(rows == encode_rgb(pixels, width, height, &options), "{sampling:?} quality {quality}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_skipped_strip_is_an_error() {
+    let result = encode_rgb_rows(8, 40, &EncodeOptions::default(), &|_, _| {}, &|count, job| {
+        (1..count).for_each(job);
+    });
+    assert_eq!(result.unwrap_err().kind, ErrorKind::ResourceLimit);
 }
 
 #[test]

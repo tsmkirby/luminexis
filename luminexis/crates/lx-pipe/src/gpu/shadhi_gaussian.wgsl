@@ -49,7 +49,7 @@ fn blur(@builtin(global_invocation_id) id: vec3<u32>,
     rounding_lane = lane;
     let x = p.band.x + id.x;
     let width = p.extent.x;
-    let count = min(p.extent.y, 8192u);
+    let count = min(p.extent.y, 65535u);
     if id.x >= p.band.y || x >= width || count == 0u { return; }
     var xp = sample_line(x, 0u);
     var yp = mul2(xp, vec2<f32>(p.b.z));

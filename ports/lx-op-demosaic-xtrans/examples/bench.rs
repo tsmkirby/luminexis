@@ -25,7 +25,9 @@ fn main() {
     ];
     let mode = std::env::args().nth(1).expect("pass a method name or all");
     assert!(mode == "all" || methods.iter().any(|(name, _)| *name == mode));
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/bench");
+    let dir = std::env::var_os("LX_XTRANS_FIXTURE_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join("bench");
     let metadata = fs::read_to_string(dir.join("xt5.txt")).expect("run cref/full_frame.py first");
     let mut fields = metadata.split_whitespace();
     let width: usize = fields.next().unwrap().parse().unwrap();

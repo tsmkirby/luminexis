@@ -100,3 +100,43 @@ fn sharpened_sensor_window_matches_full_and_fit_reuse() {
     }
     assert_eq!(before, hash_file(path), "source RAW changed");
 }
+
+/// One cache through the edits a photo gets in turn. An exposure walk starts at
+/// the camera picture and keeps no colorin plane, so every later edit must still
+/// find a correct starting point, with and without a colour balance stage.
+#[test]
+fn edits_after_exposure_match_uncached_without_a_colorin_checkpoint() {
+    let path = Path::new(NIKON);
+    let before = hash_file(path);
+    let source = raw_input::open(path, 1).expect("open D750");
+    let mut history = source.history(Default::default()).expect("history");
+    let fit = Some([1100, 1100]);
+    let mut cache = StockCache::default();
+    let mut previous = bits(&render_stock_cached(&mut cache, &source, &history, fit).expect("first"));
+    let edits = [
+        ("exposure", "exposure", 0.4),
+        ("channelmixerrgb", "gamut", 2.0),
+        ("exposure", "exposure", 1.1),
+        ("colorbalancergb", "contrast", 0.2),
+        ("channelmixerrgb", "gamut", 0.5),
+        ("colorbalancergb", "saturation_global", 0.3),
+        ("exposure", "exposure", -0.3),
+        ("sigmoid", "middle_grey_contrast", 1.9),
+        ("exposure", "exposure", 0.2),
+        ("shadhi", "highlights", -35.0),
+        ("channelmixerrgb", "gamut", 1.0),
+        ("exposure", "exposure", 0.7),
+    ];
+    for (step, (module, field, value)) in edits.into_iter().enumerate() {
+        history.add_module(module).expect(module);
+        history.set_enabled(module, true).expect(module);
+        history.set_param(module, field, value).expect(field);
+        let cached = bits(&render_stock_cached(&mut cache, &source, &history, fit).expect("cached"));
+        let fresh = bits(&render_stock(&source, &history, fit).expect("uncached"));
+        assert!(cached == fresh, "step {step}: {module}.{field} differs from the uncached picture");
+        assert!(cached != previous, "step {step}: {module}.{field} changed nothing");
+        assert_eq!(cache.demosaic_renders, 1, "step {step} rebuilt demosaic");
+        previous = cached;
+    }
+    assert_eq!(before, hash_file(path), "source RAW changed");
+}

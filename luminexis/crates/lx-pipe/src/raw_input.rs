@@ -64,13 +64,27 @@ fn decode_rawspeed<M>(
     let mut decoder = decoders::open(Buffer::new(bytes)?, Some(cameras))?;
     decoder.state().options.fail_on_unknown = true;
     decoder.check_support(cameras)?;
+    let mut corrected_black = None;
     if let Err(error) = decoder.decode_raw() {
         if !inject_lossy_fuji_raf(&mut *decoder, bytes, workers, &error)? {
-            return Err(error);
+            corrected_black = inject_iiq_sv2(&mut *decoder, bytes, workers, &error)?;
+            if corrected_black.is_none() {
+                return Err(error);
+            }
         }
     }
     decoder.decode_metadata(cameras)?;
     let image = &mut decoder.state().image;
+    if let Some(black) = corrected_black {
+        // The samples have 16 bits and their black is already subtracted.
+        // cameras.xml gives the level of the 14-bit samples, so this is
+        // LibRaw's 0xfffc - black for the other compressed IIQ formats.
+        let white = (image.white_point.unwrap_or(16383) * 4 - black).max(1);
+        image.black_level = 0;
+        image.black_level_separate = None;
+        image.black_areas.clear();
+        image.white_point = Some(white);
+    }
     let metadata = metadata(bytes, image);
     Ok((RawInput::from_image(image)?, metadata))
 }
@@ -141,6 +155,50 @@ fn inject_lossy_fuji_raf(
         state.image.fix_bad_pixels()?;
     }
     Ok(true)
+}
+
+/// RawSpeed knows only IIQ format 3. LibRaw unpacks format 6 (Sv2) and applies
+/// the file's black, defect, flat-field and quadrant corrections to it. Keep
+/// RawSpeed's camera, crop and colour matrix. Returns the subtracted black.
+fn inject_iiq_sv2(
+    decoder: &mut dyn decoders::RawDecoder,
+    bytes: &[u8],
+    workers: usize,
+    error: &Error,
+) -> Result<Option<i32>> {
+    if error.message != "Unsupported RawFormat: 6" {
+        return Ok(None);
+    }
+    let failed = |error: lx_libraw::Error| {
+        Error::new(
+            ErrorKind::RawDecoder,
+            format!("Phase One IIQ Sv2 unpack failed: {error}"),
+        )
+    };
+    let iiq = lx_libraw::decoders::phase_one::Iiq::open(bytes).map_err(failed)?;
+    if !iiq.is_sv2() {
+        return Ok(None);
+    }
+    let [red, green, blue] = iiq
+        .white_balance()
+        .ok_or_else(|| Error::new(ErrorKind::RawDecoder, "No white balance found"))?;
+    let workers = workers.max(1);
+    let mut pixels = iiq.unpack_with_workers(workers).map_err(failed)?;
+    iiq.correct_sensor(&mut pixels, workers).map_err(failed)?;
+    let image = &mut decoder.state().image;
+    let cfa = image.cfa.clone();
+    let mode = image.metadata.mode.clone();
+    *image = RawImage::new(RawImageType::U16);
+    image.dimensions = lx_rawspeed::adt::Point::new(iiq.width as i32, iiq.height as i32);
+    image.is_cfa = true;
+    image.cfa = cfa;
+    image.metadata.mode = mode;
+    image.create_data()?;
+    for (y, row) in pixels.chunks_exact(iiq.width).enumerate() {
+        image.u16_row_mut(y, false)?.copy_from_slice(row);
+    }
+    image.metadata.white_balance = Some([red, green, blue, 0.0]);
+    Ok(Some(iiq.black() as i32))
 }
 
 /// Decode the LibRaw formats accepted by darktable's RAW input loader.

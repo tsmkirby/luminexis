@@ -42,6 +42,15 @@ fn grouped_drawn(layers: &[Layer]) -> bool {
 }
 
 pub(crate) fn can_register(source: &RawSource, history: &History) -> bool {
+    // Grouped drawn GPU coverage still registers only through rawprepare.
+    // Crop stays on the overlay route until that graph carries crop geometry.
+    if history
+        .effective(&Instance::base("crop"))
+        .map(|state| state.enabled)
+        .unwrap_or(true)
+    {
+        return false;
+    }
     Registration::new(source, history).is_ok()
 }
 
@@ -249,11 +258,13 @@ struct Registration {
     prepared: [f32; 2],
     crop_offset: [f32; 2],
     orientation: i32,
+    /// User crop edges on the oriented frame: left, top, right, bottom.
+    user_crop: Option<[f32; 4]>,
 }
 
 impl Registration {
     fn new(source: &RawSource, history: &History) -> Result<Self, String> {
-        for module in ["lens", "rotatepixels", "crop"] {
+        for module in ["lens", "rotatepixels"] {
             if history
                 .effective(&Instance::base(module))
                 .map_err(error)?
@@ -273,6 +284,19 @@ impl Registration {
         } else if orientation == -1 {
             orientation = source.metadata.orientation.max(0);
         }
+        let crop = history.effective(&Instance::base("crop")).map_err(error)?;
+        let user_crop = if crop.enabled {
+            let edge = |offset: usize| {
+                crop.params
+                    .get(offset..offset + 4)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(f32::from_le_bytes)
+                    .ok_or("invalid crop parameters")
+            };
+            Some([edge(0)?, edge(4)?, edge(8)?, edge(12)?])
+        } else {
+            None
+        };
         Ok(Self {
             sensor: [raw.width as f32, raw.height as f32],
             prepared: [
@@ -281,6 +305,7 @@ impl Registration {
             ],
             crop_offset: [left as f32, top as f32],
             orientation,
+            user_crop,
         })
     }
 
@@ -289,6 +314,10 @@ impl Registration {
     }
 
     fn point(&self, mut point: Pos) -> Pos {
+        if let Some([cx, cy, cw, ch]) = self.user_crop {
+            point[0] = cx + point[0] * (cw - cx);
+            point[1] = cy + point[1] * (ch - cy);
+        }
         if self.swapped() {
             point.swap(0, 1);
         }
@@ -304,7 +333,17 @@ impl Registration {
     }
 
     fn length(&self, length: f32) -> f32 {
-        length * self.prepared[0].min(self.prepared[1]) / self.sensor[0].min(self.sensor[1])
+        let display = if let Some([cx, cy, cw, ch]) = self.user_crop {
+            let (width, height) = if self.swapped() {
+                (self.prepared[1], self.prepared[0])
+            } else {
+                (self.prepared[0], self.prepared[1])
+            };
+            ((cw - cx) * width).min((ch - cy) * height)
+        } else {
+            self.prepared[0].min(self.prepared[1])
+        };
+        length * display / self.sensor[0].min(self.sensor[1])
     }
 }
 

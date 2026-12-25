@@ -1,12 +1,12 @@
 use super::{
-    Format, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Settings,
+    Format, JpegSubsampling, Metadata, MetadataMode, OutputProfile, Result, Samples, Settings,
     TiffCompression, TiffDepth, check_cancelled,
     exif::{Exif, INTEROP, Ifd, Value as ExifValue},
     iptc::Iptc,
 };
 use flate2::{Compression as ZlibLevel, write::ZlibEncoder};
 use lx_core::ImageF32;
-use lx_jpeg::{DctMethod, EncodeOptions, JfifHeader, Marker, encode_rgb};
+use lx_jpeg::{DctMethod, EncodeOptions, JfifHeader, Marker, encode_rgb_rows};
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -30,7 +30,7 @@ const PNG_LEVEL: u32 = 6;
 
 pub(super) fn write(
     file: &mut File,
-    image: &ImageF32,
+    samples: Samples<'_>,
     icc: &[u8],
     settings: &Settings,
     metadata: &Metadata,
@@ -39,10 +39,11 @@ pub(super) fn write(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let mut writer = BufWriter::new(file);
+    let (w, h) = samples.size();
     let xmp = metadata.xmp(settings, source);
     let (camera_exif, iptc) = if settings.metadata == MetadataMode::All {
         (
-            Exif::from_source(source, settings, metadata, image.w, image.h),
+            Exif::from_source(source, settings, metadata, w, h),
             Iptc::from_source(source),
         )
     } else {
@@ -84,9 +85,17 @@ pub(super) fn write(
             check_cancelled(cancelled)?;
             let profile = std::env::var_os("LX_PIPE_STAGE_MS").is_some();
             let start = std::time::Instant::now();
-            let rgb = pack_rgb8(image);
-            let packed = std::time::Instant::now();
-            let jpeg = encode_rgb(&rgb, image.w as usize, image.h as usize, &options)?;
+            let width = w as usize;
+            let jpeg = encode_rgb_rows(
+                width,
+                h as usize,
+                &options,
+                &|row, rgb| match samples {
+                    Samples::Float(image) => pack_pixels(&image.data[row * width * 4..], rgb, u8_sample),
+                    Samples::Rgb8 { data, .. } => rgb.copy_from_slice(&data[row * width * 3..][..rgb.len()]),
+                },
+                &|strips, job| lx_par::par_index(strips, 1, job),
+            )?;
             let encoded = std::time::Instant::now();
             if let Some(iptc) = &iptc {
                 iptc.write_jpeg(&mut writer, &jpeg)?;
@@ -95,11 +104,12 @@ pub(super) fn write(
             }
             if profile {
                 writer.flush()?;
-                eprintln!("lx-export JPEG pack={:?} encode={:?} write_flush={:?}",
-                    packed - start, encoded - packed, encoded.elapsed());
+                eprintln!("lx-export JPEG encode={:?} write_flush={:?}",
+                    encoded - start, encoded.elapsed());
             }
         }
         Format::Png { sixteen_bit } => {
+            let image = samples.float()?;
             let mut info = png::Info::with_size(image.w, image.h);
             info.color_type = png::ColorType::Rgb;
             info.bit_depth = if sixteen_bit {
@@ -183,6 +193,7 @@ pub(super) fn write(
             }
         }
         Format::Tiff { depth, compression } => {
+            let image = samples.float()?;
             let compression = match compression {
                 TiffCompression::None => Compression::Uncompressed,
                 // darktable's default TIFF compression is deflate *with the
@@ -539,13 +550,17 @@ fn pack_tiff<T: Copy + Send>(image: &ImageF32, convert: impl Fn(f32) -> T + Sync
     let pixels = image.w as usize * image.h as usize;
     let mut out = vec![convert(0.0); pixels * 3];
     lx_par::par_bands_mut(&mut out, 3, 4096, |start, band| {
-        for (pixel, sample) in image.data[start * 4..].chunks_exact(4).zip(band.chunks_exact_mut(3)) {
-            sample[0] = convert(pixel[0]);
-            sample[1] = convert(pixel[1]);
-            sample[2] = convert(pixel[2]);
-        }
+        pack_pixels(&image.data[start * 4..], band, convert);
     });
     out
+}
+
+pub(super) fn pack_pixels<T>(pixels: &[f32], out: &mut [T], convert: impl Fn(f32) -> T) {
+    for (pixel, sample) in pixels.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
+        sample[0] = convert(pixel[0]);
+        sample[1] = convert(pixel[1]);
+        sample[2] = convert(pixel[2]);
+    }
 }
 
 fn pack_rows(image: &ImageF32, convert_row: impl Fn(&[f32], &mut [u8]) + Sync, out: &mut [u8], stride: usize) {

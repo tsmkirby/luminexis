@@ -2,7 +2,11 @@
 
 use lx_blend::{BlendMode, MaskCombine, MaskPlane, Roi, drawn, refinement, scene};
 use lx_core::ImageF32;
-use lx_pipe::{defringe, masks::{MaskGeometry, MaskRender, MaskStage}};
+use lx_pipe::{
+    defringe,
+    gpu::{Core, DefringeGpu},
+    masks::{MaskGeometry, MaskRender, MaskStage},
+};
 use lx_mask::{Mode, Sample, Shape, WeightContext};
 use lx_semantic::masks::{AiKind, Component, DepthRange, Layer, Raster, Source, tree_order};
 use std::collections::HashMap;
@@ -10,6 +14,7 @@ use std::sync::Arc;
 
 pub(crate) mod ai;
 pub(crate) mod adjustments;
+pub(crate) mod gpu_export;
 pub(crate) mod native;
 
 pub(crate) fn has_brush(layers: &[Layer]) -> bool {
@@ -38,6 +43,19 @@ pub(crate) fn has_defringe(state: &lx_semantic::SemanticState) -> bool {
     state.defringe().active() || state.mask_layers.iter().any(fringe_layer)
 }
 
+/// The same edit with every defringe amount closed, so a checkpoint can be
+/// rendered on the CPU stock path that the Native oracle uses.
+pub(crate) fn without_defringe(state: &lx_semantic::SemanticState) -> lx_semantic::SemanticState {
+    let mut plain = state.clone();
+    for id in lx_semantic::defringe::Control::ALL {
+        plain.set_defringe(id, lx_semantic::defringe::Values::default().get(id));
+    }
+    for layer in &mut plain.mask_layers {
+        layer.adjustments.defringe = 0.0;
+    }
+    plain
+}
+
 /// Register every combined layer raster at the packed working checkpoint.
 /// Each defringe instance consumes its own plane in catalogue layer order.
 pub(crate) fn apply_defringe(
@@ -46,6 +64,17 @@ pub(crate) fn apply_defringe(
     scale: f32,
     cache: &mut CoverageCache,
 ) -> Result<ImageF32, String> {
+    apply_defringe_on(source, state, scale, cache, None)
+}
+
+/// Same defringe as [`apply_defringe`], using the Develop GPU twin when a device is present.
+pub(crate) fn apply_defringe_on(
+    source: &ImageF32,
+    state: &lx_semantic::SemanticState,
+    scale: f32,
+    cache: &mut CoverageCache,
+    gpu: Option<&Core>,
+) -> Result<ImageF32, String> {
     let window = |[amount, center, width]: [f32; 3]| {
         defringe::HueWindow { amount: amount / 100.0, center, width }
     };
@@ -53,7 +82,7 @@ pub(crate) fn apply_defringe(
     let options = defringe::DefringeOptions { purple, green, ..Default::default() }
         .at_pixels_per_site(scale.max(0.1));
     let mut result = source.clone();
-    defringe::process(&mut result, &options);
+    process_defringe(&mut result, &options, gpu);
     let layers = &state.mask_layers;
     let instances: Vec<_> = tree_order(layers).into_iter()
         .filter_map(|(i, _, enabled)| (enabled && fringe_layer(&layers[i])).then_some(&layers[i]))
@@ -75,11 +104,87 @@ pub(crate) fn apply_defringe(
         masks.publish(producer, 0, roi, coverage.layer(layers, layer.id)?).map_err(error)?;
         let mask = masks.raster(producer, 0, producer + 1).map_err(error)?
             .ok_or("Missing combined defringe mask")?;
-        defringe::masked_instance(&mut result, source, &options, layer.adjustments.defringe, mask.plane())
-            .map_err(error)?;
+        masked_defringe_instance(
+            &mut result, source, &options, layer.adjustments.defringe, mask.plane(), gpu,
+        )?;
     }
     cache.combined = coverage.combined;
     Ok(result)
+}
+
+fn process_defringe(
+    image: &mut ImageF32,
+    options: &defringe::DefringeOptions,
+    gpu: Option<&Core>,
+) {
+    if let Some(core) = gpu {
+        thread_local! {
+            static KERNEL: std::cell::RefCell<Option<DefringeGpu>> = const { std::cell::RefCell::new(None) };
+        }
+        let ran = KERNEL.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(DefringeGpu::new(core.clone()));
+            }
+            slot.as_ref().expect("defringe GPU").process(image, options).is_ok()
+        });
+        if ran {
+            return;
+        }
+    }
+    defringe::process(image, options);
+}
+
+fn masked_defringe_instance(
+    image: &mut ImageF32,
+    uncorrected: &ImageF32,
+    options: &defringe::DefringeOptions,
+    amount: f32,
+    coverage: MaskPlane<'_>,
+    gpu: Option<&Core>,
+) -> Result<(), String> {
+    if gpu.is_none() {
+        return defringe::masked_instance(image, uncorrected, options, amount, coverage)
+            .map_err(error);
+    }
+    if amount == 0.0 || coverage.weights().iter().all(|&weight| weight == 0.0) {
+        return Ok(());
+    }
+    let mut output = if amount < 0.0 {
+        let mut corrected = image.clone();
+        let amount = (-amount * 0.01).min(1.0);
+        let options = defringe::DefringeOptions {
+            purple: defringe::HueWindow { amount, ..options.purple },
+            green: defringe::HueWindow { amount, ..options.green },
+            ..*options
+        };
+        process_defringe(&mut corrected, &options, gpu);
+        corrected
+    } else {
+        let mut protected = image.clone();
+        let amount = (amount * 0.01).min(1.0);
+        for (out, original) in protected.data.chunks_exact_mut(4).zip(uncorrected.data.chunks_exact(4)) {
+            for channel in 0..3 {
+                out[channel] += amount * (original[channel] - out[channel]);
+            }
+        }
+        protected
+    };
+    scene::blend(
+        &image.data,
+        coverage.roi(),
+        &mut output.data,
+        coverage.roi(),
+        coverage,
+        scene::Settings {
+            mode: BlendMode::NORMAL,
+            exposure: 0.0,
+            inherit_mask_display: true,
+        },
+    )
+    .map_err(error)?;
+    *image = output;
+    Ok(())
 }
 
 pub(crate) fn apply(source: &ImageF32, layers: &[Layer]) -> Result<ImageF32, String> {

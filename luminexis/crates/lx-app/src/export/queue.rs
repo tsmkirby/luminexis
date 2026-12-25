@@ -1,4 +1,4 @@
-use super::{Metadata, Preferences, Result, Settings, check_cancelled, publish};
+use super::{Metadata, Preferences, Result, Settings, check_cancelled, publish_samples};
 use crate::worker::Req;
 use lx_library::{Catalogue, PhotoId};
 use lx_semantic::SemanticState;
@@ -14,6 +14,8 @@ use std::{
 
 pub enum Source {
     Photo(PathBuf),
+    /// A file with an edit that is not in a catalogue. Used by the export bench.
+    Edited(PathBuf, Box<SemanticState>),
     Library(PhotoId),
 }
 
@@ -94,6 +96,7 @@ fn run(
         Ok(batch.store.as_ref().map(Catalogue::open).transpose()?)
     })();
     let mut completed = None;
+    let count = batch.photos.len();
     for (index, job) in batch.photos.into_iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -116,6 +119,7 @@ fn run(
                     };
                     (path.clone(), id)
                 }
+                Source::Edited(path, _) => (path.clone(), None),
                 Source::Library(id) => {
                     let photo = catalogue
                         .ok_or("Library catalogue was closed")?
@@ -153,7 +157,10 @@ fn run(
                     )
                 }
                 None => (
-                    None,
+                    match &job.source {
+                        Source::Edited(_, state) => Some(state.clone()),
+                        _ => None,
+                    },
                     Metadata {
                         creator: batch.preferences.creator.clone(),
                         copyright: batch.preferences.copyright.clone(),
@@ -166,20 +173,26 @@ fn run(
             status(Status::Rendering);
             let (reply, receive) = mpsc::channel();
             render
-                .send(Req::ExportFrame {
+                .send(Req::ExportFile {
                     path: path.clone(),
                     state,
                     settings: Box::new(batch.settings.clone()),
                     reply,
                 })
                 .map_err(|_| "Render worker stopped")?;
-            let (image, icc) = receive.recv()??;
+            let rendered = receive.recv()?;
+            if index + 1 == count {
+                // The render graph is as large as everything the encoder needs.
+                let _ = render.send(Req::ReleaseExport);
+            }
+            let (image, icc) = rendered?;
             check_cancelled(&job.cancelled)?;
             check_cancelled(stop)?;
-            status(Status::Finishing(path.clone(), image.w, image.h));
+            let size = image.samples().size();
+            status(Status::Finishing(path.clone(), size.0, size.1));
             status(Status::Encoding);
-            let output = publish(
-                &image,
+            let output = publish_samples(
+                image.samples(),
                 &icc,
                 &batch.settings,
                 &metadata,
@@ -190,7 +203,7 @@ fn run(
             let imported = batch
                 .settings
                 .add_to_library
-                .then(|| import_export(&output, &image, batch.store.as_deref()));
+                .then(|| import_export(&output, size, batch.store.as_deref()));
             Ok((output, imported))
         })();
         status(match result {
@@ -214,7 +227,7 @@ fn run(
     }
 }
 
-fn import_export(output: &Path, image: &lx_core::ImageF32, store: Option<&Path>) -> Result<()> {
+fn import_export(output: &Path, (width, height): (u32, u32), store: Option<&Path>) -> Result<()> {
     let mut catalogue = Catalogue::open(store.ok_or("Catalogue is unavailable")?)?;
     let file = std::fs::metadata(output)?;
     let path = std::fs::canonicalize(output)?;
@@ -228,8 +241,8 @@ fn import_export(output: &Path, image: &lx_core::ImageF32, store: Option<&Path>)
         )?,
         path: path.clone(),
         metadata: lx_library::PhotoMetadata {
-            width: image.w,
-            height: image.h,
+            width,
+            height,
             orientation: 1,
             ..Default::default()
         },

@@ -44,6 +44,27 @@ fn local_bilateral_borders_and_dispatch_seams() {
     borders_and_dispatch_seams(Mode::Bilateral);
 }
 
+/// Longer than 8,192 px, where Local Laplacian builds its remapped pyramids one
+/// after the other. All lightness ranges occur, with edges near both ends.
+#[test]
+fn long_sides_match_the_cpu() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for mode in [Mode::LocalLaplacian, Mode::Bilateral] {
+        for (w, h) in [(8_193_u32, 5_u32), (11_649, 67), (68, 11_648), (8_288, 545)] {
+            let input: Vec<f32> = (0..w * h)
+                .flat_map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let noise = (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_535.0;
+                    let ramp = 110.0 * (x + y) as f32 / (w + h) as f32 - 5.0;
+                    let edge = if (x / 97 + y / 61) % 2 == 0 { 9.0 } else { -9.0 };
+                    [ramp + edge + 4.0 * noise, 50.0 * noise, -50.0 * noise, noise]
+                })
+                .collect();
+            check(&mut pipe, &input, w, h, &defaults(mode));
+        }
+    }
+}
+
 fn defaults(mode: Mode) -> Params {
     match mode {
         Mode::LocalLaplacian => Params::default(),

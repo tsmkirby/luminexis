@@ -142,13 +142,26 @@ edge then differed slightly (D750 in a 4K window, X-T5 in a 1440p window). Fixed
 same rounding and is corrected too. D750, D850 and X-T5 now match darktable's CPU picture at 1080p, 1440p, 4K and 4K at 150 %. At 4K and
 above, and for the X-T5 at 1440p, darktable's own OpenCL picture differs from its CPU picture in 1 to 490 pixels; ours follows the CPU.
 
+Exports, large photos and CPU drags (P8-37, P8-53 to P8-58), `main` before → now on the same computer, default edit, file written:
+
+| | Export time | Peak private memory |
+|---|---:|---:|
+| D750, 24 MP | 1450 → 1129 ms | 3.9 → 2.3 GB |
+| D850, 45 MP | 2425 → 1718 ms | 6.0 → 3.3 GB |
+| X-T5, 40 MP | 1289 → 912 ms | 6.0 → 4.0 GB |
+
+The decoded D750 and D850 pictures are identical in every pixel. darktable's peaks, measured earlier, are 2.7 GB (D750) and 4.4 GB (D850).
+CPU drags of five sliders take 11 to 23 % less time in 2560x1440 and 5760x3240 windows; GPU drags are unchanged. Half-size exports resize on the
+GPU before the picture is read back, except after Texture, Clarity, Dehaze, Defringe and some local adjustments: there the picture ends on the
+CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU resize. Shadows & Highlights, Texture, Clarity and Dehaze now run
+on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
+
 **Open gaps, being worked on before any new module:**
-- X-T5 on the CPU: the Loupe is 8 ms slower than darktable, 100 % view and pan about 2 ms (X-Trans demosaic alone 151 against 138 ms).
-- GPU export memory is above darktable's on Bayer photos (3.3 against 2.7 GB at 24 MP, 5.2 against 4.4 GB at 45 MP).
+- X-T5 on the CPU: the Loupe was 8 ms slower than darktable, 100 % view and pan about 2 ms (X-Trans demosaic alone 151 against 138 ms). P8-53 changed this code; it has not been measured against darktable again.
 - The matched table at 4K, and X-T5 in the app, are not measured yet.
 - A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).
-- A continuous CPU drag in a 5760x3240 window shows 4.4 updates a second; on the GPU the 45 MP file shows 17 to 18.
-- Two Phase One IIQ "Sv2" files do not open; rawspeed itself does not support the format.
+- A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.
+- GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
 
 **Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.

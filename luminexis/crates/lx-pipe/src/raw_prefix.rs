@@ -526,7 +526,17 @@ fn pre_color_suffix(
         let data = commit_pipe_exposure(source, &state, export)?;
         let exposure_started = std::time::Instant::now();
         output = overwrite_buffer(spare, frame.pixels.len());
-        exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
+        if let Some(gpu) = stock::presence_exposure(
+            presence.as_deref_mut(),
+            instance,
+            &frame.pixels,
+            [frame.roi.width as u32, frame.roi.height as u32],
+            &data,
+        ) {
+            output = gpu;
+        } else {
+            exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
+        }
         blend_camera_stage(&mut masks, instance, &frame.pixels, &mut output, camera_profile)?;
         frame.replace_pixels(std::mem::take(&mut output));
         if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {

@@ -21,15 +21,21 @@ struct Calibration {
     split_col: usize,
 }
 
-pub(crate) struct IiqProcessing<'a> {
+/// The file's own sensor correction: black, bias rows and columns, and the
+/// calibration directory. It needs no camera table.
+struct SensorCorrection<'a> {
     calibration: Calibration,
-    bayer: BayerProcess<'static>,
     black: i32,
     columns: Option<Vec<[i16; 2]>>,
     rows: Option<Vec<[i16; 2]>>,
     correction: Option<Cow<'a, [u8]>>,
     temperature: f32,
     correction_index: i32,
+}
+
+pub(crate) struct IiqProcessing<'a> {
+    sensor: SensorCorrection<'a>,
+    bayer: BayerProcess<'static>,
     compressed: bool,
 }
 
@@ -45,16 +51,45 @@ impl Iiq<'_> {
             .run(mosaic, mode, workers, &mut Progress::default())
     }
 
+    /// Apply the file's sensor correction to a decoded mosaic, as LibRaw's
+    /// `phase_one_subtract_black` and `phase_one_correct` do. The result keeps
+    /// the uncropped layout and has its black at zero.
+    pub fn correct_sensor(&self, mosaic: &mut [u16], workers: usize) -> Result<(), Error> {
+        self.sensor_correction()?.correct(mosaic, workers)
+    }
+
+    /// Black level in the 16-bit scale of the unpacked mosaic (tag 0x21d).
+    pub fn black(&self) -> u32 {
+        self.value(0x21d) as u32
+    }
+
+    /// As-shot red, green and blue multipliers (tag 0x107).
+    pub fn white_balance(&self) -> Option<[f32; 3]> {
+        self.entry(0x107)?;
+        let bytes = self.file.get(self.value(0x107)..)?.get(..12)?;
+        let words = bytes.as_chunks::<4>().0;
+        Some(std::array::from_fn(|i| {
+            f32::from_bits(self.order.u32(&words[i]))
+        }))
+    }
+
+    fn entry(&self, tag: u32) -> Option<&[u8; 16]> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| self.order.u32(*entry) == tag)
+    }
+
+    fn value(&self, tag: u32) -> usize {
+        self.entry(tag)
+            .map_or(0, |entry| self.order.u32(&entry[12..]) as usize)
+    }
+
     pub(crate) fn processing(&self) -> Result<IiqProcessing<'_>, Error> {
-        let entry = |tag| {
-            self.entries
-                .iter()
-                .rev()
-                .find(|entry| self.order.u32(*entry) == tag)
-        };
-        let value = |tag| entry(tag).map_or(0, |entry| self.order.u32(&entry[12..]) as usize);
-        let model = if entry(0x301).is_some() {
-            self.file.get(value(0x301)..).ok_or(InvalidRawImage)?
+        let model = if self.entry(0x301).is_some() {
+            self.file
+                .get(self.value(0x301)..)
+                .ok_or(InvalidRawImage)?
         } else {
             match self.height {
                 4128 => b"H20",
@@ -83,6 +118,36 @@ impl Iiq<'_> {
         } else {
             return Err(UnsupportedFormat);
         };
+        let sensor = self.sensor_correction()?;
+        let white = match self.format {
+            6 if model.starts_with(b"Credo 40") => 16383,
+            0..=2 => 65535,
+            6 => 65535,
+            _ => 65532u32
+                .checked_sub(sensor.black as u32)
+                .ok_or(InvalidRawImage)?,
+        };
+        let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
+        let bayer = BayerProcess {
+            geometry: sensor.calibration.geometry,
+            pre_mul,
+            rgb_cam,
+            white,
+            black: [0; 4],
+            common: 0,
+            repeat: None,
+            raw_color: false,
+            zero_is_bad: false,
+        };
+        Ok(IiqProcessing {
+            sensor,
+            bayer,
+            compressed: self.format >= 3,
+        })
+    }
+
+    fn sensor_correction(&self) -> Result<SensorCorrection<'_>, Error> {
+        let value = |tag| self.value(tag);
         let left = value(0x10a);
         let top = value(0x10b);
         let width = value(0x10c);
@@ -119,11 +184,11 @@ impl Iiq<'_> {
             split_row: value(0x224),
             split_col: value(0x222),
         };
-        let black = value(0x21d) as i32;
+        let black = i32::from(u16::try_from(value(0x21d)).map_err(|_| InvalidRawImage)?);
         let columns = self.bias_table(value(0x225), self.width)?;
         let rows = self.bias_table(value(0x223), self.height)?;
         let mut correction = None;
-        if let Some(record) = entry(0x110) {
+        if let Some(record) = self.entry(0x110) {
             let offset = value(0x110);
             let size = self.order.u32(&record[8..]) as usize;
             if size != 0 {
@@ -134,34 +199,14 @@ impl Iiq<'_> {
                 ));
             }
         }
-        let white = match self.format {
-            6 if model.starts_with(b"Credo 40") => 16383,
-            0..=2 => 65535,
-            6 => 65535,
-            _ => 65532u32.checked_sub(black as u32).ok_or(InvalidRawImage)?,
-        };
-        let (pre_mul, rgb_cam) = adobe_camera_coefficients(coefficients);
-        let bayer = BayerProcess {
-            geometry,
-            pre_mul,
-            rgb_cam,
-            white,
-            black: [0; 4],
-            common: 0,
-            repeat: None,
-            raw_color: false,
-            zero_is_bad: false,
-        };
-        Ok(IiqProcessing {
+        Ok(SensorCorrection {
             calibration,
-            bayer,
             black,
             columns,
             rows,
             correction,
             temperature: self.sensor_temperature().unwrap_or(0.0),
             correction_index: value(0x21a) as i32,
-            compressed: self.format >= 3,
         })
     }
 
@@ -191,9 +236,21 @@ impl Iiq<'_> {
 
 impl IiqProcessing<'_> {
     pub(crate) fn into_owned(self) -> IiqProcessing<'static> {
+        let sensor = self.sensor;
         IiqProcessing {
-            correction: self.correction.map(|data| Cow::Owned(data.into_owned())),
-            ..self
+            sensor: SensorCorrection {
+                calibration: sensor.calibration,
+                black: sensor.black,
+                columns: sensor.columns,
+                rows: sensor.rows,
+                correction: sensor
+                    .correction
+                    .map(|data| Cow::Owned(data.into_owned())),
+                temperature: sensor.temperature,
+                correction_index: sensor.correction_index,
+            },
+            bayer: self.bayer,
+            compressed: self.compressed,
         }
     }
 
@@ -204,7 +261,7 @@ impl IiqProcessing<'_> {
         workers: usize,
         progress: &mut Progress<'_>,
     ) -> Result<(Image, BayerCfa, RgbHistogram), Error> {
-        self.correct(&mut mosaic)?;
+        self.sensor.correct(&mut mosaic, workers)?;
         self.bayer
             .run_with_progress::<3>(&mosaic, mode, workers, progress)
     }
@@ -215,21 +272,24 @@ impl IiqProcessing<'_> {
         half_size: bool,
         workers: usize,
     ) -> Result<Image, Error> {
+        let geometry = self.sensor.calibration.geometry;
         if self.compressed {
             let mut corrected = mosaic.to_vec();
-            self.correct(&mut corrected)?;
-            copy_bayer(&corrected, self.calibration.geometry, half_size, workers)
+            self.sensor.correct(&mut corrected, workers)?;
+            copy_bayer(&corrected, geometry, half_size, workers)
         } else {
-            copy_bayer(mosaic, self.calibration.geometry, half_size, workers)
+            copy_bayer(mosaic, geometry, half_size, workers)
         }
     }
+}
 
-    fn correct(&self, mosaic: &mut [u16]) -> Result<(), Error> {
+impl SensorCorrection<'_> {
+    fn correct(&self, mosaic: &mut [u16], workers: usize) -> Result<(), Error> {
         let width = usize::from(self.calibration.geometry.raw_width);
         if mosaic.len() != width * usize::from(self.calibration.geometry.raw_height) {
             return Err(InvalidRawImage);
         }
-        for (row, line) in mosaic.chunks_exact_mut(width).enumerate() {
+        for_rows(mosaic, width, workers, |row, line| {
             let lane = usize::from(row >= self.calibration.split_row);
             for (col, sample) in line.iter_mut().enumerate() {
                 let col_bias = self.columns.as_ref().map_or(0, |table| table[col][lane]);
@@ -240,10 +300,15 @@ impl IiqProcessing<'_> {
                     (i32::from(*sample) - self.black + i32::from(col_bias) + i32::from(row_bias))
                         .max(0) as u16;
             }
-        }
+        });
         if let Some(data) = &self.correction {
-            self.calibration
-                .correct(mosaic, data, self.temperature, self.correction_index)?;
+            self.calibration.correct(
+                mosaic,
+                data,
+                self.temperature,
+                self.correction_index,
+                workers,
+            )?;
         }
         Ok(())
     }
@@ -256,6 +321,7 @@ impl Calibration {
         data: &[u8],
         temperature: f32,
         correction_index: i32,
+        workers: usize,
     ) -> Result<(), Error> {
         let order = match data.get(..2) {
             Some(b"II") => Order::Little,
@@ -284,7 +350,9 @@ impl Calibration {
             let payload = || data.get(offset..offset + size).ok_or(InvalidRawImage);
             match tag {
                 0x400 => self.defect_records(pixels, payload()?, order, &mut bad_cols),
-                0x401 | 0x416 | 0x410 | 0x40b => self.flat_field(pixels, payload()?, order, tag)?,
+                0x401 | 0x416 | 0x410 | 0x40b => {
+                    self.flat_field(pixels, payload()?, order, tag, workers)?
+                }
                 0x419 => self.output_polynomial(pixels, payload()?, order, temperature)?,
                 0x412 => {
                     let bytes = payload()?;
@@ -341,7 +409,7 @@ impl Calibration {
                                 &with_endpoints(reference, [upper, 65535]),
                             )
                         });
-                        self.apply_quadrants(pixels, &curves);
+                        self.apply_quadrants(pixels, &curves, workers);
                         linearized = true;
                     }
                 }
@@ -364,7 +432,7 @@ impl Calibration {
                             &with_endpoints(output, [65535]),
                         ));
                     }
-                    self.apply_quadrants(pixels, &curves);
+                    self.apply_quadrants(pixels, &curves, workers);
                     gain_applied = true;
                     linearized = true;
                 }
@@ -382,15 +450,13 @@ impl Calibration {
         usize::from(row >= self.split_row) * 2 + usize::from(col >= self.split_col)
     }
 
-    fn apply_quadrants(&self, pixels: &mut [u16], curves: &[Vec<u16>]) {
-        for (row, line) in pixels
-            .chunks_exact_mut(usize::from(self.geometry.raw_width))
-            .enumerate()
-        {
+    fn apply_quadrants(&self, pixels: &mut [u16], curves: &[Vec<u16>], workers: usize) {
+        let width = usize::from(self.geometry.raw_width);
+        for_rows(pixels, width, workers, |row, line| {
             for (col, sample) in line.iter_mut().enumerate() {
                 *sample = curves[self.quadrant(row, col)][usize::from(*sample)];
             }
-        }
+        });
     }
 
     fn channel(&self, row: usize, col: usize) -> usize {
@@ -410,6 +476,7 @@ impl Calibration {
         bytes: &[u8],
         order: Order,
         tag: u32,
+        workers: usize,
     ) -> Result<(), Error> {
         let header = bytes.first_chunk::<16>().ok_or(InvalidRawImage)?;
         let [left, top, width, height, step_x, step_y, _, _] =
@@ -437,6 +504,42 @@ impl Calibration {
         let mut previous: Vec<_> = grid.by_ref().take(grid_width * channels).collect();
         let raw_width = usize::from(self.geometry.raw_width);
         let raw_height = usize::from(self.geometry.raw_height);
+        let apply = |first: usize, gains: &[f32], pixels: &mut [u16]| {
+            let stride = grid_width * channels;
+            let count = gains.len() / stride;
+            let pixels = &mut pixels[first * raw_width..(first + count) * raw_width];
+            for_rows(pixels, raw_width, workers, |index, line| {
+                let row = first + index;
+                let gains = &gains[index * stride..(index + 1) * stride];
+                for x in 1..grid_width {
+                    let start = left + (x - 1) * step_x;
+                    let end = (start + step_x).min(raw_width).min(left + width - step_x);
+                    let index = (x - 1) * channels;
+                    let mut gain = [0.0; 2];
+                    let mut delta = [0.0; 2];
+                    for c in 0..channels {
+                        gain[c] = gains[index + c];
+                        delta[c] = (gains[index + channels + c] - gain[c]) / step_x as f32;
+                    }
+                    for col in start..end {
+                        let c = if chroma { self.channel(row, col) } else { 0 };
+                        if c % 2 == 0 {
+                            let sample = &mut line[col];
+                            *sample = (f32::from(*sample) * gain[c / 2]) as u16;
+                        }
+                        for i in 0..channels {
+                            gain[i] += delta[i];
+                        }
+                    }
+                }
+            });
+        };
+        // Rows are contiguous from `top`. Their gains are accumulated in order,
+        // as LibRaw does, and the rows are then corrected in parallel. A batch
+        // bounds the memory of a corrupt grid.
+        const BATCH: usize = 1 << 22;
+        let mut gains: Vec<f32> = Vec::new();
+        let mut first = top;
         for y in 1..grid_height {
             let row_start = top + (y - 1) * step_y;
             let vertical: Vec<_> = grid
@@ -449,34 +552,54 @@ impl Calibration {
                 .min(raw_height)
                 .min(top + height - step_y);
             for row in row_start..row_end {
-                for x in 1..grid_width {
-                    let start = left + (x - 1) * step_x;
-                    let end = (start + step_x).min(raw_width).min(left + width - step_x);
-                    let index = (x - 1) * channels;
-                    let mut gain = [0.0; 2];
-                    let mut delta = [0.0; 2];
-                    for c in 0..channels {
-                        gain[c] = previous[index + c];
-                        delta[c] = (previous[index + channels + c] - gain[c]) / step_x as f32;
-                    }
-                    for col in start..end {
-                        let c = if chroma { self.channel(row, col) } else { 0 };
-                        if c % 2 == 0 {
-                            let sample = &mut pixels[row * raw_width + col];
-                            *sample = (f32::from(*sample) * gain[c / 2]) as u16;
-                        }
-                        for i in 0..channels {
-                            gain[i] += delta[i];
-                        }
-                    }
+                if gains.len() >= BATCH {
+                    apply(first, &gains, pixels);
+                    gains.clear();
                 }
+                if gains.is_empty() {
+                    first = row;
+                }
+                gains.extend_from_slice(&previous);
                 for (prior, &delta) in previous.iter_mut().zip(&vertical) {
                     *prior += delta;
                 }
             }
         }
+        if !gains.is_empty() {
+            apply(first, &gains, pixels);
+        }
         Ok(())
     }
+}
+
+/// Run `edit` on every full row, on up to `workers` threads.
+fn for_rows(
+    pixels: &mut [u16],
+    width: usize,
+    workers: usize,
+    edit: impl Fn(usize, &mut [u16]) + Sync,
+) {
+    let rows = pixels.len() / width;
+    if rows == 0 {
+        return;
+    }
+    let band = rows.div_ceil(workers.clamp(1, rows));
+    if band == rows {
+        for (row, line) in pixels.chunks_exact_mut(width).enumerate() {
+            edit(row, line);
+        }
+        return;
+    }
+    let edit = &edit;
+    std::thread::scope(|scope| {
+        for (index, lines) in pixels.chunks_mut(band * width).enumerate() {
+            scope.spawn(move || {
+                for (row, line) in lines.chunks_exact_mut(width).enumerate() {
+                    edit(index * band + row, line);
+                }
+            });
+        }
+    });
 }
 
 fn long(order: Order, data: &[u8], index: usize) -> Result<u32, Error> {

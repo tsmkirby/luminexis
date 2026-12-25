@@ -26,6 +26,7 @@ mod harmony;
 mod mixer;
 mod native;
 mod native_gpu;
+mod recycle;
 pub use mixer::Request as MixerAutoReq;
 pub use crate::auto_wb::AutoWbResult;
 use hybrid::Hybrid;
@@ -49,6 +50,10 @@ impl AutoWbReq {
 pub mod pipeline_probe;
 #[cfg(test)]
 mod native_coverage;
+#[cfg(test)]
+mod p827_mask_export;
+#[cfg(test)]
+mod p837_export_gpu;
 #[cfg(test)]
 use harmony::scaled_target;
 pub use harmony::{AmountRequest, HarmonySearch, MIN_HARMONY_GAIN, VerifiedHarmony};
@@ -225,6 +230,10 @@ pub enum Req {
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
     ExportFrame { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(ImageF32, Vec<u8>)>> },
+    /// `ExportFrame` for the encoder, which can take 8-bit rows for a JPEG.
+    ExportFile { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(crate::export::Picture, Vec<u8>)>> },
+    /// The batch has no more frames to render, only files to encode.
+    ReleaseExport,
     SlideshowFrame(Box<crate::slideshow::RenderRequest>),
     /// A render of an absolute semantic state (never a delta).
     Render(RenderReq, Box<SemanticState>),
@@ -729,8 +738,28 @@ impl Applier {
     }
 }
 
+/// Page faults of this process so far. Fresh memory costs one for every 4 KB.
+#[cfg(windows)]
+fn page_faults() -> u32 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: the structure is writable and `size` is its exact length. The
+    // pseudo handle of the current process needs no closing.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    counters.PageFaultCount
+}
+
+#[cfg(not(windows))]
+fn page_faults() -> u32 { 0 }
+
 fn encode_frame(img: &ImageF32, lut: &EncodeLut) -> VariantFrame {
-    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(img.w, img.h);
+    encode_frame_into(img, lut, SharedPixelBuffer::new(img.w, img.h))
+}
+
+/// `pixels` has the size of the picture. Every byte of it is written.
+fn encode_frame_into(img: &ImageF32, lut: &EncodeLut, mut pixels: SharedPixelBuffer<Rgba8Pixel>) -> VariantFrame {
     let encode_started = Instant::now();
     encode_rgba8(img, lut, pixels.make_mut_bytes());
     let encode_ms = encode_started.elapsed().as_secs_f64() * 1e3;
@@ -988,12 +1017,25 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
     // Advice searches stay off the worker until Fit has been idle, so the first
     // colour-touch, zoom or Loupe is not stuck behind a post-load solve.
     const ADVICE_IDLE: Duration = Duration::from_millis(180);
+    const SPARE_IDLE: Duration = Duration::from_secs(1);
     let mut last_edit = Instant::now();
     loop {
         if pending.is_empty() {
-            match rx.recv() {
-                Ok(r) => pending.push(r),
-                Err(_) => return,
+            // Between the frames of a drag their memory is reused. Give it back
+            // to the system when the drag is over.
+            let request = match document.as_mut().filter(|doc| doc.holds_spare_frames()) {
+                Some(doc) => match rx.recv_timeout(SPARE_IDLE) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        doc.release_spare_frames();
+                        continue;
+                    }
+                    other => other.ok(),
+                },
+                None => rx.recv().ok(),
+            };
+            match request {
+                Some(r) => pending.push(r),
+                None => return,
             }
         }
         while let Ok(r) = rx.try_recv() {
@@ -1011,7 +1053,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         let mut batch = std::mem::take(&mut pending);
         // Fit edits stay ahead of a queued Loupe prefetch or detail request.
         batch.sort_by_key(|r| match r {
-            Req::ExportFrame { .. } => 0,
+            Req::ExportFrame { .. } | Req::ExportFile { .. } => 0,
             Req::Render(_, _) => 1,
             Req::LibraryThumbnail { .. } | Req::EditedThumbnail { .. } => 3,
             _ => 2,
@@ -1027,7 +1069,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         // Advice searches render several Fit frames. Keep them behind a waiting
         // Develop frame so a strip, touch or slider release is not stuck behind
         // harmony verification that started when the histograms finished.
-        let export_waiting = batch.iter().any(|r| matches!(r, Req::ExportFrame { .. }));
+        let export_waiting = batch.iter().any(|r| matches!(r, Req::ExportFrame { .. } | Req::ExportFile { .. }));
         if !renders.is_empty() || export_waiting {
             let mut kept = Vec::with_capacity(batch.len());
             for r in batch {
@@ -1081,6 +1123,19 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     });
                     let _ = reply.send(result);
                 }
+                Req::ExportFile { path, state, settings, reply } => {
+                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        match document.as_mut().filter(|_| loaded_path.as_ref() == Some(&path)) {
+                            Some(doc) => doc.export_file(
+                                state.as_deref(), &settings, gpu.as_mut().map(|gpu| &mut gpu.pipe),
+                            ),
+                            None => native::Document::open(&path).map_err(Into::into)
+                                .and_then(|mut doc| doc.export_file(state.as_deref(), &settings, None)),
+                        }
+                    });
+                    let _ = reply.send(result);
+                }
+                Req::ReleaseExport => crate::export::release_export_frame(),
                 Req::SlideshowFrame(request) => {
                     let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
                         request.render(|path, state, settings| {
@@ -1140,7 +1195,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let interrupted = Cell::new(false);
                     let current = || {
                         while let Ok(msg) = rx.try_recv() {
-                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. } | Req::ExportFrame { .. }) {
+                            if matches!(msg, Req::Render(_, _) | Req::Loupe { .. } | Req::ExportFrame { .. } | Req::ExportFile { .. }) {
                                 interrupted.set(true);
                             }
                             incoming.borrow_mut().push(msg);
@@ -1330,7 +1385,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     if pending.iter().any(|r| matches!(r, Req::Loupe { .. })) {
                         continue;
                     }
-                    if pending.iter().any(|r| matches!(r, Req::Render(_, _) | Req::ExportFrame { .. })) {
+                    if pending.iter().any(|r| matches!(r, Req::Render(_, _) | Req::ExportFrame { .. } | Req::ExportFile { .. })) {
                         pending.push(Req::Loupe { token, state, view });
                         continue;
                     }
@@ -1416,6 +1471,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _walk = (!finish_next_fit).then(|| {
                         if q.full { edits.begin() } else { commits.begin() }
                     });
+                    let faults = if trace_fit { page_faults() } else { 0 };
                     let started = Instant::now();
                     let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
                         (|| {
@@ -1431,9 +1487,9 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
                     if trace_fit {
                         let now = Instant::now();
-                        eprintln!("fit-worker rev={} full={} queued={} gap_ms={:.2} work_ms={:.2} cancelled={} gpu={}",
+                        eprintln!("fit-worker rev={} full={} queued={} gap_ms={:.2} work_ms={:.2} faults={} cancelled={} gpu={}",
                             q.rev, q.full, renders.len(), (started - previous_finish).as_secs_f64() * 1e3,
-                            (now - started).as_secs_f64() * 1e3, finish_next_fit,
+                            (now - started).as_secs_f64() * 1e3, page_faults().wrapping_sub(faults), finish_next_fit,
                             result.as_ref().is_ok_and(|f| f.info.gpu));
                         previous_finish = now;
                     }

@@ -8,7 +8,9 @@ use super::{
 use lx_op_shadhi::{Data, GAUSSIAN, UNBOUND_GAUSSIAN, gaussian_coefficients};
 use std::time::Duration;
 
-const MAX_LINE: u32 = 8192;
+/// Longest recurrence, as in the shader. Lines cross no tile, so length changes
+/// neither the picture nor the memory. The storage binding is the real limit.
+const MAX_LINE: u32 = 65535;
 const MAX_SAMPLES_PER_BAND: u32 = 4_000_000;
 const SOURCE: &str = include_str!("../shadhi_gaussian.wgsl");
 

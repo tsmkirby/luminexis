@@ -11,6 +11,7 @@ use std::time::Duration;
 pub(super) struct Pipelines {
     convert: Option<StagePipe>,
     reference: Option<StagePipe>,
+    export_in_place: Option<StagePipe>,
 }
 
 #[derive(PartialEq)]
@@ -108,8 +109,22 @@ impl GpuPipe {
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<Option<wgpu::Buffer>, GpuError> {
         let bytes = working.size();
-        let mut lab = self.pooled("native Lab input", bytes);
-        let mut entry_time = self.native_lab_convert(working, &lab, extent, false, reference);
+        // The exit conversion overwrites the working plane, so a one-shot band
+        // that only sharpens can hold its Lab input there.
+        let in_place = self.one_shot_band && reference && !retain_lab
+            && shadhi.is_none() && contrast.is_none() && sharpening.is_some();
+        let (mut lab, mut entry_time) = if in_place {
+            let [width, height, stride] = extent;
+            self.convert_export_lab_in_place(working, [width, height, stride, 0], 2);
+            // The tail is finished, so sharpening can write into its first plane.
+            // The grade that may follow reads the working plane only.
+            self.recycle_images_plane(|images| &mut images.base);
+            (working.clone(), Duration::ZERO)
+        } else {
+            let lab = self.pooled("native Lab input", bytes);
+            let time = self.native_lab_convert(working, &lab, extent, false, reference);
+            (lab, time)
+        };
         if let Some(state) = shadhi {
             self.trace_native_stage("shadhi-input", &lab, [extent[0], extent[1], extent[2], 4])?;
             let processed = self.shadhi_buffer(
@@ -154,7 +169,9 @@ impl GpuPipe {
                 let frame = super::capture_sharpen::Frame { src: &lab, dst: &dst, extent, scharr: None };
                 this.encode_sharpening(encoder, settings, frame, Some(0), Some(1));
             });
-            self.pool.recycle(lab, bytes, IMAGE);
+            if !in_place {
+                self.pool.recycle(lab, bytes, IMAGE);
+            }
             lab = dst;
             times.push((Stage::Sharpen, entry_time + elapsed));
         }
@@ -191,6 +208,7 @@ impl GpuPipe {
                     include_str!("../ucrt_math.wgsl"),
                     include_str!("../native_lab.wgsl"),
                     include_str!("../native_lab_reference.wgsl"),
+                    include_str!("../native_lab_reference_dispatch.wgsl"),
                 ),
                 "convert_reference",
             )
@@ -209,6 +227,40 @@ impl GpuPipe {
                     self.core.pipeline_cache.clone(),
                 )
             })
+    }
+
+    pub(super) fn convert_export_lab_in_place(
+        &mut self, pixels: &wgpu::Buffer, extent: [u32; 4], mode: u32,
+    ) {
+        let stage = self.native_lab.export_in_place.get_or_insert_with(|| build_stage_cached(
+            &self.core.device, "export Lab conversion", concat!(
+                include_str!("../ucrt_math.wgsl"),
+                include_str!("../native_lab_reference.wgsl"),
+                include_str!("../export_lab_convert.wgsl"),
+            ), "convert_export_lab", &[(0, false), (1, true)], true,
+            self.core.pipeline_cache.clone(),
+        )).clone();
+        let mut words = [0; 32];
+        words[..4].copy_from_slice(&extent);
+        words[4] = mode;
+        for (word, value) in words[8..].iter_mut().zip(
+            LIN_REC2020.matrix_in[..3].iter().chain(&LIN_REC2020.matrix_out[..3]).flatten(),
+        ) {
+            *word = value.to_bits();
+        }
+        let block_rows = (4_000_000 / extent[0] / 16).max(1) * 16;
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        for start in (0..extent[1]).step_by(block_rows as usize) {
+            let rows = block_rows.min(extent[1] - start);
+            words[1] = rows;
+            words[3] = extent[3] + start;
+            let params = param_buffer(&self.core.device, "export Lab matrices", 128);
+            self.core.queue.write_buffer(&params, 0, bytemuck::cast_slice(&words));
+            let group = bind_n(&self.core.device, &stage.layout, &[pixels, &params]);
+            self.record(&mut encoder, &stage.pipeline, &group, extent[0].div_ceil(16),
+                rows.div_ceil(16), None, None);
+        }
+        self.core.queue.submit([encoder.finish()]);
     }
 
     pub(super) fn lab_convert(

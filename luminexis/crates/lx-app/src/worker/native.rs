@@ -14,6 +14,7 @@ pub(super) struct Document {
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
     presence_preview: raw_prefix::PresencePreview,
+    recycler: recycle::Recycler,
 }
 
 impl Document {
@@ -32,7 +33,7 @@ impl Document {
         Ok(Self {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
-            presence_preview: Default::default(),
+            presence_preview: Default::default(), recycler: Default::default(),
         })
     }
 
@@ -50,6 +51,24 @@ impl Document {
     /// darktable's white-balance menu for this image: the camera's own presets and its daylight gains.
     pub fn wb_menu(&self) -> lx_pipe::wb_menu::WbMenuData {
         lx_pipe::wb_menu::menu(&self.source)
+    }
+
+    pub(super) fn holds_spare_frames(&self) -> bool {
+        !self.recycler.is_empty()
+    }
+
+    pub(super) fn release_spare_frames(&mut self) {
+        self.recycler = Default::default();
+        self.stock_cache.release_recycled();
+    }
+
+    /// Give the pipeline the memory of a frame the window has finished with.
+    fn lend_frame(&mut self) {
+        self.recycler.reclaim();
+        let plane = self.recycler.plane();
+        if !plane.is_empty() && let Some(plane) = self.stock_cache.recycle(plane) {
+            self.recycler.give_back(plane);
+        }
     }
 
     fn stamp_cache(&self, mut frame: Frame) -> Frame {
@@ -181,7 +200,28 @@ impl Document {
                 &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| Self::grade_lab(lab, &grade),
             )?
         };
-        self.finish_photo(image, state)
+        self.finish_photo_on(image, state, None)
+    }
+
+    /// CPU stock checkpoint immediately before defringe. The GPU graph is
+    /// within 1e-5 of this picture, but defringe's deviation threshold is
+    /// discontinuous at about 2e-7, so the GPU graph cannot feed it.
+    fn cpu_defringe_checkpoint(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
+    ) -> Result<ImageF32, String> {
+        let plain = crate::masks::without_defringe(state);
+        if self.uses_mask_history(&plain)? {
+            return Ok(Arc::unwrap_or_clone(self.render(&plain, fit, export)?.linear()));
+        }
+        let mut global = plain;
+        global.mask_layers.clear();
+        Ok(Arc::unwrap_or_clone(self.render(&global, fit, export)?.linear()))
+    }
+
+    pub(super) fn render_linear(
+        &mut self, state: &SemanticState, fit: Option<FitBounds>,
+    ) -> Result<Arc<ImageF32>, String> {
+        Ok(self.render(state, fit, false)?.linear())
     }
 
     fn grade_lab(lab: &mut Vec<f32>, grade: &lx_grade::GradeV1) {
@@ -192,11 +232,19 @@ impl Document {
         }
     }
 
-    fn finish_photo(&self, mut image: ImageF32, state: &SemanticState) -> Result<PhotoFrame, String> {
+    fn finish_photo(&self, image: ImageF32, state: &SemanticState) -> Result<PhotoFrame, String> {
+        self.finish_photo_on(image, state, None)
+    }
+
+    fn finish_photo_on(
+        &self, mut image: ImageF32, state: &SemanticState, gpu: Option<&lx_pipe::gpu::Core>,
+    ) -> Result<PhotoFrame, String> {
         let defringe = crate::masks::has_defringe(state);
         let scale = self.scale(&image);
         let mut guide = if defringe {
-            let corrected = crate::masks::apply_defringe(&image, state, scale, &mut Default::default())?;
+            let corrected = crate::masks::apply_defringe_on(
+                &image, state, scale, &mut Default::default(), gpu,
+            )?;
             Some(Arc::new(std::mem::replace(&mut image, corrected)))
         } else {
             None
@@ -237,6 +285,12 @@ impl Document {
             }
             log_cpu_fallback("Fit readback Presence", "Presence GPU path unavailable");
         }
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            if let Some(frame) = self.local_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
+                return Ok(self.stamp_cache(frame));
+            }
+            log_cpu_fallback("Fit readback local masks", "local GPU path unavailable");
+        }
         if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
             // The GPU history alone omits raster-only overlays on advice tiles.
             return self.frame(state, q, lut, fit);
@@ -252,7 +306,7 @@ impl Document {
             && !crate::masks::active(&state.mask_layers)
             && !crate::masks::has_brush(&state.mask_layers)
         {
-            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, || {
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, &mut Default::default(), || {
                 self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
@@ -305,6 +359,12 @@ impl Document {
                 return Ok(self.stamp_cache(frame));
             }
             log_cpu_fallback("Fit Presence", "Presence GPU path unavailable");
+        }
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            if let Some(frame) = self.local_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
+                return Ok(self.stamp_cache(frame));
+            }
+            log_cpu_fallback("Fit local masks", "local GPU path unavailable");
         }
         let overlay = !self.uses_mask_history(state)?
             && (crate::masks::active(&state.mask_layers) || crate::masks::has_brush(&state.mask_layers));
@@ -370,10 +430,17 @@ impl Document {
             && !crate::masks::native::needed(&state.mask_layers)
         {
             crate::library_viewport::check_shared_device()?;
-            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, || {
+            self.lend_frame();
+            let mut recycler = std::mem::take(&mut self.recycler);
+            let result = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, &mut recycler, || {
                 self.ungraded_shared(state, Some(fit))
-            }) {
-                Ok(frame) => return Ok(self.stamp_cache(frame)),
+            });
+            self.recycler = recycler;
+            match result {
+                Ok(frame) => {
+                    self.recycler.keep(&frame);
+                    return Ok(self.stamp_cache(frame));
+                }
                 Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
                 Err(error) => log_cpu_fallback("Fit sharpening", &error),
             }
@@ -449,6 +516,9 @@ impl Document {
     ) -> Result<Arc<PhotoFrame>, String> {
         if lx_semantic::presence::active(state) {
             return self.presence_full(gpu.map(|gpu| &mut gpu.pipe), state);
+        }
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            return self.local_full(gpu.map(|gpu| &mut gpu.pipe), state);
         }
         if !self.uses_mask_history(state)? && crate::masks::active(&state.mask_layers) {
             let mut global = state.clone();
@@ -546,11 +616,79 @@ impl Document {
         Ok((Arc::new(photo), region, None))
     }
 
-    fn try_gpu_export_linear(
+    fn try_gpu_export_presence(
         &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> Result<Option<Arc<ImageF32>>, String> {
+        if std::env::var("LX_GPU").as_deref() == Ok("off") {
+            log_cpu_fallback("Export", "LX_GPU=off");
+            return Ok(None);
+        }
+        let rendered = if let Some(pipe) = gpu {
+            self.presence_photo(Some(pipe), state, None)
+        } else {
+            match crate::export::with_export_pipe(|pipe| self.presence_photo(Some(pipe), state, None)) {
+                Ok(result) => result,
+                Err(error) => {
+                    log_cpu_fallback("Export", &error);
+                    return Ok(None);
+                }
+            }
+        };
+        match rendered {
+            Ok(Some((photo, _))) => {
+                let image = photo.linear();
+                eprintln!("Native Export: backend=gpu presence {}x{}", image.w, image.h);
+                Ok(Some(image))
+            }
+            Ok(None) => {
+                log_cpu_fallback("Export", "Presence GPU path unavailable");
+                Ok(None)
+            }
+            Err(error) => {
+                log_cpu_fallback("Export", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
+    }
+
+    fn export_defringe(
+        &self, gpu: Option<&mut lx_pipe::gpu::GpuPipe>, image: &ImageF32, state: &SemanticState,
+    ) -> Result<ImageF32, String> {
+        if !crate::masks::has_defringe(state) {
+            return Ok(image.clone());
+        }
+        let scale = self.scale(image);
+        let run = |pipe: &mut lx_pipe::gpu::GpuPipe| {
+            crate::masks::apply_defringe_on(
+                image, state, scale, &mut Default::default(), Some(pipe.core()),
+            )
+        };
+        if let Some(pipe) = gpu {
+            let corrected = run(pipe)?;
+            eprintln!("Native Export: backend=gpu defringe {}x{}", corrected.w, corrected.h);
+            return Ok(corrected);
+        }
+        match crate::export::with_export_pipe(run) {
+            Ok(Ok(corrected)) => {
+                eprintln!("Native Export: backend=gpu defringe {}x{}", corrected.w, corrected.h);
+                Ok(corrected)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                log_cpu_fallback("Export defringe", &error);
+                crate::masks::apply_defringe(image, state, scale, &mut Default::default())
+            }
+        }
+    }
+
+    /// `resize` lets finalscale run on the GPU too. The flag says whether it did.
+    /// Callers that still have to work on the full-size picture pass `None`.
+    fn try_gpu_export_linear(
+        &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+        resize: Option<&crate::export::Settings>,
+    ) -> Result<Option<(Arc<ImageF32>, bool)>, String> {
         if lx_semantic::presence::active(state) {
-            log_cpu_fallback("Export", "Presence stays on the CPU export path");
+            log_cpu_fallback("Export", "Presence uses the Develop Presence GPU path");
             return Ok(None);
         }
         if std::env::var("LX_GPU").as_deref() == Ok("off") {
@@ -569,20 +707,18 @@ impl Document {
             return Ok(None);
         }
         let display = Self::display_controls(state);
+        let (cache, source) = (&mut self.gpu_cache, &self.source);
+        let output_roi = resize.filter(|settings| crate::export::gpu_finalscale(settings.size))
+            .map(|settings| move |w: u32, h: u32| crate::export::output_roi(settings, w, h));
+        let mut render = |pipe: &mut lx_pipe::gpu::GpuPipe| {
+            let output_roi = output_roi.as_ref()
+                .map(|roi| roi as &dyn Fn(u32, u32) -> Result<lx_op_finalscale::Roi, String>);
+            cache.render_export_linear(pipe, source, &history, masked, display, output_roi)
+        };
         let rendered = if let Some(pipe) = gpu {
-            if masked {
-                self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
-            } else {
-                self.gpu_cache.render_shared_display(pipe, &self.source, &history, None, display)
-            }
+            render(pipe)
         } else {
-            match crate::export::with_export_pipe(|pipe| {
-                if masked {
-                    self.gpu_cache.render_shared_drawn_display(pipe, &self.source, &history, None, display)
-                } else {
-                    self.gpu_cache.render_shared_display(pipe, &self.source, &history, None, display)
-                }
-            }) {
+            match crate::export::with_export_pipe(render) {
                 Ok(result) => result,
                 Err(error) => {
                     log_cpu_fallback("Export", &error);
@@ -591,9 +727,10 @@ impl Document {
             }
         };
         match rendered {
-            Ok(image) => {
-                eprintln!("Native Export: backend=gpu {}x{}", image.w, image.h);
-                Ok(Some(image))
+            Ok((image, resized)) => {
+                let scaler = if resized { " finalscale=gpu linear" } else { "" };
+                eprintln!("Native Export: backend=gpu{scaler} {}x{}", image.w, image.h);
+                Ok(Some((image, resized)))
             }
             Err(error) => {
                 let reason = crate::errors::readable_gpu(&error);
@@ -667,7 +804,123 @@ impl Document {
         if sharpen.active() {
             image = sharpen.develop(&image, self.scale(&image), grade);
         }
-        Ok(Some((Arc::new(self.finish_photo(image, state)?), readback)))
+        Ok(Some((Arc::new(self.finish_photo_on(image, state, Some(pipe.core()))?), readback)))
+    }
+
+    fn local_gpu_frame(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        q: RenderReq, lut: &EncodeLut, fit: FitBounds,
+    ) -> Result<Option<Frame>, String> {
+        let start = Instant::now();
+        match self.local_photo(pipe, state, Some(fit)) {
+            Ok(Some((photo, readback))) => {
+                let mut frame = Self::encode(photo, q, lut, start);
+                frame.info.gpu = readback != 0;
+                frame.info.readback_bytes = readback;
+                Ok(Some(frame))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                log_cpu_fallback("Fit local masks", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
+    }
+
+    fn local_full(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+    ) -> Result<Arc<PhotoFrame>, String> {
+        match self.local_photo(pipe, state, None) {
+            Ok(Some((photo, _))) => Ok(photo),
+            Ok(None) => self.full(state),
+            Err(error) => {
+                log_cpu_fallback("Develop local masks", &crate::errors::readable_gpu(&error));
+                self.full(state)
+            }
+        }
+    }
+
+    fn local_photo(
+        &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        let Some(pipe) = pipe.filter(|_| crate::masks::native::needs_extended(&state.mask_layers)) else {
+            return Ok(None);
+        };
+        if std::env::var("LX_GPU").as_deref() == Ok("off") {
+            return Ok(None);
+        }
+        pipe.reset_native_history_controls();
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
+        let mut sharpen = sharpen::Edit::new(state);
+        if fit.is_none() {
+            sharpen.output = lx_pipe::sharpening::Output::Image;
+        }
+        let grade = sharpen.grade(state);
+        // Defringe's threshold is discontinuous, so this walk stays on the CPU
+        // stock picture and only the fringe correction uses the GPU twin.
+        let (mut image, readback) = if crate::masks::has_defringe(state) {
+            let stock = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
+            (stock, 0)
+        } else {
+            self.presence_preview.render_gpu_twins(
+                pipe, &self.source, &self.history, &history, fit.map(|(w, h)| [w, h]), |lab| {
+                    if !sharpen.active() {
+                        Self::grade_lab(lab, &grade);
+                    }
+                },
+            )?
+        };
+        if sharpen.active() {
+            image = sharpen.develop(&image, self.scale(&image), grade);
+        } else if crate::masks::has_defringe(state) && !grade.is_identity() {
+            let mut data = vec![0.0; image.data.len()];
+            lx_grade::process(&image.data, &mut data, &grade);
+            image = ImageF32 { w: image.w, h: image.h, channels: image.channels, data };
+        }
+        if crate::masks::has_defringe(state) {
+            let corrected = crate::masks::apply_defringe_on(
+                &image, state, self.scale(&image), &mut Default::default(), Some(pipe.core()),
+            )?;
+            return Ok(Some((Arc::new(PhotoFrame::native(corrected, Some(Arc::new(image)))), readback)));
+        }
+        Ok(Some((Arc::new(PhotoFrame::native(image, None)), readback)))
+    }
+
+    fn try_gpu_export_local(
+        &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+    ) -> Result<Option<Arc<ImageF32>>, String> {
+        if std::env::var("LX_GPU").as_deref() == Ok("off") {
+            log_cpu_fallback("Export", "LX_GPU=off");
+            return Ok(None);
+        }
+        let rendered = if let Some(pipe) = gpu {
+            self.local_photo(Some(pipe), state, None)
+        } else {
+            match crate::export::with_export_pipe(|pipe| self.local_photo(Some(pipe), state, None)) {
+                Ok(result) => result,
+                Err(error) => {
+                    log_cpu_fallback("Export", &error);
+                    return Ok(None);
+                }
+            }
+        };
+        match rendered {
+            Ok(Some((photo, _))) => {
+                let image = photo.linear();
+                eprintln!("Native Export: backend=gpu local {}x{}", image.w, image.h);
+                Ok(Some(image))
+            }
+            Ok(None) => {
+                log_cpu_fallback("Export", "local GPU path unavailable");
+                Ok(None)
+            }
+            Err(error) => {
+                log_cpu_fallback("Export", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
     }
 
     fn display_controls(state: &SemanticState) -> raw_prefix::NativeGpuDisplay {
@@ -734,6 +987,29 @@ impl Document {
         if lx_semantic::presence::active(state) {
             return Ok(None);
         }
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            match self.local_photo(Some(&mut gpu.pipe), state, fit) {
+                Ok(photo) => return Ok(photo.map(|(photo, _)| photo)),
+                Err(error) => {
+                    log_cpu_fallback("Vulkan Develop local masks", &crate::errors::readable_gpu(&error));
+                    return Ok(None);
+                }
+            }
+        }
+        if crate::masks::has_defringe(state) {
+            let masked = self.uses_mask_history(state)?;
+            let image = self.cpu_defringe_checkpoint(state, fit, false)?;
+            if masked {
+                let corrected = crate::masks::apply_defringe_on(
+                    &image, state, self.scale(&image), &mut Default::default(),
+                    Some(gpu.pipe.core()),
+                )?;
+                return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(Arc::new(image))))));
+            }
+            return Ok(Some(Arc::new(self.finish_photo_on(
+                image, state, Some(gpu.pipe.core()),
+            )?)));
+        }
         let masked = self.uses_mask_history(state)?;
         self.applier.apply_history(&mut self.history, state)?;
         let bounds = fit.map(|(w, h)| [w, h]);
@@ -761,12 +1037,15 @@ impl Document {
                 if crate::masks::has_defringe(state) {
                     if masked {
                         // Native history already applied these layers.
-                        let corrected = crate::masks::apply_defringe(
+                        let corrected = crate::masks::apply_defringe_on(
                             &image, state, self.scale(&image), &mut Default::default(),
+                            Some(gpu.pipe.core()),
                         )?;
                         return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(image)))));
                     }
-                    Ok(Some(Arc::new(self.finish_photo(Arc::unwrap_or_clone(image), state)?)))
+                    Ok(Some(Arc::new(self.finish_photo_on(
+                        Arc::unwrap_or_clone(image), state, Some(gpu.pipe.core()),
+                    )?)))
                 } else {
                     Ok(Some(Arc::new(PhotoFrame::native_shared(image, None))))
                 }
@@ -817,11 +1096,90 @@ impl Document {
         doc.export_opened(state, settings, None)
     }
 
-    pub(super) fn export_opened(
+    /// The same picture as `export_opened`, as 8-bit rows if the file needs no
+    /// more and the GPU can hand them over band by band.
+    pub(super) fn export_file(
+        &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
+        mut gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+    ) -> crate::export::Result<(crate::export::Picture, Vec<u8>)> {
+        if let Some(packed) = self.try_gpu_export_rgb8(state, settings, gpu.as_deref_mut())? {
+            return Ok(packed);
+        }
+        let (image, icc) = self.export_opened(state, settings, gpu)?;
+        Ok((crate::export::Picture::Float(image), icc))
+    }
+
+    /// The sharpened, unmasked-overlay route of `export_opened`. `None` leaves the
+    /// export to that function, which also reports why the GPU was not used.
+    fn try_gpu_export_rgb8(
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+    ) -> crate::export::Result<Option<(crate::export::Picture, Vec<u8>)>> {
+        if std::env::var("LX_GPU").as_deref() == Ok("off")
+            || (gpu.is_some() && crate::library_viewport::check_shared_device().is_err())
+        {
+            return Ok(None);
+        }
+        let Some((rows, icc)) = crate::export::Rgb8Rows::new(settings)? else { return Ok(None) };
+        let state = &match state {
+            Some(state) => {
+                let mut state = state.clone().with_sharpening_preview(None);
+                crate::auto_wb::resolve(&self.source, &mut state);
+                state
+            }
+            None => self.baseline.clone(),
+        };
+        let masked = self.uses_mask_history(state)?;
+        if sharpen::Edit::new(state).controls.amount == 0.0
+            || lx_semantic::presence::active(state)
+            || crate::masks::native::needs_extended(&state.mask_layers)
+            || crate::masks::has_defringe(state)
+            || (!masked && crate::masks::active(&state.mask_layers))
+        {
+            return Ok(None);
+        }
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
+        if !raw_prefix::gpu_history_eligibility(&history).eligible {
+            return Ok(None);
+        }
+        let display = Self::display_controls(state);
+        let (cache, source) = (&mut self.gpu_cache, &self.source);
+        let mut data = Vec::new();
+        let mut render = |pipe: &mut lx_pipe::gpu::GpuPipe| {
+            let packed = |[w, h]: [u32; 2]| w as usize * h as usize * 3;
+            cache.render_export_rows(pipe, source, &history, masked, display, packed, |size, row, pixels| {
+                if data.is_empty() {
+                    data = vec![0; packed(size)];
+                }
+                let start = row * size[0] as usize * 3;
+                rows.convert(pixels, &mut data[start..start + pixels.len() / 4 * 3]);
+            })
+        };
+        let rendered = match gpu {
+            Some(pipe) => render(pipe),
+            None => crate::export::with_export_pipe(render).and_then(|result| result),
+        };
+        match rendered {
+            Ok(Some([w, h])) => {
+                eprintln!("Native Export: backend=gpu rgb8 {w}x{h}");
+                Ok(Some((crate::export::Picture::Rgb8 { w, h, data }, icc)))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => {
+                log_cpu_fallback("Export rows", &crate::errors::readable_gpu(&error));
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) fn export_opened(
+        &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
+        mut gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
-        let gpu = gpu.filter(|_| crate::library_viewport::check_shared_device().is_ok());
+        if gpu.is_some() && crate::library_viewport::check_shared_device().is_err() {
+            gpu = None;
+        }
         let baseline = self.baseline.clone();
         // Alt preview is a Develop overlay. Export always writes the image.
         let mut exported = state.map(|state| state.clone().with_sharpening_preview(None));
@@ -832,27 +1190,98 @@ impl Document {
         let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;
         let overlay = !masked && crate::masks::active(&state.mask_layers);
-        if sharpened || crate::masks::has_defringe(state) || overlay {
-            if !crate::masks::has_defringe(state) {
-                if overlay {
-                    let mut global = state.clone();
-                    global.mask_layers.clear();
-                    if let Some(source) = self.try_gpu_export_linear(&global, gpu)? {
-                        let mut coverage = crate::masks::CoverageCache::default();
-                        let image = crate::masks::apply_cached(
-                            &source, &state.mask_layers, 1.0, &mut coverage,
-                        )?;
-                        return crate::export::finish_linear_rec2020(
-                            image, settings, None, &Default::default(),
-                        );
+        let defringe = crate::masks::has_defringe(state);
+        if lx_semantic::presence::active(state) {
+            if let Some(image) = self.try_gpu_export_presence(state, gpu.as_deref_mut())? {
+                return crate::export::finish_linear_rec2020(
+                    Arc::unwrap_or_clone(image), settings, None, &Default::default(),
+                );
+            }
+            let image = self.render(state, None, true)?.linear();
+            return crate::export::finish_linear_rec2020(
+                Arc::unwrap_or_clone(image), settings, None, &Default::default(),
+            );
+        }
+        if crate::masks::native::needs_extended(&state.mask_layers) {
+            if let Some(image) = self.try_gpu_export_local(state, gpu.as_deref_mut())? {
+                return crate::export::finish_linear_rec2020(
+                    Arc::unwrap_or_clone(image), settings, None, &Default::default(),
+                );
+            }
+            let image = self.render(state, None, true)?.linear();
+            return crate::export::finish_linear_rec2020(
+                Arc::unwrap_or_clone(image), settings, None, &Default::default(),
+            );
+        }
+        if defringe && std::env::var("LX_GPU").as_deref() != Ok("off") {
+            let checkpoint = self.cpu_defringe_checkpoint(state, None, true)?;
+            let corrected = self.export_defringe(gpu.as_deref_mut(), &checkpoint, state)?;
+            let image = if overlay {
+                match self.gpu_overlay_composite(gpu.as_deref_mut(), &corrected, &state.mask_layers, settings) {
+                    Ok((image, true)) => {
+                        return crate::export::finish_resized_linear(image, settings, &Default::default());
                     }
-                } else if let Some(image) = self.try_gpu_export_linear(state, gpu)? {
-                    return crate::export::finish_linear_rec2020(
-                        Arc::unwrap_or_clone(image), settings, None, &Default::default(),
-                    );
+                    Ok((image, false)) => image,
+                    Err(error) => {
+                        log_cpu_fallback("Export masks", &error);
+                        let mut coverage = crate::masks::CoverageCache::default();
+                        crate::masks::apply_cached(
+                            &corrected, &state.mask_layers, 1.0, &mut coverage,
+                        )?
+                    }
                 }
             } else {
-                log_cpu_fallback("Export", "defringe stays on the CPU export path");
+                corrected
+            };
+            return crate::export::finish_linear_rec2020(
+                image, settings, None, &Default::default(),
+            );
+        }
+        if sharpened || defringe || overlay || masked {
+            if overlay {
+                let mut global = state.clone();
+                global.mask_layers.clear();
+                // The overlay is composited at full size, so finalscale stays after
+                // it, on the GPU buffer that holds the composite.
+                if let Some((source, _)) = self.try_gpu_export_linear(&global, gpu.as_deref_mut(), None)? {
+                    let source = if defringe {
+                        Arc::new(self.export_defringe(gpu.as_deref_mut(), &source, state)?)
+                    } else {
+                        source
+                    };
+                    let image = match self.gpu_overlay_composite(gpu.as_deref_mut(), &source, &state.mask_layers, settings) {
+                        Ok((image, true)) => {
+                            return crate::export::finish_resized_linear(image, settings, &Default::default());
+                        }
+                        Ok((image, false)) => image,
+                        Err(error) => {
+                            log_cpu_fallback("Export masks", &error);
+                            let mut coverage = crate::masks::CoverageCache::default();
+                            crate::masks::apply_cached(
+                                &source, &state.mask_layers, 1.0, &mut coverage,
+                            )?
+                        }
+                    };
+                    return crate::export::finish_linear_rec2020(
+                        image, settings, None, &Default::default(),
+                    );
+                }
+            } else if let Some((image, resized)) = self.try_gpu_export_linear(
+                state, gpu.as_deref_mut(), (!defringe).then_some(settings),
+            )? {
+                if resized {
+                    return crate::export::finish_resized_linear(
+                        Arc::unwrap_or_clone(image), settings, &Default::default(),
+                    );
+                }
+                let image = if defringe {
+                    self.export_defringe(gpu.as_deref_mut(), &image, state)?
+                } else {
+                    Arc::unwrap_or_clone(image)
+                };
+                return crate::export::finish_linear_rec2020(
+                    image, settings, None, &Default::default(),
+                );
             }
             let image = self.render(state, None, true)?.linear();
             return crate::export::finish_linear_rec2020(
@@ -867,6 +1296,41 @@ impl Document {
             ),
             None => crate::export::render_native_export(&self.source, &history, state.live_grade(), settings),
         }
+    }
+}
+
+#[cfg(test)]
+impl Document {
+    /// Exports whose finalscale ran on the GPU before readback.
+    pub(super) fn gpu_resizes(&self) -> u64 {
+        self.gpu_cache.gpu_resizes()
+    }
+}
+
+impl Document {
+    /// Overlay masks on the finished full-size picture, then finalscale while the
+    /// composite is still on the GPU. The flag says whether that resize ran.
+    fn gpu_overlay_composite(
+        &mut self,
+        gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
+        source: &ImageF32,
+        layers: &[lx_semantic::masks::Layer],
+        settings: &crate::export::Settings,
+    ) -> Result<(ImageF32, bool), String> {
+        let output = if crate::export::gpu_finalscale(settings.size) {
+            Some(crate::export::output_roi(settings, source.w, source.h)?)
+        } else {
+            None
+        };
+        let run = |pipe: &mut lx_pipe::gpu::GpuPipe| crate::masks::gpu_export::apply(pipe, source, layers, output);
+        let (image, resized) = match gpu {
+            Some(pipe) => run(pipe),
+            None => crate::export::with_export_pipe(run).and_then(|result| result),
+        }?;
+        if resized { self.gpu_cache.count_gpu_resize(); }
+        let scaler = if resized { " finalscale=gpu" } else { "" };
+        eprintln!("Native Export: backend=gpu masks{scaler} {}x{}", image.w, image.h);
+        Ok((image, resized))
     }
 }
 

@@ -215,6 +215,60 @@ const LOSSY_FUJI: &[&str] = &[
     "Fujifilm_-_X-T30_III_-_14bit_compressed_(3_2).RAF",
 ];
 
+const IIQ_SV2: &[&str] = &[
+    "Leaf_-_Credo_40_-_IIQ_Sv2_(4_3).IIQ",
+    "Phase_One_-_IQ180_-_IIQ_Sv2_(4_3).IIQ",
+];
+
+/// The shipped loader refuses format 6. The mosaic must be what the LibRaw port
+/// unpacks and corrects, in RawSpeed's layout for the camera.
+fn compare_iiq_sv2(file: &Path, raw: &RawInput) -> Result<(), String> {
+    let bytes = fs::read(file).map_err(|e| e.to_string())?;
+    let iiq = lx_libraw::decoders::phase_one::Iiq::open(&bytes).map_err(|e| e.to_string())?;
+    let mut expected = iiq.unpack_with_workers(1).map_err(|e| e.to_string())?;
+    iiq.correct_sensor(&mut expected, 1)
+        .map_err(|e| e.to_string())?;
+    if (raw.width as usize, raw.height as usize) != (iiq.width, iiq.height) {
+        return Err("IIQ Sv2 dimensions differ from LibRaw".into());
+    }
+    if (raw.black, raw.black_separate, raw.white) != (0, [0; 4], 65532 - iiq.black()) {
+        return Err(format!(
+            "IIQ Sv2 levels {} {:?} {}",
+            raw.black, raw.black_separate, raw.white
+        ));
+    }
+    // RGGB from the uncropped origin.
+    if raw.filters != 0x9494_9494 {
+        return Err(format!("IIQ Sv2 filters {:#x}", raw.filters));
+    }
+    compare_pixels(bytemuck::cast_slice(&expected), raw)
+}
+
+#[test]
+fn iiq_sv2_files_open_with_their_sensor_correction() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap();
+    for (name, size, crop) in [
+        (IIQ_SV2[0], [7372, 5536], [42, 8, 20, 48]),
+        (IIQ_SV2[1], [5216, 3932], [42, 16, 20, 50]),
+    ] {
+        let file = root
+            .join("bench/work/fullcorpus/rawspeed/samsung-phaseone")
+            .join(name);
+        let before = hash(&file).unwrap();
+        let source = raw_input::open(&file, 32).unwrap();
+        let input = &source.input;
+        assert_eq!([input.width, input.height], size, "{name}");
+        assert_eq!(input.crop, crop, "{name}");
+        assert!(input.white_balance[..3].iter().all(|gain| *gain >= 1.0));
+        assert!(source.metadata.standard_camera_matrix.is_some());
+        compare_iiq_sv2(&file, input).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(hash(&file).unwrap(), before, "changed {name}");
+    }
+}
+
 #[test]
 fn native_raw_input_matches_shipped_loader() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -239,7 +293,7 @@ fn native_raw_input_matches_shipped_loader() {
 
     let files = corpus_files(root);
     let mut failures = Vec::new();
-    let (mut decoded, mut rejected, mut lossy) = (0, 0, 0);
+    let (mut decoded, mut rejected, mut lossy, mut sv2) = (0, 0, 0, 0);
     let (mut native_time, mut oracle_time) = (Duration::ZERO, Duration::ZERO);
     for batch in files.chunks(4) {
         let hashes: Vec<_> = batch.iter().map(|file| hash(file).unwrap()).collect();
@@ -298,6 +352,10 @@ fn native_raw_input_matches_shipped_loader() {
                         compare_pixels(bytemuck::cast_slice(&expected), &raw)?;
                         lossy += 1;
                     }
+                    (Some(_), Ok(raw)) if IIQ_SV2.iter().any(|name| file.ends_with(name)) => {
+                        compare_iiq_sv2(file, &raw)?;
+                        sv2 += 1;
+                    }
                     (Some(result), Ok(_)) => {
                         return Err(format!("native decoded, oracle rejected ({result})"));
                     }
@@ -325,7 +383,7 @@ fn native_raw_input_matches_shipped_loader() {
         }
     }
     eprintln!(
-        "{decoded} exact, {lossy} lossy Fuji exact to LibRaw, {rejected} both rejected, {} differences across {} inputs; matched subsets decode totals native {native_time:?}, oracle {oracle_time:?}",
+        "{decoded} exact, {lossy} lossy Fuji exact to LibRaw, {sv2} IIQ Sv2 exact to LibRaw, {rejected} both rejected, {} differences across {} inputs; matched subsets decode totals native {native_time:?}, oracle {oracle_time:?}",
         failures.len(),
         files.len()
     );

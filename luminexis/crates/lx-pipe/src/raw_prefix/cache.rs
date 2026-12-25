@@ -35,6 +35,8 @@ pub struct StockCache {
     stages: HashMap<u64, StageFrame>,
     stock: Option<(u64, Arc<ImageF32>)>,
     dimensions: Option<FrameDimensions>,
+    // A picture the window has finished with, for the next one to overwrite.
+    recycled: Vec<f32>,
     pub raw_renders: u64,
     pub demosaic_renders: u64,
     pub prefix_renders: u64,
@@ -58,6 +60,19 @@ impl StockCache {
             ..Default::default()
         };
         super::render_stock_cached_shared(&mut local, source, history, None)
+    }
+
+    /// Lend the next render the memory of a retired picture. Its contents do
+    /// not matter. Returns the buffer when one is already waiting.
+    pub fn recycle(&mut self, pixels: Vec<f32>) -> Option<Vec<f32>> {
+        if !self.recycled.is_empty() { return Some(pixels); }
+        self.recycled = pixels;
+        None
+    }
+
+    /// Free a lent buffer that no render has used.
+    pub fn release_recycled(&mut self) {
+        self.recycled = Vec::new();
     }
 
     pub(super) fn sensor_window(&self, key: u64, roi: Roi, full: [u32; 2]) -> Option<CameraRgb> {
@@ -220,6 +235,13 @@ impl StockCache {
         Ok(())
     }
 
+    /// The coming checkpoints all start from the retained camera picture.
+    pub(super) fn restart_from_camera(&mut self) {
+        self.colorin = None;
+        self.stages.clear();
+        self.stock = None;
+    }
+
     pub(super) fn retire_colorin(&mut self, spare: &mut Vec<Vec<f32>>) {
         if let Some(frame) = self.colorin.take()
             && let Ok(pixels) = Arc::try_unwrap(frame.pixels)
@@ -243,6 +265,7 @@ impl StockCache {
                 spare.push(pixels);
             }
         }
+        if !self.recycled.is_empty() { spare.push(std::mem::take(&mut self.recycled)); }
         spare
     }
 
@@ -378,6 +401,18 @@ fn retired_buffers_exclude_shared_and_current_frames() {
     spare[0].fill(9.0);
     assert_eq!(*held.pixels, vec![2.0; 4]);
     assert_eq!(*cache.cached_stage(3).unwrap().pixels, vec![3.0; 4]);
+}
+
+#[test]
+fn a_lent_picture_waits_for_one_render() {
+    let mut cache = StockCache::default();
+    assert!(cache.recycle(vec![1.0; 4]).is_none());
+    assert_eq!(cache.recycle(vec![2.0; 4]), Some(vec![2.0; 4]));
+    assert_eq!(cache.retain_stages(&[]), vec![vec![1.0; 4]]);
+    assert!(cache.retain_stages(&[]).is_empty());
+    assert!(cache.recycle(vec![3.0; 4]).is_none());
+    cache.release_recycled();
+    assert!(cache.retain_stages(&[]).is_empty());
 }
 
 #[test]

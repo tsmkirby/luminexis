@@ -178,7 +178,7 @@ fn corpus_histories_match_native_cpu_on_the_gpu_route() {
             let _ = history.set_param("toneequal", "noise", -1.0);
         }
         if module == "colorequal" {
-            let _ = history.set_param("colorequal", "sat_global", 0.2);
+            history.set_param("colorequal", "sat_blue", 1.4).unwrap();
         }
         if module == "shadhi" {
             let _ = history.set_param("shadhi", "shadows", 20.0);

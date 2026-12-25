@@ -1,6 +1,6 @@
 struct Params {
     in_width: u32,
-    in_height: u32,
+    first_input_row: u32,
     out_width: u32,
     out_height: u32,
     channels: u32,
@@ -89,7 +89,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dest = (id.y*p.out_width+id.x)*p.channels;
     if (p.channels == 1u && p.vertical == 0u) {
         var lanes: array<f32, 4>;
-        let base = id.y*p.in_width;
+        let base = (id.y + p.first_input_row)*p.in_width;
         let bulk = count - count%4u;
         for (var j = 0u; j < bulk; j += 4u) {
             for (var c = 0u; c < 4u; c++) {
@@ -107,7 +107,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if p.channels == 4u {
         let vertical = p.vertical != 0u;
-        let base = 4u * select(id.y * p.in_width, id.x, vertical);
+        let base = 4u * select((id.y + p.first_input_row) * p.in_width, id.x, vertical);
         let step = 4u * select(1u, p.in_width, vertical);
         var sum = vec4<f32>(0.0);
         for (var j = 0u; j < count; j++) {
@@ -127,7 +127,7 @@ fn cs(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var j = 0u; j < count; j++) {
             let k = offset+2u*j;
             let x = select(plan[k],id.x,p.vertical != 0u);
-            let y = select(id.y,plan[k],p.vertical != 0u);
+            let y = select(id.y + p.first_input_row,plan[k],p.vertical != 0u);
             sum = add_exact(sum,mul_exact(src[(y*p.in_width+x)*p.channels+c],tap(k)));
         }
         if (p.channels == 1u && p.vertical != 0u) {

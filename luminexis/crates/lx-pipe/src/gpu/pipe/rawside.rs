@@ -2693,6 +2693,9 @@ impl super::GpuPipe {
         let width=state.params.width; let height=state.params.height;
         let [out_w, out_h] = [output.width as u32, output.height as u32];
         let bytes=align_up(u64::from(width)*u64::from(height)*4,16);
+        // The bands share the recovered sensor. The full-sensor scratch has
+        // no consumer after the queued highlight passes, even in later bands.
+        let retire_scratch = self.one_shot_band && self.sensor_key.is_some();
         let a=self.pooled("native rawprepare",bytes); let b=self.pooled("native temperature",bytes);
         self.ensure_gain(&state.gain);
         self.core.queue.write_buffer(&self.raw.rp_params,0,bytemuck::bytes_of(&state.params));
@@ -2726,7 +2729,14 @@ impl super::GpuPipe {
             }
             let mask=if geom.opposed { self.pooled("native highlights mask",self.hl_eval_mask_bytes(width,height,geom.linear)) } else { self.raw.dummy.clone() };
             self.dispatch_highlights(None,&b,&a,&mask,geom,width,height,width,out_w,out_h,width,0,0,output.x,output.y,None,None,!profile);
-            if geom.opposed { let size=mask.size(); self.pool.recycle(mask,size,IMAGE); }
+            if geom.opposed {
+                let size = mask.size();
+                if retire_scratch {
+                    self.destroy_buf(mask, size);
+                } else {
+                    self.pool.recycle(mask, size, IMAGE);
+                }
+            }
         }
         let mut times = vec![(Stage::RawPrepare, t1), (Stage::Temperature, t2)];
         if profile {
@@ -2735,7 +2745,11 @@ impl super::GpuPipe {
             }
             self.set_highlights_profiling(false);
         }
-        self.pool.recycle(b,bytes,IMAGE);
+        if retire_scratch {
+            self.destroy_buf(b, bytes);
+        } else {
+            self.pool.recycle(b, bytes, IMAGE);
+        }
         self.trace_native_stage("highlights", &a, [out_w, out_h, width, 1])?;
         Ok((a, times))
     }

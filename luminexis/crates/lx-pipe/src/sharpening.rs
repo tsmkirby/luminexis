@@ -17,6 +17,26 @@ impl Default for Sharpening {
     }
 }
 
+/// Working planes of one sharpening pass. Tiles lend them on, because a frame
+/// has hundreds of tiles and fresh zeroed planes for each cost more memory
+/// traffic and page faults than the picture itself.
+#[derive(Default)]
+struct Scratch {
+    lab: Vec<f32>,
+    usm: Vec<f32>,
+    gradient: Vec<f32>,
+    luma: Vec<f32>,
+}
+
+/// A plane of `len` values with unspecified contents. A fresh plane keeps the
+/// zero pages of the allocator, so parallel writers are the first to touch it.
+fn plane(buf: &mut Vec<f32>, len: usize) -> Vec<f32> {
+    let mut buf = std::mem::take(buf);
+    if buf.capacity() < len { return vec![0.0; len]; }
+    buf.resize(len, 0.0);
+    buf
+}
+
 /// Each preview is a neutral Lab image at the input resolution.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Output {
@@ -38,12 +58,24 @@ impl Sharpening {
         scale: f32,
         output: Output,
     ) -> lx_core::ImageF32 {
+        self.render_rec2020_into(image, scale, output, Vec::new())
+    }
+
+    /// [`Self::render_rec2020`] writing over a retired picture of the same size.
+    /// The contents of `spare` do not matter. Any other size allocates afresh.
+    pub fn render_rec2020_into(
+        self,
+        image: &lx_core::ImageF32,
+        scale: f32,
+        output: Output,
+        spare: Vec<f32>,
+    ) -> lx_core::ImageF32 {
         if self.amount == 0.0 && output == Output::Image {
             return image.clone();
         }
         let (w, h) = (image.w as usize, image.h as usize);
         let data = if w >= 512 && h >= 384 && scale <= 1.0 && output == Output::Image {
-            self.render_tiles(&image.data, w, h, scale)
+            self.render_tiles(&image.data, w, h, scale, spare)
         } else if w * h > 16_000_000 {
             self.render_bands(&image.data, w, h, scale, output)
         } else {
@@ -72,11 +104,11 @@ impl Sharpening {
         out
     }
 
-    fn render_tiles(self, src: &[f32], w: usize, h: usize, scale: f32) -> Vec<f32> {
+    fn render_tiles(self, src: &[f32], w: usize, h: usize, scale: f32, spare: Vec<f32>) -> Vec<f32> {
         // Keep capture phase (32) and the four-column USM epilogue aligned.
         // Even a one-pixel tail must have room for the whole USM diameter.
         let halo = if self.commit(scale).usm.radius * 2.5 * scale <= 4.0 { 8 } else { 16 };
-        let mut out = vec![0.0; src.len()];
+        let mut out = if spare.len() == src.len() { spare } else { vec![0.0; src.len()] };
         let mut jobs = Vec::new();
         for (iy, band) in out.chunks_mut(128 * w * 4).enumerate() {
             let mut rows: Vec<_> = band.chunks_mut(w * 4).collect();
@@ -90,29 +122,33 @@ impl Sharpening {
                 jobs.push((x, iy * 128, dst));
             }
         }
+        let lent = std::sync::Mutex::new(Vec::<Scratch>::new());
         lx_par::par_bands_mut(&mut jobs, 1, 1, |_, jobs| lx_par::within_tile(|| {
+            let mut scratch = lent.lock().unwrap().pop().unwrap_or_default();
             for (x, y, rows) in jobs {
                 let (x, y) = (*x, *y);
                 let (left, top) = (x.saturating_sub(halo), y.saturating_sub(halo));
                 let (tw, th) = ((x + 256 + halo).min(w) - left, (y + 128 + halo).min(h) - top);
                 let core = [x - left, y - top, rows[0].len() / 4, rows.len()];
                 let tile = self.render_strided(&src[4 * (top * w + left)..], w, tw, th,
-                    scale, Output::Image, core, false);
+                    scale, Output::Image, core, false, &mut scratch);
                 for (dy, row) in rows.iter_mut().enumerate() {
                     let i = ((core[1] + dy) * tw + core[0]) * 4;
                     row.copy_from_slice(&tile[i..i + row.len()]);
                 }
+                scratch.usm = tile;
             }
+            lent.lock().unwrap().push(scratch);
         }));
         out
     }
 
     fn render_rows(self, src: &[f32], w: usize, h: usize, scale: f32, output: Output) -> Vec<f32> {
-        self.render_strided(src, w, w, h, scale, output, [0, 0, w, h], true)
+        self.render_strided(src, w, w, h, scale, output, [0, 0, w, h], true, &mut Scratch::default())
     }
 
     fn render_strided(self, src: &[f32], stride: usize, w: usize, h: usize, scale: f32,
-                      output: Output, core: [usize; 4], trace: bool) -> Vec<f32> {
+                      output: Output, core: [usize; 4], trace: bool, scratch: &mut Scratch) -> Vec<f32> {
         use lx_op_filmicrgb::color::LIN_REC2020;
         const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
         const KAPPA: f32 = 24389.0 / 27.0;
@@ -126,7 +162,7 @@ impl Sharpening {
             if v > 6.0 / 29.0 { v * v * v } else { (116.0 * v - 16.0) / KAPPA }
         }
         let timing = trace.then(|| std::env::var_os("LX_FIT_TIMELINE")).flatten().map(|_| std::time::Instant::now());
-        let mut lab = vec![0.0; w * h * 4];
+        let mut lab = plane(&mut scratch.lab, w * h * 4);
         lx_par::par_bands_mut(&mut lab, w * 4, 4, |start, band| {
             for (dy, dst) in band.chunks_mut(w * 4).enumerate() {
                 let i = 4 * (start + dy) * stride;
@@ -154,7 +190,8 @@ impl Sharpening {
             }
         });
         let converted = timing.map(|t| t.elapsed());
-        let mut data = self.render_core(&lab, w, h, scale, output, None, core);
+        let mut data = self.render_core(&lab, w, h, scale, output, None, core, scratch);
+        scratch.lab = lab;
         let sharpened = timing.map(|t| t.elapsed());
         lx_par::par_bands_mut(&mut data, 4, 4096, |_, band| {
             for p in band.chunks_exact_mut(4) {
@@ -227,18 +264,18 @@ impl Sharpening {
         output: Output,
         scharr: Option<&[f32]>,
     ) -> Vec<f32> {
-        self.render_core(lab, width, height, scale, output, scharr, [0, 0, width, height])
+        self.render_core(lab, width, height, scale, output, scharr, [0, 0, width, height], &mut Scratch::default())
     }
 
     fn render_core(self, lab: &[f32], width: usize, height: usize, scale: f32,
-                   output: Output, scharr: Option<&[f32]>, core: [usize; 4]) -> Vec<f32> {
+                   output: Output, scharr: Option<&[f32]>, core: [usize; 4], scratch: &mut Scratch) -> Vec<f32> {
         validate(lab, width, height, scale, scharr);
         let p = self.commit(scale);
         if output == Output::Image && p.usm.amount == 0.0 {
             return lab.to_vec();
         }
         let mask = if p.usm.amount != 0.0 || output == Output::Masking {
-            p.mask(lab, width, height, scharr)
+            p.mask(lab, width, height, scharr, scratch)
         } else {
             None
         };
@@ -246,7 +283,8 @@ impl Sharpening {
             // The USM kernel leaves interior alpha untouched. Composition
             // restores it from Lab, but the direct USM return needs it now.
             let direct = output == Output::Image && p.detail == 0.0 && p.masking == 0.0;
-            let mut sharpened = if direct { lab.to_vec() } else { vec![0.0; lab.len()] };
+            let mut sharpened = plane(&mut scratch.usm, lab.len());
+            if direct { sharpened.copy_from_slice(lab); }
             lx_op_sharpen::process(
                 &lx_op_sharpen::commit(&p.usm),
                 lab,
@@ -319,12 +357,13 @@ impl Committed {
             && matches!(output, Output::Image | Output::Amount | Output::Detail)
     }
 
-    pub(crate) fn mask(
+    fn mask(
         self,
         lab: &[f32],
         w: usize,
         h: usize,
         scharr: Option<&[f32]>,
+        scratch: &mut Scratch,
     ) -> Option<Vec<f32>> {
         if self.masking == 0.0 {
             return None;
@@ -339,9 +378,10 @@ impl Committed {
             });
             response
         } else {
-            scharr_response(lab, w, h, inverse)
+            scharr_response(lab, w, h, inverse, scratch)
         };
         let mut mask = lx_op_demosaic_xtrans::smooth_detail_mask(&response, w, h);
+        scratch.gradient = response;
         let weight = (4.0 * self.masking).min(1.0);
         if weight < 1.0 {
             mask.iter_mut().for_each(|m| *m = 1.0 + weight * (*m - 1.0));
@@ -463,13 +503,13 @@ fn mask_response(g: f32, inverse: f32) -> f32 {
     1.0 / (1.0 + f32::from_bits(bits.max(0) as u32))
 }
 
-fn scharr_response(lab: &[f32], w: usize, h: usize, inverse: f32) -> Vec<f32> {
-    let mut gradient = vec![0.0; w * h];
+fn scharr_response(lab: &[f32], w: usize, h: usize, inverse: f32, scratch: &mut Scratch) -> Vec<f32> {
+    let mut gradient = plane(&mut scratch.gradient, w * h);
     if w < 3 || h < 3 {
         gradient.fill(mask_response(0.0, inverse));
         return gradient;
     }
-    let mut luma = vec![0.0; w * h];
+    let mut luma = plane(&mut scratch.luma, w * h);
     lx_par::par_bands_mut(&mut luma, 1, 4_096, |i0, band| {
         for (i, dst) in band.iter_mut().enumerate() {
             *dst = linear_luminance(lab[(i0 + i) * 4]).max(0.0).sqrt();
@@ -494,6 +534,7 @@ fn scharr_response(lab: &[f32], w: usize, h: usize, inverse: f32) -> Vec<f32> {
             }
         }
     });
+    scratch.luma = luma;
     gradient
 }
 
@@ -528,9 +569,32 @@ fn fused_tiles_match_whole_frame_at_partial_blocks() {
     for (scale, radius) in [(0.35, 1.0), (1.0, 3.0)] {
         let edit = Sharpening { radius, ..Default::default() };
         let expected = edit.render_rows(&src, w, h, scale, Output::Image);
-        let actual = edit.render_tiles(&src, w, h, scale);
+        let actual = edit.render_tiles(&src, w, h, scale, Vec::new());
         for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "sample {i} at {scale}");
+        }
+    }
+}
+
+/// Tiles of one worker share their planes. Leftovers of a larger tile, of the
+/// early-stop blocks or of an unmasked pass must never reach the picture.
+#[test]
+fn reused_tile_planes_leave_no_trace() {
+    let (w, h) = (777, 391);
+    let src: Vec<_> = (0..w * h * 4)
+        .map(|i| (((i % 1009) * 6151) % 1009) as f32 / 900.0)
+        .collect();
+    let default = Sharpening::default();
+    for edit in [
+        default,
+        Sharpening { masking: 0.0, ..default },
+        Sharpening { masking: 0.0, detail: 0.0, ..default },
+        Sharpening { masking: 100.0, radius: 3.0, ..default },
+    ] {
+        let expected = edit.render_rows(&src, w, h, 0.7, Output::Image);
+        let actual = edit.render_tiles(&src, w, h, 0.7, vec![f32::NAN; src.len()]);
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i} of {edit:?}");
         }
     }
 }

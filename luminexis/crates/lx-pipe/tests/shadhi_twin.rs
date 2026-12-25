@@ -40,6 +40,32 @@ fn bilateral_borders_and_dispatch_seams() {
     borders_and_dispatch_seams(BILATERAL);
 }
 
+/// Medium format sides are longer than 8,192 px. The recurrence and the grid
+/// must run over the whole side, in both directions.
+#[test]
+fn long_sides_match_the_cpu() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for algorithm in [GAUSSIAN, BILATERAL] {
+        for (width, height) in [(11_648_u32, 67_u32), (67, 11_648), (8_193, 531)] {
+            let input: Vec<f32> = (0..width * height)
+                .flat_map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    let noise = (i.wrapping_mul(2_654_435_761) >> 16) as f32 / 65_535.0;
+                    // Edges past the old limit, so a short line would show.
+                    let bright = (x > 8_500 || y > 8_500) != ((x + y) % 1_024 < 300);
+                    let l = if bright { 75.0 } else { 12.0 } + 10.0 * noise;
+                    [l, 60.0 * noise - 30.0, 30.0 - 60.0 * noise, noise]
+                })
+                .collect();
+            let data = commit(&Params { shadhi_algo: algorithm, ..Default::default() });
+            let mut cpu = vec![0.0; input.len()];
+            process(&data, &input, width as usize, height as usize, 1.0, 1.0, &mut cpu);
+            let gpu = pipe.eval_shadhi(&input, width, height, &data, 1.0, 1.0).unwrap();
+            check(&cpu, &gpu, &format!("{width}x{height}, algorithm {algorithm}"));
+        }
+    }
+}
+
 fn borders_and_dispatch_seams(algorithm: i32) {
     let mut pipe = GpuPipe::new().expect("headless wgpu device");
     for (width, height) in [(1, 1), (9, 1), (1, 9), (65, 37), (517, 53), (2501, 1649)] {

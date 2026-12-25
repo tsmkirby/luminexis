@@ -45,7 +45,18 @@ impl Edit {
         scale: f32,
         grade: lx_grade::GradeV1,
     ) -> ImageF32 {
-        let mut sharpened = self.controls.render_rec2020(image, scale, self.output);
+        self.develop_into(image, scale, grade, Vec::new())
+    }
+
+    /// [`Self::develop`] writing over a retired picture.
+    pub(super) fn develop_into(
+        self,
+        image: &ImageF32,
+        scale: f32,
+        grade: lx_grade::GradeV1,
+        spare: Vec<f32>,
+    ) -> ImageF32 {
+        let mut sharpened = self.controls.render_rec2020_into(image, scale, self.output, spare);
         if !grade.is_identity() {
             let mut graded = vec![0.0; sharpened.data.len()];
             lx_grade::process(&sharpened.data, &mut graded, &grade);

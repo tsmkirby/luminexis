@@ -150,7 +150,9 @@ pub(super) fn camera_rgb_roi(
     let requested = demosaic::modify_roi_in(&roi_out);
     let mut roi_in = requested;
     // The CPU Markesteijn tile step differs from the GPU band grid. Preserve
-    // the full-frame tile phase, CFA phase and scalar tail on both axes.
+    // the full-frame tile phase and scalar tail on both axes. The CFA is phased
+    // to this origin below, so any whole tile step will do. The caller's halo
+    // hides the mirrored border that starts here.
     if detail_window && input.filters == 9 && requested.scale == 1.0 && requested == roi_out {
         let step = match params.demosaicing_method {
             demosaic::method::MARKESTEIJN => Some((98, 12)),
@@ -159,7 +161,7 @@ pub(super) fn camera_rgb_roi(
         };
         if let Some((stride, border)) = step {
             let align = |start: i64, size: i64, bound: u32| {
-                let first = start.div_euclid(3 * stride) * (3 * stride);
+                let first = start.div_euclid(stride) * stride;
                 let last = ((start + size + stride - 1) / stride * stride + border).min(i64::from(bound));
                 (first, last - first)
             };

@@ -111,7 +111,10 @@ impl<'a> Iiq<'a> {
                     let [(start, row), (end, _)] = *pair else {
                         unreachable!()
                     };
-                    if end - start > width * 3 + 2 || start == end {
+                    // Every eight pixels take at least five bits after the row
+                    // header, so a short row cannot claim a large raster.
+                    let bits = (end - start) * 8;
+                    if end - start > width * 3 + 2 || bits < 16 + width / 8 * 5 {
                         return Err(InvalidRawImage);
                     }
                     rows[row].1 = end;
@@ -129,6 +132,11 @@ impl<'a> Iiq<'a> {
             file,
             entries,
         })
+    }
+
+    /// The row stream that Phase One calls IIQ Sv2.
+    pub fn is_sv2(&self) -> bool {
+        self.format == 6
     }
 
     pub fn decoder_name(&self) -> &'static str {
@@ -387,4 +395,173 @@ fn decode_s(data: &[u8], row: &mut [u16]) -> Result<(), Error> {
         *pixel = (bits.read(14)? << 2) as u16;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Most significant bit first in little-endian words, as Sv2 stores rows.
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn put(&mut self, value: u32, count: u32) {
+            self.0
+                .extend((0..count).rev().map(|bit| value >> bit & 1 != 0));
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.0.resize(self.0.len().next_multiple_of(32), false);
+            self.0
+                .chunks(32)
+                .flat_map(|word| {
+                    word.iter()
+                        .fold(0u32, |word, &bit| word << 1 | u32::from(bit))
+                        .to_le_bytes()
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn sv2_row_decodes_literals_predictions_and_the_tail() {
+        let mut bits = Bits::default();
+        bits.put(3, 16); // three base bits
+        bits.put(0, 7); // even: 14-bit literals
+        bits.put(0b00011, 5); // odd: width 4
+        bits.put(1, 1); // no extra bits
+        for (literal, step) in [(1000, 7), (2000, 7), (3000, 0), (16383, 0)] {
+            bits.put(literal, 14);
+            bits.put(step, 3);
+        }
+        bits.put(0b01, 2); // even: 9 + 1 - 2 = 8
+        bits.put(0b11, 2); // odd: 4 + 3 - 2 = 5
+        bits.put(0b001, 3); // two extra bits
+        for step in [0, 31, 16, 16, 15, 0, 31, 31] {
+            bits.put(step, 5);
+        }
+        bits.put(5, 14);
+        bits.put(16383, 14);
+        let bytes = bits.finish();
+        let expected = [
+            4000, 196, 8000, 392, 12000, 140, 65532, 0, 61440, 372, 61444, 376, 61192, 0, 65036,
+            352, 20, 65532,
+        ];
+        let mut row = [0; 18];
+        decode_s(&bytes, &mut row).unwrap();
+        assert_eq!(row, expected);
+        for end in 0..bytes.len() {
+            assert!(decode_s(&bytes[..end], &mut [0; 18]).is_err());
+        }
+    }
+
+    const SIDE: usize = 24;
+
+    fn sample(row: usize, col: usize) -> u16 {
+        (1000 + row * 10 + col) as u16
+    }
+
+    /// A small Sv2 file with its rows stored last to first, a black level, and
+    /// a flat field that halves its first 16 x 16 pixels.
+    fn sv2_file() -> Vec<u8> {
+        let mut raw = Vec::new();
+        let mut offsets = [0u32; SIDE];
+        for row in (0..SIDE).rev() {
+            offsets[row] = raw.len() as u32;
+            let mut bits = Bits::default();
+            bits.put(0, 16);
+            for col in 0..SIDE {
+                if col % 8 == 0 {
+                    bits.put(0, 14);
+                    bits.put(1, 1);
+                }
+                bits.put(u32::from(sample(row, col)), 14);
+            }
+            raw.extend(bits.finish());
+        }
+        let mut correction = b"IIII\x01\0\0\0".to_vec();
+        for word in [12u32, 1, 0, 0x410, 16 + 9 * 2, 32] {
+            correction.extend(word.to_le_bytes());
+        }
+        for word in [0u16, 0, 24, 24, 8, 8, 0, 0].into_iter().chain([16384; 9]) {
+            correction.extend(word.to_le_bytes());
+        }
+        let raw_at = 12;
+        let offsets_at = raw_at + raw.len();
+        let wb_at = offsets_at + SIDE * 4;
+        let correction_at = wb_at + 12;
+        let directory_at = correction_at + correction.len();
+        let side = SIDE as u32;
+        let tags: [[u32; 3]; 12] = [
+            [0x107, 12, wb_at as u32],
+            [0x108, 4, side],
+            [0x109, 4, side],
+            [0x10a, 4, 0],
+            [0x10b, 4, 0],
+            [0x10c, 4, side],
+            [0x10d, 4, side],
+            [0x10e, 4, 6],
+            [0x10f, raw.len() as u32, raw_at as u32],
+            [0x110, correction.len() as u32, correction_at as u32],
+            [0x21c, (SIDE * 4) as u32, offsets_at as u32],
+            [0x21d, 4, 1024],
+        ];
+        let mut file = b"IIII".to_vec();
+        file.extend((0x526177u32 << 8).to_le_bytes());
+        file.extend((directory_at as u32).to_le_bytes());
+        file.extend(raw);
+        file.extend(offsets.iter().flat_map(|offset| offset.to_le_bytes()));
+        file.extend([1.5f32, 1.0, 1.75].iter().flat_map(|gain| gain.to_le_bytes()));
+        file.extend(correction);
+        file.extend((tags.len() as u32).to_le_bytes());
+        file.extend([0; 4]);
+        for [tag, len, value] in tags {
+            for word in [tag, 4, len, value] {
+                file.extend(word.to_le_bytes());
+            }
+        }
+        file
+    }
+
+    #[test]
+    fn sv2_file_restores_row_order_and_applies_its_sensor_correction() {
+        let file = sv2_file();
+        let iiq = Iiq::open(&file).unwrap();
+        assert!(iiq.is_sv2());
+        assert_eq!(iiq.black(), 1024);
+        assert_eq!(iiq.white_balance(), Some([1.5, 1.0, 1.75]));
+        for workers in [1, 5] {
+            let mut pixels = iiq.unpack_with_workers(workers).unwrap();
+            for (at, &pixel) in pixels.iter().enumerate() {
+                assert_eq!(pixel, sample(at / SIDE, at % SIDE) << 2);
+            }
+            iiq.correct_sensor(&mut pixels, workers).unwrap();
+            for (at, &pixel) in pixels.iter().enumerate() {
+                let (row, col) = (at / SIDE, at % SIDE);
+                let level = (sample(row, col) << 2) - 1024;
+                let expected = if row < 16 && col < 16 { level / 2 } else { level };
+                assert_eq!(pixel, expected, "row {row}, col {col}, {workers} workers");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_or_damaged_sv2_files_return_errors() {
+        let file = sv2_file();
+        for end in 0..file.len() {
+            let result = Iiq::open(&file[..end]).and_then(|iiq| iiq.unpack_with_workers(2));
+            assert!(result.is_err(), "accepted a file cut at {end}");
+        }
+        // Any outcome but a panic is allowed for one damaged byte.
+        for at in 0..file.len() {
+            let mut damaged = file.clone();
+            damaged[at] ^= 0xff;
+            if let Ok(iiq) = Iiq::open(&damaged) {
+                if let Ok(mut pixels) = iiq.unpack_with_workers(1) {
+                    let _ = iiq.correct_sensor(&mut pixels, 1);
+                }
+            }
+        }
+    }
 }

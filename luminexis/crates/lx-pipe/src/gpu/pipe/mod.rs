@@ -319,6 +319,11 @@ pub struct GpuPipe {
     /// The frame is one export band. No later edit resumes from it, so the
     /// camera, prefix and pre-tail checkpoints are neither copied nor kept.
     transient_frame: bool,
+    /// The band is read once, for an export. It can retire full-sensor scratch,
+    /// convert in place and hand off the tail.
+    one_shot_band: bool,
+    /// Every whole picture on this pipe is rendered once and read back.
+    export_only: bool,
     /// True after a native colour graph has left later-stage images resident.
     native_suffix_ready: bool,
     /// Sharpen/pre-colorequal image. Colorbalance and rgbcurve overwrite
@@ -494,6 +499,8 @@ impl GpuPipe {
             native_prefix_key: 0,
             native_camera_renders: 0,
             transient_frame: false,
+            one_shot_band: false,
+            export_only: false,
             native_suffix_ready: false,
             native_pre_tail: None,
             native_colorout: None,
@@ -524,6 +531,11 @@ impl GpuPipe {
             "{} {:?} {:?}",
             self.core.info.name, self.core.info.device_type, self.core.info.backend
         )
+    }
+
+    /// Shared device for export-time mask composition on this pipe.
+    pub fn core(&self) -> &super::Core {
+        &self.core
     }
 
     pub fn uploads(&self) -> u64 {
@@ -716,6 +728,11 @@ impl GpuPipe {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
             self.fold_sharpen_into_exposure();
+            if self.one_shot_band {
+                // No later stage of this band, and no later edit, reads the
+                // camera picture. Its plane becomes one of the tail buffers.
+                self.recycle_images_plane(|images| &mut images.source);
+            }
             if self.native_running && !self.transient_frame {
                 self.store_native_pre_tail();
             }
@@ -786,7 +803,7 @@ impl GpuPipe {
                 self.trace_native_stage("agx", frame, extent)?;
             }
         }
-        if clobber {
+        if clobber && !self.one_shot_band {
             self.restore_source()?;
             if self.native_running { self.restore_native_exposure_queued(); } else {
                 let (part, _) = self.submit(&[Stage::Exposure], &[])?;
@@ -1202,6 +1219,23 @@ impl GpuPipe {
         self.twins.release_base_fusion_workspace();
         self.core.wait();
         let _ = self.pool.poll_if_dropped();
+    }
+
+    /// Give back every picture-sized buffer. Compiled pipelines stay, so the
+    /// next render only allocates again. The caller's sensor upload is untouched.
+    pub fn release_frame(&mut self) {
+        self.set_sensor_key(None);
+        self.set_transient_frame(true);
+        self.set_transient_frame(false);
+        self.clear_native();
+        if let Some(images) = self.images.take() {
+            self.destroy_images(images);
+        }
+        self.release_raw_graph();
+        self.binds = None;
+        self.display_readback = None;
+        self.reclaim_idle();
+        self.memory_trace("frame released", 0);
     }
 
     /// Peak accounting for the size that is resident now starts here.
@@ -1827,6 +1861,18 @@ impl GpuPipe {
             (stale, images.f32_bytes)
         };
         self.pool.recycle(stale, bytes, IMAGE);
+    }
+
+    /// Return one plane of a one-shot band to the pool. Work already queued on
+    /// it runs before anything that a later owner submits.
+    fn recycle_images_plane(&mut self, plane: impl FnOnce(&mut Images) -> &mut Option<wgpu::Buffer>) {
+        let taken = self.images.as_mut().and_then(|images| {
+            let bytes = images.f32_bytes;
+            plane(images).take().map(|buf| (buf, bytes))
+        });
+        if let Some((buf, bytes)) = taken {
+            self.pool.recycle(buf, bytes, IMAGE);
+        }
     }
 
     /// Drop the working image from the device. The CPU copy brings it back.

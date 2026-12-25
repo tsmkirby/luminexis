@@ -401,9 +401,8 @@ impl GpuPipe {
         self.native.as_ref().is_some_and(|native| native.raw.is_some())
     }
 
-    /// Render the prepared graph once, without keeping any resume checkpoint.
-    /// Call after the cache keys are set.
-    pub(crate) fn set_transient_frame(&mut self, on: bool) {
+    /// Disable resume checkpoints for a one-shot render.
+    pub(super) fn set_transient_frame(&mut self, on: bool) {
         self.transient_frame = on;
         if on {
             self.set_native_cache_keys(0, 0);
@@ -415,6 +414,35 @@ impl GpuPipe {
                 self.pool.recycle(buffer, bytes, IMAGE);
             }
         }
+    }
+
+    /// Render one prepared band and restore normal residency policy on return.
+    /// `one_shot` is for exports: the band also gives up buffers that a later
+    /// full-size render would reuse.
+    pub(crate) fn run_sensor_band(&mut self, one_shot: bool) -> Result<RunReport, GpuError> {
+        self.set_transient_frame(true);
+        self.one_shot_band = one_shot;
+        let result = self.run();
+        self.one_shot_band = false;
+        self.set_transient_frame(false);
+        result
+    }
+
+    /// Tell the pipe that no edit ever resumes from its pictures. Whole-picture
+    /// renders then keep no camera, prefix or pre-tail checkpoint, each as large
+    /// as the picture, and release their planes as bands do.
+    pub fn set_export_only(&mut self) {
+        self.export_only = true;
+    }
+
+    /// Whether whole pictures are read once. A stage trace needs every plane.
+    pub(crate) fn exports_once(&self) -> bool {
+        self.export_only && self.native_trace.is_none()
+    }
+
+    /// Run a prepared whole picture.
+    pub(crate) fn run_whole(&mut self) -> Result<RunReport, GpuError> {
+        if self.exports_once() { self.run_sensor_band(true) } else { self.run() }
     }
 
     pub fn set_native_cache_keys(&mut self, camera: u64, prefix: u64) {
@@ -461,6 +489,55 @@ impl GpuPipe {
             self.pool.recycle(lab, bytes, IMAGE);
         }
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
+    }
+
+    /// Consume the packed band and publish only its scaled rows: linear Rec.2020
+    /// as finalscale leaves it, or Lab ready for colorout.
+    pub(crate) fn read_resized_export_band(
+        &mut self,
+        band_y: u32,
+        input_width: u32,
+        plans: [&lx_op_finalscale::AxisPlan; 2],
+        chunks: &[(std::ops::Range<usize>, std::ops::Range<u32>)],
+        linear: bool,
+        output: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let frame = self.native_scaled.take().ok_or_else(|| GpuError::Message("no native export band".into()))?;
+        let bytes = frame.buf.size();
+        let result = (|| {
+            let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else {
+                return Err(GpuError::Message("missing export output rows".into()));
+            };
+            let first = first.1.start - band_y;
+            let end = last.1.end - band_y;
+            self.convert_export_lab_in_place(&frame.buf, [input_width, end - first, frame.width, first], u32::from(frame.lab));
+            let width = plans[0].meta.len() as u32;
+            let pitch = width as usize * 4;
+            for (rows, source) in chunks {
+                crate::cancel::check_gpu()?;
+                let height = rows.len() as u32;
+                let dst = self.finalscale_export_rows(
+                    &frame.buf, [frame.width, source.start - band_y, source.end - source.start, width, height],
+                    plans, rows.clone(), source.start,
+                )?;
+                if !linear {
+                    self.convert_export_lab_in_place(&dst, [width, height, width, 0], 2);
+                }
+                let read = super::read_rows(&self.core, &mut self.linear_readback, &dst, 0,
+                    pitch as u64 * 4, height.into(), |at, view| {
+                        let src = bytemuck::cast_slice::<u8, f32>(view);
+                        let start = (rows.start + at) * pitch;
+                        output[start..start + src.len()].copy_from_slice(src);
+                    });
+                let dst_bytes = dst.size();
+                drop(dst);
+                self.pool.destroy(dst_bytes);
+                read?;
+            }
+            Ok(())
+        })();
+        self.pool.recycle(frame.buf, bytes, IMAGE);
+        result
     }
 
     /// Encode the resident linear Fit frame for display without a CPU readback.
@@ -629,6 +706,51 @@ impl GpuPipe {
         result
     }
 
+    /// Consume a one-shot band and publish its whole rows `[first, count]`. The
+    /// conversion runs in place, on those rows only, with the shader math of
+    /// `read_native_band`, so no further plane is allocated.
+    pub(crate) fn read_export_band(&mut self, range: [u32; 2], out: &mut [f32], lab: bool) -> Result<(), GpuError> {
+        let (w, _) = self.native_frame_size()?;
+        let pitch = w as usize * 4;
+        if out.len() != range[1] as usize * pitch {
+            return Err(GpuError::Message("invalid export row range".into()));
+        }
+        let host_bytes = out.len() * 4;
+        self.read_export_rows(range, lab, host_bytes, |at, src| {
+            let start = at * pitch;
+            out[start..start + src.len()].copy_from_slice(src);
+        })
+    }
+
+    /// [`Self::read_export_band`] without a host picture: `publish(row, pixels)`
+    /// sees consecutive whole rows in mapped memory, counted from `first`.
+    /// `host_bytes` is what the caller holds, for the memory trace.
+    pub(crate) fn read_export_rows(
+        &mut self, [first, rows]: [u32; 2], lab: bool, host_bytes: usize, mut publish: impl FnMut(usize, &[f32]),
+    ) -> Result<(), GpuError> {
+        let (w, h) = self.native_frame_size()?;
+        if rows == 0 || first > h || rows > h - first {
+            return Err(GpuError::Message("invalid export row range".into()));
+        }
+        let frame = self.native_scaled.take().ok_or_else(|| GpuError::Message("no native export band".into()))?;
+        let mode = match (frame.lab, lab) {
+            (false, false) => Some(0),
+            (true, false) => Some(1),
+            (false, true) => Some(2),
+            (true, true) => None,
+        };
+        if let Some(mode) = mode {
+            self.convert_export_lab_in_place(&frame.buf, [w, rows, w, first], mode);
+        }
+        let stride = u64::from(w) * 16;
+        let result = super::read_rows(&self.core, &mut self.linear_readback, &frame.buf,
+            stride * u64::from(first), stride, u64::from(rows), |at, view| publish(at, bytemuck::cast_slice(view)));
+        let bytes = frame.buf.size();
+        self.pool.recycle(frame.buf, bytes, IMAGE);
+        self.memory_trace("interior", host_bytes);
+        result
+    }
+
     /// Return floating-point linear Rec.2020 after native finalscale.
     pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
         let (rgb, w, h) = self.native_linear_buffer(false)?;
@@ -637,6 +759,23 @@ impl GpuPipe {
         self.pool.recycle(rgb, bytes, IMAGE);
         self.memory_trace("linear", bytes as usize);
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
+    }
+
+    /// Finalscale of a finished packed linear picture that is already on this
+    /// device. Only the output is read back. Check [`Self::finalscale_fits`] first.
+    pub fn resize_linear_buffer(&mut self, src: &wgpu::Buffer, input: Roi, output: Roi) -> Result<ImageF32, GpuError> {
+        let output = output.without_origin();
+        if input.width <= 0 || input.height <= 0
+            || src.size() < u64::from(input.width as u32) * u64::from(input.height as u32) * 16
+        {
+            return Err(GpuError::Message("invalid finalscale input extent".into()));
+        }
+        let scaled = self.finalscale_buffer(src, input, output, Interpolator::Lanczos3, 4, input.width as u32)?;
+        let (w, h) = (output.width as u32, output.height as u32);
+        let pixels = self.read_packed(&scaled, w, h);
+        let bytes = scaled.size();
+        self.pool.recycle(scaled, bytes, IMAGE);
+        ImageF32::new(w, h, 4, pixels?).map_err(|error| GpuError::Message(error.to_string()))
     }
 
     fn read_packed(&mut self, src: &wgpu::Buffer, w: u32, h: u32) -> Result<Vec<f32>, GpuError> {
@@ -954,7 +1093,9 @@ impl GpuPipe {
         checkpoint: Option<&mut Option<(ImageF32, f32)>>,
     ) -> Result<RunReport, GpuError> {
         let dirty = self.plan.take();
-        if dirty.is_empty() && self.native_display.is_some() {
+        // An export consumes the finished frame. The same picture asked for
+        // again then has to be rendered again, even if nothing was edited.
+        if dirty.is_empty() && self.native_display.is_some() && self.native_scaled.is_some() {
             return Ok(RunReport {
                 stages: Vec::new(),
                 wall: Duration::ZERO,
@@ -1106,11 +1247,17 @@ impl GpuPipe {
         );
         let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
         let lab = fit_lab.is_some();
-        // A packed Lab result is already an owned scratch allocation. Move
-        // that lease into the frame. The graph's ping buffer is never lent.
+        let take_packed_ping = self.one_shot_band && !lab && cs == cw && ro == ri;
+        // A packed Lab result is already an owned scratch allocation.
         let scaled = if lab && cs == cw && ro == ri {
             self.last_twin_time = Duration::ZERO;
             Ok(fit_lab.unwrap())
+        } else if take_packed_ping {
+            // Identity geometry on packed rows only copies 32-bit words.
+            // Move the finished ping into the readback slot for this band.
+            self.last_twin_time = Duration::ZERO;
+            self.binds = None;
+            Ok(self.images.as_mut().unwrap().ping.take().expect("native tail ping"))
         } else {
             let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
             if let Some(buffer) = fit_lab {
@@ -1140,7 +1287,7 @@ impl GpuPipe {
         }
         // Keep the tail ping resident so the next later-stage edit can resume
         // from the graph output without rebuilding ColorIn.
-        self.native_suffix_ready = true;
+        self.native_suffix_ready = !take_packed_ping;
         let first = if native.raw.is_some() && native.ai_denoised.is_none() {
             Stage::RawPrepare
         } else {

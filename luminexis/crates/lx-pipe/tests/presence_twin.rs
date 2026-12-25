@@ -166,3 +166,70 @@ fn develop_presence_twins_match_cpu_across_strength_changes() {
         }
     }
 }
+
+/// Texture and Dehaze on sides past 8,192 px, where Texture keeps one detail
+/// plane and Dehaze submits each row of tiles on its own. Needs no captures.
+#[test]
+fn develop_presence_matches_the_cpu_on_long_sides() {
+    let mut pipe = GpuPipe::new().expect("headless wgpu device");
+    for (w, h) in [(8_193_usize, 41_usize), (11_648, 67), (59, 11_648), (8_288, 1_061)] {
+        let rgb: Vec<f32> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let noise = ((i as u32).wrapping_mul(2_654_435_761) >> 16) as f32 / 65_535.0;
+                let base = 0.1 + 0.6 * (x + y) as f32 / (w + h) as f32;
+                let edge = if (x / 131 + y / 47) % 2 == 0 { 0.2 } else { 0.0 };
+                [base + edge + 0.02 * noise, base + 0.5 * edge, 0.9 * base + 0.03 * noise, noise]
+            })
+            .collect();
+        let compare = |name: &str, gpu: Vec<f32>, cpu: Vec<f32>| {
+            assert_eq!(gpu.len(), cpu.len());
+            let mut worst = (0.0_f32, 0);
+            for (i, (gpu, cpu)) in gpu.iter().zip(&cpu).enumerate() {
+                let error = (gpu - cpu).abs();
+                assert!(error.is_finite(), "{name} {w}x{h} at {i}");
+                if error > worst.0 {
+                    worst = (error, i);
+                }
+            }
+            eprintln!("{name} {w}x{h}: CPU max abs {:e} at {}", worst.0, worst.1);
+            assert!(worst.0 <= 1e-5, "{name} {w}x{h}: {:e} at {}", worst.0, worst.1);
+        };
+
+        let params = lx_op_hazeremoval::Params {
+            strength: 0.4,
+            distance: 0.2,
+            compatibility_mode: false,
+            adaptive: true,
+        };
+        let mut cpu = vec![0.0; rgb.len()];
+        lx_op_hazeremoval::process(&rgb, &mut cpu, w, h, params, 1.0, 1.0);
+        let gpu = pipe.develop_hazeremoval(&rgb, [w as u32, h as u32], params, 1.0).unwrap();
+        compare("Dehaze", gpu, cpu);
+
+        let lab: Vec<f32> = rgb
+            .chunks_exact(4)
+            .flat_map(|p| [p[0] * 60.0, p[1] * 20.0, p[2] * 20.0, p[3]])
+            .collect();
+        let frame = lx_op_atrous::Frame {
+            width: w,
+            height: h,
+            full_width: w,
+            full_height: h,
+            scale: 1.0,
+            input_scale: 1.0,
+        };
+        let mut params = lx_op_atrous::Params::default();
+        params.y[0][2] = 0.8;
+        params.y[0][4] = 0.7;
+        assert!(lx_op_atrous::bands(&params, frame).len() > 1);
+        // The second strength runs without a wavelet cache to start from.
+        for strength in [0.8, 0.3] {
+            params.y[0][2] = strength;
+            let mut cpu = vec![0.0; lab.len()];
+            lx_op_atrous::process(&lab, &mut cpu, &params, frame);
+            let gpu = pipe.develop_atrous(&lab, &params, frame).unwrap();
+            compare("Texture", gpu, cpu);
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! Seven Gaussian pyramids for Local Laplacian contrast. Layer zero holds
 //! original lightness and the other six layers hold the remapped pyramids.
+//! Large pictures build the six remapped pyramids one after the other instead.
 
 use super::stages::run::bind_at;
 use super::{
@@ -12,10 +13,13 @@ use std::time::Duration;
 const SOURCE: &str = include_str!("../local_laplacian.wgsl");
 const LAYERS: u32 = 7;
 const BAND_POINTS: u32 = 4_000_000;
+/// Above this side length only one remapped pyramid is held at a time.
+const LARGE_SIDE: u32 = 8192;
 
 #[derive(Default)]
 pub(super) struct Pipelines {
     kernels: Option<Kernels>,
+    planar: Option<PlanarKernels>,
 }
 
 #[derive(Clone)]
@@ -27,6 +31,13 @@ struct Kernels {
     output: StagePipe,
 }
 
+#[derive(Clone)]
+struct PlanarKernels {
+    terms: StagePipe,
+    sum: StagePipe,
+    output: StagePipe,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuParams {
@@ -35,6 +46,23 @@ struct GpuParams {
     band: [u32; 4],
     curve: [f32; 4],
     gains: [f32; 4],
+}
+
+impl GpuParams {
+    fn new(image: [u32; 4], params: &Params) -> Self {
+        Self {
+            image,
+            shape: [0; 4],
+            band: [0; 4],
+            curve: [params.sigma_r, params.sigma_s, params.detail, params.midtone],
+            gains: [
+                (1.0 / params.midtone) * 0.5,
+                (1.0 / (params.midtone * params.midtone)) * 17101950.0,
+                0.0, // Layer of the one-layer route.
+                0.0,
+            ],
+        }
+    }
 }
 
 fn plane_bytes(w: u32, h: u32, layers: u32) -> u64 {
@@ -150,7 +178,8 @@ impl GpuPipe {
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if width == 0
             || height == 0
-            || width.max(height) > 8192
+            || width.max(height).div_ceil(16)
+                > self.core.device.limits().max_compute_workgroups_per_dimension
             || stride < width
             || bytes > limit
             || src.size() < bytes
@@ -193,6 +222,11 @@ impl GpuPipe {
             (w, h) = (w.div_ceil(2), h.div_ceil(2));
             dimensions.push((w, h));
         }
+        if width.max(height) > LARGE_SIDE {
+            return self.local_laplacian_planar(
+                src, [width, height, stride, pad], &dimensions, params, bytes, limit,
+            );
+        }
         if plane_bytes(width, height, LAYERS) > limit
             || dimensions.windows(2).any(|d| {
                 plane_bytes(d[0].0 + 1, d[1].1, LAYERS) > limit
@@ -204,44 +238,7 @@ impl GpuPipe {
             ));
         }
 
-        let kernels = self
-            .local_laplacian
-            .kernels
-            .get_or_insert_with(|| {
-                let device = &self.core.device;
-                let make = |label, entry, bindings: &[(u32, bool)]| {
-                    build_stage_with_rounding(device, label, SOURCE, entry, bindings, true)
-                };
-                let reduce = &[(1, true), (4, false), (6, true)];
-                Kernels {
-                    prepare: make(
-                        "Local Laplacian remap",
-                        "prepare",
-                        &[(0, true), (4, false), (6, true)],
-                    ),
-                    vertical: make("Local Laplacian vertical reduction", "vertical", reduce),
-                    horizontal: make("Local Laplacian horizontal reduction", "horizontal", reduce),
-                    collapse: make(
-                        "Local Laplacian collapse",
-                        "collapse_plane",
-                        &[(1, true), (2, true), (3, true), (4, false), (6, true)],
-                    ),
-                    output: make(
-                        "Local Laplacian output",
-                        "collapse_lab",
-                        &[
-                            (0, true),
-                            (1, true),
-                            (2, true),
-                            (3, true),
-                            (5, false),
-                            (6, true),
-                        ],
-                    ),
-                }
-            })
-            .clone();
-
+        let kernels = self.laplacian_kernels();
         let seed = self.pooled(
             "Local Laplacian original and remaps",
             plane_bytes(width, height, LAYERS),
@@ -254,23 +251,7 @@ impl GpuPipe {
                     label: Some("Develop Clarity"),
                 })
         });
-        let mut gpu = GpuParams {
-            image: [width, height, stride, pad],
-            shape: [0; 4],
-            band: [0; 4],
-            curve: [
-                params.sigma_r,
-                params.sigma_s,
-                params.detail,
-                params.midtone,
-            ],
-            gains: [
-                (1.0 / params.midtone) * 0.5,
-                (1.0 / (params.midtone * params.midtone)) * 17101950.0,
-                0.0,
-                0.0,
-            ],
-        };
+        let mut gpu = GpuParams::new([width, height, stride, pad], params);
         self.laplacian_dispatch(
             &kernels.prepare,
             &[(0, src), (4, &seed)],
@@ -363,6 +344,203 @@ impl GpuPipe {
         for buffer in pyramid.into_iter().chain(reconstruction) {
             let size = buffer.size();
             self.pool.recycle(buffer, size, IMAGE);
+        }
+        Ok(out)
+    }
+
+    fn laplacian_kernels(&mut self) -> Kernels {
+        self.local_laplacian
+            .kernels
+            .get_or_insert_with(|| {
+                let device = &self.core.device;
+                let make = |label, entry, bindings: &[(u32, bool)]| {
+                    build_stage_with_rounding(device, label, SOURCE, entry, bindings, true)
+                };
+                let reduce = &[(1, true), (4, false), (6, true)];
+                Kernels {
+                    prepare: make(
+                        "Local Laplacian remap",
+                        "prepare",
+                        &[(0, true), (4, false), (6, true)],
+                    ),
+                    vertical: make("Local Laplacian vertical reduction", "vertical", reduce),
+                    horizontal: make("Local Laplacian horizontal reduction", "horizontal", reduce),
+                    collapse: make(
+                        "Local Laplacian collapse",
+                        "collapse_plane",
+                        &[(1, true), (2, true), (3, true), (4, false), (6, true)],
+                    ),
+                    output: make(
+                        "Local Laplacian output",
+                        "collapse_lab",
+                        &[
+                            (0, true),
+                            (1, true),
+                            (2, true),
+                            (3, true),
+                            (5, false),
+                            (6, true),
+                        ],
+                    ),
+                }
+            })
+            .clone()
+    }
+
+    fn laplacian_planar_kernels(&mut self) -> PlanarKernels {
+        self.local_laplacian
+            .planar
+            .get_or_insert_with(|| {
+                let device = &self.core.device;
+                let make = |label, entry, bindings: &[(u32, bool)]| {
+                    build_stage_with_rounding(device, label, SOURCE, entry, bindings, true)
+                };
+                PlanarKernels {
+                    terms: make(
+                        "Local Laplacian remap terms",
+                        "remap_terms",
+                        &[(1, true), (2, true), (3, true), (4, false), (6, true)],
+                    ),
+                    sum: make(
+                        "Local Laplacian term sum",
+                        "sum_plane",
+                        &[(2, true), (3, true), (4, false), (6, true)],
+                    ),
+                    output: make(
+                        "Local Laplacian term output",
+                        "sum_lab",
+                        &[(0, true), (2, true), (3, true), (5, false), (6, true)],
+                    ),
+                }
+            })
+            .clone()
+    }
+
+    /// Fill one single-layer pyramid: the original for `layer` 0, otherwise the
+    /// remap around centre `layer - 1`.
+    fn laplacian_plane_pyramid(
+        &mut self,
+        kernels: &Kernels,
+        src: &wgpu::Buffer,
+        pyramid: &[wgpu::Buffer],
+        dimensions: &[(u32, u32)],
+        scratch: &wgpu::Buffer,
+        param_buf: &wgpu::Buffer,
+        gpu: &mut GpuParams,
+        layer: u32,
+    ) {
+        let [width, height, _, pad] = gpu.image;
+        gpu.gains[2] = layer as f32;
+        self.laplacian_dispatch(
+            &kernels.prepare, &[(0, src), (4, &pyramid[0])], param_buf, gpu, None,
+            [width, height, 1, 0],
+        );
+        for (level, pair) in dimensions.windows(2).enumerate() {
+            let ((fw, fh), (ow, oh)) = (pair[0], pair[1]);
+            let halo = if level == 0 { pad } else { 0 };
+            gpu.shape = [fw, fh, ow, oh];
+            self.laplacian_dispatch(
+                &kernels.vertical, &[(1, &pyramid[level]), (4, scratch)], param_buf, gpu, None,
+                [fw + 1, oh, 1, halo],
+            );
+            self.laplacian_dispatch(
+                &kernels.horizontal, &[(1, scratch), (4, &pyramid[level + 1])], param_buf, gpu, None,
+                [ow, oh, 1, halo],
+            );
+        }
+    }
+
+    /// The seven-layer route with one remapped pyramid in memory at a time. A
+    /// pixel uses two of the six, and their products are kept until the end, so
+    /// the arithmetic and its order are those of `collapse` in the shader.
+    fn local_laplacian_planar(
+        &mut self,
+        src: &wgpu::Buffer,
+        image: [u32; 4],
+        dimensions: &[(u32, u32)],
+        params: &Params,
+        bytes: u64,
+        limit: u64,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let pad = image[3];
+        let levels = dimensions.len();
+        let scratch_bytes = dimensions.windows(2)
+            .map(|pair| plane_bytes(pair[0].0 + 1, pair[1].1, 1))
+            .max().unwrap_or(0);
+        if scratch_bytes > limit || dimensions.iter().any(|&(w, h)| plane_bytes(w, h, 2) > limit) {
+            return Err(GpuError::Message(
+                "Local Laplacian pyramid exceeds GPU storage limit".into(),
+            ));
+        }
+        let kernels = self.laplacian_kernels();
+        let planar = self.laplacian_planar_kernels();
+        let mut planes = |label: &str, layers: u32, count: usize| -> Vec<wgpu::Buffer> {
+            dimensions[..count].iter()
+                .map(|&(w, h)| self.pooled(label, plane_bytes(w, h, layers)))
+                .collect()
+        };
+        let original = planes("Local Laplacian original", 1, levels);
+        let remapped = planes("Local Laplacian one remap", 1, levels);
+        // Every pixel is written once in each half, so nothing needs clearing.
+        let terms = planes("Local Laplacian remap terms", 2, levels - 1);
+        let scratch = self.pooled("Local Laplacian vertical scratch", scratch_bytes);
+        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
+        let mut gpu = GpuParams::new(image, params);
+        self.laplacian_plane_pyramid(
+            &kernels, src, &original, dimensions, &scratch, &param_buf, &mut gpu, 0,
+        );
+        for layer in 1..LAYERS {
+            self.laplacian_plane_pyramid(
+                &kernels, src, &remapped, dimensions, &scratch, &param_buf, &mut gpu, layer,
+            );
+            for level in 0..levels - 1 {
+                let ((fw, fh), (cw, ch)) = (dimensions[level], dimensions[level + 1]);
+                gpu.shape = [fw, fh, cw, ch];
+                self.laplacian_dispatch(
+                    &planar.terms,
+                    &[
+                        (1, &original[level]),
+                        (2, &remapped[level]),
+                        (3, &remapped[level + 1]),
+                        (4, &terms[level]),
+                    ],
+                    &param_buf,
+                    &mut gpu,
+                    None,
+                    [fw, fh, 1, if level == 0 { pad } else { 0 }],
+                );
+            }
+        }
+        // The finer original levels are finished and have the size the
+        // reconstruction needs, so it is written over them.
+        for level in (1..levels - 1).rev() {
+            let ((fw, fh), (cw, ch)) = (dimensions[level], dimensions[level + 1]);
+            gpu.shape = [fw, fh, cw, ch];
+            self.laplacian_dispatch(
+                &planar.sum,
+                &[(2, &terms[level]), (3, &original[level + 1]), (4, &original[level])],
+                &param_buf,
+                &mut gpu,
+                None,
+                [fw, fh, 1, 0],
+            );
+        }
+        let out = self.pooled("Local Laplacian output Labx", bytes);
+        let ((fw, fh), (cw, ch)) = (dimensions[0], dimensions[1]);
+        gpu.shape = [fw, fh, cw, ch];
+        self.laplacian_dispatch(
+            &planar.output,
+            &[(0, src), (2, &terms[0]), (3, &original[1]), (5, &out)],
+            &param_buf,
+            &mut gpu,
+            None,
+            [fw, fh, 1, pad],
+        );
+        // Gigabytes that no other stage can use: give them back at once.
+        for buffer in original.into_iter().chain(remapped).chain(terms).chain([scratch]) {
+            let size = buffer.size();
+            drop(buffer);
+            self.pool.destroy(size);
         }
         Ok(out)
     }

@@ -1071,6 +1071,7 @@ pub(super) fn write_transcoded(
     }
     write_dct(
         components, quantization, frame, script, encode, &mut super::SentTables::default(), &super::HuffmanTables::default(),
+        None,
     )
 }
 

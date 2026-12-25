@@ -4,24 +4,33 @@ use super::{
     GpuError, GpuPipe, IMAGE, StagePipe, bind_n, build_stage_cached, f32_from_bytes, param_buffer, read_bytes,
 };
 use lx_op_finalscale::{AxisPlan, Interpolator, Roi, Sampling, prepare_plan};
+use std::ops::Range;
 
 const MAX_TAPS: u32 = 131_072;
 fn packed_plan(plan: &AxisPlan) -> Result<(Vec<u32>, u32), GpuError> {
-    let max_taps = plan.lengths.iter().copied().max().unwrap_or(0) as u32;
-    if max_taps > MAX_TAPS {
-        return Err(GpuError::Message(
-            "finalscale plan exceeds bounded GPU tap count".into(),
-        ));
-    }
-    let mut words = Vec::with_capacity(plan.meta.len() * 2 + plan.index.len() * 2);
-    let base = (plan.meta.len() * 2) as u32;
-    for &[length, kernel, _] in &plan.meta {
-        let count = plan.lengths[length as usize] as u32;
+    pack_plan_rows(plan, 0..plan.meta.len(), 0)
+}
 
-        words.extend([base + 2 * kernel as u32, count]);
-    }
-    for (&index, &weight) in plan.index.iter().zip(&plan.kernel) {
-        words.extend([index as u32, weight.to_bits()]);
+fn pack_plan_rows(plan: &AxisPlan, rows: Range<usize>, origin: u32) -> Result<(Vec<u32>, u32), GpuError> {
+    let index_start = plan.meta.get(rows.start).map_or(plan.index.len(), |meta| meta[2] as usize);
+    let index_end = plan.meta.get(rows.end).map_or(plan.index.len(), |meta| meta[2] as usize);
+    let meta = &plan.meta[rows];
+    let mut words = Vec::with_capacity((meta.len() + index_end - index_start) * 2);
+    words.resize(meta.len() * 2, 0);
+    let mut max_taps = 0;
+    for (row, &[length, kernel, index]) in meta.iter().enumerate() {
+        let count = plan.lengths[length as usize] as u32;
+        if count > MAX_TAPS {
+            return Err(GpuError::Message("finalscale plan exceeds bounded GPU tap count".into()));
+        }
+        max_taps = max_taps.max(count);
+        words[row * 2] = words.len() as u32;
+        words[row * 2 + 1] = count;
+        for tap in 0..count as usize {
+            let index = (plan.index[index as usize + tap] as u32).checked_sub(origin)
+                .ok_or_else(|| GpuError::Message("finalscale tap precedes input rows".into()))?;
+            words.extend([index, plan.kernel[kernel as usize + tap].to_bits()]);
+        }
     }
     Ok((words, max_taps))
 }
@@ -211,6 +220,29 @@ impl GpuPipe {
             .unwrap();
         let h = packed_plan(&h)?;
         let v = packed_plan(&v)?;
+        Ok(self.dispatch_finalscale(src, [in_stride, 0, height, ow, oh, channels], h, v, false))
+    }
+
+    pub(super) fn finalscale_export_rows(
+        &mut self,
+        src: &wgpu::Buffer,
+        extent: [u32; 5],
+        plans: [&AxisPlan; 2],
+        output_rows: Range<usize>,
+        source_origin: u32,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let [stride, first, rows, ow, oh] = extent;
+        let h = packed_plan(plans[0])?;
+        let v = pack_plan_rows(plans[1], output_rows, source_origin)?;
+        Ok(self.dispatch_finalscale(src, [stride, first, rows, ow, oh, 4], h, v, true))
+    }
+
+    fn dispatch_finalscale(
+        &mut self, src: &wgpu::Buffer, [stride, first, height, ow, oh, channels]: [u32; 6],
+        h: (Vec<u32>, u32), v: (Vec<u32>, u32), transient: bool,
+    ) -> wgpu::Buffer {
+        let dst_bytes = u64::from(ow) * u64::from(oh) * u64::from(channels) * 4;
+        let temp_bytes = u64::from(ow) * u64::from(height) * u64::from(channels) * 4;
         let pipe = self.finalscale_pipeline().clone();
         let tmp = self.pooled("finalscale-temp", temp_bytes);
         let dst = self.pooled("finalscale-dst", dst_bytes);
@@ -219,10 +251,10 @@ impl GpuPipe {
             (
                 src,
                 &tmp,
-                [in_stride, height, ow, height, channels, 0, 0, 0],
+                [stride, first, ow, height, channels, 0, 0, 0],
                 h,
             ),
-            (&tmp, &dst, [ow, height, ow, oh, channels, 1, 0, 0], v),
+            (&tmp, &dst, [ow, 0, ow, oh, channels, 1, 0, 0], v),
         ] {
             let uniform = param_buffer(&self.core.device, "finalscale-params", 32);
             let taps = param_buffer(
@@ -261,20 +293,32 @@ impl GpuPipe {
                         &group,
                         band[2].div_ceil(16),
                         band[7].div_ceil(16),
-                        Some(0),
-                        Some(1),
+                        (!transient).then_some(0),
+                        (!transient).then_some(1),
                     )
                 };
                 // Queue order protects the ordinary single dispatch. Long
                 // tap vectors keep one bounded submission in flight.
-                let elapsed = if rows == params[3] { self.submit_prefix(record) } else { self.time_encoder(record) };
+                let elapsed = if transient {
+                    // Export only accepts ordinary tap counts. Its row readback
+                    // waits for the conversions and both passes in queue order.
+                    let mut encoder = self.core.device.create_command_encoder(&Default::default());
+                    record(self, &mut encoder);
+                    self.core.queue.submit([encoder.finish()]);
+                    std::time::Duration::ZERO
+                } else if rows == params[3] { self.submit_prefix(record) } else { self.time_encoder(record) };
                 self.last_twin_time += elapsed;
-                if std::env::var_os("LX_P474_PROFILE").is_some() {
+                if !transient && std::env::var_os("LX_P474_PROFILE").is_some() {
                     eprintln!("finalscale pass {} max taps {}: {:.3} ms", band[5], max_taps, elapsed.as_secs_f64()*1000.0);
                 }
             }
         }
-        self.pool.recycle(tmp, temp_bytes, IMAGE);
-        Ok(dst)
+        if transient {
+            drop(tmp);
+            self.pool.destroy(temp_bytes);
+        } else {
+            self.pool.recycle(tmp, temp_bytes, IMAGE);
+        }
+        dst
     }
 }

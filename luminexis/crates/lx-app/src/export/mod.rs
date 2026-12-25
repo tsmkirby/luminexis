@@ -14,7 +14,7 @@ mod tests;
 
 pub use metadata::Metadata;
 pub use render::{finish_linear_rec2020, render_native_export, render_native_export_on, render_native_export_stages};
-pub(crate) use render::with_export_pipe;
+pub(crate) use render::{Rgb8Rows, finish_resized_linear, gpu_finalscale, output_roi, release_export_frame, with_export_pipe};
 #[cfg(test)]
 pub use render::render_export;
 pub use settings::*;
@@ -39,10 +39,73 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Finished pixels in the output profile, on their way to a file.
+#[derive(Debug)]
+pub enum Picture {
+    Float(ImageF32),
+    /// Packed RGB. A JPEG needs no more, at a fifth of the memory.
+    Rgb8 { w: u32, h: u32, data: Vec<u8> },
+}
+
+impl Picture {
+    pub fn samples(&self) -> Samples<'_> {
+        match self {
+            Self::Float(image) => Samples::Float(image),
+            Self::Rgb8 { w, h, data } => Samples::Rgb8 { w: *w, h: *h, data },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Samples<'a> {
+    Float(&'a ImageF32),
+    Rgb8 { w: u32, h: u32, data: &'a [u8] },
+}
+
+impl<'a> Samples<'a> {
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::Float(image) => (image.w, image.h),
+            Self::Rgb8 { w, h, .. } => (w, h),
+        }
+    }
+
+    fn float(self) -> Result<&'a ImageF32> {
+        match self {
+            Self::Float(image) => Ok(image),
+            Self::Rgb8 { .. } => Err("This format needs the unrounded picture".into()),
+        }
+    }
+
+    fn valid(self) -> bool {
+        let (w, h) = self.size();
+        let (channels, len) = match self {
+            Self::Float(image) if image.channels == 4 => (4, image.data.len()),
+            Self::Float(_) => return false,
+            Self::Rgb8 { data, .. } => (3, data.len()),
+        };
+        let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(channels));
+        w != 0 && h != 0 && expected == Some(len)
+    }
+}
+
 /// Encode into a private temporary file and publish atomically without replacing any path.
 /// Source metadata is read through a read-only handle before encoding.
 pub fn publish(
     image: &ImageF32,
+    icc: &[u8],
+    settings: &Settings,
+    metadata: &Metadata,
+    source: &Path,
+    sequence: usize,
+    cancelled: &AtomicBool,
+) -> Result<PathBuf> {
+    publish_samples(Samples::Float(image), icc, settings, metadata, source, sequence, cancelled)
+}
+
+/// [`publish`] for either kind of finished pixels.
+pub fn publish_samples(
+    samples: Samples<'_>,
     icc: &[u8],
     settings: &Settings,
     metadata: &Metadata,
@@ -58,11 +121,8 @@ pub fn publish(
     }
     let profile = lx_cms::Profile::from_bytes(icc)?;
     profile.rgb_bytes()?;
-    let expected = (image.w as usize)
-        .checked_mul(image.h as usize)
-        .and_then(|n| n.checked_mul(4));
-    if image.w == 0 || image.h == 0 || image.channels != 4 || expected != Some(image.data.len()) {
-        return Err("Invalid RGBA export buffer".into());
+    if !samples.valid() {
+        return Err("Invalid export buffer".into());
     }
     let mut folder = settings.destination.clone();
     if !settings.subfolder.is_empty() {
@@ -92,7 +152,7 @@ pub fn publish(
             .map_err(|error| crate::errors::export_io(error, &folder))?;
         encode::write(
             temporary.as_file_mut(),
-            image,
+            samples,
             icc,
             settings,
             metadata,

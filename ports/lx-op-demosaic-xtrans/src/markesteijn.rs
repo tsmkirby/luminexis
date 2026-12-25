@@ -83,7 +83,7 @@ fn recalculate_green(
     rgb: &mut [Vec<[f32; 3]>],
     p: usize,
     color: usize,
-    hex: [i32; 8],
+    hex: &[i32; 8],
     solitary_green_row: bool,
     min: f32,
     max: f32,
@@ -184,6 +184,17 @@ impl Tile {
         } = *self;
         let (sgrow, sgcol) = (*sgrow, *sgcol);
         let pos = |row, col| self.position(row, col);
+        // The CFA repeats every six sites and its hexagons every three. Look
+        // both up by tile position instead of reducing sensor coordinates.
+        let colors: [[u8; SIDE]; 6] = std::array::from_fn(|y| {
+            std::array::from_fn(|x| fc(pattern, top + y as i32, left + x as i32) as u8)
+        });
+        let color_row = |row: i32| &colors[((row - top) % 6) as usize];
+        let hexes: Hex = std::array::from_fn(|y| {
+            std::array::from_fn(|x| hex_at(hex, top + y as i32, left + x as i32))
+        });
+        let hex_row = |row: i32| &hexes[((row - top) % 3) as usize];
+        let x_of = |col: i32| (col - left) as usize;
         let ndir = rgb.len();
         let (pad_rb, pad_g22) = if PASSES == 1 { (6, 8) } else { (5, 4) };
         let (base, copies) = rgb.split_at_mut(1);
@@ -196,7 +207,7 @@ impl Tile {
             let (mut min, mut max) = (f32::MAX, 0.0f32);
             let mut col = left + 3;
             while col < mcol - 3 {
-                if fc(pattern, row, col) == 1 {
+                if color_row(row)[x_of(col)] == 1 {
                     min = f32::MAX;
                     max = 0.0;
                     col += 1;
@@ -204,7 +215,7 @@ impl Tile {
                 }
                 let p = pos(row, col);
                 if max == 0.0 {
-                    for delta in &hex_at(hex, row, col)[..6] {
+                    for delta in &hex_row(row)[x_of(col) % 3][..6] {
                         let val = rgb[0][offset(p, *delta)][1];
                         min = min.min(val);
                         max = max.max(val);
@@ -234,13 +245,14 @@ impl Tile {
             row += 1;
         }
         for row in top + 3..mrow - 3 {
+            let (colors, hexes) = (color_row(row), hex_row(row));
             for col in left + 3..mcol - 3 {
-                let f = fc(pattern, row, col);
+                let f = usize::from(colors[x_of(col)]);
                 if f == 1 {
                     continue;
                 }
                 let p = pos(row, col);
-                let hx = hex_at(hex, row, col);
+                let hx = &hexes[x_of(col) % 3];
                 let px = |delta: i32, c: usize| rgb[0][offset(p, delta)][c];
                 let mut color = [0.0; 4];
                 color[0] = 0.6796875 * (px(hx[1], 1) + px(hx[0], 1))
@@ -275,15 +287,16 @@ impl Tile {
             let rgb = &mut rgb[active..];
             if pass != 0 {
                 for row in top + 6..mrow - 6 {
+                    let (colors, hexes) = (color_row(row), hex_row(row));
                     for col in left + 6..mcol - 6 {
-                        let f = fc(pattern, row, col);
+                        let f = usize::from(colors[x_of(col)]);
                         if f != 1 {
                             let p = pos(row, col);
                             recalculate_green(
                                 rgb,
                                 p,
                                 f,
-                                hex_at(hex, row, col),
+                                &hexes[x_of(col) % 3],
                                 (row - sgrow) % 3 == 0,
                                 gmin[p],
                                 gmax[p],
@@ -296,7 +309,7 @@ impl Tile {
             for row in ((top - sgrow + pad_rb + 2) / 3 * 3 + sgrow..mrow - pad_rb).step_by(3) {
                 for col in ((left - sgcol + pad_rb + 2) / 3 * 3 + sgcol..mcol - pad_rb).step_by(3) {
                     let p = pos(row, col);
-                    let mut hcolor = fc(pattern, row, col + 1);
+                    let mut hcolor = usize::from(color_row(row)[x_of(col + 1)]);
                     let mut diff = [0.0; 6];
                     let mut color = [[0.0; 6]; 2];
                     let (mut i, mut dir) = (1, 0);
@@ -339,19 +352,21 @@ impl Tile {
                     }
                 }
             }
-            for row in top + pad_rb..mrow - pad_rb {
-                for col in left + pad_rb..mcol - pad_rb {
-                    let f = 2 - fc(pattern, row, col);
-                    if f == 1 {
-                        continue;
-                    }
-                    let p = pos(row, col);
+            // Directions do not read each other, so finish one plane at a time.
+            for (d, r) in rgb.iter_mut().take(4).enumerate() {
+                for row in top + pad_rb..mrow - pad_rb {
+                    let colors = color_row(row);
                     let c = if (row - sgrow) % 3 != 0 { TS } else { 1 };
                     let h = 3 * (c ^ TS ^ 1);
-                    for (d, r) in rgb.iter_mut().take(4).enumerate() {
+                    let near = d > 1 || ((d as i32 ^ c) & 1) != 0;
+                    for col in left + pad_rb..mcol - pad_rb {
+                        let f = 2 - usize::from(colors[x_of(col)]);
+                        if f == 1 {
+                            continue;
+                        }
+                        let p = pos(row, col);
                         let g = |delta: i32| r[offset(p, delta)][1];
-                        let i = if d > 1
-                            || ((d as i32 ^ c) & 1) != 0
+                        let i = if near
                             || (g(0) - g(c)).abs() + (g(0) - g(-c)).abs()
                                 < 2.0 * ((g(0) - g(h)).abs() + (g(0) - g(-h)).abs())
                         {
@@ -370,12 +385,13 @@ impl Tile {
                 if (row - sgrow) % 3 == 0 {
                     continue;
                 }
+                let hexes = hex_row(row);
                 for col in left + pad_g22..mcol - pad_g22 {
                     if (col - sgcol) % 3 == 0 {
                         continue;
                     }
                     let p = pos(row, col);
-                    let hx = hex_at(hex, row, col);
+                    let hx = &hexes[x_of(col) % 3];
                     // C advances the hex index by two and the RGB pointer by one.
                     for (d, r) in rgb.iter_mut().take(ndir / 2).enumerate() {
                         let (a, b) = (offset(p, hx[d * 2]), offset(p, hx[d * 2 + 1]));
@@ -413,12 +429,80 @@ impl Tile {
     }
 }
 
+// xtrans.c stores Y, Pb and Pr in separate planes. Only three rows are
+// live at once. Keep the GCC pair epilogue and odd last pixel separate
+// from the contiguous loops so each main loop has one arithmetic order.
+const SIDE: usize = TS as usize;
+type Planes = [[f32; SIDE]; 3];
+
+fn lanes(row: &Planes, x: usize, n: usize) -> [&[f32]; 3] {
+    row.each_ref().map(|plane| &plane[x..x + n])
+}
+
+fn derivatives(rgb: &[[f32; 3]], dst: &mut [f32], ring: &mut [Planes; 3],
+               mr: usize, mc: usize, pad: usize, direction: usize) {
+    let width = mc - 2 * pad;
+    let n = width - 2;
+    let (dy, dx) = [(0, 1), (1, 0), (1, 1), (1, -1)][direction];
+    for row in pad..mr - pad {
+        let start = row * SIDE + pad;
+        let line = &rgb[start..start + width];
+        let [ys, pb, pr] = &mut ring[row % 3];
+        for i in 0..width / 2 * 2 {
+            let [r, g, b] = line[i];
+            let y = 0.0593 * b + 0.6780 * g + 0.2627 * r;
+            ys[i] = y;
+            pb[i] = (b - y) * 0.56433;
+            pr[i] = (r - y) * 0.67815;
+        }
+        if width % 2 != 0 {
+            let i = width - 1;
+            let [r, g, b] = line[i];
+            let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+            ys[i] = y;
+            pb[i] = (b - y) * 0.56433;
+            pr[i] = (r - y) * 0.67815;
+        }
+        if row < pad + 2 { continue; }
+        let center = row - 1;
+        let a = lanes(&ring[(center - dy) % 3], (1 - dx) as usize, n);
+        let b = lanes(&ring[center % 3], 1, n);
+        let c = lanes(&ring[(center + dy) % 3], (1 + dx) as usize, n);
+        let first = center * SIDE + pad + 1;
+        let out = &mut dst[first..first + n];
+        let main = n / 4 * 4;
+        let pairs = n / 2 * 2;
+        let normal = |i: usize| {
+            let delta = |k: usize| sq(2.0 * b[k][i] - c[k][i] - a[k][i]);
+            delta(0) + delta(1) + delta(2)
+        };
+        for i in 0..main {
+            out[i] = normal(i);
+        }
+        // GIMPLE vect__2382.3845 groups neighbours and adds Pr/Pb first.
+        for i in main..pairs {
+            let delta = |k: usize| sq(2.0 * b[k][i] - (c[k][i] + a[k][i]));
+            out[i] = delta(2) + delta(1) + delta(0);
+        }
+        if pairs < n {
+            out[pairs] = normal(pairs);
+        }
+    }
+}
+
 fn markesteijn<const PASSES: usize>(
     out: &mut [f32],
     input: &[f32],
     width: usize,
     height: usize,
     pattern: &XTrans,
+) {
+    render_tiles::<PASSES>(out, input, width, height, pattern, PASSES == 1);
+}
+
+fn render_tiles<const PASSES: usize>(
+    out: &mut [f32], input: &[f32], width: usize, height: usize, pattern: &XTrans,
+    detail_jobs: bool,
 ) {
     assert!(width >= 24 && height >= 24);
     assert_eq!(input.len(), width * height);
@@ -431,13 +515,20 @@ fn markesteijn<const PASSES: usize>(
         (8, 17, 13)
     };
     let stride = (TS - 2 * pad_tile) as usize;
-    // Split long tile rows too. This avoids leaving the last width of tiles
-    // to one worker, even when height is an exact multiple of the step.
+    let started = std::env::var_os("LX_PIPE_STAGE_MS").map(|_| std::time::Instant::now());
+    // linear_border replaces all RGB in a trailing strip up to pad_tile
+    // wide. Exclude only tile origins, never shorten a surviving tile's halo.
+    let skip = if detail_jobs { pad_tile as usize } else { 0 };
+    let (end_x, end_y) = (width - skip, height - skip);
+    let nx = end_x.div_ceil(stride);
+    let ny = end_y.div_ceil(stride);
+    // Aim for two waves on small windows. Keep the old cap for full frames.
+    let tiles = if detail_jobs { (nx * ny / (2 * lx_par::threads())).clamp(1, 16) } else { 16 };
     let mut jobs = Vec::new();
-    let span = stride * 16;
-    for (ty, band) in out.chunks_mut(stride * width * 4).enumerate() {
+    let span = stride * tiles;
+    for (ty, band) in out.chunks_mut(stride * width * 4).take(ny).enumerate() {
         let mut rows: Vec<_> = band.chunks_mut(width * 4).collect();
-        for x in (0..width).step_by(span) {
+        for x in (0..end_x).step_by(span) {
             let n = (width - x).min(span) * 4;
             let dst: Vec<_> = rows.iter_mut().map(|row| {
                 let (a, b) = std::mem::take(row).split_at_mut(n);
@@ -447,17 +538,20 @@ fn markesteijn<const PASSES: usize>(
             jobs.push(((ty * stride) as i32, x as i32, dst));
         }
     }
+    // Rayon may give one worker several batches. Return scratch between
+    // batches, with no lock held during allocation or pixel processing.
+    let pool = std::sync::Mutex::new(Vec::new());
     lx_par::par_bands_mut(&mut jobs, 1, 1, |_, jobs| {
-        let mut rgb = vec![vec![[0.0; 3]; N]; ndir];
-        let mut gmin = vec![0.0; N];
-        let mut gmax = vec![0.0; N];
-        let mut drv = vec![vec![0.0; N]; ndir];
-        let mut yuv = vec![[0.0; 3]; N];
-        let mut limits = vec![0.0; N];
-        let mut homo = vec![vec![0u8; N]; ndir];
+        let spare = pool.lock().unwrap().pop();
+        let (mut rgb, mut gmin, mut gmax, mut drv, mut limits, mut homo) =
+            spare.unwrap_or_else(|| (
+                vec![vec![[0.0; 3]; N]; ndir], vec![0.0; N], vec![0.0; N],
+                vec![vec![0.0; N]; ndir], vec![0.0; N], vec![vec![0u8; N]; ndir],
+            ));
+        let mut yuv = [[[0.0; SIDE]; 3]; 3];
         for (y, x, rows) in jobs {
             let top = *y - pad_tile;
-            let stop = (*x + span as i32).min(w) - pad_tile;
+            let stop = (*x + span as i32).min(end_x as i32) - pad_tile;
             for left in (*x - pad_tile..stop).step_by(stride) {
                 let mrow = (top + TS).min(h + pad_tile);
                 let mcol = (left + TS).min(w + pad_tile);
@@ -489,53 +583,31 @@ fn markesteijn<const PASSES: usize>(
                 tile.interpolate::<PASSES, false>(&mut rgb, &mut gmin, &mut gmax, pattern, &hex);
                 let (mr, mc) = (mrow - top, mcol - left);
                 let pad_drv = pad_yuv + 1;
-                let drv_cols = mc - 2 * pad_drv;
                 for d in 0..ndir {
-                    let f = [1, TS, TS + 1, TS - 1][d % 4];
-                    for row in pad_yuv..mr - pad_yuv {
-                        for col in pad_yuv..mc - pad_yuv {
-                            let p = (row * TS + col) as usize;
-                            let rx = rgb[d][p];
-                            // GCC vectorizes pairs/quads and reassociates Y; scalar tail keeps source order.
-                            let y = if col - pad_yuv < (mc - 2 * pad_yuv) / 2 * 2 {
-                                0.0593 * rx[2] + 0.6780 * rx[1] + 0.2627 * rx[0]
-                            } else {
-                                0.2627 * rx[0] + 0.6780 * rx[1] + 0.0593 * rx[2]
-                            };
-                            yuv[p] = [y, (rx[2] - y) * 0.56433, (rx[0] - y) * 0.67815];
-                        }
-                    }
-                    for row in pad_drv..mr - pad_drv {
-                        for col in pad_drv..mc - pad_drv {
-                            let p = (row * TS + col) as usize;
-                            let before = yuv[offset(p, -f)];
-                            let after = yuv[offset(p, f)];
-                            let col_index = col - pad_drv;
-                            // The two-lane GCC epilogue groups the neighbors and
-                            // adds Pr/Pb before Y (GIMPLE vect__2382.3845).
-                            drv[d][p] = if (drv_cols / 4 * 4..drv_cols / 2 * 2).contains(&col_index) {
-                                let delta = |c| sq(2.0 * yuv[p][c] - (after[c] + before[c]));
-                                delta(2) + delta(1) + delta(0)
-                            } else {
-                                let delta = |c| sq(2.0 * yuv[p][c] - after[c] - before[c]);
-                                delta(0) + delta(1) + delta(2)
-                            };
-                        }
-                    }
+                    derivatives(&rgb[d], &mut drv[d], &mut yuv, mr as usize, mc as usize,
+                                pad_yuv as usize, d % 4);
                 }
                 // Each cell consumed by the 5x5 window is overwritten below:
                 // pad_homo == pad_tile - 2 for both pass counts.
                 debug_assert_eq!(pad_drv + 1, pad_tile - 2);
                 let pad_homo = pad_drv + 1;
+                // Walk contiguous derivative rows so adjacent limits and homogeneity
+                // counts can be computed together without gathers from different
+                // directions.
+                let cols = (mc - 2 * pad_homo).max(0) as usize;
                 for row in pad_homo..mr - pad_homo {
-                    for col in pad_homo..mc - pad_homo {
-                        let p = (row * TS + col) as usize;
-                        limits[p] = drv.iter().fold(f32::MAX, |a, d| a.min(d[p])) * 8.0;
+                    let p = (row * TS + pad_homo) as usize;
+                    let limits = &mut limits[p..p + cols];
+                    limits.fill(f32::MAX);
+                    for derivatives in &drv {
+                        for (limit, &value) in limits.iter_mut().zip(&derivatives[p..p + cols]) {
+                            *limit = limit.min(value);
+                        }
+                    }
+                    for limit in limits {
+                        *limit *= 8.0;
                     }
                 }
-                // Walk contiguous derivative rows so adjacent homogeneity counts
-                // can be computed together without gathers from different directions.
-                let cols = (mc - 2 * pad_homo).max(0) as usize;
                 for (derivatives, scores) in drv.iter().zip(&mut homo) {
                     for row in pad_homo..mr - pad_homo {
                         let p = (row * TS + pad_homo) as usize;
@@ -603,12 +675,14 @@ fn markesteijn<const PASSES: usize>(
                         }
                         let mut avg = [0.0; 4];
                         for d in 0..ndir {
-                            if hm[d] >= maxval {
-                                for c in 0..3 {
-                                    avg[c] += rgb[d][p][c];
-                                }
-                                avg[3] += 1.0;
+                            // The choice is noise to a branch predictor. Adding a
+                            // masked +0.0 leaves these sums, never -0.0, unchanged.
+                            let mask = 0u32.wrapping_sub(u32::from(hm[d] >= maxval));
+                            let kept = |value: f32| f32::from_bits(value.to_bits() & mask);
+                            for c in 0..3 {
+                                avg[c] += kept(rgb[d][p][c]);
                             }
+                            avg[3] += kept(1.0);
                         }
                         let band = &mut rows[(row - pad_tile) as usize];
                         let dest = 4 * (col + left - *x) as usize;
@@ -619,8 +693,79 @@ fn markesteijn<const PASSES: usize>(
                 }
             }
         }
+        pool.lock().unwrap().push((rgb, gmin, gmax, drv, limits, homo));
     });
+    let job_count = jobs.len();
+    drop(jobs);
+    let buffers = pool.into_inner().unwrap().len();
+    let border_start = started.map(|_| std::time::Instant::now());
     linear_border(out, input, w, h, pattern, pad_tile);
+    if let (Some(start), Some(border)) = (started, border_start) {
+        eprintln!("lx-pipe markesteijn {w}x{h} tiles={nx}x{ny} span={tiles} jobs={job_count} buffers={buffers} tiles_ms={:.3} border_ms={:.3}",
+            (border - start).as_secs_f64() * 1e3, border.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+#[test]
+fn trailing_border_tiles_match_complete_grid() {
+    let pattern: XTrans = [
+        [1, 2, 1, 1, 0, 1], [0, 1, 0, 2, 1, 2], [1, 2, 1, 1, 0, 1],
+        [1, 0, 1, 1, 2, 1], [2, 1, 2, 0, 1, 0], [1, 0, 1, 1, 2, 1],
+    ];
+    let step = (TS - 2 * BORDER) as usize;
+    for extra in [0, 1, BORDER as usize, BORDER as usize + 1] {
+        let (w, h) = (3 * step + extra, 2 * step + extra);
+        let src: Vec<_> = (0..w * h).map(|i| (i % 157) as f32 / 99.0 - 0.1).collect();
+        let mut expected = vec![-1.0; src.len() * 4];
+        let mut actual = expected.clone();
+        render_tiles::<1>(&mut expected, &src, w, h, &pattern, false);
+        markesteijn_1pass(&mut actual, &src, w, h, &pattern);
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_bits(), "{w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn planar_rows_match_scalar_gcc_orders() {
+    let rgb: Vec<[f32; 3]> = (0..N).map(|i| {
+        std::array::from_fn(|k| ((i * 73 + k * 83) % 251) as f32 / 97.0)
+    }).collect();
+    let mut ring = [[[f32::NAN; SIDE]; 3]; 3];
+    let mut dst = vec![0.0; N];
+    for pad in [8, 13] {
+        for mc in [2 * pad + 9, SIDE - 3, SIDE - 2, SIDE - 1, SIDE] {
+            let mr = 2 * pad + 11;
+            let yuv = |p: usize| {
+                let [r, g, b] = rgb[p];
+                let y = if p % SIDE - pad < (mc - 2 * pad) / 2 * 2 {
+                    0.0593 * b + 0.6780 * g + 0.2627 * r
+                } else {
+                    0.2627 * r + 0.6780 * g + 0.0593 * b
+                };
+                [y, (b - y) * 0.56433, (r - y) * 0.67815]
+            };
+            let n = mc - 2 * pad - 2;
+            for (d, f) in [1, SIDE, SIDE + 1, SIDE - 1].into_iter().enumerate() {
+                dst.fill(f32::NAN);
+                derivatives(&rgb, &mut dst, &mut ring, mr, mc, pad, d);
+                for row in pad + 1..mr - pad - 1 {
+                    for i in 0..n {
+                        let p = row * SIDE + pad + 1 + i;
+                        let (a, b, c) = (yuv(p - f), yuv(p), yuv(p + f));
+                        let expected = if (n / 4 * 4..n / 2 * 2).contains(&i) {
+                            let delta = |k: usize| sq(2.0 * b[k] - (c[k] + a[k]));
+                            delta(2) + delta(1) + delta(0)
+                        } else {
+                            let delta = |k: usize| sq(2.0 * b[k] - c[k] - a[k]);
+                            delta(0) + delta(1) + delta(2)
+                        };
+                        assert_eq!(dst[p].to_bits(), expected.to_bits());
+                    }
+                }
+            }
+        }
+    }
 }
 
 // vng.c:20-141, only the linear interpolation invoked at the Markesteijn border.
@@ -644,4 +789,43 @@ fn linear_border(out: &mut [f32], input: &[f32], w: i32, h: i32, pattern: &XTran
             }
         }
     });
+}
+
+/// A detail window may start at any tile of the full frame, whatever its CFA
+/// phase. Past the border it must hold the full frame's exact pixels.
+#[test]
+fn windows_at_any_tile_step_match_the_full_frame() {
+    let pattern: XTrans = [
+        [1, 2, 1, 1, 0, 1], [0, 1, 0, 2, 1, 2], [1, 2, 1, 1, 0, 1],
+        [1, 0, 1, 1, 2, 1], [2, 1, 2, 0, 1, 0], [1, 0, 1, 1, 2, 1],
+    ];
+    fn check<const PASSES: usize>(pattern: &XTrans, border: usize) {
+        let step = SIDE - 2 * border;
+        let (w, h) = (5 * step + border, 4 * step + border);
+        // Hashed samples give every direction and clamp a chance to win.
+        let src: Vec<_> = (0..w * h)
+            .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 20) as f32 / 4096.0)
+            .collect();
+        let mut full = vec![0.0; w * h * 4];
+        markesteijn::<PASSES>(&mut full, &src, w, h, pattern);
+        for (left, top) in [(step, 0), (0, step), (2 * step, step), (3 * step, 2 * step)] {
+            let (ww, hh) = (w - left, h - top);
+            let crop: Vec<_> = (0..hh).flat_map(|y| &src[(y + top) * w + left..][..ww]).copied().collect();
+            let phased = std::array::from_fn(|y| std::array::from_fn(|x| pattern[(y + top) % 6][(x + left) % 6]));
+            let mut window = vec![0.0; ww * hh * 4];
+            markesteijn::<PASSES>(&mut window, &crop, ww, hh, &phased);
+            let skip = |origin: usize| if origin == 0 { 0 } else { 32 };
+            for y in skip(top)..hh {
+                for x in skip(left)..ww {
+                    let (a, b) = (4 * (y * ww + x), 4 * ((y + top) * w + x + left));
+                    for c in 0..3 {
+                        assert_eq!(window[a + c].to_bits(), full[b + c].to_bits(),
+                            "{PASSES}-pass window at {left},{top}: {x},{y} lane {c}");
+                    }
+                }
+            }
+        }
+    }
+    check::<1>(&pattern, BORDER as usize);
+    check::<3>(&pattern, 17);
 }

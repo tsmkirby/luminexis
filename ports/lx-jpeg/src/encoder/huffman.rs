@@ -5,8 +5,9 @@ pub(crate) mod standard;
 
 use crate::marker::ZIGZAG;
 use crate::{Block, Error, ErrorKind};
+use std::{ops::Range, sync::Mutex};
 
-use super::{error, visit_mcu, Component, HuffmanTables, Scan, ScanGeometry, SentTables, Stream};
+use super::{error, visit_mcu, Component, HuffmanTables, RunStrips, Scan, ScanGeometry, SentTables, Stream};
 
 #[derive(Clone)]
 pub(super) struct Table {
@@ -227,10 +228,70 @@ impl<'a> Bits<'a> {
             self.count = 0;
         }
     }
+    /// Write the whole bytes and return the bits after them, fewer than eight.
+    fn finish_part(mut self) -> (u8, u8) {
+        let tail = self.count % 8;
+        if self.count >= 8 {
+            self.emit_word(self.buffer << (64 - self.count), usize::from(self.count / 8));
+        }
+        ((self.buffer & ((1 << tail) - 1)) as u8, tail)
+    }
+
     pub(super) fn restart(&mut self, index: u8) {
         self.flush();
         self.output.extend_from_slice(&[0xff, 0xd0 | index]);
     }
+}
+
+/// Whole stuffed bytes of one piece of a scan, and the bits that follow them. The
+/// first byte leaves room for the last bits of the previous piece.
+struct Part {
+    bytes: Vec<u8>,
+    tail: (u8, u8),
+}
+
+/// Append consecutive pieces as if one writer had made them.
+fn join(output: &mut Vec<u8>, parts: Vec<Part>) -> Result<(), Error> {
+    output.reserve(parts.iter().map(|part| part.bytes.len() + 1).sum());
+    let push = |output: &mut Vec<u8>, byte: u8| {
+        output.push(byte);
+        if byte == 0xff {
+            output.push(0);
+        }
+    };
+    let (mut bits, mut count) = (0, 0);
+    for part in parts {
+        let (&first, rest) = part.bytes.split_first().ok_or_else(|| error(ErrorKind::ResourceLimit))?;
+        if count == 0 {
+            output.extend_from_slice(&part.bytes);
+        } else {
+            // The leading bits of `first` are zero, so it was not stuffed.
+            push(output, bits << (8 - count) | first);
+            output.extend_from_slice(rest);
+        }
+        (bits, count) = part.tail;
+    }
+    if count != 0 {
+        push(output, bits << (8 - count) | ((1 << (8 - count)) - 1));
+    }
+    Ok(())
+}
+
+/// MCUs in one piece of a scan that is coded on several threads.
+const PART_MCUS: usize = 4096;
+
+/// Run `job` for every index and collect the results in order.
+fn collect<T: Send>(
+    run: RunStrips<'_>, count: usize, job: impl Fn(usize) -> Result<T, Error> + Sync,
+) -> Result<Vec<T>, Error> {
+    let slots: Vec<Mutex<Option<Result<T, Error>>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    run(count, &|index| {
+        let result = job(index);
+        *slots[index].lock().unwrap() = Some(result);
+    });
+    slots.into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap_or_else(|| Err(error(ErrorKind::ResourceLimit))))
+        .collect()
 }
 
 #[inline(always)]
@@ -400,6 +461,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
     optimize: bool,
     tables: &HuffmanTables<'_>,
     state: &mut SentTables,
+    run: Option<RunStrips<'_>>,
 ) -> Result<(), Error> {
     let mut codes = [[(0, 0); 256]; 8];
     let mut sent = [false; 8];
@@ -410,10 +472,31 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
     for scan in script {
         let selected = scan.components;
         let (grid, interval) = geometry.for_scan(components, selected);
-        let mut frequencies = [[0; 257]; 8];
-        if optimize {
+        let mut frequencies = [[0u64; 257]; 8];
+        // With gathered statistics the length of every piece is known before it
+        // is coded, and so is the bit within a byte at which it starts.
+        let pieces = (grid[0] * grid[1] / PART_MCUS).min(grid[1]);
+        let split = run.filter(|_| optimize && interval == 0 && pieces > 1);
+        let rows = |piece: usize| grid[1] * piece / pieces..grid[1] * (piece + 1) / pieces;
+        let mut counted = Vec::new();
+        if let Some(run) = split {
             sent.fill(false);
-            sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
+            counted = collect(run, pieces, |piece| {
+                let mut frequencies = [[0u64; 257]; 8];
+                sequential_events::<MAX_AC_BITS>(components, selected, grid[0], rows(piece), interval, |event| {
+                    frequencies[event.table][usize::from(event.code)] += 1;
+                    Ok(())
+                })?;
+                Ok(frequencies)
+            })?;
+            for piece in &counted {
+                for (total, part) in frequencies.as_flattened_mut().iter_mut().zip(piece.as_flattened()) {
+                    *total += part;
+                }
+            }
+        } else if optimize {
+            sent.fill(false);
+            sequential_events::<MAX_AC_BITS>(components, selected, grid[0], 0..grid[1], interval, |event| {
                 let Event { table, code, .. } = event;
                 frequencies[table][usize::from(code)] += 1;
                 Ok(())
@@ -463,7 +546,7 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
             let [dc, ac] = components[ci].huffman;
             !complete[dc * 2] || !complete[ac * 2 + 1]
         }) {
-            sequential_events::<MAX_AC_BITS>(components, selected, grid, interval, |event| {
+            sequential_events::<MAX_AC_BITS>(components, selected, grid[0], 0..grid[1], interval, |event| {
                 if codes[event.table][usize::from(event.code)].1 == 0 {
                     return Err(error(ErrorKind::InvalidHuffmanCode));
                 }
@@ -476,8 +559,43 @@ pub(super) fn sequential<const MAX_AC_BITS: u8>(
         }
         scan_header(output, components, selected);
 
+        if let Some(run) = split {
+            let mut starts = Vec::with_capacity(pieces);
+            let mut end = 0u64;
+            for piece in &counted {
+                let bits: u64 = piece.iter().zip(&codes).flat_map(|(counts, codes)| counts.iter().zip(codes))
+                    .map(|(&count, &(_, size))| count * u64::from(size)).sum();
+                starts.push((end, bits));
+                end += bits;
+            }
+            drop(counted);
+            let parts = collect(run, pieces, |piece| {
+                let (start, bits) = starts[piece];
+                // Stuffing rarely adds more than one byte in 128.
+                let mut part = Stream(Vec::with_capacity((bits / 8 + bits / 1024) as usize + 2 * BLOCK_SPACE));
+                let mut writer = Bits::new(&mut part);
+                writer.count = (start % 8) as u8;
+                walk_sequential(components, selected, grid[0], rows(piece), interval, |item| match item {
+                    McuItem::Restart(_) => Ok(()),
+                    McuItem::Block(block, last_dc, [dc, ac]) => write_block::<MAX_AC_BITS>(
+                        &mut writer,
+                        block,
+                        last_dc,
+                        [&codes[dc * 2], &codes[ac * 2 + 1]],
+                        #[cfg(target_arch = "x86_64")]
+                        simd,
+                    ),
+                })?;
+                let tail = writer.finish_part();
+                debug_assert_eq!(u64::from(tail.1), (start + bits) % 8);
+                Ok(Part { bytes: part.0, tail })
+            })?;
+            join(&mut output.0, parts)?;
+            continue;
+        }
+
         let mut writer = Bits::new(output);
-        walk_sequential(components, selected, grid, interval, |item| match item {
+        walk_sequential(components, selected, grid[0], 0..grid[1], interval, |item| match item {
             McuItem::Restart(number) => {
                 writer.restart(number);
                 Ok(())
@@ -592,11 +710,12 @@ pub(super) fn sequential_rgb420<'a>(
 fn sequential_events<const MAX_AC_BITS: u8>(
     components: &[Component],
     selected: &[usize],
-    grid: [usize; 2],
+    columns: usize,
+    rows: Range<usize>,
     interval: u16,
     mut visit: impl FnMut(Event) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    walk_sequential(components, selected, grid, interval, |item| match item {
+    walk_sequential(components, selected, columns, rows, interval, |item| match item {
         McuItem::Restart(_) => Ok(()),
         McuItem::Block(block, last_dc, tables) => {
             block_events::<MAX_AC_BITS>(block, last_dc, tables, &mut visit)
@@ -609,17 +728,26 @@ enum McuItem<'a> {
     Block(&'a Block, &'a mut i16, [usize; 2]),
 }
 
+/// Visit some MCU rows of a scan. Rows after the first take their DC predictors
+/// from the MCU before them, which is only right without restart intervals.
 fn walk_sequential(
     components: &[Component],
     selected: &[usize],
-    [columns, rows]: [usize; 2],
+    columns: usize,
+    rows: Range<usize>,
     interval: u16,
     mut visit: impl FnMut(McuItem<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut dc = [0i16; super::COMPONENT_INDICES.len()];
+    if rows.start != 0 {
+        visit_mcu(components, selected, columns - 1, rows.start - 1, |ci, block| {
+            dc[ci] = block[0];
+            Ok(())
+        })?;
+    }
     let mut remaining = interval;
     let mut number = 0;
-    for my in 0..rows {
+    for my in rows {
         for mx in 0..columns {
             if interval != 0 && remaining == 0 {
                 visit(McuItem::Restart(number))?;
@@ -695,6 +823,38 @@ fn block_events<const MAX_AC_BITS: u8>(
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn pieces_join_like_one_writer() {
+    // Runs of ones make stuffed bytes on both sides of the seams.
+    let codes: Vec<(u32, u8)> = (0u32..600).map(|i| {
+        let size = (i * 7 % 16 + 1) as u8;
+        let value = if i % 5 < 3 { u32::MAX } else { i.wrapping_mul(0x9e37_79b1) };
+        (value & ((1 << size) - 1), size)
+    }).collect();
+    let mut whole = Stream(Vec::new());
+    let mut writer = Bits::new(&mut whole);
+    for &(value, size) in &codes { writer.put(value, size); }
+    writer.flush();
+    for step in [7, 40, 41, 97, 599] {
+        let mut start = 0u64;
+        let parts = codes.chunks(step).map(|codes| {
+            let mut part = Stream(Vec::new());
+            let mut writer = Bits::new(&mut part);
+            writer.count = (start % 8) as u8;
+            for &(value, size) in codes {
+                writer.put(value, size);
+                start += u64::from(size);
+            }
+            let tail = writer.finish_part();
+            assert_eq!(u64::from(tail.1), start % 8);
+            Part { bytes: part.0, tail }
+        }).filter(|part| !part.bytes.is_empty()).collect::<Vec<_>>();
+        let mut joined = Vec::new();
+        join(&mut joined, parts).unwrap();
+        assert!(joined == whole.0, "{step} codes in a piece");
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

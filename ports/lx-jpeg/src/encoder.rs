@@ -11,6 +11,10 @@ pub(crate) mod samples;
 pub(super) mod scanlines;
 
 use crate::{marker::ZIGZAG, Block, ColorSpace, DctMethod, Error, ErrorKind, QuantizationTable};
+use std::{
+    mem::MaybeUninit,
+    sync::{atomic::{AtomicUsize, Ordering}, Mutex},
+};
 
 const MAX_DIMENSION: u16 = 65_500;
 const MAX_MARKER: usize = 65_533;
@@ -307,6 +311,34 @@ pub fn encode_rgb(
     encode(pixels, width, height, ColorSpace::Rgb, options)
 }
 
+/// Fills a tightly packed RGB strip whose first image row is given.
+pub type FillRows<'a> = &'a (dyn Fn(usize, &mut [u8]) + Sync);
+/// Calls a job once for each index below the count, on any threads.
+pub type RunStrips<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// [encode_rgb] for rows made on demand. The bytes are the same, but the packed
+/// picture and its colour planes only ever exist as short strips, and `run` may
+/// transform the strips in parallel. Input smoothing reads across strips, so it
+/// still packs the whole picture.
+pub fn encode_rgb_rows(
+    width: usize,
+    height: usize,
+    options: &EncodeOptions<'_>,
+    fill: FillRows<'_>,
+    run: RunStrips<'_>,
+) -> Result<Vec<u8>, Error> {
+    if options.smoothing != 0 {
+        validate_image(width, height, options)?;
+        let mut pixels = vec![0; width * height * 3];
+        fill(0, &mut pixels);
+        return encode_rgb(&pixels, width, height, options);
+    }
+    encode_dct(
+        Source::Rows { fill, run }, width, height, ColorSpace::Rgb, options,
+        &mut SentTables::default(), &HuffmanTables::default(),
+    )
+}
+
 /// Encode tightly packed 8-bit samples in the given input layout.
 pub fn encode(
     pixels: &[u8],
@@ -400,6 +432,7 @@ enum Source<'a> {
     Packed12(&'a [u16]),
     Raw8(&'a [RawEncodePlane<'a, u8>]),
     Raw12(&'a [RawEncodePlane<'a, u16>]),
+    Rows { fill: FillRows<'a>, run: RunStrips<'a> },
 }
 
 fn encode_dct(
@@ -412,7 +445,7 @@ fn encode_dct(
     huffman: &HuffmanTables<'_>,
 ) -> Result<Vec<u8>, Error> {
     let precision = match pixels {
-        Source::Packed8(_) | Source::Raw8(_) => 8,
+        Source::Packed8(_) | Source::Raw8(_) | Source::Rows { .. } => 8,
         Source::Packed12(_) | Source::Raw12(_) => 12,
     };
     let raw = matches!(pixels, Source::Raw8(_) | Source::Raw12(_));
@@ -509,6 +542,10 @@ fn encode_dct(
             return Ok(output.0);
         }
     }
+    let run = match pixels {
+        Source::Rows { run, .. } => Some(run),
+        _ => None,
+    };
     match pixels {
         Source::Raw8(planes) => {
             prepare_raw(
@@ -526,6 +563,13 @@ fn encode_dct(
                 &quant,
                 options.dct_method,
                 raw_blocks12,
+            )?;
+        }
+        Source::Rows { fill, run } => {
+            let converter = samples::Converter::new(input, jpeg)?;
+            prepare_rows(
+                fill, run, &converter, [width, height], [max_h, max_v],
+                &mut components, &quant, options.dct_method,
             )?;
         }
         packed => prepare_packed(PackedPreparation {
@@ -550,6 +594,7 @@ fn encode_dct(
         options,
         state,
         huffman,
+        run,
     )
 }
 
@@ -567,6 +612,7 @@ fn write_dct(
     options: &EncodeOptions<'_>,
     state: &mut SentTables,
     huffman: &HuffmanTables<'_>,
+    run: Option<RunStrips<'_>>,
 ) -> Result<Vec<u8>, Error> {
     let progressive = script[0].start != 0 || script[0].end != 63;
     let max_h = components.iter().map(|c| c.h).max().unwrap();
@@ -597,7 +643,7 @@ fn write_dct(
             let optimize = options.optimize_huffman
                 || state.generated.iter().all(Option::is_none) && huffman::Table::uses_standard(huffman);
             huffman::sequential::<14>(
-                &mut output, components, geometry, script, optimize, huffman, state,
+                &mut output, components, geometry, script, optimize, huffman, state, run,
             )?;
         } else {
             huffman::sequential::<10>(
@@ -608,6 +654,7 @@ fn write_dct(
                 options.optimize_huffman,
                 huffman,
                 state,
+                run,
             )?;
         }
     }
@@ -746,6 +793,75 @@ fn prepare_packed(preparation: PackedPreparation<'_, '_>) -> Result<(), Error> {
                 &fdct::Transform12::new(options.dct_method, table),
             )?,
         };
+    }
+    Ok(())
+}
+
+/// Convert, downsample and transform an unsmoothed picture in whole-MCU strips.
+/// Only the last strip can be partial, so edge replication stays inside a strip.
+#[allow(clippy::too_many_arguments)]
+fn prepare_rows(
+    fill: FillRows<'_>,
+    run: RunStrips<'_>,
+    converter: &samples::Converter,
+    [width, height]: [usize; 2],
+    [max_h, max_v]: [usize; 2],
+    components: &mut [Component],
+    quant: &[Option<QuantizationTable>; 4],
+    method: DctMethod,
+) -> Result<(), Error> {
+    if components.iter().any(|c| max_h % c.h != 0 || max_v % c.v != 0) {
+        return Err(error(ErrorKind::UnsupportedSampling));
+    }
+    let limit = || error(ErrorKind::ResourceLimit);
+    let mcu = max_v * 8;
+    let strip = mcu * (16 / mcu).max(1);
+    let strips = height.div_ceil(strip);
+    let plans: Vec<_> = components.iter().map(|c| {
+        let transform = fdct::Transform::new(method, quant[c.quant].as_ref().unwrap());
+        (c.width, c.v, [max_h / c.h, max_v / c.v], transform)
+    }).collect();
+    let mut outputs: Vec<Vec<&mut [MaybeUninit<Block>]>> = Vec::new();
+    outputs.resize_with(strips, Vec::new);
+    for component in &mut *components {
+        let count = component.width * component.height;
+        component.blocks.try_reserve_exact(count).map_err(|_| limit())?;
+        let part = component.width * component.v * (strip / mcu);
+        let parts = component.blocks.spare_capacity_mut()[..count].chunks_mut(part);
+        for (output, part) in outputs.iter_mut().zip(parts) {
+            output.push(part);
+        }
+    }
+    let outputs: Vec<_> = outputs.into_iter().map(|output| Mutex::new(Some(output))).collect();
+    let finished = AtomicUsize::new(0);
+    run(strips, &|index| {
+        // Taking the slices means a strip counts once, however often it is run.
+        let Some(output) = outputs[index].lock().unwrap().take() else { return };
+        let first = index * strip;
+        let rows = strip.min(height - first);
+        let mut pixels = vec![0; width * rows * 3];
+        fill(first, &mut pixels);
+        let Ok(planes) = converter.planes(&pixels, width * rows, plans.len()) else { return };
+        for ((part, plane), (columns, v, ratios, transform)) in output.into_iter().zip(&planes).zip(&plans) {
+            let grid = [*columns, part.len() / columns];
+            let sample_rows = rows.div_ceil(max_v) * v;
+            let Ok(blocks) = samples::blocks(plane, [width, rows], *ratios, grid, 0, sample_rows, transform)
+            else { return };
+            assert_eq!(blocks.len(), part.len());
+            for (slot, block) in part.iter_mut().zip(blocks) {
+                slot.write(block);
+            }
+        }
+        finished.fetch_add(1, Ordering::Release);
+    });
+    drop(outputs);
+    if finished.load(Ordering::Acquire) != strips {
+        return Err(limit());
+    }
+    for component in components {
+        // SAFETY: the capacity was reserved above, the strips cover these blocks
+        // exactly, and each one was counted only after writing all of its blocks.
+        unsafe { component.blocks.set_len(component.width * component.height) };
     }
     Ok(())
 }

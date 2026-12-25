@@ -179,6 +179,9 @@ pub(super) struct PresenceReplay<'a> {
     readback: u64,
     instances: Vec<Instance>,
     cache_color: bool,
+    /// When set, every supported history stage uses its GPU twin, including
+    /// the base instance. Local mask adjustments need that for contrast and WB.
+    all_twins: bool,
 }
 
 impl PresencePreview {
@@ -191,6 +194,32 @@ impl PresencePreview {
         base: &History,
         history: &History,
         fit: Option<[u32; 2]>,
+        adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    ) -> Result<(ImageF32, u64), String> {
+        self.render_twins(pipe, source, base, history, fit, false, adjust_colorout)
+    }
+
+    /// Same history walk as [`Self::render`], with GPU twins on every supported stage.
+    pub fn render_gpu_twins(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        base: &History,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        adjust_colorout: impl FnOnce(&mut Vec<f32>),
+    ) -> Result<(ImageF32, u64), String> {
+        self.render_twins(pipe, source, base, history, fit, true, adjust_colorout)
+    }
+
+    fn render_twins(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        base: &History,
+        history: &History,
+        fit: Option<[u32; 2]>,
+        all_twins: bool,
         adjust_colorout: impl FnOnce(&mut Vec<f32>),
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
@@ -209,11 +238,11 @@ impl PresencePreview {
             .cloned().collect();
         // A retained Lab input bypasses upstream blend work. A base history
         // with masks may need those stages to publish raster masks again.
-        let cache_color = !base.active_rows().iter().any(|row| {
+        let cache_color = !all_twins && !base.active_rows().iter().any(|row| {
             row.enabled && word(&row.blend, 0) & BlendParams::UNIFORM != 0
         });
         let mut replay = PresenceReplay {
-            pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color,
+            pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color, all_twins,
         };
         replay.pipe.select_presence_resolution(fit.is_none());
         let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay));
@@ -538,6 +567,7 @@ fn render(
             == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size)?;
     }
+    let from_checkpoint = later_hit.is_some();
     let (roi, mut src, mut in_lab) = if let Some(points) = &points {
         (camera.roi, std::mem::take(&mut camera.pixels), points.in_lab)
     } else if let Some(frame) = later_hit {
@@ -659,7 +689,8 @@ fn render(
             samples = width * height;
         }
     }
-    if !needs_masks && presence.is_none() && !color_cached {
+    // Pixels resumed from a later stage are not the colorin result.
+    if !needs_masks && presence.is_none() && !color_cached && !from_checkpoint {
         if let Some(cache) = cache.as_mut() {
             if cache.cached_colorin(history, fit_key)?.is_none() {
                 cache.store_colorin_shared(
@@ -824,7 +855,17 @@ fn render(
         }
         match operation {
             "channelmixerrgb" => {
-                mix_channels_into(source, history, instance, src.as_slice(), &mut output)?;
+                let (params, context, profiles) =
+                    super::color::commit_channel_context(source, history, instance)?;
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "channelmixerrgb", |pipe| {
+                    pipe.eval_channelmixerrgb(
+                        src.as_slice(), width as u32, height as u32, &params, &context, &profiles,
+                    )
+                }) {
+                    output = gpu;
+                } else {
+                    mix_channels_into(source, history, instance, src.as_slice(), &mut output)?;
+                }
             }
             "sharpen" => {
                 let bytes: &[u8; 12] = state
@@ -837,88 +878,137 @@ fn render(
                     amount: f32::from_bits(word(bytes, 4)),
                     threshold: f32::from_bits(word(bytes, 8)),
                 };
-                // The shipped kernel leaves the interior fourth lane unwritten.
-                lx_op_sharpen::process(
-                    &lx_op_sharpen::commit(&params),
-                    src.as_slice(),
-                    width,
-                    height,
-                    roi.scale,
-                    1.0,
-                    &mut output,
-                );
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "sharpen", |pipe| {
+                    pipe.eval_sharpen(src.as_slice(), width as u32, height as u32, &params, roi.scale, 1.0)
+                }) {
+                    output = gpu;
+                } else {
+                    // The shipped kernel leaves the interior fourth lane unwritten.
+                    lx_op_sharpen::process(
+                        &lx_op_sharpen::commit(&params),
+                        src.as_slice(),
+                        width,
+                        height,
+                        roi.scale,
+                        1.0,
+                        &mut output,
+                    );
+                }
             }
             "shadhi" => {
                 observe("shadhi-input", src.as_slice());
                 let params = lx_op_shadhi::params_from_history(5, &state.params)
                     .ok_or("invalid shadhi v5 parameters")?;
-                lx_op_shadhi::process(
-                    &lx_op_shadhi::commit(&params),
-                    src.as_slice(),
-                    width,
-                    height,
-                    roi.scale,
-                    1.0,
-                    &mut output,
-                );
+                let data = lx_op_shadhi::commit(&params);
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "shadhi", |pipe| {
+                    pipe.eval_shadhi(src.as_slice(), width as u32, height as u32, &data, roi.scale, 1.0)
+                }) {
+                    output = gpu;
+                } else {
+                    lx_op_shadhi::process(
+                        &data,
+                        src.as_slice(),
+                        width,
+                        height,
+                        roi.scale,
+                        1.0,
+                        &mut output,
+                    );
+                }
             }
             "colorbalancergb" => {
                 let params = edit_params::color_balance(&state.params)?;
-                lx_op_colorbalancergb::process_into(
-                    src.as_slice(),
-                    &mut output,
-                    width,
-                    height,
-                    &params,
-                    &lx_op_colorbalancergb::WorkProfile::linear_rec2020(),
-                );
+                let profile = lx_op_colorbalancergb::WorkProfile::linear_rec2020();
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "colorbalancergb", |pipe| {
+                    pipe.eval_colorbalance(src.as_slice(), width as u32, height as u32, &params, &profile)
+                }) {
+                    output = gpu;
+                } else {
+                    lx_op_colorbalancergb::process_into(
+                        src.as_slice(),
+                        &mut output,
+                        width,
+                        height,
+                        &params,
+                        &profile,
+                    );
+                }
             }
             "colorequal" => {
                 let params = edit_params::color_equalizer(&state.params)?;
                 let profile = Some(&lx_op_colorequal::WORK_REC2020);
-                let data = lx_op_colorequal::commit_single_thread_reference(&params, profile);
-                if !lx_op_colorequal::process(
-                    &data,
-                    profile,
-                    src.as_slice(),
-                    &mut output,
-                    width as i32,
-                    height as i32,
-                    roi.scale,
-                    false,
-                ) {
-                    return Err("colorequal could not process the frame".into());
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "colorequal", |pipe| {
+                    pipe.eval_colorequal(
+                        src.as_slice(), width as u32, height as u32, &params, &lx_op_colorequal::WORK_REC2020, roi.scale,
+                    )
+                }) {
+                    output = gpu;
+                } else {
+                    let data = lx_op_colorequal::commit_single_thread_reference(&params, profile);
+                    if !lx_op_colorequal::process(
+                        &data,
+                        profile,
+                        src.as_slice(),
+                        &mut output,
+                        width as i32,
+                        height as i32,
+                        roi.scale,
+                        false,
+                    ) {
+                        return Err("colorequal could not process the frame".into());
+                    }
                 }
             }
             "sigmoid" => {
                 let params = sigmoid_params(&state.params)?;
-                sigmoid::process(
-                    &sigmoid::commit_params(&params),
-                    src.as_slice(),
-                    samples,
-                    &mut output,
-                );
+                let data = sigmoid::commit_params(&params);
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "sigmoid", |pipe| {
+                    pipe.eval_sigmoid(src.as_slice(), width as u32, height as u32, &data)
+                }) {
+                    output = gpu;
+                } else {
+                    sigmoid::process(
+                        &data,
+                        src.as_slice(),
+                        samples,
+                        &mut output,
+                    );
+                }
             }
             "agx" => {
                 let params = edit_params::agx(&state.params)?;
-                lx_op_agx::process(
-                    &lx_op_agx::commit_params(&params),
-                    lx_op_agx::WORK_REC2020,
-                    src.as_slice(),
-                    samples,
-                    &mut output,
-                );
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "agx", |pipe| {
+                    pipe.eval_agx(src.as_slice(), width as u32, height as u32, &params, lx_op_agx::WORK_REC2020)
+                }) {
+                    output = gpu;
+                } else {
+                    lx_op_agx::process(
+                        &lx_op_agx::commit_params(&params),
+                        lx_op_agx::WORK_REC2020,
+                        src.as_slice(),
+                        samples,
+                        &mut output,
+                    );
+                }
             }
             "rgbcurve" => {
                 let params = edit_params::rgbcurve(&state.params)?;
-                lx_op_rgbcurve::process_into(
-                    src.as_slice(),
-                    &mut output,
-                    width,
-                    height,
-                    &params,
-                    &Default::default(),
-                );
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "rgbcurve", |pipe| {
+                    pipe.eval_rgbcurve(
+                        src.as_slice(), width as u32, height as u32, &params, &Default::default(),
+                    )
+                }) {
+                    output = gpu;
+                } else {
+                    lx_op_rgbcurve::process_into(
+                        src.as_slice(),
+                        &mut output,
+                        width,
+                        height,
+                        &params,
+                        &Default::default(),
+                    );
+                }
             }
             "atrous" => {
                 let params = lx_op_atrous::Params::from_history(2, &state.params)
@@ -967,17 +1057,25 @@ fn render(
             }
             "basecurve" => {
                 let params = edit_params::basecurve(&state.params)?;
-                let profile = lx_op_basecurve::rec2020_profile();
-                lx_op_basecurve::process(
-                    &lx_op_basecurve::commit_params(&params),
-                    src.as_slice(),
-                    width,
-                    height,
-                    roi.scale,
-                    1.0,
-                    Some(&profile),
-                    &mut output,
-                );
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "basecurve", |pipe| {
+                    pipe.eval_basecurve_with_scale(
+                        src.as_slice(), width as u32, height as u32, &params, roi.scale, 1.0,
+                    )
+                }) {
+                    output = gpu;
+                } else {
+                    let profile = lx_op_basecurve::rec2020_profile();
+                    lx_op_basecurve::process(
+                        &lx_op_basecurve::commit_params(&params),
+                        src.as_slice(),
+                        width,
+                        height,
+                        roi.scale,
+                        1.0,
+                        Some(&profile),
+                        &mut output,
+                    );
+                }
             }
             "filmicrgb" => {
                 let params = edit_params::filmic(&state.params)?;
@@ -992,14 +1090,21 @@ fn render(
                     work: Some(&LIN_REC2020),
                     export: Some(&LIN_REC2020),
                 };
-                output.fill(0.0);
-                lx_op_filmicrgb::pixels::process(
-                    &lx_op_filmicrgb::commit_params(&params),
-                    &context,
-                    src.as_slice(),
-                    samples,
-                    &mut output,
-                );
+                let data = lx_op_filmicrgb::commit_params(&params);
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "filmicrgb", |pipe| {
+                    pipe.eval_filmic(src.as_slice(), &data, &context)
+                }) {
+                    output = gpu;
+                } else {
+                    output.fill(0.0);
+                    lx_op_filmicrgb::pixels::process(
+                        &data,
+                        &context,
+                        src.as_slice(),
+                        samples,
+                        &mut output,
+                    );
+                }
             }
             "colorout" => {
                 if export.is_some() {
@@ -1104,8 +1209,20 @@ fn presence_output(
     operation: &str,
     run: impl FnOnce(&mut GpuPipe) -> Result<Vec<f32>, crate::gpu::GpuError>,
 ) -> Option<Vec<f32>> {
-    let replay = replay.filter(|replay| replay.instances.contains(instance))?;
+    let replay = replay.filter(|replay| replay.all_twins || replay.instances.contains(instance))?;
     run_presence_stage((replay.pipe, &mut replay.readback), operation, run)
+}
+
+pub(super) fn presence_exposure(
+    replay: Option<&mut PresenceReplay<'_>>,
+    instance: &Instance,
+    pixels: &[f32],
+    extent: [u32; 2],
+    data: &lx_op_exposure::Data,
+) -> Option<Vec<f32>> {
+    presence_output(replay, instance, "exposure", |pipe| {
+        pipe.eval_exposure(pixels, extent[0], extent[1], data)
+    })
 }
 
 pub(super) fn presence_haze(

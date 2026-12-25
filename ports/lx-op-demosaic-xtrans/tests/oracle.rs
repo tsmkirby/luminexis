@@ -33,7 +33,9 @@ fn passthrough_and_dual_oracles_have_the_pinned_digests() {
 }
 
 fn check_digests(manifest: &str, expected_count: usize) {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/cref/fixtures");
+    let root = std::env::var_os("LX_XTRANS_FIXTURE_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join("cref/fixtures");
     let mut count = 0;
     for record in manifest.lines() {
         let (digest, name) = record.split_once("  ").expect("digest record");

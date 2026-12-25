@@ -595,11 +595,26 @@ pub fn process(d: &Data, input: &[f32], pixels: usize, out: &mut [f32]) {
     let n = pixels.saturating_mul(4);
     if input.len() < n || out.len() < n { return; }
     let matrices = (d.color_processing == 0).then(|| adjusted_primaries(d));
+    process_prepared(d, &matrices, &input[..n], &mut out[..n]);
+}
+
+/// Prepare once for a walk over disjoint RGBA strips (sigmoid.c:725).
+pub fn strip_processor(d: Data) -> impl Fn(&[f32], &mut [f32]) + Sync {
+    let matrices = (d.color_processing == 0).then(|| adjusted_primaries(&d));
+    move |src, dst| {
+        assert_eq!(src.len(), dst.len());
+        assert_eq!(src.len() % 4, 0);
+        process_prepared(&d, &matrices, src, dst);
+    }
+}
+
+fn process_prepared(d: &Data, matrices: &Option<(Mat, Mat, Mat)>, input: &[f32], out: &mut [f32]) {
+    let n = out.len();
     lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
         let src = &input[i0 * 4..][..band.len()];
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `available` includes the check for AVX2 and FMA.
-        let done = if !lx_vmath::available() { 0 } else if let Some(m) = &matrices {
+        let done = if !lx_vmath::available() { 0 } else if let Some(m) = matrices {
             unsafe { wide::per_channel(d, m, src, band) }
         } else {
             unsafe { wide::ratio(d, src, band) }
@@ -608,6 +623,24 @@ pub fn process(d: &Data, input: &[f32], pixels: usize, out: &mut [f32]) {
         let done = 0;
         scalar(d, matrices.as_ref(), &src[done..], &mut band[done..]);
     });
+}
+
+#[test]
+fn prepared_strips_match_whole_frame() {
+    let src: Vec<_> = (0..4 * 2051).map(|i| (i % 113) as f32 / 71.0 - 0.1).collect();
+    for color_processing in [0, 1] {
+        let d = commit_params(&Params { color_processing, red_inset: 0.13, ..Params::default() });
+        let mut expected = vec![0.0; src.len()];
+        process(&d, &src, src.len() / 4, &mut expected);
+        let render = strip_processor(d);
+        let mut actual = vec![f32::NAN; src.len()];
+        for (input, output) in src.chunks(4096).zip(actual.chunks_mut(4096)) {
+            render(input, output);
+        }
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
 }
 
 fn scalar(d: &Data, matrices: Option<&(Mat, Mat, Mat)>, src: &[f32], dst: &mut [f32]) {

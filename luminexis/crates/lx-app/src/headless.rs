@@ -1062,6 +1062,50 @@ fn drag_visible_samples(
     Ok((samples, last))
 }
 
+// P8-32 sweep. Catch up input ticks after a blocking software paint, but
+// count only completed repaints, never queued or coalesced revisions.
+fn continuous_exposure(h: &mut Headless, expo: usize) -> Result<String, String> {
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    let mut seen = h.ctrl.live_frame_count();
+    let mut gaps = Vec::new();
+    let mut previous = Duration::ZERO;
+    let mut tick = 0u64;
+    let mut value = -1.0;
+    let duration = Duration::from_secs(10);
+    let start = Instant::now();
+    loop {
+        let elapsed = start.elapsed();
+        while tick < 1250 && Duration::from_millis(tick * 8) <= elapsed {
+            value = -1.0 + 2.0 * tick as f64 / 1249.0;
+            h.ctrl.control_live(expo, value);
+            tick += 1;
+        }
+        if elapsed >= duration { break; }
+        h.ctrl.pump();
+        let current = h.ctrl.live_frame_count();
+        if current != seen {
+            seen = current;
+            h.repaint();
+            let shown = start.elapsed();
+            if shown <= duration {
+                gaps.push((shown - previous).as_secs_f64() * 1e3);
+                previous = shown;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let release = Instant::now();
+    h.ctrl.control_commit(expo, value);
+    h.wait(Duration::from_secs(60), |h| h.ctrl.settled())?;
+    h.repaint();
+    let final_ms = release.elapsed().as_secs_f64() * 1e3;
+    if gaps.is_empty() { return Err("no live exposure paints during sweep".into()); }
+    let max_gap = gaps.iter().copied().fold((duration - previous).as_secs_f64() * 1e3, f64::max);
+    Ok(format!("Fit {:?} inputs={tick} paints={} fps={:.1} max_gap_ms={max_gap:.2} release_ms={final_ms:.2} gaps {}",
+        h.ctrl.last_frame_px(), gaps.len(), gaps.len() as f64 / duration.as_secs_f64(), stats(&gaps)))
+}
+
 /// Fit drag timings for the P7-09 controls, using the same input-to-visible
 /// boundary as `--bench-latency`.
 pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
@@ -1073,6 +1117,9 @@ pub fn run_fit_drag_bench(raw: &Path) -> Result<String, String> {
     let first = h.ctrl.last_frame_info();
     let px = h.ctrl.last_frame_px();
     let expo = control_index(ControlId::Exposure);
+    if std::env::var_os("LX_BENCH_CONTINUOUS").is_some() {
+        return continuous_exposure(&mut h, expo);
+    }
     let contrast = control_index(ControlId::Contrast);
     let colour = control_index(ControlId::Saturation);
     let tone = control_index(ControlId::Highlights);
@@ -1316,9 +1363,26 @@ slider input -> first visible frame (live drag frame {}x{}, full-window software
 
 /// Submit a fresh photo through the normal queue without opening it in Develop.
 /// The timer includes RAW decode, processing, encoding, sync and publication.
+/// The photo has no edit, so capture sharpening is at its default and the export
+/// takes the linear route. `LX_BENCH_EXPORT_SHARPENING=0` measures the Lab route.
+/// It reads the default edit from the RAW first, outside the timer.
 pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result<String> {
     use crate::export::queue::{Batch, PhotoJob, Queue, Source, Status};
-    use crate::export::{Format, Settings};
+    use crate::export::{Format, Settings, Size};
+    let size = match std::env::var("LX_BENCH_EXPORT_PERCENT") {
+        Ok(percent) => Size::Percent(percent.parse()?),
+        Err(std::env::VarError::NotPresent) => Size::Original,
+        Err(error) => return Err(error.into()),
+    };
+    let source = match std::env::var("LX_BENCH_EXPORT_SHARPENING") {
+        Ok(amount) => {
+            let mut state = crate::worker::native_edit_root(raw)?;
+            state.set_sharpening(lx_semantic::sharpening::Control::Amount, amount.parse()?);
+            Source::Edited(raw.to_owned(), Box::new(state))
+        }
+        Err(std::env::VarError::NotPresent) => Source::Photo(raw.to_owned()),
+        Err(error) => return Err(error.into()),
+    };
     let worker = crate::worker::Worker::spawn_offscreen(default_paths());
     let queue = Queue::new(worker.tx.clone());
     let (ready, fence) = std::sync::mpsc::channel();
@@ -1329,13 +1393,14 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
         settings: Settings {
             destination: destination.to_owned(),
             format: Format::Jpeg { quality: 95, subsampling: Default::default() },
+            size,
             open_folder: false,
             add_to_library: false,
             ..Default::default()
         },
         preferences: Default::default(),
         photos: vec![PhotoJob {
-            id: 0, source: Source::Photo(raw.to_owned()), cancelled: Default::default(),
+            id: 0, source, cancelled: Default::default(),
         }],
     };
     let start = Instant::now();

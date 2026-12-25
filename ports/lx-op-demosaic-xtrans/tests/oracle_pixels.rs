@@ -22,8 +22,9 @@ const PATTERN: XTrans = [
 ];
 const EXTREME: (&str, usize, usize, usize, usize) = ("extreme", 141, 127, 1, 4);
 fn load(name: &str, ext: &str) -> Vec<f32> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/cref/fixtures")
+    let path = std::env::var_os("LX_XTRANS_FIXTURE_ROOT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join("cref/fixtures")
         .join(format!("{name}.{ext}.f32"));
     let bytes = fs::read(&path).unwrap_or_else(|e| {
         panic!(

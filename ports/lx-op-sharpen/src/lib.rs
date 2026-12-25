@@ -1,9 +1,9 @@
 //! Faithful CPU port of darktable 5.6.2 sharpen.
 //!
 //! Each output row reads only the input and writes only that row. `lx_par`
-//! hands each worker a band of rows and a private `temp` line. The vertical
+//! hands each worker a band of rows and private scratch lines. The vertical
 //! sum and `red4` stay in their original order inside the row; that reduction
-//! is per pixel, not across rows. `LX_THREADS=1` is one band, one `temp`.
+//! is per pixel, not across rows. `LX_THREADS=1` is one band, one scratch.
 
 pub use lx_par::threads as kernel_threads;
 pub mod capture;
@@ -55,12 +55,13 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
     let row_floats = width * 4;
 
     lx_par::par_bands_mut(&mut out[..len], row_floats, 2, |y0, band| {
-        // One scratch line per band, reused down the band. Rows do not share it.
-        let mut temp = vec![0.0f32; width];
+        // Two scratch lines per band, reused down the band. Rows do not share them.
+        let mut scratch = vec![0.0f32; 2 * width];
+        let (temp, line) = scratch.split_at_mut(width);
         for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
             // Expose fixed loop bounds for the common Fit and 1:1 radii.
-            let mut run = |radius, taps| sharpen_row(d, input, row, &mut temp, y0 + r,
-                width, height, radius, &kernel, taps, end_bulk);
+            let mut run = |radius, taps| sharpen_row(d, input, row, temp, line, y0 + r,
+                width, height, radius, &kernel[..taps], end_bulk);
             match rad {
                 1 => run(1, 3),
                 2 => run(2, 5),
@@ -73,59 +74,66 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
 
 /// One output row. Vertical products are summed in ascending `k` (the bulk
 /// path) or through `red4` (the leftover columns). The horizontal mix is `red4`.
+/// Each pass runs along the row on packed values, so it vectorizes across pixels
+/// while every pixel keeps its own order of operations.
 #[inline(always)]
-fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], y: usize,
-               width: usize, height: usize, rad: usize, kernel: &[f32], wd: usize, end_bulk: usize) {
+fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], line: &mut [f32], y: usize,
+               width: usize, height: usize, rad: usize, kernel: &[f32], end_bulk: usize) {
+    let source = |y: usize| &input[y * width * 4..][..width * 4];
+    let center = source(y);
     if y < rad || y >= height - rad {
-        let start = y * width * 4;
-        row_out.copy_from_slice(&input[start..start + width * 4]);
+        row_out.copy_from_slice(center);
         return;
     }
     let start_row = y - rad;
-    for x in 0..end_bulk {
-        let mut sum = 0.0f32;
-        for k in 0..wd { sum += kernel[k] * input[((start_row + k) * width + x) * 4]; }
-        temp[x] = sum;
+    let (bulk, rest) = temp.split_at_mut(end_bulk);
+    bulk.fill(0.0);
+    for (k, &tap) in kernel.iter().enumerate() {
+        for (sum, px) in bulk.iter_mut().zip(source(start_row + k).chunks_exact(4)) {
+            *sum += tap * px[0];
+        }
     }
-    for x in end_bulk..width {
+    for (x, sum) in (end_bulk..width).zip(rest) {
         // Same products `red4` used to see from a freshly collected `Vec`.
-        let mut prods = [0.0f32; 2 * MAXR + 1];
-        for k in 0..wd { prods[k] = kernel[k] * input[((start_row + k) * width + x) * 4]; }
-        temp[x] = red4(&prods[..wd]);
+        *sum = red4_products(kernel, |k| input[((start_row + k) * width + x) * 4]);
     }
-    let row = y * width * 4;
-    for x in 0..rad {
-        let i = x * 4;
-        let s = row + i;
-        row_out[i..i + 4].copy_from_slice(&input[s..s + 4]);
+
+    let edge = rad * 4;
+    let inner = edge..(width - rad) * 4;
+    let line = &mut line[..width - 2 * rad];
+    // Horizontal reduction, asm 22f881b00..22f881b88 (see `red4`).
+    for (sum, window) in line.iter_mut().zip(temp.windows(kernel.len())) {
+        *sum = red4_products(kernel, |k| window[k]);
     }
-    for x in rad..width - rad {
-        // Horizontal reduction, asm 22f881b00..22f881b88 (see `red4`).
-        let mut prods = [0.0f32; 2 * MAXR + 1];
-        for k in 0..wd { prods[k] = kernel[k] * temp[x + k - rad]; }
-        let sum = red4(&prods[..wd]);
-        let i = x * 4;
-        let src = row + i;
-        let diff = input[src] - sum;
+    for (value, px) in line.iter_mut().zip(center[inner.clone()].chunks_exact(4)) {
+        let diff = px[0] - *value;
         let absdiff = diff.abs();
         let detail = if absdiff > d.threshold {
-            diff.signum() * (absdiff - d.threshold).max(0.0f32)
+            1.0f32.copysign(diff) * (absdiff - d.threshold).max(0.0f32)
         } else { 0.0 };
-        row_out[i] = input[src] + detail * d.amount;
-        row_out[i + 1] = input[src + 1];
-        row_out[i + 2] = input[src + 2];
+        *value = px[0] + detail * d.amount;
     }
-    for x in width - rad..width {
-        let i = x * 4;
-        let s = row + i;
-        row_out[i..i + 4].copy_from_slice(&input[s..s + 4]);
+    row_out[..edge].copy_from_slice(&center[..edge]);
+    row_out[inner.end..].copy_from_slice(&center[inner.end..]);
+    for ((dst, px), value) in row_out[inner.clone()].chunks_exact_mut(4).zip(center[inner].chunks_exact(4)).zip(line) {
+        dst[0] = *value;
+        dst[1] = px[1];
+        dst[2] = px[2];
     }
+}
+
+#[inline(always)]
+fn red4_products(kernel: &[f32], value: impl Fn(usize) -> f32) -> f32 {
+    let mut prods = [0.0f32; 2 * MAXR + 1];
+    for (k, &tap) in kernel.iter().enumerate() { prods[k] = tap * value(k); }
+    red4(&prods[..kernel.len()])
 }
 
 /// gcc -O3 -ffast-math (SSE2, no FMA) reduction order of `sum += a[k]*b[k]` over `n` terms:
 /// if n <= 3 sequential; else 4 lane accumulators (lane l gets terms 4q+l, ascending q),
 /// combined as (l0+l2)+(l1+l3) (movhlps/addps, shufps 0x55/addps), then the n%4 tail terms
 /// added one by one (addss). Input is the already-multiplied products.
+#[inline(always)]
 fn red4(p: &[f32]) -> f32 {
     let n = p.len();
     if n <= 3 {

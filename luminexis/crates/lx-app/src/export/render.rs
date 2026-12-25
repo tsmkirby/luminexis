@@ -80,6 +80,21 @@ pub fn render_native_export_stages(
     render_native_export_stages_on(source, history, grade, settings, None, Some(&mut observe))
 }
 
+/// Finalscale's output for a finished picture of this size.
+pub(crate) fn output_roi(settings: &Settings, width: u32, height: u32) -> std::result::Result<Roi, String> {
+    let (w, h, scale) = settings
+        .size
+        .dimensions(width, height, settings.dont_enlarge)
+        .map_err(|error| error.to_string())?;
+    Ok(Roi::new(0, 0, w as i32, h as i32, scale))
+}
+
+/// Whether an export may resize on the GPU. `LX_EXPORT_CPU_FINALSCALE` keeps
+/// the host finalscale for comparison.
+pub(crate) fn gpu_finalscale(size: Size) -> bool {
+    size != Size::Original && std::env::var_os("LX_EXPORT_CPU_FINALSCALE").is_none()
+}
+
 fn render_native_export_stages_on(
     source: &lx_pipe::raw_input::RawSource,
     history: &lx_history::History,
@@ -91,14 +106,8 @@ fn render_native_export_stages_on(
     let (kind, custom_profile, icc) = export_profile(settings)?;
     let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
     let float_tiff = matches!(settings.format, super::Format::Tiff { depth: super::TiffDepth::Float, .. });
-    let output_roi = |width: u32, height: u32| {
-        let (w, h, scale) = settings
-            .size
-            .dimensions(width, height, settings.dont_enlarge)
-            .map_err(|error| error.to_string())?;
-        Ok(Roi::new(0, 0, w as i32, h as i32, scale))
-    };
-    let mut lab = match try_gpu_export_lab(source, history, output_roi, gpu) {
+    let output_roi = |width: u32, height: u32| output_roi(settings, width, height);
+    let mut lab = match try_gpu_export_lab(source, history, settings.size, output_roi, gpu) {
         Ok(lab) => lab,
         Err(reason) => {
             eprintln!("Native Export: backend=cpu fallback={reason}");
@@ -172,6 +181,7 @@ fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cac
     }
     let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
     pipe.set_memory_budget(3 << 30);
+    pipe.set_export_only();
     Ok((pipe, cache))
 }
 
@@ -190,9 +200,19 @@ pub(crate) fn with_export_pipe<T>(
     })
 }
 
+/// Free the picture buffers of this thread's export pipe, if it has one.
+pub(crate) fn release_export_frame() {
+    EXPORT_GPU.with(|slot| {
+        if let Some(pipe) = slot.borrow_mut().pipe.as_mut() {
+            pipe.release_frame();
+        }
+    });
+}
+
 fn try_gpu_export_lab(
     source: &lx_pipe::raw_input::RawSource,
     history: &lx_history::History,
+    size: Size,
     output_roi: impl Fn(u32, u32) -> std::result::Result<Roi, String>,
     gpu: Option<(&mut GpuPipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache)>,
 ) -> std::result::Result<ImageF32, String> {
@@ -208,23 +228,36 @@ fn try_gpu_export_lab(
             .reason
             .unwrap_or_else(|| "history is not GPU-plan eligible".into()));
     }
-    let render = |pipe: &mut GpuPipe, cache: Option<&mut lx_pipe::raw_prefix::NativeGpuSourceCache>| -> std::result::Result<ImageF32, String> {
+    let render = |pipe: &mut GpuPipe, cache: &mut lx_pipe::raw_prefix::NativeGpuSourceCache| -> std::result::Result<ImageF32, String> {
         let started = std::time::Instant::now();
-        let lab = match cache {
-            Some(cache) => cache.render_lab(pipe, source, history)?,
-            None => lx_pipe::raw_prefix::render_gpu_lab(pipe, source, history)?,
-        };
+        if gpu_finalscale(size)
+            && let Some(lab) = cache.try_render_resized_lab(pipe, source, history, &output_roi)?
+        {
+            eprintln!("Native Export: backend=gpu finalscale=gpu {}x{} {:?}", lab.w, lab.h, started.elapsed());
+            return Ok(lab);
+        }
+        if gpu_finalscale(size)
+            && let Some((lab, on_gpu)) = cache.try_render_whole_resized_lab(pipe, source, history, &output_roi)?
+        {
+            let scaler = if on_gpu { "gpu" } else { "host" };
+            eprintln!("Native Export: backend=gpu finalscale={scaler} whole {}x{} {:?}", lab.w, lab.h, started.elapsed());
+            return Ok(lab);
+        }
+        let lab = cache.render_lab(pipe, source, history)?;
         eprintln!(
             "Native Export: backend=gpu {}x{} {:?}",
             lab.w, lab.h, started.elapsed()
         );
+        let lab = lx_pipe::raw_prefix::resize_export_lab(lab, &output_roi)?;
+        if size != Size::Original {
+            eprintln!("Native Export: backend=gpu finalscale=host {}x{} {:?}", lab.w, lab.h, started.elapsed());
+        }
         Ok(lab)
     };
-    let lab = match gpu {
-        Some((pipe, cache)) => render(pipe, Some(cache)),
-        None => with_export_pipe(|pipe| render(pipe, None))?,
-    }?;
-    lx_pipe::raw_prefix::resize_export_lab(lab, output_roi)
+    match gpu {
+        Some((pipe, cache)) => render(pipe, cache),
+        None => with_export_pipe(|pipe| render(pipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache::default()))?,
+    }
 }
 
 fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, Vec<u8>)> {
@@ -418,7 +451,7 @@ pub fn finish_linear_rec2020(
     let (w, h, scale) = settings
         .size
         .dimensions(source.w, source.h, settings.dont_enlarge)?;
-    let mut image = if (w, h, scale) == (source.w, source.h, 1.0) {
+    let image = if (w, h, scale) == (source.w, source.h, 1.0) {
         source
     } else {
         let input = Roi::new(
@@ -436,6 +469,7 @@ pub fn finish_linear_rec2020(
         let data = match gpu {
             Some(gpu) => gpu.eval_finalscale(&source.data, input, output, kernel, sampling, 4)?,
             None => {
+                let start = std::time::Instant::now();
                 let mut data = Vec::new();
                 data.try_reserve_exact(len)?;
                 data.resize(len, 0.0);
@@ -448,6 +482,9 @@ pub fn finish_linear_rec2020(
                     &input,
                 )
                 .map_err(|error| format!("Finalscale: {error:?}"))?;
+                if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                    eprintln!("lx-export finalscale=cpu {w}x{h} in {:?}", start.elapsed());
+                }
                 data
             }
         };
@@ -458,6 +495,16 @@ pub fn finish_linear_rec2020(
             data,
         }
     };
+    finish_resized_linear(image, settings, cancelled)
+}
+
+/// The rest of `finish_linear_rec2020`, for a frame already at its output size:
+/// output sharpening and the output profile.
+pub(crate) fn finish_resized_linear(
+    mut image: ImageF32,
+    settings: &Settings,
+    cancelled: &AtomicBool,
+) -> Result<(ImageF32, Vec<u8>)> {
     check_cancelled(cancelled)?;
     let output = profile(&settings.profile)?;
     let icc = if matches!(settings.profile, OutputProfile::Custom(_)) {
@@ -485,8 +532,8 @@ pub fn finish_linear_rec2020(
         lx_op_sharpen::process(
             &sharpen,
             &lab,
-            w as usize,
-            h as usize,
+            image.w as usize,
+            image.h as usize,
             1.0,
             1.0,
             &mut image.data,
@@ -518,6 +565,51 @@ pub fn finish_linear_rec2020(
     }
     check_cancelled(cancelled)?;
     Ok((image, icc))
+}
+
+/// The output profile step of `finish_resized_linear` followed by the encoder's
+/// 8-bit rounding, for a few rows at a time.
+pub(crate) struct Rgb8Rows(Option<Transform>);
+
+impl Rgb8Rows {
+    /// `None` if the export needs more than the profile: another size, output
+    /// sharpening, or a format that is not written from 8-bit rows.
+    pub fn new(settings: &Settings) -> Result<Option<(Self, Vec<u8>)>> {
+        if !matches!(settings.format, super::Format::Jpeg { .. }) || settings.size != Size::Original
+            || settings.sharpening.is_some()
+        {
+            return Ok(None);
+        }
+        let (_, custom, icc) = export_profile(settings)?;
+        let transform = if settings.profile == OutputProfile::Rec2020 {
+            None
+        } else {
+            let output = match custom {
+                Some(profile) => profile,
+                None => profile(&settings.profile)?,
+            };
+            Some(Transform::new(&profile(&OutputProfile::Rec2020)?, Format::Rgba, &output, Format::Rgba,
+                cms_intent(settings.intent), Flags::NONE)?)
+        };
+        Ok(Some((Self(transform), icc)))
+    }
+
+    /// Linear Rec.2020 RGBA to packed output RGB. Each pixel stands alone.
+    pub fn convert(&self, pixels: &[f32], out: &mut [u8]) {
+        assert_eq!(pixels.len() / 4, out.len() / 3);
+        const BLOCK: usize = 1024;
+        lx_par::par_bands_mut(out, 3, BLOCK, |start, band| {
+            let mut block = [0.0; 4 * BLOCK];
+            for (rgb, src) in band.chunks_mut(3 * BLOCK).zip(pixels[start * 4..].chunks(4 * BLOCK)) {
+                let block = &mut block[..rgb.len() / 3 * 4];
+                block.copy_from_slice(&src[..block.len()]);
+                if let Some(transform) = &self.0 {
+                    transform.apply_in_place_serial(block).expect("whole RGBA pixels");
+                }
+                super::encode::pack_pixels(block, rgb, super::encode::u8_sample);
+            }
+        });
+    }
 }
 
 fn rgba_len(width: u32, height: u32) -> Option<usize> {

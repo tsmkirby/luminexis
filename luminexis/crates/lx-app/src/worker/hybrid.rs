@@ -1,6 +1,7 @@
 //! Fit preview routing for Native GPU sharpening, masks, and live grade.
 
-use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, native, sharpen};
+use super::{FitBounds, Frame, FrameInfo, RenderPath, encode_frame, encode_frame_into, native, sharpen};
+use super::recycle::Recycler;
 #[cfg(test)]
 use super::render_at_fit;
 use super::mask_fit::{BrushOverlay, MaskFit};
@@ -107,6 +108,14 @@ impl PhotoFrame {
             mask_layers: Vec::new(),
             brush_overlays: Vec::new(),
         }
+    }
+
+    /// The pictures of a finished frame that nobody else reads any more.
+    pub(super) fn into_planes(self) -> impl Iterator<Item = Vec<f32>> {
+        let source = self.source.map(|(image, ..)| image);
+        [source, self.linear.into_inner(), self.mask_guide].into_iter().flatten()
+            .filter_map(|image| Arc::try_unwrap(image).ok())
+            .map(|image| image.data)
     }
 
     pub(super) fn is_resident(&self) -> bool {
@@ -488,7 +497,17 @@ impl Hybrid {
                     && crate::controller::same_edit(previous, &global)
                     && previous.sharpening_preview() == global.sharpening_preview() => frame.clone(),
                 _ => {
-                    let base = self.render(engine, id, &global, q, lut, fit)?.photo.linear();
+                    let base = if defringe {
+                        match self.native_doc
+                            .get_or_insert_with(|| native::Document::open(&self.native_mask_path))
+                            .as_mut()
+                        {
+                            Ok(doc) => doc.render_linear(&global, Some(fit))?,
+                            Err(_) => self.render(engine, id, &global, q, lut, fit)?.photo.linear(),
+                        }
+                    } else {
+                        self.render(engine, id, &global, q, lut, fit)?.photo.linear()
+                    };
                     self.mask_base = Some((fit, global, base.clone()));
                     self.mask_coverage = Default::default();
                     self.defringe_coverage = Default::default();
@@ -513,7 +532,10 @@ impl Hybrid {
             } else { 1.0 };
             let composite_start = Instant::now();
             let image = if defringe {
-                let corrected = crate::masks::apply_defringe(&guide, state, scale, &mut self.defringe_coverage)?;
+                let corrected = crate::masks::apply_defringe_on(
+                    &guide, state, scale, &mut self.defringe_coverage,
+                    crate::library_viewport::engine_core().as_ref(),
+                )?;
                 if crate::masks::active(&state.mask_layers) {
                     // Range and refine masks may depend on the corrected input.
                     crate::masks::apply_cached(&corrected, &state.mask_layers, scale, &mut Default::default())?
@@ -752,7 +774,7 @@ impl Hybrid {
                 (full.w, full.h)
             }
         };
-        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), || render_at_fit(engine, id, fit).map(Arc::new))
+        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), &mut Default::default(), || render_at_fit(engine, id, fit).map(Arc::new))
     }
 
     /// Present an already finished Native GPU Fit frame on the shared device.
@@ -782,10 +804,11 @@ impl Hybrid {
 
     pub(super) fn native_sharpened_fit(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        extent: (u32, u32), present_texture: bool, input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
+        extent: (u32, u32), present_texture: bool, recycler: &mut Recycler,
+        input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         self.present_texture = present_texture && crate::library_viewport::has_shared_device();
-        let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, input);
+        let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, recycler, input);
         self.present_texture = false;
         if let Ok(frame) = &mut result {
             frame.info.path = RenderPath::Native;
@@ -795,7 +818,8 @@ impl Hybrid {
 
     fn render_sharpened_fit_from(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        start: Instant, (w, h): (u32, u32), input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
+        start: Instant, (w, h): (u32, u32), recycler: &mut Recycler,
+        input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         let edit = sharpen::Edit::new(state);
         let grade = edit.grade(state);
@@ -821,7 +845,9 @@ impl Hybrid {
             self.finish_gpu_frame(q, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)), Some((edit, scale)))?
         } else {
             let sharpen_started = Instant::now();
-            let image = edit.develop(&source, scale, grade);
+            // The window has taken the previous frame while the pipeline ran.
+            recycler.reclaim();
+            let image = edit.develop_into(&source, scale, grade, recycler.plane());
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
                 eprintln!(
                     "lx-app gap sharpen {}x{} {:.2} ms",
@@ -830,7 +856,7 @@ impl Hybrid {
                     sharpen_started.elapsed().as_secs_f64() * 1e3
                 );
             }
-            let encoded = encode_frame(&image, lut);
+            let encoded = encode_frame_into(&image, lut, recycler.pixels(image.w, image.h));
             let photo = PhotoFrame::sharpened(source, grade, edit, scale);
             let _ = photo.linear.set(Arc::new(image));
             Frame {

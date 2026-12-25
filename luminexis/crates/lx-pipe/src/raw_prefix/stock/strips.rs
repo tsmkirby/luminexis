@@ -141,9 +141,9 @@ pub(super) fn run_points(
                 }));
             }
             "sigmoid" => {
-                let data = sigmoid::commit_params(&sigmoid_params(&state.params)?);
+                let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&state.params)?));
                 stages.push(Box::new(move |src, dst| {
-                    sigmoid::process(&data, src, src.len() / 4, dst);
+                    map_tone(src, dst);
                     Ok(())
                 }));
             }
@@ -191,6 +191,7 @@ pub(super) fn render_default(
     spare: &mut Vec<Vec<f32>>,
     exposure: Option<&lx_op_exposure::Data>,
 ) -> Result<Option<Arc<ImageF32>>, String> {
+    use lx_op_colorbalancergb as balance;
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| id.operation != "colorin") {
         let state = history.effective(id).map_err(|e| e.to_string())?;
@@ -198,8 +199,14 @@ pub(super) fn render_default(
         enabled.push((id, state));
         if id.operation == "colorout" { break; }
     }
-    let [(input, profile), (mix, _), (tone, params), (out, _)] = enabled.as_slice() else {
+    let [(input, profile), (mix, _), between @ .., (tone, params), (out, _)] = enabled.as_slice() else {
         return Ok(None);
+    };
+    // Contrast and Saturation add one more point stage to the default chain.
+    let grade = match between {
+        [] => None,
+        [(id, state)] if id.operation == "colorbalancergb" => Some((id, state)),
+        _ => return Ok(None),
     };
     if input.operation != "colorin" || mix.operation != "channelmixerrgb"
         || tone.operation != "sigmoid" || out.operation != "colorout"
@@ -213,7 +220,12 @@ pub(super) fn render_default(
     let (settings, context, profiles) =
         super::super::color::commit_channel_context(source, history, mix)?;
     let piece = mixer::commit_params(&settings, &context);
-    let sigmoid = sigmoid::commit_params(&sigmoid_params(&params.params)?);
+    let working = balance::WorkProfile::linear_rec2020();
+    let committed = grade.map(|(_, state)| -> Result<_, String> {
+        Ok(balance::commit_params(&edit_params::color_balance(&state.params)?, &working))
+    }).transpose()?;
+    let balance = committed.as_ref().map(|committed| balance::strip_processor(committed, &working));
+    let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
     let len = camera.pixels.len();
@@ -222,34 +234,40 @@ pub(super) fn render_default(
     cache.retire_colorin(spare);
     let mut allocate = || super::super::overwrite_buffer(spare, len);
     // A detail or one-shot full render never resumes an intermediate stage.
-    // Keep its three checkpoint planes in worker scratch only.
+    // Keep its checkpoint planes in worker scratch only.
     let transient = cache.window.is_some();
-    let mut checkpoint = || if transient { Vec::new() } else { allocate() };
-    let (mut lab, mut mixed, mut mapped) = (checkpoint(), checkpoint(), checkpoint());
-    let mut output = allocate();
+    // With exposure inside this walk the retained camera picture is a complete
+    // starting point for every edit before the mixer, and one more walk from it
+    // costs less than resuming from a Lab plane. Do not store that plane then.
+    let keep_lab = !transient && exposure.is_none();
+    let mut checkpoint = |keep: bool| if keep { allocate() } else { Vec::new() };
+    let mut mixed = checkpoint(!transient);
+    let mut graded = checkpoint(!transient && balance.is_some());
+    let mut mapped = checkpoint(!transient);
+    let mut lab = checkpoint(keep_lab);
+    let mut output = checkpoint(true);
     if std::env::var_os("LX_PIPE_MEMORY").is_some() {
         eprintln!("lx-memory stock camera={} checkpoints={} output={} transient={transient}",
-            camera.pixels.len() * 4, (lab.len() + mixed.len() + mapped.len()) * 4, output.len() * 4);
+            camera.pixels.len() * 4, (lab.len() + mixed.len() + graded.len() + mapped.len()) * 4, output.len() * 4);
     }
     // 16 KiB per plane. Each operation receives a complete strip small
     // enough to stay on its current worker in the ported kernels.
-    let mut inputs = lab.chunks_mut(LANES).zip(mixed.chunks_mut(LANES)).zip(mapped.chunks_mut(LANES));
+    let mut kept = [&mut lab, &mut mixed, &mut graded, &mut mapped].map(|plane| plane.chunks_mut(LANES));
     let mut strips: Vec<_> = camera.pixels.chunks(LANES).zip(output.chunks_mut(LANES))
-        .map(|(src, dst)| (src, dst, inputs.next())).collect();
+        .map(|(src, dst)| (src, dst, kept.each_mut().map(|chunks| chunks.next()))).collect();
     let error = std::sync::OnceLock::new();
     let timings = StripTimes::enabled();
     let cancelled = crate::cancel::strip_cancelled();
     lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
         let mut scratch = [0.0; LANES];
-        let mut local = if transient { vec![0.0; 3 * LANES] } else { Vec::new() };
+        let mut local = vec![0.0; 4 * LANES];
         for (src, dst, saved) in batch {
-            let (lab, rgb, tone) = if let Some(((lab, rgb), tone)) = saved {
-                (&mut **lab, &mut **rgb, &mut **tone)
-            } else {
-                let (lab, rest) = local.split_at_mut(src.len());
-                let (rgb, tone) = rest.split_at_mut(src.len());
-                (lab, rgb, &mut tone[..src.len()])
-            };
+            // A stage without a checkpoint writes to the worker's own strip.
+            let mut own = local.chunks_exact_mut(LANES);
+            let [lab, rgb, graded, tone] = saved.each_mut().map(|plane| match plane {
+                Some(plane) => &mut **plane,
+                None => &mut own.next().expect("one strip per stage")[..src.len()],
+            });
             if cancelled() || error.get().is_some() { return; }
             let temp = &mut scratch[..src.len()];
             let mut stamp = timings.as_ref().map(|_| Instant::now());
@@ -272,7 +290,14 @@ pub(super) fn render_default(
                 return;
             }
             mark(&mut stamp, &timings, 3);
-            sigmoid::process(&sigmoid, rgb, src.len() / 4, tone);
+            let toned = if let Some(balance) = &balance {
+                balance(rgb, graded);
+                mark(&mut stamp, &timings, 4);
+                &*graded
+            } else {
+                &*rgb
+            };
+            map_tone(toned, tone);
             mark(&mut stamp, &timings, 5);
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, temp);
             mark(&mut stamp, &timings, 6);
@@ -292,8 +317,16 @@ pub(super) fn render_default(
     if transient { return Ok(Some(image)); }
     let mix_key = super::super::cache::stage_hash(history, fit, mix)?;
     let tone_key = super::super::cache::stage_hash(history, fit, tone)?;
-    cache.store_colorin_shared(history, fit, Arc::new(lab), w, h, true, roi)?;
+    let grade_key = grade.map(|(id, _)| super::super::cache::stage_hash(history, fit, id)).transpose()?;
+    if keep_lab {
+        cache.store_colorin_shared(history, fit, Arc::new(lab), w, h, true, roi)?;
+    } else {
+        cache.restart_from_camera();
+    }
     cache.store_stage_shared(mix_key, Arc::new(mixed), w, h, false, roi);
+    if let Some(key) = grade_key {
+        cache.store_stage_shared(key, Arc::new(graded), w, h, false, roi);
+    }
     cache.store_stage_shared(tone_key, Arc::new(mapped), w, h, false, roi);
     cache.store_stock_shared(history, fit, Arc::clone(&image))?;
     if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
@@ -332,7 +365,7 @@ pub(super) fn render_balance(
     let profile = balance::WorkProfile::linear_rec2020();
     let committed = balance::commit_params(&edit_params::color_balance(&controls.params)?, &profile);
     let process = balance::strip_processor(&committed, &profile);
-    let sigmoid = sigmoid::commit_params(&sigmoid_params(&params.params)?);
+    let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
     let mut allocate = || super::super::overwrite_buffer(spare, frame.pixels.len());
@@ -350,7 +383,7 @@ pub(super) fn render_balance(
             let mut stamp = timings.as_ref().map(|_| Instant::now());
             process(src, rgb);
             mark(&mut stamp, &timings, 4);
-            sigmoid::process(&sigmoid, rgb, src.len() / 4, tone);
+            map_tone(rgb, tone);
             mark(&mut stamp, &timings, 5);
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, temp);
             mark(&mut stamp, &timings, 6);

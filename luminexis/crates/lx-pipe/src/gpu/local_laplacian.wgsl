@@ -67,7 +67,9 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>,
     let h = params.image.y;
     if x >= w || id.y >= params.band.y || y >= h || layer >= 7u { return; }
     var l = mul(source[y * params.image.z + x].x, 0.01);
-    if layer != 0u { l = remap(l, gamma(layer - 1u), x < (w & ~3u)); }
+    // The one-layer route names its layer here. The seven-layer route starts at 0.
+    let level = layer + u32(params.gains.z);
+    if level != 0u { l = remap(l, gamma(level - 1u), x < (w & ~3u)); }
     plane[(layer * h + y) * w + x] = l;
 }
 
@@ -166,16 +168,30 @@ fn expand(x: u32, y: u32, layer: u32) -> f32 {
     return mul(add(corners2, add(corners1, center)), 4.0 / 256.0);
 }
 
+// The upper of the two remap centres around a lightness.
+fn upper_gamma(v: f32) -> u32 {
+    if v >= gamma(4u) { return 5u; }
+    if v >= gamma(3u) { return 4u; }
+    if v >= gamma(2u) { return 3u; }
+    if v >= gamma(1u) { return 2u; }
+    return 1u;
+}
+
+// Weight of the upper centre.
+fn gamma_weight(v: f32, hi: u32) -> f32 {
+    let lo = hi - 1u;
+    let delta = sub(v, gamma(lo));
+    let gap = sub(gamma(hi), gamma(lo));
+    let q = div(delta, gap);
+    return clamp(pin(fma(div(1.0, gap), pin(fma(-gap, q, delta)), q)), 0.0, 1.0);
+}
+
 fn collapse(x: u32, y: u32, pad: u32) -> f32 {
     let fw = params.shape.x;
     let fh = params.shape.y;
     let idx = y * fw + x;
     let v = fine[idx];
-    var hi = 1u;
-    if v >= gamma(4u) { hi = 5u; }
-    else if v >= gamma(3u) { hi = 4u; }
-    else if v >= gamma(2u) { hi = 3u; }
-    else if v >= gamma(1u) { hi = 2u; }
+    let hi = upper_gamma(v);
     let lo = hi - 1u;
     let wx = clamp(x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
     let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
@@ -183,10 +199,7 @@ fn collapse(x: u32, y: u32, pad: u32) -> f32 {
     let f1 = fine[(hi + 1u) * fw * fh + idx];
     let l0 = sub(f0, expand(wx, wy, lo + 1u));
     let l1 = sub(f1, expand(wx, wy, hi + 1u));
-    let delta = sub(v, gamma(lo));
-    let gap = sub(gamma(hi), gamma(lo));
-    let q = div(delta, gap);
-    let a = clamp(pin(fma(div(1.0, gap), pin(fma(-gap, q, delta)), q)), 0.0, 1.0);
+    let a = gamma_weight(v, hi);
     return add(add(expand(wx, wy, 0u), mul(l0, sub(1.0, a))), mul(l1, a));
 }
 
@@ -207,4 +220,60 @@ fn collapse_lab(@builtin(global_invocation_id) id: vec3<u32>,
     if id.x >= params.image.x || id.y >= params.band.y || y >= params.image.y { return; }
     let i = y * params.image.z + id.x;
     output[i] = vec4<f32>(mul(100.0, collapse(id.x, y, params.image.w)), source[i].yzw);
+}
+
+// One-layer route for large pictures. It holds a single remap pyramid at a time
+// and keeps the two products that collapse() needs, so the sum below runs in
+// the same order. Bindings: fine is the original level, coarse the remapped
+// level, reconstruction the next coarser remapped level.
+@compute @workgroup_size(16, 16)
+fn remap_terms(@builtin(global_invocation_id) id: vec3<u32>,
+               @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
+    let y = params.band.x + id.y;
+    let fw = params.shape.x;
+    let fh = params.shape.y;
+    if id.x >= fw || id.y >= params.band.y || y >= fh { return; }
+    let idx = y * fw + id.x;
+    let v = fine[idx];
+    let hi = upper_gamma(v);
+    let center = u32(params.gains.z) - 1u;
+    if center != hi && center + 1u != hi { return; }
+    let pad = params.band.w;
+    let wx = clamp(id.x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
+    let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
+    let l = sub(coarse[idx], expand(wx, wy, 0u));
+    let a = gamma_weight(v, hi);
+    if center == hi { plane[fw * fh + idx] = mul(l, a); }
+    else { plane[idx] = mul(l, sub(1.0, a)); }
+}
+
+// Here coarse holds the two products and reconstruction the level below.
+fn sum_terms(x: u32, y: u32) -> f32 {
+    let fw = params.shape.x;
+    let fh = params.shape.y;
+    let pad = params.band.w;
+    let wx = clamp(x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
+    let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
+    let idx = y * fw + x;
+    return add(add(expand(wx, wy, 0u), coarse[idx]), coarse[fw * fh + idx]);
+}
+
+@compute @workgroup_size(16, 16)
+fn sum_plane(@builtin(global_invocation_id) id: vec3<u32>,
+             @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
+    let y = params.band.x + id.y;
+    if id.x >= params.shape.x || id.y >= params.band.y || y >= params.shape.y { return; }
+    plane[y * params.shape.x + id.x] = sum_terms(id.x, y);
+}
+
+@compute @workgroup_size(16, 16)
+fn sum_lab(@builtin(global_invocation_id) id: vec3<u32>,
+           @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
+    let y = params.band.x + id.y;
+    if id.x >= params.image.x || id.y >= params.band.y || y >= params.image.y { return; }
+    let i = y * params.image.z + id.x;
+    output[i] = vec4<f32>(mul(100.0, sum_terms(id.x, y)), source[i].yzw);
 }

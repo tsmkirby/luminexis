@@ -7,6 +7,10 @@ use crate::gpu::pipe::stages::run::bind_at;
 const ATROUS: &str = include_str!("../atrous.wgsl");
 const HAZE: &str = include_str!("../hazeremoval.wgsl");
 
+/// Above this side length the filters use less memory and shorter submissions,
+/// at the price of a wavelet cache. The arithmetic is the same.
+const LARGE_SIDE: u32 = 8192;
+
 #[derive(Default)]
 pub(super) struct Kernels {
     atrous: Option<[StagePipe; 2]>,
@@ -317,6 +321,11 @@ impl GpuPipe {
 
         let sharpness: Vec<_> = bands.iter().map(|band| band.sharpness.to_bits()).collect();
         let groups = [width.div_ceil(8), height.div_ceil(8)];
+        if width.max(height) > LARGE_SIDE {
+            return self.develop_atrous_large(
+                input, &bands, extent, bytes, [&decompose, &accumulate, &finish],
+            );
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let cache_hit = self.presence.inputs.wavelets.as_ref().is_some_and(|cache| {
             extent == cache.extent
@@ -416,6 +425,78 @@ impl GpuPipe {
             self.recycle_presence_buffer(scratch);
         }
         self.pool.recycle(output, bytes, IMAGE);
+        result
+    }
+
+    /// [`Self::develop_atrous`] for a large picture. Each band is added to the
+    /// output as soon as it exists, so a single detail plane serves all bands:
+    /// four planes in total instead of one more per band. The bands still add up
+    /// in the same order. Every band is its own submission.
+    fn develop_atrous_large(
+        &mut self,
+        input: &[f32],
+        bands: &[lx_op_atrous::Band],
+        extent: [u32; 2],
+        bytes: u64,
+        [decompose, accumulate, finish]: [&StagePipe; 3],
+    ) -> Result<Vec<f32>, GpuError> {
+        if let Some(old) = self.presence.inputs.wavelets.take() {
+            self.recycle_wavelets(old);
+        }
+        let device = self.core.device.clone();
+        let groups = extent.map(|n| n.div_ceil(8));
+        let mut src = self.pooled("Texture input", bytes);
+        let mut dst = self.pooled("Texture coarse", bytes);
+        let detail = self.pooled("Texture detail", bytes);
+        let output = self.pooled("Texture output", bytes);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
+        for (i, band) in bands.iter().enumerate() {
+            let uniform = param_buffer(&device, "Texture band", size_of::<AtrousParams>() as u64);
+            self.core.queue.write_buffer(
+                &uniform,
+                0,
+                bytemuck::bytes_of(&AtrousParams {
+                    extent,
+                    step: 1 << i,
+                    sharpness: band.sharpness,
+                    threshold: band.threshold,
+                    boost: band.boost,
+                }),
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            if i == 0 {
+                encoder.clear_buffer(&output, 0, Some(bytes));
+            }
+            encode(
+                &mut encoder,
+                &device,
+                decompose,
+                &[(0, &src), (1, &dst), (2, &detail), (3, &uniform)],
+                groups,
+            );
+            encode(
+                &mut encoder,
+                &device,
+                accumulate,
+                &[(1, &output), (2, &detail), (3, &uniform)],
+                groups,
+            );
+            std::mem::swap(&mut src, &mut dst);
+            if i + 1 == bands.len() {
+                encode(
+                    &mut encoder,
+                    &device,
+                    finish,
+                    &[(0, &src), (1, &output), (3, &uniform)],
+                    groups,
+                );
+            }
+            self.core.queue.submit([encoder.finish()]);
+        }
+        let result = self.read_presence(&output, bytes);
+        for buffer in [src, dst, detail, output] {
+            self.pool.recycle(buffer, bytes, IMAGE);
+        }
         result
     }
 
@@ -603,7 +684,8 @@ impl GpuPipe {
         let moments_b = self.pooled("Dehaze moments B", moment_bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         let groups = [width.div_ceil(8), height.div_ceil(8)];
-        let mut run = |stage: usize,
+        let run = |encoder: &mut wgpu::CommandEncoder,
+                       stage: usize,
                        src: &wgpu::Buffer,
                        dst: &wgpu::Buffer,
                        extra: Option<&wgpu::Buffer>,
@@ -615,12 +697,12 @@ impl GpuPipe {
                 .write_buffer(&buf, 0, bytemuck::bytes_of(&cfg));
             let mut resources = vec![(0, src), (1, dst), (3, &buf)];
             resources.extend(extra.map(|buffer| (2, buffer)));
-            encode(&mut encoder, &device, &pipes[stage], &resources, shape);
+            encode(encoder, &device, &pipes[stage], &resources, shape);
         };
-        run(0, &image, &a, None, config, groups);
+        run(&mut encoder, 0, &image, &a, None, config, groups);
         for mode in [2, 3, 0, 1] {
             let (src, dst) = if mode & 1 == 0 { (&a, &b) } else { (&b, &a) };
-            run(1, src, dst, None, HazeParams { mode, ..config }, groups);
+            run(&mut encoder, 1, src, dst, None, HazeParams { mode, ..config }, groups);
         }
         let guide = HazeParams {
             radius: guide_radius as u32,
@@ -641,8 +723,9 @@ impl GpuPipe {
                         ..guide
                     };
                     let tile_groups = tile.map(|n| n.div_ceil(8));
-                    run(2, &image, &moments_a, Some(&a), guide, tile_groups);
+                    run(&mut encoder, 2, &image, &moments_a, Some(&a), guide, tile_groups);
                     run(
+                        &mut encoder,
                         3,
                         &moments_a,
                         &moments_b,
@@ -651,6 +734,7 @@ impl GpuPipe {
                         [(tile[1] * 4).div_ceil(64), 1],
                     );
                     run(
+                        &mut encoder,
                         3,
                         &moments_b,
                         &moments_a,
@@ -658,8 +742,9 @@ impl GpuPipe {
                         HazeParams { mode: 3, ..guide },
                         [(tile[0] * 4).div_ceil(64), 1],
                     );
-                    run(4, &moments_a, &moments_b, None, guide, tile_groups);
+                    run(&mut encoder, 4, &moments_a, &moments_b, None, guide, tile_groups);
                     run(
+                        &mut encoder,
                         3,
                         &moments_b,
                         &moments_a,
@@ -668,6 +753,7 @@ impl GpuPipe {
                         [tile[1].div_ceil(64), 1],
                     );
                     run(
+                        &mut encoder,
                         3,
                         &moments_a,
                         &moments_b,
@@ -676,6 +762,7 @@ impl GpuPipe {
                         [tile[0].div_ceil(64), 1],
                     );
                     run(
+                        &mut encoder,
                         5,
                         &image,
                         &b,
@@ -687,10 +774,20 @@ impl GpuPipe {
                         ],
                     );
                 }
+                // Hundreds of tiles in one submission could trip the driver's
+                // time limit. The next row of tiles waits in the same queue.
+                if width.max(height) > LARGE_SIDE {
+                    let done = std::mem::replace(
+                        &mut encoder,
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default()),
+                    );
+                    self.core.queue.submit([done.finish()]);
+                }
             }
         } else {
-            run(2, &image, &moments_a, Some(&a), config, groups);
+            run(&mut encoder, 2, &image, &moments_a, Some(&a), config, groups);
             run(
+                &mut encoder,
                 3,
                 &moments_a,
                 &moments_b,
@@ -699,6 +796,7 @@ impl GpuPipe {
                 [(height * 4).div_ceil(64), 1],
             );
             run(
+                &mut encoder,
                 3,
                 &moments_b,
                 &moments_a,
@@ -706,9 +804,10 @@ impl GpuPipe {
                 HazeParams { mode: 3, ..guide },
                 [(width * 4).div_ceil(64), 1],
             );
-            run(4, &moments_a, &a, None, guide, groups);
-            run(3, &a, &b, None, guide, [height.div_ceil(64), 1]);
+            run(&mut encoder, 4, &moments_a, &a, None, guide, groups);
+            run(&mut encoder, 3, &a, &b, None, guide, [height.div_ceil(64), 1]);
             run(
+                &mut encoder,
                 3,
                 &b,
                 &a,
@@ -716,7 +815,7 @@ impl GpuPipe {
                 HazeParams { mode: 1, ..guide },
                 [width.div_ceil(64), 1],
             );
-            run(5, &image, &b, Some(&a), config, groups);
+            run(&mut encoder, 5, &image, &b, Some(&a), config, groups);
         }
         self.core.queue.submit([encoder.finish()]);
         let output = self.read_presence(&b, bytes);
@@ -738,8 +837,13 @@ impl GpuPipe {
         height: u32,
         planes: u64,
     ) -> Result<u64, GpuError> {
-        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
-        if width == 0 || height == 0 || width.max(height) > 8192 {
+        let limits = self.core.device.limits();
+        let limit = u64::from(limits.max_storage_buffer_binding_size);
+        // Every kernel covers at least eight pixels per group and side.
+        if width == 0
+            || height == 0
+            || width.max(height).div_ceil(8) > limits.max_compute_workgroups_per_dimension
+        {
             return Err(GpuError::Message("unsupported Presence GPU extent".into()));
         }
         let bytes = u64::from(width) * u64::from(height) * 16;
