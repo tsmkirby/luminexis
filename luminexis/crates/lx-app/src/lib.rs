@@ -23,6 +23,7 @@ mod masks;
 mod menu_input;
 pub use menu_input::WinitMenuInput;
 pub mod mixer_auto;
+pub mod auto_wb;
 pub mod photo;
 pub mod print;
 pub mod revision;

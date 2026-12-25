@@ -188,10 +188,16 @@ impl RenderRequest {
             return Err("Photo changed on disk".into());
         }
         let history = catalogue.load_edit_history(self.id, SemanticState::decode_edit)?;
-        let edit = history
+        let mut edit = history
             .steps
             .iter()
-            .find(|step| step.id == history.cursor && step.id > 0);
+            .find(|step| step.id == history.cursor && step.id > 0)
+            .map(|step| step.state.clone());
+        if let Some(state) = edit.as_mut() {
+            if crate::auto_wb::resolve_path(&path, state).unwrap_or(false) {
+                let _ = crate::auto_wb::persist_current(catalogue.store(), self.id, state);
+            }
+        }
         let filename = path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -207,7 +213,7 @@ impl RenderRequest {
             dont_enlarge: false,
             ..Default::default()
         };
-        let (image, _) = render(path, edit.map(|step| &step.state), &settings)?;
+        let (image, _) = render(path, edit.as_ref(), &settings)?;
         self.check()?;
         let rating = if photo.decision.flag == Flag::Reject {
             "Rejected".into()

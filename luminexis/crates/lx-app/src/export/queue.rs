@@ -134,11 +134,19 @@ fn run(
                         return Err("Photo changed on disk".into());
                     }
                     let history = catalogue.load_edit_history(id, SemanticState::decode_edit)?;
-                    let state = history
+                    let mut state = history
                         .steps
                         .into_iter()
                         .find(|step| step.id == history.cursor && step.id > 0)
-                        .map(|step| Box::new(step.state));
+                        .map(|step| step.state);
+                    if let Some(state) = state.as_mut() {
+                        if crate::auto_wb::resolve_path(&path, state).unwrap_or(false) {
+                            if let Some(store) = batch.store.as_ref() {
+                                let _ = crate::auto_wb::persist_current(store, id, state);
+                            }
+                        }
+                    }
+                    let state = state.map(Box::new);
                     (
                         state,
                         Metadata::from_catalogue(catalogue, &photo, &batch.preferences)?,

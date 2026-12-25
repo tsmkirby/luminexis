@@ -130,11 +130,18 @@ impl SemanticState {
                         // The target keeps its own loaded temperature params, so pasting a camera preset and then
                         // returning to As Shot restores this photo's coefficients, not the source photo's.
                         self.copied_wb_base = match &source.wb_preset {
-                            WbPreset::AsShot | WbPreset::Auto => {
-                                let base = source.copied_wb_base.unwrap_or_else(|| {
-                                    source.wb_preset.xy(source.as_shot_xy, source.auto_xy)
-                                });
-                                let target = self.wb_preset.xy(self.as_shot_xy, self.auto_xy);
+                            WbPreset::Auto => {
+                                // Each photo keeps its own Auto outcome. A target that has never
+                                // estimated Auto stays NotEstimated so the first render can fill it.
+                                if previous.wb_preset != WbPreset::Auto {
+                                    self.auto_xy = None;
+                                    self.auto_wb = AutoWb::NotEstimated;
+                                }
+                                None
+                            }
+                            WbPreset::AsShot => {
+                                let base = source.copied_wb_base.unwrap_or(source.as_shot_xy);
+                                let target = self.as_shot_xy;
                                 (base != target).then_some(base)
                             }
                             _ => None,

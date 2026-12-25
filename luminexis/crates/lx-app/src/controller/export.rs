@@ -371,6 +371,9 @@ impl Controller {
     }
 
     fn enqueue_export(&self, view: &ExportState<'_>, previous: bool) -> export::Result<()> {
+        if self.auto_wb_pending() {
+            return Err("Wait for Auto white balance to finish".into());
+        }
         let scope = self.export.borrow().scope;
         let photos = self.export_photos(scope, usize::MAX);
         if photos.is_empty() {

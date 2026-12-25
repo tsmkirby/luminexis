@@ -60,6 +60,8 @@ struct StoredEdit<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temperature_baseline: Option<TemperatureParams>,
     auto_xy: Option<(f64, f64)>,
+    #[serde(default)]
+    auto_wb: AutoWb,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     copied_exposure_base: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +170,7 @@ impl SemanticState {
                     .collect(),
             }),
             auto_xy: self.auto_xy,
+            auto_wb: self.auto_wb,
             temperature_baseline: Some(self.temperature_baseline),
             copied_exposure_base: self.copied_exposure_base,
             copied_wb_base: self.copied_wb_base,
@@ -256,6 +259,7 @@ impl SemanticState {
                 None => WbMenu::default(),
             },
             auto_xy: edit.auto_xy,
+            auto_wb: edit.auto_wb,
             temperature_baseline: edit.temperature_baseline.unwrap_or_default(),
             copied_exposure_base: edit.copied_exposure_base,
             copied_wb_base: edit.copied_wb_base,

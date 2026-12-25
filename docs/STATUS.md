@@ -101,6 +101,14 @@ Not proven: a real window on a real driver reset, Linux and macOS, and a loss th
 Copy Settings, Sync Settings and Auto Sync list 21 settings one by one and open with nothing ticked (P8-41). Paste Previous has no window
 and is unchanged: it copies everything except masks and crop.
 
+White balance Auto estimates the light from the photo (P8-42, GreyCard's method, bit-identical on six cameras). Before, it did nothing.
+The estimate is stored with the edit and made once, when Auto is chosen or first arrives by copying. A nearly black photo, or one without a
+reliable reading, stays at As Shot and the status line says so. Not tested: Auto Sync onto several photos, and printing (Print does not
+render edits yet).
+
+Unexplained: the masked GPU drag test (`masks_fit_gpu`) ended once with an access violation on 24 December, then passed 20 of 20 repeats. The
+test computer has crashed with processor-type errors, but a rare fault of our own is not ruled out.
+
 Fujifilm X-Trans and rotated Fuji sensors render on the GPU in Develop and export (P8-35, P8-39). Pictures are within 1 code at 16 bit of
 the CPU's on six cameras; drags, first zoom, Loupe and export take 0.5 to 0.8 of the time they took. Large X-Trans photos render in bands,
 which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (X-S10, X-T30 III) now open.

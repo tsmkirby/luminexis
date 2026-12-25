@@ -92,6 +92,9 @@ impl Controller {
         if !self.is_loaded() {
             return;
         }
+        if self.auto_wb_pending() {
+            return;
+        }
         self.clear_harmony_preview();
         self.clear_river();
         self.clear_range();

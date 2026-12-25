@@ -215,6 +215,51 @@ impl Catalogue {
         Ok(id)
     }
 
+    /// Rewrite the current step's state in place. Used when Auto is resolved on first render
+    /// and must be stored without adding an undo entry.
+    pub fn replace_current_edit_state(
+        &mut self,
+        id: PhotoId,
+        revision: i64,
+        cursor: i64,
+        state: &[u8],
+    ) -> Result<()> {
+        self.require_writable()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old: i64 = tx
+            .query_row(
+                "SELECT COALESCE((SELECT revision FROM edit_heads WHERE photo_id=p.id),0)
+             FROM photos p WHERE p.id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or("Photo was removed before the edit could be saved")?;
+        if revision != old {
+            return Err("Edit history changed in another session. Reopen the photo to load the saved history.".into());
+        }
+        let (parent, label, timestamp_us): (Option<i64>, String, i64) = tx.query_row(
+            "SELECT parent,label,timestamp_us FROM edit_steps WHERE photo_id=? AND step=?",
+            params![id, cursor],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let record = EditStep {
+            id: cursor,
+            parent,
+            label,
+            timestamp_us,
+            state,
+        };
+        tx.execute(
+            "UPDATE edit_steps SET state=?, checksum=? WHERE photo_id=? AND step=?",
+            params![state, checksum(&record).as_bytes().as_slice(), id, cursor],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Verify snapshots independently. A malformed step and its descendants
     /// are skipped, while intact branches and their redo choices are retained.
     pub fn load_edit_history<T>(

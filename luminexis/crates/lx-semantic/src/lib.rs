@@ -17,12 +17,25 @@ pub mod defringe;
 pub mod presence;
 pub mod geometry;
 pub mod wb;
+pub mod auto_wb;
 
 pub use command::{Command, Value, parse_command, parse_command_for};
 pub use mixer::{Band, MixerChannel, MixerId};
 pub use rendering::{RenderingCharacter, RenderingParam};
 pub use wb::{CameraWb, WbChoice, WbMenu, WbPreset, WbRow, WbTuning};
 pub use wb::{TEMP_PRESET_AS_SHOT, TEMP_PRESET_D65};
+
+/// Stored Auto white-balance outcome for one photo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AutoWb {
+    /// Auto has not been estimated for this photo.
+    #[default]
+    NotEstimated,
+    /// An illuminant was estimated and stored in `auto_xy`.
+    Estimated,
+    /// The frame could not name a reliable light; Auto stays at As Shot.
+    FellBack,
+}
 use std::collections::BTreeMap;
 
 /// 3 adds the Color Mixer. Basic and Rendering transfers are unchanged from version 2.
@@ -339,6 +352,8 @@ pub struct SemanticState {
     pub wb_menu: WbMenu,
     /// Estimate supplied by an analysis step for the Auto preset; `None` makes Auto behave like As Shot.
     pub auto_xy: Option<(f64, f64)>,
+    /// Whether Auto has been estimated for this photo. Fallback is remembered so opening does not try again.
+    pub auto_wb: AutoWb,
     /// Loaded native values; semantic neutral = these (decisions 4 and 6).
     pub baseline: Baseline,
     copied_exposure_base: Option<f64>,
@@ -357,7 +372,7 @@ impl Default for SemanticState {
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850),
             daylight_gains: [1.0; 4], temperature_baseline: TemperatureParams::default(),
-            wb_menu: WbMenu::default(), auto_xy: None,
+            wb_menu: WbMenu::default(), auto_xy: None, auto_wb: AutoWb::NotEstimated,
             baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, version: 0,
         }
     }
@@ -468,6 +483,47 @@ impl SemanticState {
         if self.wb_preset != p || self.copied_wb_base.is_some() {
             self.wb_preset = p;
             self.copied_wb_base = None;
+            self.version += 1;
+        }
+    }
+
+    /// True when Auto is selected and this photo has never recorded an estimate or a fallback.
+    pub fn needs_auto_estimate(&self) -> bool {
+        self.wb_preset == WbPreset::Auto && self.auto_wb == AutoWb::NotEstimated
+    }
+
+    /// Store the Auto illuminant. `None` makes Auto behave like As Shot.
+    pub fn set_auto_xy(&mut self, xy: Option<(f64, f64)>) {
+        let outcome = if xy.is_some() { AutoWb::Estimated } else { AutoWb::NotEstimated };
+        if self.auto_xy != xy || self.auto_wb != outcome {
+            self.auto_xy = xy;
+            self.auto_wb = outcome;
+            self.version += 1;
+        }
+    }
+
+    /// Record a finished Auto estimate, including a remembered fallback to As Shot.
+    pub fn set_auto_outcome(&mut self, xy: Option<(f64, f64)>, fallback: bool) {
+        let outcome = if fallback {
+            AutoWb::FellBack
+        } else if xy.is_some() {
+            AutoWb::Estimated
+        } else {
+            AutoWb::NotEstimated
+        };
+        let xy = if fallback { None } else { xy };
+        if self.auto_xy != xy || self.auto_wb != outcome {
+            self.auto_xy = xy;
+            self.auto_wb = outcome;
+            self.version += 1;
+        }
+    }
+
+    /// Clear any stored Auto outcome so the next Auto choice estimates afresh.
+    pub fn clear_auto_outcome(&mut self) {
+        if self.auto_xy.is_some() || self.auto_wb != AutoWb::NotEstimated {
+            self.auto_xy = None;
+            self.auto_wb = AutoWb::NotEstimated;
             self.version += 1;
         }
     }

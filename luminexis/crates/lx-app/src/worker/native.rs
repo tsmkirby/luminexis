@@ -785,7 +785,10 @@ impl Document {
         let gpu = gpu.filter(|_| crate::library_viewport::check_shared_device().is_ok());
         let baseline = self.baseline.clone();
         // Alt preview is a Develop overlay. Export always writes the image.
-        let exported = state.map(|state| state.clone().with_sharpening_preview(None));
+        let mut exported = state.map(|state| state.clone().with_sharpening_preview(None));
+        if let Some(state) = exported.as_mut() {
+            crate::auto_wb::resolve(&self.source, state);
+        }
         let state = exported.as_ref().unwrap_or(&baseline);
         let masked = self.uses_mask_history(state)?;
         let sharpened = sharpen::Edit::new(state).controls.amount != 0.0;

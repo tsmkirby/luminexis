@@ -27,9 +27,25 @@ mod mixer;
 mod native;
 mod native_gpu;
 pub use mixer::Request as MixerAutoReq;
+pub use crate::auto_wb::AutoWbResult;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
 pub use mask_thumbnails::{MaskThumbnails, Thumbnail as MaskThumbnail};
+
+#[derive(Clone)]
+pub struct AutoWbReq {
+    pub rev: u64,
+    pub photo: u64,
+    pub path: Option<std::path::PathBuf>,
+    pub current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub geometry: lx_semantic::geometry::Edit,
+}
+
+impl AutoWbReq {
+    fn is_current(&self) -> bool {
+        self.rev == self.current.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 pub mod pipeline_probe;
 #[cfg(test)]
 mod native_coverage;
@@ -54,12 +70,18 @@ pub(crate) fn library_thumbnail(
     lx_library::preview_from_linear_rec2020(frame.w, frame.h, &frame.data)
 }
 
+pub(crate) fn open_source(path: &std::path::Path) -> Result<lx_pipe::raw_input::RawSource, String> {
+    native::open_source(path)
+}
+
 pub(crate) fn edited_thumbnail(
     path: &std::path::Path, edge: u32, state: &SemanticState,
 ) -> lx_library::Result<image::RgbaImage> {
     let mut doc = native::Document::open(path)?;
+    let mut resolved = state.clone();
+    crate::auto_wb::resolve(&doc.source, &mut resolved);
     let lut = EncodeLut::new();
-    let frame = doc.frame(state, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
+    let frame = doc.frame(&resolved, RenderReq { rev: 0, full: true }, &lut, (edge, edge))?;
     image::RgbaImage::from_raw(frame.px.0, frame.px.1, frame.pixels.as_bytes().to_vec())
         .ok_or_else(|| "Invalid edited thumbnail".into())
 }
@@ -213,6 +235,7 @@ pub enum Req {
     Variants { rev: u64, states: Vec<SemanticState> },
     Harmony(Box<HarmonySearch>),
     MixerAuto(Box<MixerAutoReq>),
+    AutoWb(Box<AutoWbReq>),
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
@@ -297,6 +320,7 @@ pub enum Msg {
     Amount { rev: u64, amount: i32, result: Result<VerifiedHarmony, String> },
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
     MixerAuto { rev: u64, result: Result<Option<crate::mixer_auto::MixerAutoResult>, String> },
+    AutoWb { rev: u64, photo: u64, result: Result<AutoWbResult, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     Cancelled(Vec<u64>),
@@ -1211,7 +1235,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
                             eprintln!("first load decode={decode_ms:?} gpu_wait={gpu_ready:?}");
                         }
-                        let selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
+                        let mut selected = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.current());
+                        crate::auto_wb::resolve(&doc.source, &mut selected);
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
                         let frame = {
@@ -1355,6 +1380,20 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let result = mixer.solve(&request, [w, h]);
                         if request.is_current() {
                             let _ = tx.send(Msg::MixerAuto { rev: request.rev, result });
+                        }
+                    }
+                }
+                Req::AutoWb(request) => {
+                    if request.is_current() {
+                        let result = match (document.as_ref(), loaded_path.as_ref(), request.path.as_ref()) {
+                            (Some(doc), Some(loaded), Some(path)) if loaded == path => {
+                                Ok(crate::auto_wb::estimate(&doc.source, request.geometry))
+                            }
+                            (Some(_), _, _) => Err("Auto white balance request belongs to another photo".into()),
+                            _ => Err("Open a photo first".into()),
+                        };
+                        if request.is_current() {
+                            let _ = tx.send(Msg::AutoWb { rev: request.rev, photo: request.photo, result });
                         }
                     }
                 }

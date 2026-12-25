@@ -22,6 +22,7 @@ mod defringe;
 mod geometry;
 mod v2;
 mod edit_sync;
+mod auto_wb;
 
 use crate::edit::History;
 use crate::edit_storage::{EditStorage, Event as EditEvent};
@@ -84,6 +85,7 @@ pub struct Controller {
     rendering_rows: Rc<VecModel<RowData>>,
     mixer_rows: Rc<VecModel<RowData>>,
     mixer_auto: mixer_auto::Panel,
+    auto_wb: auto_wb::Panel,
     sharpening_rows: Rc<VecModel<RowData>>,
     defringe_rows: Rc<VecModel<RowData>>,
     sharpening_preview: Cell<Option<lx_semantic::sharpening::Control>>,
@@ -123,6 +125,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.temperature_baseline == b.temperature_baseline
         && a.as_shot_xy == b.as_shot_xy
         && a.auto_xy == b.auto_xy
+        && a.auto_wb == b.auto_wb
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
@@ -298,6 +301,7 @@ impl Controller {
             rendering_rows: rendering_rows.clone(),
             mixer_rows: mixer_rows.clone(),
             mixer_auto: Default::default(),
+            auto_wb: Default::default(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
             sharpening_rows: Rc::new(VecModel::default()),
@@ -536,6 +540,7 @@ impl Controller {
 
     pub fn load(&self, raw: &Path) {
         if self.settings_busy() { return; }
+        self.keep_pending_auto();
         self.clear_river();
         self.clear_range();
         self.close_compare();
@@ -784,7 +789,7 @@ impl Controller {
             i.state.wb_menu.choice(idx).map(|choice| choice.preset.clone())
         };
         let Some(p) = preset else { return };
-        self.edit(|s| s.set_preset(p));
+        self.select_preset(p);
     }
 
     /// Step the preset row. A camera preset with a fine-tune range moves through its values first, exactly as
@@ -879,7 +884,7 @@ impl Controller {
                     CmdOutcome::Applied(describe_sky(channel, &self.inner.borrow().state, &weights))
                 }
                 Command::Preset(p) => {
-                    self.edit(|s| s.set_preset(p.clone()));
+                    self.select_preset(p.clone());
                     CmdOutcome::Applied(format!("White balance: {}", p.label()))
                 }
                 Command::Reset(c) => {
@@ -922,6 +927,11 @@ impl Controller {
     pub fn undo(&self) {
         if self.batch_history(true, false) { return; }
         if !self.is_loaded() { return; }
+        if self.abandon_pending_auto() {
+            self.sync_render(true, Instant::now());
+            self.show_all();
+            return;
+        }
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.undo());
         if let Some(s) = s {
             self.save_history_cursor();
@@ -932,6 +942,7 @@ impl Controller {
     pub fn redo(&self) {
         if self.batch_history(false, false) { return; }
         if !self.is_loaded() { return; }
+        self.abandon_pending_auto();
         let s = self.inner.borrow_mut().history.as_mut().and_then(|h| h.redo());
         if let Some(s) = s {
             self.save_history_cursor();
@@ -945,6 +956,7 @@ impl Controller {
         self.sync_render(true, Instant::now());
         self.show_all();
         self.show_river();
+        self.maybe_request_auto_wb();
     }
 
     fn save_history_cursor(&self) {
@@ -1021,6 +1033,12 @@ impl Controller {
     /// Record one edit, then reuse the displayed or in-flight full-fit render if it matches.
     fn commit_current(&self) {
         if self.settings_busy() { return; }
+        if self.auto_wb_pending() {
+            // The estimate commits this edit together with Auto, as one step.
+            self.sync_render(true, Instant::now());
+            self.show_all();
+            return;
+        }
         let states = self.auto_sync_enabled().then(|| {
             let inner = self.inner.borrow();
             inner.history.as_ref().map(|history| (history.current(), inner.state.clone()))
@@ -1333,6 +1351,7 @@ impl Controller {
                         self.update_fit();
                     }
                     self.recompute_mixer_auto();
+                    self.settle_loaded_auto_wb();
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
                         "loaded path={} prefix_taps={} prefix_uploads={} baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}",
@@ -1364,6 +1383,7 @@ impl Controller {
                 Msg::Amount { rev, amount, result } => self.receive_amount(rev, amount, result),
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
                 Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
+                Msg::AutoWb { rev, photo, result } => self.receive_auto_wb(rev, photo, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(canvas_image(texture, pixels).0); }

@@ -8,7 +8,8 @@
 //!
 //! The scene-referred raw default leaves `temperature` at "as shot to reference" (`temperature.c:1177`) and does
 //! the adaptation in `channelmixerrgb` (`channelmixerrgb.c:3862-3906`), so our own illuminant entries write there.
-//! `AsShot` and `Auto` at Temp = Tint = 0 write nothing at all.
+//! `AsShot` at Temp = Tint = 0 writes nothing. `Auto` writes nothing only while
+//! no estimate is stored; with an estimate it writes that illuminant as custom xy.
 
 use serde::{Deserialize, Serialize};
 

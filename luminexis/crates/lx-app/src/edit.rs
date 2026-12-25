@@ -116,6 +116,11 @@ impl<T: Clone> History<T> {
     pub fn current(&self) -> T {
         (*self.nodes[self.cursor].state).clone()
     }
+
+    /// Replace the current snapshot without adding a history entry.
+    pub fn replace_current(&mut self, state: T) {
+        self.nodes[self.cursor].state = Arc::new(state);
+    }
     pub fn initial(&self) -> T {
         (*self.nodes[0].state).clone()
     }

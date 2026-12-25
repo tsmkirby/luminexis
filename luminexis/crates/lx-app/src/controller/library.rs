@@ -35,14 +35,18 @@ fn edited_thumbnail(
         return Ok(None);
     }
     let history = catalogue.load_edit_history(id, SemanticState::decode_edit)?;
-    let Some(step) = history.steps.into_iter().find(|s| s.id == history.cursor && s.id > 0) else {
+    let Some(step) = history.steps.iter().find(|s| s.id == history.cursor && s.id > 0) else {
         return Ok(None);
     };
     if lx_library::hash_file(&request.file.path)? != request.file.hash {
         return Err("Source changed before rendering the edited thumbnail".into());
     }
+    let mut state = step.state.clone();
+    if crate::auto_wb::resolve_path(&request.file.path, &mut state).unwrap_or(false) {
+        let _ = crate::auto_wb::persist_current(catalogue.store(), id, &state);
+    }
     let image = crate::worker::edited_thumbnail(
-        &request.file.path, request.size.edge(), &step.state,
+        &request.file.path, request.size.edge(), &state,
     )?;
     let size = [image.width(), image.height()];
     let pixels = crate::library_viewport::thumbnail_pixels(image::DynamicImage::ImageRgba8(image.clone()));

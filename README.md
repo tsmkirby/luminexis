@@ -200,7 +200,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   drags and the first zoom to 100% on the graphics card are still too slow. Speed comparisons with darktable are being measured again.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
-  relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on).
+  relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on). White balance **Auto** estimates
+  the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
 - the Develop panels still missing: Tone Curve (its engine is done), a white balance eyedropper, Noise, Lens and
