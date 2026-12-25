@@ -287,6 +287,18 @@ fn legacy_versions_migrate_to_the_captured_v6_layout() {
 }
 
 #[test]
+fn d750_fit_roi_uses_shipped_reciprocal_rounding() {
+    let fit = Roi {
+        x: 0,
+        y: 0,
+        width: 2785,
+        height: 1861,
+        scale: f32::from_bits(0x3eec_6480),
+    };
+    assert_eq!(modify_roi_in(&fit), Roi::new(0, 0, 6031, 4030));
+}
+
+#[test]
 fn roi_and_tiling_follow_the_source() {
     // modify_roi_out resets the origin (DM:496-505).
     let out = Roi { x: 37, y: 41, width: 640, height: 480, scale: 0.5 };
@@ -296,8 +308,8 @@ fn roi_and_tiling_follow_the_source() {
     // (DM:507-521).
     let r = modify_roi_in(&out);
     assert_eq!((r.x, r.y, r.width, r.height, r.scale), (74, 82, 1280, 960, 1.0));
-    let tiny = modify_roi_in(&Roi { x: 0, y: 0, width: 4, height: 4, scale: 1.0 });
-    assert_eq!((tiny.width, tiny.height), (8, 8));
+    let tiny = modify_roi_in(&Roi { x: -1, y: -2, width: 4, height: 4, scale: 1.0 });
+    assert_eq!(tiny, Roi::new(0, 0, 8, 8));
 
     // RCD's tiling budget: 2 f32 planes per pixel on the CPU and border 10 (DM:570-574), the
     // strip height snapped down to a multiple of 2, and `valid_rows = tile_height - 2*border`

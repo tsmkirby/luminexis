@@ -40,6 +40,13 @@ RCD is f32 throughout except indices, extents and CFA addressing. Preserve the i
 
 The outer pipeline uses a separate full-width strip scheduler. `modify_roi_out` resets origin. `modify_roi_in` inverse-scales output coordinates and sizes, truncates to integers, enforces an 8-pixel size floor and requests scale 1 (DM:498–520). `distort_mask` resamples masks (482–496). `_tiling_requirements` (522–639) accounts for in/out, temporary RGBA when indirect, green-equilibration buffer and dual work. RCD budgets 2 f32 planes/pixel CPU and 10 CL with border 10. Capture raises the floor to 6 planes and border 18. Height is rounded down to a multiple of 2 Bayer or 6 X-Trans before subtracting twice the border. DM:733–745 and 823–902 handle impossible strip geometry, clip end rows and stitch. Keep strip offsets CFA-period aligned. Compare separately across the 92-pixel RCD stride and forced outer strip seams.
 
+The shipped `libdemosaic.dll` lowers `modify_roi_in` to one scalar `divss`
+for `1.0f / scale`, then `mulss` and `cvttss2si` for each field. The
+reciprocal must round to binary32 before multiplication. For the D750
+2785 × 1861 Fit request at scale bits `0x3eec6480`, the shipped width
+product is 6031.99951171875 and truncates to 6031. Direct division rounds
+to 6032. CPU and GPU use the same negotiated sensor ROI.
+
 ## 5. OpenCL RCD
 
 `process_rcd_cl` (rcd.c:400–557) launches PPG `border_interpolate`, `ppg_demosaic_green` and `ppg_demosaic_redblue` (demosaic_ppg.cl:759,541,650), with local-memory selection and explicit 32/16 green/red-blue band args. It then reuses output for the RCD interior. Eight width×height f32 buffers hold CFA, V/H, P/Q, two temporary differences and R/G/B. `rcd_populate` normalizes with reciprocal processed maximum. `rcd_step_1` fuses both axis passes with a local halo. Steps 2, 3 and 4.0–4.3 run at half width, storing sparse samples in full-stride buffers. `rcd_write_output` gates on margin 9 and computes `max(0, scaler × rgb)` with a zero fourth lane. No CPU-style 112×112 work tiles are used by these kernels (rcd.c:468–539; `data/kernels/demosaic_rcd.cl:22,39,65,107,120,159,174,190,230` in the parent source tree). Compare CPU and CL at the PPG boundary, odd last columns and the core separately. CL uses `mix` and local halo loads. Hardware compiler options and buffer precision can shift near-tie results.

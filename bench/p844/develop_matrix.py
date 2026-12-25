@@ -173,8 +173,6 @@ def trace_compare(api, directory, dt, lx, log):
     native_full = {int(index): tuple(map(int, size.split("x")))
                    for index, _, size in records("P844_ROUTE", lx)}
     for step, operation, rect in records("P844_TAP", dt):
-        if int(step) == 0:
-            continue
         x, y, w, h, channels = map(int, rect.split(","))
         native = directory / f"lx-{step}-{operation}.f32"
         reference = directory / f"dt-{step}-{operation}.f32"

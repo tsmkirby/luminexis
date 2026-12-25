@@ -310,7 +310,8 @@ def main():
     parser.add_argument("--resume-final", action="store_true", help="reuse completed Final rows")
     parser.add_argument("--resume-round6", action="store_true",
                         help="reuse completed round 6 rows and retry interruptions")
-    parser.add_argument("--trace", action="store_true", help="capture paired GPU stage pixels during one proof")
+    parser.add_argument("--trace", action="store_true",
+                        help="capture stage pixels during proof (native GPU and CPU Fit)")
     parser.add_argument("--backends", default="cpu,gpu")
     parser.add_argument("--windows", default="1080p,1440p,1440p-150,4k,4k-150")
     args = parser.parse_args()

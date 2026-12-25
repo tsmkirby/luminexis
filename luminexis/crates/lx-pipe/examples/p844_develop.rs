@@ -421,6 +421,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if use_window {
             let image = stock.render_window(&source, &history, padded)?;
             std::sync::Arc::new(crop_rgba(&image, [x - px, y - py, width, height])?)
+        } else if metric == "fit" && let Some(trace) = trace {
+            let mut tap_result = Ok(());
+            let image = lx_pipe::raw_prefix::render_stages(
+                &source,
+                &history,
+                Some([bw, bh]),
+                |operation, pixels| {
+                    if tap_result.is_ok() && MODULES.contains(&operation) {
+                        tap_result = fs::write(
+                            trace.with_file_name(format!("lx-{index}-{operation}.f32")),
+                            bytemuck::cast_slice(pixels),
+                        );
+                    }
+                },
+            )?;
+            tap_result?;
+            std::sync::Arc::new(image)
         } else {
             render_stock_cached_shared(&mut stock, &source, &history, Some([bw, bh]))?
         };

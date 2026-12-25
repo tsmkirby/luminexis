@@ -196,7 +196,8 @@ pub fn modify_roi_in(roi_out: &Roi, ctx: &RoiContext) -> RoiIn {
 /// `MAX(16, MIN(ceilf(extent / scale), source))` from `FIN:92-95`.
 #[inline]
 fn ceil_min(extent: i32, scale: f32, source: i32) -> i32 {
-    let requested = (extent as f32 / scale).ceil() as i32;
+    // The shipped module multiplies by one rounded f32 reciprocal; only the origin is divided.
+    let requested = (extent as f32 * (1.0 / scale)).ceil() as i32;
     requested.min(source).max(16)
 }
 
@@ -334,6 +335,14 @@ pub fn plan_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_requested_extent_uses_the_shipped_reciprocal() {
+        let ctx = RoiContext { buf_in_w: 6000, buf_in_h: 6000, process_cl_ready: true };
+        let out = Roi::new(0, 0, 1920, 1920, f32::from_bits(0x3ef5_c28f));
+        let got = modify_roi_in(&out, &ctx).roi;
+        assert_eq!((got.width, got.height), (4001, 4001));
+    }
 
     #[test]
     fn the_dummy_parameter_is_four_bytes() {

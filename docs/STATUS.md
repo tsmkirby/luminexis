@@ -137,6 +137,11 @@ At some sizes up to 485 pixels along the border still differ from the CPU's (col
 reading a few pixels before the edge, while the GPU develops the whole photo. Edits could stop answering on the GPU when a colour grade was the
 only Lab step; fixed, with a test.
 
+At some window sizes Fit read one sensor column too many, because a size was rounded differently from darktable's program; the outer
+edge then differed slightly (D750 in a 4K window, X-T5 in a 1440p window). Fixed on the CPU and GPU (P8-51); the final resize step had the
+same rounding and is corrected too. D750, D850 and X-T5 now match darktable's CPU picture at 1080p, 1440p, 4K and 4K at 150 %. At 4K and
+above, and for the X-T5 at 1440p, darktable's own OpenCL picture differs from its CPU picture in 1 to 490 pixels; ours follows the CPU.
+
 **Open gaps, being worked on before any new module:**
 - X-T5 on the CPU: the Loupe is 8 ms slower than darktable, 100 % view and pan about 2 ms (X-Trans demosaic alone 151 against 138 ms).
 - GPU export memory is above darktable's on Bayer photos (3.3 against 2.7 GB at 24 MP, 5.2 against 4.4 GB at 45 MP).

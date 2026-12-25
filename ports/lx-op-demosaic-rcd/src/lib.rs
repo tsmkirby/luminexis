@@ -527,16 +527,17 @@ pub fn modify_roi_out(roi_in: &Roi) -> Roi {
 
 /// `modify_roi_in` (DM:507-521).
 ///
-/// `roi_out->x / roi_out->scale` is a float division truncated by the implicit conversion to
-/// `int` (`i64` here), and the size floored at 8.
+/// The shipped demosaic module computes one f32 reciprocal and multiplies
+/// each coordinate and extent before truncating. Rounding the reciprocal can
+/// change the sensor extent by a pixel at some Fit scales.
 pub fn modify_roi_in(roi_out: &Roi) -> Roi {
-    let s = roi_out.scale;
-    let tr = |v: i64| -> i64 { (v as f32 / s) as i64 };
+    let inv_scale = 1.0 / roi_out.scale;
+    let unscale = |v: i64| (v as f32 * inv_scale) as i64;
     Roi {
-        x: (roi_out.x as f32 / s) as i64,
-        y: (roi_out.y as f32 / s) as i64,
-        width: tr(roi_out.width).max(8),
-        height: tr(roi_out.height).max(8),
+        x: unscale(roi_out.x).max(0),
+        y: unscale(roi_out.y).max(0),
+        width: unscale(roi_out.width).max(8),
+        height: unscale(roi_out.height).max(8),
         scale: 1.0,
     }
 }
