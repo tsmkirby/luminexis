@@ -62,6 +62,11 @@ impl Wheel {
     }
 }
 
+/// Where the video vectorscope's skin tone line (123 degrees, the line
+/// [`crate::harmony::skin_check`] measures against) falls on the standard wheel.
+/// Skin tones from light to dark spread about 10 degrees to either side.
+pub const SKIN_LINE: f64 = 32.0;
+
 pub(crate) fn saturated_srgb(wheel: f64) -> [f32; 3] {
     let hue = (wheel / 360.0) * 6.0;
     let sector = hue as usize;
@@ -138,4 +143,35 @@ pub fn wheel_name(wheel: f64) -> &'static str {
 pub fn ang_diff(a: f64, b: f64) -> f64 {
     let diff = (a - b + 180.0).rem_euclid(360.0) - 180.0;
     if diff == -180.0 { 180.0 } else { diff }
+}
+
+#[cfg(test)]
+mod skin_line {
+    use super::*;
+
+    fn on_wheel(rgb: [f64; 3]) -> f64 {
+        let [_, a, b] = wheel_srgb_to_oklab(rgb.map(|v| v as f32));
+        oklab_to_wheel(f64::from(hue_deg(a, b)))
+    }
+
+    #[test]
+    fn is_the_vectorscope_skin_line() {
+        let (sin, cos) = 123.0_f64.to_radians().sin_cos();
+        for y in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
+            for amount in [0.03, 0.06, 0.10] {
+                let (r, b) = (y + sin * amount / 0.877, y + cos * amount / 0.492);
+                let hue = on_wheel([r, (y - 0.299 * r - 0.114 * b) / 0.587, b]);
+                assert!((hue - SKIN_LINE).abs() < 1.0, "luma {y}, amount {amount}: {hue}");
+            }
+        }
+    }
+
+    /// ColorChecker dark and light skin, and Monk skin tones 5 to 10.
+    #[test]
+    fn real_skin_tones_fall_near_it() {
+        for rgb in [0x735244, 0xc29682, 0xd7bd96, 0xa07e56, 0x825c43, 0x604134, 0x3a312a, 0x292420] {
+            let hue = on_wheel([16, 8, 0].map(|s| f64::from(rgb >> s & 255) / 255.0));
+            assert!((hue - SKIN_LINE).abs() < 11.0, "{rgb:06x}: {hue}");
+        }
+    }
 }

@@ -35,6 +35,7 @@ It maps them onto darktable's modules underneath. You never need to know that "S
   - each colour band's dot moves up or down for luminance, sideways for hue, and with the mouse wheel for saturation.
 - **The Live wheel** shows the photo's colours as a cloud on a colour wheel.
   - You grade shadows, midtones and highlights by dragging three handles.
+  - A **skin line** marks where well-balanced skin of any tone falls, as a guide when setting white balance.
   - It also suggests colour relationships (complementary, analogous, triadic and more).
   - Each suggestion is previewed on hover and only applied when you choose it.
   - An **Amount** slider (0–200%) sets how strongly a suggestion is applied. The fit is measured from the real render,

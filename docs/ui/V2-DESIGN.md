@@ -79,6 +79,9 @@ The production UI writes canonical semantic state; the engine owns pixel operati
   - **Scrubbing** anywhere along the river previews that state on the photo, with a floating thumbnail; click returns
     to it.
   - The photo roll sits at the river's right end.
+- **Skin line in the Live wheel** (owner, 2026-12-25): a thin radial line in the interface's blue accent colour at 32 degrees, a guide for white balance. It is the
+  video vectorscope's 123 degree skin line moved to this wheel (`lx_chroma::wheel::SKIN_LINE`), the same line the skin check
+  measures against. It never moves, takes no drags and has no label (owner).
 - **Harmony advice in the Live wheel** (owner: the preview was not visible, and the relationships could not be chosen):
   - **Relationship chips:** **Auto** (best fit) plus ChromaScope's six relationships: complementary, analogous,
     split-complementary, triadic, tetradic and square.

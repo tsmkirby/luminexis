@@ -419,6 +419,45 @@ fn verify_synthetic_harmonies(h: &mut Headless) {
 }
 
 #[test]
+/// The skin line runs from the middle of the wheel to its rim at
+/// `lx_chroma::wheel::SKIN_LINE`, and stays there when the white balance moves.
+fn the_live_wheel_shows_the_skin_line() {
+    if test_support::run_isolated() {
+        return;
+    }
+    let data = lx_app::data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    let path = data.join("skin-line-chart.png");
+    synthetic_chart(&path, &[200.0, 230.0]);
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(&path, WAIT).unwrap();
+    let check = |h: &mut Headless, name: &str| {
+        let frame = h.render();
+        if let Some(dir) = std::env::var_os("LX_PANEL_SCREENSHOTS") {
+            capture::write_png(&Path::new(&dir).join(name), &frame).unwrap();
+        }
+        let (x, y) = (h.ui.get_wheel_x() + 122.0, h.ui.get_wheel_y() + 122.0);
+        let light = |degrees: f64, radius: f32| {
+            let (sin, cos) = (degrees.to_radians() as f32).sin_cos();
+            let (px, py) = ((x + radius * sin) as usize, (y - radius * cos) as usize);
+            let p = &frame[(py * lx_app::headless::W as usize + px) * 3..][..3];
+            p.iter().map(|&c| i32::from(c)).sum::<i32>()
+        };
+        // Outside the colour cloud, away from the two grid circles there.
+        for radius in [78.0, 85.0, 92.0] {
+            let line = light(lx_chroma::wheel::SKIN_LINE, radius);
+            let beside = light(lx_chroma::wheel::SKIN_LINE + 6.0, radius).max(light(lx_chroma::wheel::SKIN_LINE - 6.0, radius));
+            assert!(line > beside + 150, "{name}, radius {radius}: {line} against {beside}");
+        }
+    };
+    h.wait(WAIT, |h| h.ctrl.settled() && h.ui.get_wheel_image().size().width > 0).unwrap();
+    check(&mut h, "skin-line-as-shot.png");
+    h.ui.invoke_control_committed(control_index(ControlId::Temp) as i32, 60.0);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    check(&mut h, "skin-line-warmer.png");
+}
+
+#[test]
 #[ignore = "read-only portrait fixture in the adjacent ChromaScope checkout"]
 fn portrait_harmony_preserves_face_skin() {
     if test_support::run_isolated() {

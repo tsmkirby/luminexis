@@ -374,6 +374,15 @@ export component LiveWheel inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 width: 244px; height: 244px;
                 Image { source: root.cloud; image-fit: fill; }
+                // Skin tone line: lx_chroma::wheel::SKIN_LINE. A guide only, so it takes no drags.
+                skin-line := Path {
+                    property <angle> skin: 32deg;
+                    x: 0px; y: 0px; width: 244px; height: 244px;
+                    viewbox-width: 244; viewbox-height: 244;
+                    stroke: Tokens.focus; stroke-width: 1.5px;
+                    MoveTo { x: 122 + 6 * Math.sin(skin-line.skin); y: 122 - 6 * Math.cos(skin-line.skin); }
+                    LineTo { x: 122 + 104 * Math.sin(skin-line.skin); y: 122 - 104 * Math.cos(skin-line.skin); }
+                }
                 for node in root.harmony-sectors: Path {
                     x: 0px; y: 0px; width: 244px; height: 244px;
                     viewbox-width: 244; viewbox-height: 244;
