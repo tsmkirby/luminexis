@@ -1259,6 +1259,11 @@ impl Controller {
         self.refresh_probe();
     }
 
+    /// Whether an answer or a timed step is due, so [`Self::pump`] must run often.
+    pub fn working(&self) -> bool {
+        self.loading_photo() || !self.settled() || self.slideshow.borrow().playing()
+    }
+
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
@@ -1280,8 +1285,8 @@ impl Controller {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
-                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, menu, early_harmony, saved_history, prefetch_full } => {
-                    self.set_loupe_prefetch(prefetch_full);
+                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
+                    self.set_loupe_prefetch(prefetch_full, detail_extent);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
                     {

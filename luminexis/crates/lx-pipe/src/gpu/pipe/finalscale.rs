@@ -254,7 +254,7 @@ impl GpuPipe {
                 self.core
                     .queue
                     .write_buffer(&uniform, 0, bytemuck::cast_slice(&band));
-                let elapsed = self.time_encoder(|this, encoder| {
+                let record = |this: &Self, encoder: &mut wgpu::CommandEncoder| {
                     this.record(
                         encoder,
                         &pipe.pipeline,
@@ -264,7 +264,10 @@ impl GpuPipe {
                         Some(0),
                         Some(1),
                     )
-                });
+                };
+                // Queue order protects the ordinary single dispatch. Long
+                // tap vectors keep one bounded submission in flight.
+                let elapsed = if rows == params[3] { self.submit_prefix(record) } else { self.time_encoder(record) };
                 self.last_twin_time += elapsed;
                 if std::env::var_os("LX_P474_PROFILE").is_some() {
                     eprintln!("finalscale pass {} max taps {}: {:.3} ms", band[5], max_taps, elapsed.as_secs_f64()*1000.0);

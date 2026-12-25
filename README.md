@@ -123,7 +123,9 @@ darktable at its best. Per module, on the GPU:
 | Demosaic (RCD) | 19 ms | 43 ms |
 | Colour equalizer | 88 ms | 297 ms |
 
-These are module timings. Interactive editing in the app is not yet at darktable's speed (see Project status). Every view is a real render at the resolution it is
+And in Develop, a whole render including all steps, on a 45 MP photo in a 1080p window (darktable → LUMINEXIS): opening
+view 161 → 103 ms, Exposure 21 → 6 ms, first 100% view 58 → 18 ms, full-size export 529 → 391 ms on the graphics card;
+265 → 160, 35 → 16, 43 → 23 and 1565 → 634 ms on the processor alone (RTX 4090, i9-13900K). Every view is a real render at the resolution it is
 shown at (the Fit view at screen size, zoom from the full-resolution image), never a stretched or lower-quality proxy. Detailed numbers for every module are in [`docs/STATUS.md`](docs/STATUS.md).
 
 ### Your photos are safe
@@ -194,10 +196,10 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - a fallback to the CPU if the graphics card fails while you are editing.
 
 **In progress:**
-- **Interactive speed in Develop.** The pipeline has been reworked to operate the way darktable's does. Slider drags are
-  about three times faster than before, exports three to four times faster, and most heavy operations need less memory.
-  On the graphics card a slider follows the pointer at up to 125 updates a second in a normal window (RTX 4090). CPU-only slider
-  drags and the first zoom to 100% on the graphics card are still too slow. Speed comparisons with darktable are being measured again.
+- **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS now renders faster than darktable in every
+  Nikon test at 1080p, on the graphics card and on the processor alone. Fujifilm X-Trans on the processor alone is still slightly
+  behind at 100% zoom and in the Loupe, and graphics-card exports of Bayer photos use more memory. 4K windows are being measured.
+  Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on). White balance **Auto** estimates

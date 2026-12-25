@@ -44,6 +44,7 @@ name = "lx-op-colorequal"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
  "serde_json",
 ]
 
@@ -53,6 +54,10 @@ version = "0.1.0"
 dependencies = [
  "rayon",
 ]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

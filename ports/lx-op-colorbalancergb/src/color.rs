@@ -38,29 +38,29 @@ const XYZ_D65_TO_LMS_2006_D65: Mat = [
     [0.0, 0.0, 0.0, 0.0],
 ];
 
-const LMS_2006_D65_TO_XYZ_D65_TRANS: Mat = [
+pub const LMS_2006_D65_TO_XYZ_D65_TRANS: Mat = [
     [1.80794659, 0.61783960, -0.12546960, 0.0],
     [-1.29971660, 0.39595453, 0.20478038, 0.0],
     [0.34785879, -0.04104687, 1.74274183, 0.0],
     [0.0, 0.0, 0.0, 0.0],
 ];
 
-const FILMLIGHT_RGB_TO_LMS_TRANS: Mat = [
+pub const FILMLIGHT_RGB_TO_LMS_TRANS: Mat = [
     [0.95, 0.05, 0.00, 0.0],
     [0.38, 0.62, 0.00, 0.0],
     [0.00, 0.03, 0.97, 0.0],
     [0.0, 0.0, 0.0, 0.0],
 ];
 
-const LMS_TO_FILMLIGHT_RGB_TRANS: Mat = [
+pub const LMS_TO_FILMLIGHT_RGB_TRANS: Mat = [
     [1.08771930, -0.0877193, 0.0, 0.0],
     [-0.66666667, 1.66666667, 0.0, 0.0],
     [0.02061856, -0.05154639, 1.03092784, 0.0],
     [0.0, 0.0, 0.0, 0.0],
 ];
 
-const D65_R: f32 = 0.21902143;
-const D65_G: f32 = 0.54371398;
+pub const D65_R: f32 = 0.21902143;
+pub const D65_G: f32 = 0.54371398;
 
 /// Pipeline RGB (D50 matrix) → LMS, and D65 XYZ → pipeline RGB.
 /// Same products as `process()`: CAT16 then LMS, and `matrix_out * CAT16`.
@@ -283,8 +283,17 @@ fn xyy_to_xyz(xyy: Pix, xy_sum: f32) -> Pix {
     xyz
 }
 
-const UCS_L_STAR_RANGE: f32 = 2.098883786377;
-const UCS_L_STAR_UPPER: f32 = 2.09885;
+pub const UCS_L_STAR_RANGE: f32 = 2.098883786377;
+pub const UCS_L_STAR_UPPER: f32 = 2.09885;
+
+pub const UV_X: Pix = [-0.783941002840055, 0.745273540913283, 0.318707282433486, 0.0];
+pub const UV_Y: Pix = [0.277512987809202, -0.205375866083878, 2.16743692732158, 0.0];
+pub const UV_OFFSETS: Pix = [0.153836578598858, -0.165478376301988, 0.291320554395942, 0.0];
+pub const UV_FACTORS: [f32; 2] = [1.39656225667, 1.4513954287];
+pub const UV_HALF: [f32; 2] = [1.49217352929, 1.52488637914];
+pub const XY_U: Pix = [0.167171472114775, -0.150959086409163, 0.940254742367256, 0.0];
+pub const XY_V: Pix = [0.141299802443708, -0.155185060382272, 1.000000000000000, 0.0];
+pub const XY_OFFSETS: Pix = [-0.00801531300850582, -0.00843312433578007, -0.0256325967652889, 0.0];
 
 #[inline]
 pub fn y_to_dt_ucs_l_star(y: f32) -> f32 {
@@ -299,21 +308,16 @@ pub fn dt_ucs_l_star_to_y(l_star: f32) -> f32 {
 
 #[inline]
 pub fn xyy_to_dt_ucs_uv(xyy: Pix) -> [f32; 2] {
-    const X_FACTORS: Pix = [-0.783941002840055, 0.745273540913283, 0.318707282433486, 0.0];
-    const Y_FACTORS: Pix = [0.277512987809202, -0.205375866083878, 2.16743692732158, 0.0];
-    const OFFSETS: Pix = [0.153836578598858, -0.165478376301988, 0.291320554395942, 0.0];
     let mut uvd = [0.0; 4];
     for c in 0..4 {
-        uvd[c] = X_FACTORS[c] * xyy[0] + Y_FACTORS[c] * xyy[1] + OFFSETS[c];
+        uvd[c] = UV_X[c] * xyy[0] + UV_Y[c] * xyy[1] + UV_OFFSETS[c];
     }
     let div = if uvd[2] >= 0.0 { maxf(FLT_MIN, uvd[2]) } else { minf(-FLT_MIN, uvd[2]) };
     uvd[0] /= div;
     uvd[1] /= div;
-    const FACTORS: [f32; 2] = [1.39656225667, 1.4513954287];
-    const HALF: [f32; 2] = [1.49217352929, 1.52488637914];
     let mut uv_star = [0.0; 2];
     for c in 0..2 {
-        uv_star[c] = FACTORS[c] * uvd[c] / (uvd[c].abs() + HALF[c]);
+        uv_star[c] = UV_FACTORS[c] * uvd[c] / (uvd[c].abs() + UV_HALF[c]);
     }
     [
         -1.124983854323892 * uv_star[0] - 0.980483721769325 * uv_star[1],
@@ -349,18 +353,13 @@ pub fn dt_ucs_jch_to_xyz(jch: Pix, l_white: f32) -> Pix {
         -5.037522385190711 * u_star_prime - 2.504856328185843 * v_star_prime,
         4.760029407436461 * u_star_prime + 2.874012963239247 * v_star_prime,
     ];
-    const FACTORS: [f32; 2] = [1.39656225667, 1.4513954287];
-    const HALF: [f32; 2] = [1.49217352929, 1.52488637914];
     let mut uv = [0.0; 2];
     for c in 0..2 {
-        uv[c] = -HALF[c] * uv_star[c] / (uv_star[c].abs() - FACTORS[c]);
+        uv[c] = -UV_HALF[c] * uv_star[c] / (uv_star[c].abs() - UV_FACTORS[c]);
     }
-    const U_FACTORS: Pix = [0.167171472114775, -0.150959086409163, 0.940254742367256, 0.0];
-    const V_FACTORS: Pix = [0.141299802443708, -0.155185060382272, 1.000000000000000, 0.0];
-    const OFFSETS: Pix = [-0.00801531300850582, -0.00843312433578007, -0.0256325967652889, 0.0];
     let mut xyd = [0.0; 4];
     for c in 0..4 {
-        xyd[c] = U_FACTORS[c] * uv[0] + V_FACTORS[c] * uv[1] + OFFSETS[c];
+        xyd[c] = XY_U[c] * uv[0] + XY_V[c] * uv[1] + XY_OFFSETS[c];
     }
     let div = if xyd[2] >= 0.0 { maxf(FLT_MIN, xyd[2]) } else { minf(-FLT_MIN, xyd[2]) };
     // GIMPLE 6700-6712 sums the numerators before dividing for Z.

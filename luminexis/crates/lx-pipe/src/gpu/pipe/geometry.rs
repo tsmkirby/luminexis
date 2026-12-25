@@ -136,7 +136,7 @@ impl GpuPipe {
             .queue
             .write_buffer(&uniform, 0, bytemuck::cast_slice(&words));
         let group = bind_n(&self.core.device, &pipe.layout, &[src, &dst, &uniform]);
-        self.last_twin_time = self.time_encoder(|this, encoder| {
+        self.last_twin_time = self.submit_prefix(|this, encoder| {
             this.record(
                 encoder,
                 &pipe.pipeline,

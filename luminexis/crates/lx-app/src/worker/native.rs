@@ -110,6 +110,14 @@ impl Document {
         Ok(image)
     }
 
+    // Only the untransformed window path has a known output extent
+    // before a full render. Use the same eligibility checks as develop_view.
+    pub(super) fn initial_detail_extent(&self, state: &SemanticState) -> Option<FitBounds> {
+        (self.source.metadata.orientation <= 0 && detail_region_eligible(state)
+            && raw_prefix::supports_detail_window(&self.source, &self.history))
+            .then(|| self.extent())
+    }
+
     pub(super) fn extent(&self) -> FitBounds {
         let [left, top, right, bottom] = self.source.input.crop;
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
@@ -377,7 +385,9 @@ impl Document {
         gpu: &mut native_gpu::PreparedGpu, photo: Arc<PhotoFrame>, q: RenderReq, start: Instant,
     ) -> Result<Frame, String> {
         crate::library_viewport::check_shared_device()?;
-        gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
+        if !photo.is_resident() {
+            gpu.pipe.ensure_native_display().map_err(|error| error.to_string())?;
+        }
         let texture = gpu.pipe.display_texture().map_err(|error| error.to_string())?;
         crate::library_viewport::check_shared_device()?;
         let resident = photo.is_resident();
@@ -463,48 +473,77 @@ impl Document {
     pub fn develop_view(
         &mut self, mut gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
         view: crate::worker::DetailView,
-    ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> {
+    ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>, Option<slint::wgpu_30::wgpu::Texture>), String> {
         let (fw, fh) = self.extent();
         let visible = view.visible([fw as f32, fh as f32]);
-        let (window, inner) = detail_rects(visible, [fw, fh]);
+        let (window, inner) = if self.source.input.filters == 9 {
+            aligned_detail(visible, [fw, fh], 96, 64, view.loupe.is_some())
+        } else if gpu.is_some() {
+            aligned_detail(visible, [fw, fh], 736, 48, view.loupe.is_some())
+        } else {
+            detail_rects(visible, [fw, fh])
+        };
+        if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
+            eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
+        }
         self.applier.apply_history(&mut self.history, state)?;
         let history = Self::render_history(&self.source, &self.history, state, false)?;
         if !raw_prefix::supports_detail_window(&self.source, &history)
             || window == [0, 0, fw, fh]
         {
-            return Ok((self.develop_full(gpu, state)?, None));
+            return Ok((self.develop_full(gpu, state)?, None, None));
         }
         lx_pipe::cancel::check()?;
         let device = gpu.as_mut().and_then(|gpu| {
-            self.gpu_cache.render_window(&mut gpu.pipe, &self.source, &history, window,
+            self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, window, inner,
                 Self::display_controls(state)).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
         });
         lx_pipe::cancel::check()?;
         if gpu.is_some() { crate::library_viewport::check_shared_device()?; }
-        let image = if let Some(image) = device {
-            Arc::new(image)
-        } else {
-            let stock = self.stock_cache.render_window(&self.source, &history, window)?;
-            let edit = sharpen::Edit::new(state);
-            if edit.active() { Arc::new(edit.develop(&stock, 1.0, edit.grade(state))) } else { stock }
-        };
-        if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
-            return Ok((self.develop_full(gpu, state)?, None));
-        }
         let [x, y, w, h] = inner;
-        let stride = w as usize * 4;
-        let mut data = vec![0.0; stride * h as usize];
-        lx_par::par_bands_mut(&mut data, stride, 4, |y0, rows| {
-            for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
-                let offset = ((y0 + dy + (y - window[1]) as usize) * image.w as usize
-                    + (x - window[0]) as usize) * 4;
-                row.copy_from_slice(&image.data[offset..offset + stride]);
-            }
-        });
         let norm = [x as f32 / fw as f32, y as f32 / fh as f32,
                     w as f32 / fw as f32, h as f32 / fh as f32];
+        let region = Some(DetailRegion { norm, visible, extent: [fw, fh] });
+        if let Some((texture, read)) = device {
+            let source = self.source.clone();
+            let state = state.clone();
+            let photo = PhotoFrame::native_resident(w, h, move || {
+                if crate::library_viewport::check_shared_device().is_ok()
+                    && let Ok(image) = read() { return Arc::new(image); }
+                // Replay the exact published coordinates on loss, even when
+                // the CPU planner would choose a different pan margin.
+                let _guard = lx_pipe::cancel::Generation::default().begin();
+                let mut doc = Self::from_source(source).expect("reopen detail source");
+                let image = doc.full(&state).expect("CPU detail recovery").linear();
+                let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+                for row in y..y+h {
+                    let base = (row as usize * fw as usize + x as usize) * 4;
+                    data.extend_from_slice(&image.data[base..base + w as usize * 4]);
+                }
+                Arc::new(ImageF32 { w, h, channels: 4, data })
+            });
+            return Ok((Arc::new(photo), region, Some(texture)));
+        }
+        let data = {
+            let stock = self.stock_cache.render_window(&self.source, &history, window)?;
+            let edit = sharpen::Edit::new(state);
+            let image = if edit.active() { Arc::new(edit.develop(&stock, 1.0, edit.grade(state))) } else { stock };
+            if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
+                return Ok((self.develop_full(gpu, state)?, None, None));
+            }
+            let stride = w as usize * 4;
+            let mut data = vec![0.0; stride * h as usize];
+            lx_par::par_bands_mut(&mut data, stride, 4, |y0, rows| {
+                for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                    let offset = ((y0 + dy + (y - window[1]) as usize) * image.w as usize
+                        + (x - window[0]) as usize) * 4;
+                    row.copy_from_slice(&image.data[offset..offset + stride]);
+                }
+            });
+            data
+        };
         let photo = PhotoFrame::native(ImageF32 { w, h, channels: 4, data }, None);
-        Ok((Arc::new(photo), Some(DetailRegion { norm, visible, extent: [fw, fh] })))
+        Ok((Arc::new(photo), region, None))
     }
 
     fn try_gpu_export_linear(
@@ -659,7 +698,7 @@ impl Document {
             &mut gpu.pipe, &self.source, &history, bounds, masked, display,
         ) {
             Ok((w, h)) => {
-                let read = gpu.pipe.snapshot_native_linear().map_err(|error| error.to_string())?;
+                let read = gpu.pipe.snapshot_native_for_display().map_err(|error| error.to_string())?;
                 let source = self.source.clone();
                 let state = state.clone();
                 Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
@@ -896,6 +935,35 @@ fn wide_pane_sharpens_at_the_photo_scale() {
     assert_eq!(scale(full, full), 1.0);
 }
 
+// Keep the true CFA, RCD and 32-pixel early-stop phases. At each
+// internal edge protect a complete capture block plus its four taps
+// and the upstream demosaic reach (10 for Bayer, 22 for dual X-Trans).
+fn aligned_detail(visible: [f32; 4], full: [u32; 2], grid: u32, halo: u32, loupe: bool)
+    -> ([u32; 4], [u32; 4])
+{
+    let mut work = [0; 4];
+    let mut inner = [0; 4];
+    for axis in 0..2 {
+        let n = full[axis];
+        let low = (visible[axis] * n as f32).floor().max(0.) as u32;
+        let high = ((visible[axis] + visible[axis + 2]) * n as f32).ceil() as u32;
+        let pad = if loupe { (high - low).div_ceil(4) } else { (high - low).div_ceil(12) };
+        let origin = low.saturating_sub(halo + 2) / grid * grid;
+        let start = low.saturating_sub(pad).max(if origin == 0 { 0 } else { origin + halo });
+        let end = (high + pad).min(n);
+        let mut limit = (end + halo).min(n);
+        if grid == 736 {
+            // Finish the last RCD tile used by a published capture block.
+            limit = ((end + 36).saturating_sub(10).div_ceil(92) * 92 + 20).min(n);
+        }
+        work[axis] = origin;
+        work[axis + 2] = limit - origin;
+        inner[axis] = start;
+        inner[axis + 2] = end - start;
+    }
+    (work, inner)
+}
+
 fn detail_rects(visible: [f32; 4], full: [u32; 2]) -> ([u32; 4], [u32; 4]) {
     // Align the processing origin to both RCD (92) and Richardson-Lucy
     // early-stop blocks (32). Keep a complete RCD tile plus one capture
@@ -928,6 +996,28 @@ fn detail_margin_keeps_both_tile_phases_and_sensor_edges() {
             assert!(work[axis] == 0 || work[axis] + 144 <= inner[axis]);
             let end = work[axis] + work[axis + 2];
             assert!(end == extent || end >= inner[axis] + inner[axis + 2] + 144);
+        }
+    }
+}
+
+#[test]
+fn published_detail_stays_inside_sensor_context() {
+    let extent = [6048, 4024];
+    for (grid, halo) in [(736, 48), (96, 64)] {
+        for loupe in [false, true] {
+            for offset in 0..=90 {
+                let pos = offset as f32 / 100.0;
+                let (work, inner) = aligned_detail([pos, pos, 0.1, 0.1], extent, grid, halo, loupe);
+                for axis in 0..2 {
+                    let end = work[axis] + work[axis + 2];
+                    let published = inner[axis] + inner[axis + 2];
+                    assert_eq!(work[axis] % grid, 0);
+                    assert!(work[axis] == 0 || inner[axis] >= work[axis] + halo);
+                    assert!(end == extent[axis] || end >= published + if grid == 736 { 46 } else { halo });
+                    assert!(inner[axis] <= (pos * extent[axis] as f32).floor() as u32);
+                    assert!(published >= ((pos + 0.1) * extent[axis] as f32).ceil() as u32);
+                }
+            }
         }
     }
 }

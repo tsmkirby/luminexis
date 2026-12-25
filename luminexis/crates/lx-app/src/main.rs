@@ -1,8 +1,9 @@
 use lx_app::controller::Controller;
+use lx_app::pace::{self, Pace};
 use lx_app::{data_dir, default_paths, headless, ImportState, MainWindow, DEFAULT_RAW, MAP_WORKSPACE_LINK};
 use slint::ComponentHandle;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> std::process::ExitCode {
     lx_app::crash::install();
@@ -119,17 +120,26 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
             slint::CloseRequestResponse::HideWindow
         });
     }
-    let timer = slint::Timer::default();
+    let timer = std::rc::Rc::new(slint::Timer::default());
+    let pace = std::rc::Rc::new(std::cell::RefCell::new(Pace::new(Instant::now())));
     {
         let c = ctrl.clone();
+        let pace = pace.clone();
+        let this = std::rc::Rc::downgrade(&timer);
         let weak = ui.as_weak();
-        let mut last_redraw = std::time::Instant::now();
-        timer.start(slint::TimerMode::Repeated, Duration::from_millis(4), move || {
-            c.pump();
+        let mut last_redraw = Instant::now();
+        timer.start(slint::TimerMode::Repeated, pace::ACTIVE, move || {
+            let answered = c.pump();
+            let now = Instant::now();
+            let mut pace = pace.borrow_mut();
+            if answered || c.working() { pace.touch(now); }
+            if let Some(timer) = this.upgrade() && timer.interval() != pace.interval(now) {
+                timer.set_interval(pace.interval(now));
+            }
             // PreventDefault bypasses WinitWindowAdapter::draw, including
             // its pending-redraw reset. Drive the native window directly.
             if last_redraw.elapsed() >= Duration::from_millis(33) {
-                last_redraw = std::time::Instant::now();
+                last_redraw = now;
                 if lx_app::software_present::loss_latched() && let Some(ui) = weak.upgrade() {
                     ui.window().with_winit_window(|window| window.request_redraw());
                 }
@@ -151,6 +161,8 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
     let mut software = lx_app::software_present::SoftwarePaint::default();
     ui.window().on_winit_window_event(move |_, event| {
         let Some(ui) = weak.upgrade() else { return EventResult::Propagate };
+        pace.borrow_mut().touch(Instant::now());
+        if timer.interval() != pace::ACTIVE { timer.set_interval(pace::ACTIVE); }
         if matches!(event, WindowEvent::RedrawRequested) && lx_app::software_present::lost() {
             if let Err(error) = software.present(&ui) {
                 eprintln!("Software presentation failed: {error}");

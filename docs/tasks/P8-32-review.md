@@ -251,3 +251,164 @@ Gated offline release checks exited 0 for cargo check --offline --release --mani
 3. Run both cameras, both engines, cold Fit, 150 zoom cycles and full Export. Collect matching private bytes, working set, dedicated/shared GPU memory and page faults on both products. Correlate LX_PIPE_MEMORY=1 with upload, bands, readback, idle and document switches. Verify sensor bands actually ran, peak <= DT on the same counter, bounded idle retention and successful 45 MP export under the target memory limits.
 4. One benchmark at a time without builds, 32 and unset, verify actual unrestricted DT workers. Repeat all five Fit sizes and all sliders, p50/p95 input to paint, matching enabled modules and hot RAW reuse. Require <=147/163 ms exposure at largest and beat hot DT at smaller sizes. Run R3 same-work rows 34/35, cold GPU <=196/258 ms, first zoom <=102/164-172 ms, Loupe and all four external Export rows. Separately collect LX_PIPE_STAGE_MS=1, LX_RCD_TIMELINE=1 and GPU timings with prefetch absent, pending and complete. Reject any regression on passing rows.
 5. Repeat 10 s 125 Hz sweeps and reversals, report painted fps, longest gap and release equality to a fresh render. Correlate LX_FIT_TIMELINE=1 with paint start/end and queue waits separately from uninstrumented runs. Check no starvation or stale final frame. Destroy the shared device before and during painting with idle, live and committed edits. Require process survival, a visible CPU photo, exact CPU final hash and persisted edits on reopen. Report in-draw failure separately from pre-draw recovery.
+
+## Round 5
+
+A, P and DT use the Round 3 path abbreviations. R4 below is D:/Dev-temp/luminexis/P8-32/measure/r4. These are changes for measurement. No new speed, peak memory or picture verdict is claimed.
+
+### 1. CPU drag and the 3840x2160 accounting
+
+R4 run-drag.ps1:68-71 casts 3/2 to a PowerShell integer. That rounds 1.5 to 2 and selects the largest of three sorted p50s. The raw D750 exposure values were 104.7, 104.4 and 106.3 ms. Their median is 104.7. Use the middle value for three runs and report the two centre values or their mean for even counts. The gap remains.
+
+The first column below reproduces the report's selected run per control. The next two are the median render_ms and median (input_to_image_ms minus render_ms) from the 20 interactive revisions in that run, excluding warm-up and commit. The residual is subtraction of rounded medians, an estimate that includes wait-loop return, animation/layout and software repaint. The last column is the median of three process p50s. All pairs are D750 / D850 milliseconds, calculated from R4 drag/*-3840x2160-cpu-r*.txt.
+
+| Control | Report visible | Render | Queue and handoff | Residual | Median visible |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exposure | 106.3 / 109.5 | 90.3 / 94.1 | 5.6 / 4.9 | 10.4 / 10.5 | 104.7 / 108.4 |
+| Contrast | 144.1 / 147.3 | 127.1 / 131.6 | 5.5 / 5.7 | 11.5 / 10.0 | 140.6 / 145.4 |
+| Saturation | 139.2 / 144.2 | 121.9 / 127.8 | 5.1 / 5.5 | 12.2 / 10.9 | 137.1 / 142.7 |
+| Highlights | 71.8 / 75.8 | 55.8 / 59.2 | 5.2 / 5.0 | 10.8 / 11.6 | 71.1 / 75.4 |
+| Sharpen | 52.9 / 54.9 | 39.3 / 41.5 | 3.5 / 2.8 | 10.1 / 10.6 | 52.3 / 53.3 |
+
+R4 dt-raw/*-3840x2160-r1.log gives exposure 2/3, colorin 8/11, mixer 16/16, sigmoid 15/17, colorout 14/16 and gamma 5/5. Rounded stages total 60/68, whole pipe minus RAW 61/68. No separate sharpen line appears in either log. The comparison retains our full default sharpening. R4 result section 8 says the stage and paint probes were off. There is no defensible individual module subtraction for our side. As a rough bound the cached-stock sharpen row spends 39/41 ms in rendering including conversions, encoding and hash. Exposure adds about 51/53 ms, contrast adds 88/90 ms over that render. The rows use different edits so these differences are estimates.
+
+A worker/hybrid.rs:775-822 obtains the shared stock image, develops it and encodes the result. A worker.rs:663-705 hashes packed bytes. A controller.rs:1497-1538 delivers the image. A headless.rs:155-162,1021-1046 measures through software paint. The new LX_FIT_TIMELINE probe times repaint separately and P raw_prefix/stock/strips.rs:8-31,109-155,212-233 reports summed worker time for both fused walks. P sharpening.rs:73-121 separates RGB to Lab, filtering and Lab to RGB. Worker time overlaps across threads. Use its proportions inside the strip wall time, never add it to stock or to total latency.
+
+* DT iop/exposure.c:557-565 and P raw_prefix.rs:526-549 apply the same affine expression. P raw_prefix/stock.rs:540-551 and stock/strips.rs:33-54,91-151 now run a single unblended exposure in the existing 1024-pixel strip scratch, then reuse that scratch for Lab to working RGB and later RGB to Lab. No extra full exposed frame or separate parallel walk. The thread pool already persists. P raw_prefix/cache.rs:223-229 reclaims the retired colorin allocation only under exclusive ownership. Expect one fewer full-frame store and reload outside cache, about 134 MiB of traffic at 2562x1713 and 356 MiB at 4178x2793, plus fewer fresh pages. Repeated exposures, nontrivial geometry, masks and special Export bias retain ordinary processing.
+* DT common/gaussian.c:530-568 groups symmetric detail taps. ports/lx-op-demosaic-xtrans/src/dual.rs:248-319 keeps that sum tree and scalar edges, with nine checked row windows per eight interior outputs. This presents contiguous lanes to the compiler without assuming AVX. DT iop/sharpen.c:307-352 and iop/demosaicing/capture.c:951,1112 are the blur and iterative references. Our fixed two-iteration ports/lx-op-sharpen/src/capture.rs:765-826 only needs four radius-one blurs. The valid side shrinks 40 to 38 to 36 to 34 to 32. Vertical passes now compute 4920 sites instead of 7056 per complete two-iteration block. The first-iteration stop still examines the same real pixels. No strength, mask or preview change.
+* These savings do not establish 13/14, 27/32, 61/68 or 150/152 ms. In particular the cached sharpen row alone approaches the 4K budget, while balance still performs the perceptual conversions and powers. Further work needs measured per-stage shares, generated code and page-fault counters. No speculative change to transfer functions.
+
+### 2. First GPU zoom
+
+DT develop/develop.c:754-776 determines zoom and viewport before processing. A headless.rs:347-362 requests an off-centre zoom. A ../ui/app.slint:299-328 defers the anchor when the extent is unknown. A controller/loupe.rs:253-286 only applies the 180 ms gate while neither zoom nor Loupe is active. Removing the gate would invite a competing full render. A real duplicate-work path exists when the initial centred region misses the later anchored view. Loupe already knows its pointer. The measured R4 slowdown cannot be attributed entirely to this path without a trace.
+
+A worker.rs:289,1177-1188, controller.rs:1265-1266, controller/loupe.rs:81-85,154,325-333 and worker/native.rs:108-114,450-496 pass the known untransformed extent through load and resolve the pending anchor before selecting the region. The hint does not signal a prefetched frame. P raw_prefix/gpu.rs:232-265, gpu/pipe/native.rs:509-544 and gpu/pipe/mod.rs:2276-2301 read only published rows and trim columns during the mapped copy as in DT develop/tiling.c:2018-2030. Expect to avoid one graph on anchor misses and the intermediate host copy on all GPU windows. Full processing margins and tile phase remain. LX_ADVICE_PROFILE logs the work and published rectangles. Check cold zoom, panning, restored views, split and crop against full-size pixels. Targets remain 102/164 ms with no Loupe regression.
+
+### 3. Continuous GPU drag
+
+R4 dragcont/d850-5760x3240-gpu-sweep.txt records 168 paints, zero dropped stale frames, 59 ms median gap and 79 ms maximum. 22 Hz needs <=45.5 ms average. DT common/opencl.c:1745-1749,2835-2844 separates enqueue from finish. A worker/native.rs:361-380,633-655 formerly converted the same Lab buffer once for the immutable snapshot and again for display. P gpu/pipe/native.rs:438-505,1503-1526 now feeds the snapshot directly to display when both conversions match. Non-Lab display retains its original route. P gpu/pipe/native_lab.rs:237 and geometry.rs:139 use ordered submissions during uninstrumented native walks. Timed probes, explicit readbacks and watchdogs remain. Expect one fewer Lab conversion and temporary RGBA plane on the default live path, plus fewer waits. Neither the attribution of the D850-only regression nor a 14 ms saving is proven. Compare submit, snapshot, hash wait and paint intervals if the gap persists.
+
+### 4. Export without a larger peak
+
+DT develop/tiling.c:2010-2034 copies the valid part of each tile directly or with parallel row copies. P raw_prefix/gpu.rs:202-220 now uses item 2's offset readback directly into the final image. It eliminates the temporary host band and a second copy of every exported row, about 698 MiB of payload on D850. Top and bottom halo rows stay on device. P sharpening.rs:53-71 parallelizes CPU band assembly over disjoint destination rows. Item 1 also reduces capture work during Export. Band heights, overlap, pool policy and codec stay unchanged. Expect less serial memory traffic. Recheck allocator first-touch and all section 3.2 peaks, including 150 cycles. The reductions are predictions until measured.
+
+### 5. RCD
+
+DT iop/demosaicing/rcd.c:194-218,326-355 indexes fixed tile neighbourhoods and shares green taps between colours. The port already rolls the vertical filter and shares these taps. ports/lx-op-demosaic-rcd/src/simd/x86.rs:261-293,536-551,582-695 now checks the complete stencil per group of four Bayer sites, so inlined eight-float gathers have constant offsets inside a bounded window. No new unsafe access, tile change, reciprocal approximation or additional allocation. Expected benefit is fewer hot bounds branches where LLVM previously kept them. R4 did not remeasure RCD. Check disassembly and LX_RCD_TIMELINE before attributing any part of 183/335 versus 113/186 to this change.
+
+### Verification and handoff
+
+Offline release cargo check passed with --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe --tests --bins and separately with --manifest-path ports/<crate>/Cargo.toml --tests for lx-op-sharpen, lx-op-demosaic-xtrans and lx-op-demosaic-rcd. Each invocation acquired and released the shared heavy gate. No tests, app runs, photo reads or benchmarks. Git could not create C:/Dev/LUMINEXIS/.git/worktrees/LUMINEXIS-ourpipe/index.lock (permission denied). Changes remain in the working tree. Five ordered patches in D:/Dev-temp/luminexis/P8-32/measure/r5-1.patch through r5-5.patch preserve the intended commit boundaries, with this review in the last patch.
+
+1. Run the R4 suites offscreen on both render engines and the three port suites, including 1/8 invariance, loss while painting, full versus region, mask blur edges and partial capture blocks. Compare CPU to R4 and GPU to CPU at all sizes, seams and extreme controls. Require <=1e-5 linear or <=1 code16. Include custom profiles, multiple exposures and masks. Hash inputs before and after.
+2. Gate each run, one at a time, 32 workers on both sides. Repeat the four sizes and five controls. Use true medians, report p50/p95 and compare to DT excluding RAW. Separately use LX_FIT_TIMELINE=1 and LX_PIPE_STAGE_MS=1 to isolate conversion, stock, sharpening, hash, handoff and repaint. Verify the exposure-through-colorout path actually ran.
+3. Repeat five fresh first zoom and Loupe processes per camera and engine. Count eligible region requests, fallbacks and prefetch collisions. Repeat 125 Hz sweeps and reversals. Require >22 GPU paints/s on D850 at 5760x3240, maximum gap <=79 ms and final equality after release.
+4. Repeat seven cold JPEG exports and full 16-bit TIFF checks. Compare CPU 1147/2160 ms and GPU D850 2015 ms with R3 and preserve D750 GPU. Compare all ten R4 section 3.2 private peaks and matching working sets. Reject growth. Repeat cold same-work RCD with SIMD and border/setup timings in a separate diagnostic run.
+
+## Round 6
+
+### Scope and evidence
+
+P denotes luminexis/crates/lx-pipe/src, A denotes luminexis/crates/lx-app/src,
+G denotes P/gpu/pipe and O denotes ports. Line numbers refer to this working
+tree. Estimates below describe work removed. No Round 6 timings or pixel
+comparisons were collected here. Opus measured copies of kernels. In particular
+the mixer and ring placeholders in P8-43 are missing data.
+
+Sol's P8-44 comparison in the fairbench worktree showed D750 1080p CPU Fit
+206.579 vs 165.688 ms, a 40.891 ms deficit. Exposure was 27.758 vs 33.980,
+contrast 17.972 vs 27.741, saturation 17.759 vs 28.543 and zoom 33.794
+vs 43.205. Export render was 703.378 vs 849.846 ms. Those are harness totals.
+Keep them separate from input-to-paint latency, CLI wall time and isolated
+kernels. The older darktable zoom references measured different work.
+D850 CPU Fit was 326.180 vs 264.591 ms. The D750 GPU export-render row
+was noisy at 527.599 vs 301.967 ms, with about 5.23 GB dedicated on LX.
+This harness also runs CPU linear colorout after GPU Lab readback
+(examples/p844_develop.rs 387-399). The measured Vulkan vs CPU max linear
+difference was 6.37769699e-6, a pass before these edits.
+
+### Changes and expected effects
+
+All CPU changes target **bit identity**. There is no intentional rounding
+exception. GPU arithmetic changes still require the original linear or 16-bit
+gate. None of the expected savings below should be added together.
+
+| Work | Source and change | Saving to check |
+| --- | --- | --- |
+| C1 | G/cmte.rs 42,458 uses the existing precise SPIR-V path for channelmixerrgb. Remove workgroup atomic rounding barriers on that path, use separate f32 operations with NoContraction and corrected division/sqrt, and retain f64 general powers. Other adapters retain their WGSL path. | Most of the observed 2.5-3.1 ms per warm exposure edit is a candidate. Check actual dispatch and whole paint times, especially dark/near-zero inputs. |
+| C2 | G/capture_sharpen.rs 46,188,306 and P/gpu/capture_sharpen.wgsl 30,347 store only L from USM. Vertical USM and gain share one slot. Capture input and mask response share another in later passes. G/mod.rs 1194,1281 releases on reclaim and resize. | Three 4-byte planes instead of 32 B/pixel with all paths enabled, about 234 MB less scratch at 11.7 MP. Check allocations on consecutive edits, idle retention and band-size transitions. |
+| C4 and region size | A/worker/native.rs 473,941 and A/worker.rs 1366, P/raw_prefix/gpu.rs 254, G/native.rs 533, G/mod.rs 1006. Bound the reusable zoom margin to 1/12 per side, retain 1/4 for Loupe, snap Bayer origins to lcm(92,32), protect a complete capture block, taps and the 10 px sensor boundary, and finish the last required RCD tile. Crop before pointwise Lab conversion. Publish an independent texture and defer linear readback until sampling. Recover the identical rectangle from CPU on loss. | Avoid the measured roughly 6 ms upload and the old staging read plus CPU encode. For a 2365x1282 publication the old float transfer was 48.5 MB. Check texture pixels and pan hit rate alongside smaller work areas. |
+| C5/C6 | O/lx-op-colorin/src/lib.rs 283,299 and P/sharpening.rs 75,114,371 group UCRT cube roots on Windows x64, preserve platform fallback and use 256x128 core tiles with 8 or 16 pixels of context. O/lx-par/src/lib.rs 49 keeps nested loops local inside the parallel tile job and restores state on unwind. The 32-pixel capture blocks and four-column USM tail retain their global phase. | Replace full-frame Lab, mask and USM traffic with per-tile scratch. Opus measured 75.8 to 41.6 ms on a similar 11.7 MP prototype. Our larger halo for wide radii and allocations per tile can reduce that gain. Check default and maximum radius, tiny tails and full export. |
+| C7 partial | O/lx-op-channelmixerrgb/src/lib.rs 50,930,1310 and O/lx-op-sigmoid/src/lib.rs 28,111 use constant transposes, finite exponent-one shortcuts and Windows x64 ordered extrema with first-argument ties. NaNs go to the library. | Up to one mixer and three paper power calls avoided per pixel at unit exponents. Check actual defaults, nonzero skew, nonunit compression, NaNs and signed zero. |
+| C8 | P/raw_prefix.rs 676, P/raw_prefix/bayer.rs 149, P/raw_prefix/stock.rs 408 and A/worker/native.rs 479,941. Admit opposed-highlight, unrotated X-Trans Markesteijn 1/3 and VNG windows. Use a 96 px CFA/capture grid and 64 px guard. CPU Markesteijn expands the mosaic to its 98/88 px tile step and six-site CFA period, then compacts in place before downstream stages. | Replace 40 MP processing with the requested work area plus context. The full-sensor highlight reduction can remain. Compare all CFA phases, true borders and seams. |
+| C11 | O/lx-op-demosaic-xtrans/src/markesteijn.rs 436,470,529. Dispatch the partial row with the other jobs, split rows every 16 tiles and share scratch within a job batch. Complete interior tiles bypass mirror handling and redundant zeroing. Homogeneity counts overwrite the entire consumed rectangle. | Opus attributed 37 ms to the serial tail on its copy. Sol found a 58.073 ms isolated difference. Test widths and heights both divisible and indivisible by each stride to separate tail and interior gains. |
+| C9/C12 | G/rawside.rs 2019, G/mod.rs 871, G/native_lab.rs 153 and G/native.rs 1106,1279. Native intermediate submissions use queue order outside traces/probes. Restore exposure without a global wait. Move owned packed Lab into the frame on a true identity scale. Keep mutable ping separate. | Remove intermediate map/wait cycles and one 16 B/pixel copy when eligible. Expect sub-ms to a few ms per frame. Check device failure, cancellation and timing-enabled runs separately. |
+| C13 | G/rcd.rs 67, G/capture_sharpen.rs 40, G/native.rs 124 and G/gamma.rs 6 add stock sharpening, colorout, gamma and display to existing Develop background compilation. | Move first-use compilation off the critical path where it overlaps opening. Measure cold and warm driver caches, including memory and startup contention. |
+| C14 | P/raw_prefix/cache.rs 313, P/raw_prefix/hash.rs 88 and P/raw_prefix/stock.rs 210. Lazily fold stage keys once per immutable render. Keep the old duplicate-name semantics and all order/form/ROI inputs. | One effective-state walk for ordinary stage lookups. Time key generation separately. No measured ms claim. Check duplicate instances, masks, reordering, undo and live writes. |
+| C16 | O/lx-op-finalscale/src/interp.rs 369,664,707. Cache horizontal results by actual input row for 128 columns, at most 64 slots per worker. Keep the original tap order, signed flush, mask four-lane reduction and final clamp. | Up to about sixfold fewer horizontal sums with Lanczos3, less at band restarts and collisions. The 41 ms CPU Fit gap is the main target. Check tiny and extreme scales, reflected edges, mask and RGBA paths. |
+| Export | P/raw_prefix/gpu.rs 202,485,579 and G/native.rs 585,1726. The original-size Lab route used by A/export/render.rs 211 and examples/p844_develop.rs 381 bypassed the banded linear route. For eligible unmasked images above 16 MP, read only band interiors directly into the final host Lab plane. Keep full-sensor opposed statistics and do no intermediate RGB conversion. Parallelize other large mapped copies. CPU full export benefits from tiles and per-pixel changes, resized export also from the filter cache. | Bound working surfaces to at most 1792 Bayer rows or 1644 X-Trans rows plus the retained sensor. Measure overlap work against saved allocation and copy time. Time decode, render, encode and write separately. No encoder changes. |
+
+### Decisions and remaining work
+
+* Reject C3 as an explanation of Sol's trace. No full frame ran first. Keep the
+  idle policy. No preview or upscaling was added.
+* Reject a retained C10 full-sensor pool for now. A 45 MP RGBA plane would keep
+  another 720 MB live and cannot help the first cold allocation. C15 still
+  needs sensor-band downscale with global filter plans and proven seam parity.
+  Half precision is insufficient. No increase in peak memory is accepted.
+* Defer general C7 vector pow and the colour-balance transcendental replacements.
+  The sampled exponents and FMA hardware do not cover all hosts. Require a
+  runtime-dispatched implementation and bit proof before replacing these calls.
+  No AVX2 requirement was introduced.
+* Keep C9 watchdog waits, diagnostic timing, display fingerprint and the C12
+  copies that protect writable checkpoints. A revision number cannot stand
+  in for a pixel fingerprint. Portrait, transformed, masked, FDC and dual
+  detail still require a full fallback or separate ROI proof.
+* Instant first zoom is unproved. Sol measured 106-113 ms for 3279x1813.
+  The prior 2365x1282 publication alone is 51% of that area, or roughly
+  54-58 ms at the old throughput even before overhead. For a visible area
+  around 1577x855 the analogous optimistic floor is 24-26 ms without
+  context. These are area estimates, not hardware bounds. With mandatory
+  context, fixed costs and painting, one 16.7 ms refresh looks unlikely at
+  that throughput. Measure the new rate before any preview policy decision.
+
+### Compile and comparison status
+
+The heavy gate returned busy during P8-44 measurements. After retrying,
+`cargo check --offline --release --manifest-path luminexis/Cargo.toml -p lx-app -p lx-pipe --tests --bins`
+completed with warnings and exit 0 in 26.16 s. The gate was released.
+The log is D:/Dev-temp/luminexis/P8-32/measure/round6-check.log. Changed
+port libraries compiled as dependencies. No suites, shaders, app, photos,
+darktable or benchmarks were run here. The reused target directory measured
+14,469,637,296 bytes (13.48 GiB). The empty GCC scratch directory was removed.
+
+On the final fairbench read the D750 GPU rows were all noisy, including zoom
+24.718 vs 42.953 ms. That harness figure does not replace the original
+input-to-paint trace. D850 CPU export-render was 1311.434 vs 1564.901 ms.
+CPU Fit remained the repeatable miss for both cameras. D850 GPU and larger
+windows had no final rows yet. All Round 6 runtime verdicts remain open.
+
+### Tester checklist
+
+1. Hash sources before/after. Run all Round 5 suites offscreen, including
+   lx-app under both LX_TEST_RENDER_ENGINE=native and native-vulkan, lx-pipe,
+   lx-library, lx-semantic, lx-par, colorin, channelmixerrgb, sigmoid,
+   demosaic-xtrans and finalscale. Keep 1/8 invariance and P534_ORACLE_DIR.
+   Include fused_tiles_match_whole_frame_at_partial_blocks and
+   published_detail_stays_inside_sensor_context.
+2. Require CPU bit equality to HEAD and GPU <=1e-5 linear or <=1 code16
+   against CPU for D750, D850 and X-T5. Exercise Vulkan precise and fallback,
+   every sharpening output, disabled and maximum controls, Auto WB and masks.
+   Compare complete published textures and lazy linear reads with full crops
+   at centre, four corners, pans across tile boundaries and Loupe edges.
+   Destroy the shared device before sampling, during edits and while painting.
+3. Gate and serialize 32-worker comparisons. Collect p50/p95 at all four
+   window sizes for cold Fit, five sliders, 125 Hz sweeps/reversals, first
+   zoom, pan, Loupe and exports. Record input-to-paint, work/published sizes,
+   CPU fallback, paint gaps and final revision. Separately enable
+   LX_PIPELINE_PROBE_GPU_TIMINGS and LX_PIPELINE_PROBE_STAGE_TIMINGS.
+   Repeat isolated Markesteijn and RCD with identical preallocated inputs.
+4. Repeat cold whole-process JPEG and 16-bit TIFF runs plus resized exports.
+   Compare private commit, working set, mapped and dedicated GPU memory on
+   every prior memory row, 150 zoom cycles and reclaim. Reject any peak
+   increase or passing-row regression. Report noisy rows separately.

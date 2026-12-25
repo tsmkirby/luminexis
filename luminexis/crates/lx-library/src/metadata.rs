@@ -13,6 +13,14 @@ pub trait MetadataReader: Send + Sync {
     fn xmp(&self, _: &Path) -> Result<Option<ImportedXmp>> {
         Ok(None)
     }
+    /// [`Self::read`] for a file whose content is already in memory.
+    fn read_in(&self, path: &Path, _content: &[u8]) -> Result<PhotoMetadata> {
+        self.read(path)
+    }
+    /// [`Self::xmp`] for a file whose content is already in memory.
+    fn xmp_in(&self, path: &Path, _content: &[u8]) -> Result<Option<ImportedXmp>> {
+        self.xmp(path)
+    }
 }
 pub fn supported(path: &Path) -> bool {
     matches!(
@@ -98,7 +106,7 @@ impl Exiv2 {
         if crate::import::is_jpeg(path) && jpeg_without_exif(path)?.is_some() {
             return Ok(None);
         }
-        if let Some(image) = native_preview_image(path, edge, true)? {
+        if let Some(image) = native_preview_image(lx_exiv2::read::previews(path)?, edge, true) {
             return Ok(Some(crate::fit_embedded_preview(
                 orient(image, orientation),
                 edge,
@@ -133,9 +141,23 @@ impl Exiv2 {
         edge: u32,
         scratch_dir: &Path,
     ) -> Result<Option<image::DynamicImage>> {
-        if let Some(image) = native_preview_image(path, edge, false)? {
-            return Ok(Some(image));
+        match native_preview_image(lx_exiv2::read::previews(path)?, edge, false) {
+            Some(image) => Ok(Some(image)),
+            None => self.preview_via_executable(path, edge, scratch_dir),
         }
+    }
+
+    /// The embedded preview of a file whose content is already in memory.
+    pub(crate) fn content_preview(content: &[u8], edge: u32) -> Option<image::DynamicImage> {
+        native_preview_image(lx_exiv2::read::previews_in(content), edge, false)
+    }
+
+    pub(crate) fn preview_via_executable(
+        &self,
+        path: &Path,
+        edge: u32,
+        scratch_dir: &Path,
+    ) -> Result<Option<image::DynamicImage>> {
         let numbers = self.preview_numbers(path, edge, false)?;
         if numbers.is_empty() {
             return Ok(None);
@@ -255,32 +277,30 @@ fn finish_metadata(
     Ok(m)
 }
 
-fn native_preview_image(path: &Path, edge: u32, tiff: bool) -> Result<Option<image::DynamicImage>> {
-    let Some(previews) = lx_exiv2::read::previews(path)? else {
-        return Ok(None);
-    };
-    let mut chosen: Vec<_> = previews
+fn native_preview_image(
+    previews: Option<Vec<lx_exiv2::read::Preview>>,
+    edge: u32,
+    tiff: bool,
+) -> Option<image::DynamicImage> {
+    let mut chosen: Vec<_> = previews?
         .into_iter()
         .filter(|preview| preview.mime == "image/jpeg" || (tiff && preview.mime == "image/tiff"))
         .filter(|preview| !preview.bytes.is_empty())
         .collect();
-    if chosen.is_empty() {
-        return Ok(None);
-    }
     chosen.sort_by_key(|preview| {
         std::cmp::Reverse(u64::from(preview.width) * u64::from(preview.height))
     });
     for preview in chosen {
         if preview.mime == "image/jpeg" {
             if let Ok(image) = decode_jpeg_preview(&preview.bytes, edge) {
-                return Ok(Some(image));
+                return Some(image);
             }
         }
         if let Ok(image) = image::load_from_memory(&preview.bytes) {
-            return Ok(Some(image));
+            return Some(image);
         }
     }
-    Ok(None)
+    None
 }
 
 fn decode_jpeg_preview(bytes: &[u8], edge: u32) -> Result<image::DynamicImage> {
@@ -318,14 +338,36 @@ fn decode_jpeg_preview(bytes: &[u8], edge: u32) -> Result<image::DynamicImage> {
 
 impl MetadataReader for Exiv2 {
     fn xmp(&self, path: &Path) -> Result<Option<ImportedXmp>> {
-        match lx_exiv2::read::xmp_packet(path) {
-            Ok(Some(Some(packet))) => Ok(Some(ImportedXmp::parse(&packet)?)),
-            Ok(Some(None)) => Ok(None),
-            _ => self.xmp_executable(path),
-        }
+        self.xmp_from(path, lx_exiv2::read::xmp_packet(path).ok().flatten())
+    }
+
+    fn xmp_in(&self, path: &Path, content: &[u8]) -> Result<Option<ImportedXmp>> {
+        self.xmp_from(path, lx_exiv2::read::xmp_packet_in(content))
     }
 
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {
+        self.read_with(path, || lx_exiv2::read::scan_tags(path).ok().flatten())
+    }
+
+    fn read_in(&self, path: &Path, content: &[u8]) -> Result<PhotoMetadata> {
+        self.read_with(path, || lx_exiv2::read::scan_tags_in(content))
+    }
+}
+
+impl Exiv2 {
+    fn xmp_from(&self, path: &Path, packet: Option<Option<String>>) -> Result<Option<ImportedXmp>> {
+        match packet {
+            Some(Some(packet)) => Ok(Some(ImportedXmp::parse(&packet)?)),
+            Some(None) => Ok(None),
+            None => self.xmp_executable(path),
+        }
+    }
+
+    fn read_with(
+        &self,
+        path: &Path,
+        scan: impl FnOnce() -> Option<lx_exiv2::read::ScanTags>,
+    ) -> Result<PhotoMetadata> {
         if crate::import::is_jpeg(path) {
             if let Some((width, height)) = jpeg_without_exif(path)? {
                 return Ok(PhotoMetadata {
@@ -336,14 +378,14 @@ impl MetadataReader for Exiv2 {
                 });
             }
         }
-        match lx_exiv2::read::scan_tags(path) {
-            Ok(Some(tags)) => finish_metadata(
+        match scan() {
+            Some(tags) => finish_metadata(
                 path,
                 parse_metadata(tags.as_exiv2_lines().as_bytes()),
                 true,
                 &[],
             ),
-            _ => self.read_executable(path),
+            None => self.read_executable(path),
         }
     }
 }

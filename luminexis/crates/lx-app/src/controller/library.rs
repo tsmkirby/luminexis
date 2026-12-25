@@ -8,7 +8,7 @@ use lx_library::{
 use slint::Color;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Condvar, Mutex,
 };
 
 enum Event {
@@ -23,8 +23,27 @@ enum Event {
 struct Renderer;
 impl ThumbnailRenderer for Renderer {
     fn render(&self, source: &Path, edge: u32) -> lx_library::Result<image::DynamicImage> {
+        // A RAW render uses every core and holds a full photo, unlike the
+        // embedded previews, so only two run at once.
+        static FREE: (Mutex<usize>, Condvar) = (Mutex::new(2), Condvar::new());
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                *FREE.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                FREE.1.notify_one();
+            }
+        }
+        let free = FREE.0.lock().unwrap_or_else(|e| e.into_inner());
+        *FREE.1.wait_while(free, |free| *free == 0).unwrap_or_else(|e| e.into_inner()) -= 1;
+        let _slot = Slot;
         crate::worker::library_thumbnail(source, edge)
     }
+}
+
+/// Embedded previews and cached tiles decode on their own threads. A quarter
+/// of the processor keeps scrolling and Develop responsive.
+fn thumbnail_workers() -> usize {
+    (lx_par::threads() / 4).clamp(2, 8)
 }
 
 fn edited_thumbnail(
@@ -247,30 +266,43 @@ impl LibraryController {
         let store = self.model.catalogue.store().to_owned();
         std::thread::spawn(move || {
             let catalogue = Catalogue::open(&store).ok();
-            let mut visible = Vec::new();
-            let mut targets: HashMap<PathBuf, Vec<_>> = HashMap::new();
-            for (id, epoch, request) in requests.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed)) {
-                if let Some(event) = catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, id, epoch, &request).ok().flatten()) {
-                    let _ = tx.send(event);
-                    continue;
-                }
-                let ids = targets.entry(cache.path_for(&request)).or_default();
-                if ids.is_empty() {
-                    visible.push(request);
-                }
-                ids.push((id, epoch));
-            }
-            let visible = visible.into_iter().take_while(|_| !cancel.load(Ordering::Relaxed));
-            cache.visible_first(visible, [], 2, 4, |result| {
-                if let Ok(thumbnail) = result {
-                    if let Some(catalogue) = &catalogue {
-                        let _ = catalogue.save_signature(&thumbnail);
+            let stop = || cancel.load(Ordering::Relaxed);
+            let show = |requests: Vec<(PhotoId, u64, ThumbnailRequest)>| {
+                let mut visible = Vec::new();
+                let mut targets: HashMap<PathBuf, Vec<_>> = HashMap::new();
+                for (id, epoch, request) in requests {
+                    let ids = targets.entry(cache.path_for(&request)).or_default();
+                    if ids.is_empty() {
+                        visible.push(request);
                     }
-                    let pixels = crate::library_viewport::decode_thumbnail(&thumbnail.path);
-                    let ids = targets.remove(&thumbnail.path).unwrap_or_default();
-                    let _ = tx.send(Event::Thumbnail(thumbnail, pixels, ids));
+                    ids.push((id, epoch));
                 }
+                let visible = visible.into_iter().take_while(|_| !stop());
+                let workers = thumbnail_workers();
+                cache.visible_first(visible, [], workers, 2 * workers, |result| {
+                    if let Ok(thumbnail) = result {
+                        if let Some(catalogue) = &catalogue {
+                            let _ = catalogue.save_signature(&thumbnail);
+                        }
+                        let pixels = crate::library_viewport::decode_thumbnail(&thumbnail.path);
+                        let ids = targets.remove(&thumbnail.path).unwrap_or_default();
+                        let _ = tx.send(Event::Thumbnail(thumbnail, pixels, ids));
+                    }
+                });
+            };
+            // An edited tile is a RAW render, so the quick tiles come first.
+            let (edited, plain): (Vec<_>, Vec<_>) = requests.into_iter().partition(|(id, ..)| {
+                catalogue.as_ref().is_some_and(|cat| cat.is_edited(*id).unwrap_or(false))
             });
+            show(plain);
+            let mut unrendered = Vec::new();
+            for (id, epoch, request) in edited.into_iter().take_while(|_| !stop()) {
+                match catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, id, epoch, &request).ok().flatten()) {
+                    Some(event) => { let _ = tx.send(event); }
+                    None => unrendered.push((id, epoch, request)),
+                }
+            }
+            show(unrendered);
             let _ = tx.send(Event::ThumbnailsDone {
                 ids: requested,
                 cancelled: cancel.load(Ordering::Relaxed),

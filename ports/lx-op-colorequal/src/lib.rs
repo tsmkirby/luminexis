@@ -18,10 +18,13 @@ mod gauss;
 mod lut;
 mod parbuf;
 mod ucs;
+#[cfg(target_arch = "x86_64")]
+mod wide;
 
 pub use ucs::build_gamut_lut;
 
 use crt::{LUT_ELEM, NODES};
+use std::sync::Mutex;
 
 /// Linear Rec.2020 work profile, bit patterns from `ports/fixtures/work_profile_rec2020.json`.
 /// `static` so the address is stable if a later caller keys the gamut cache on pointer identity.
@@ -114,6 +117,9 @@ pub fn commit_single_thread_reference(p: &Params, profile: Option<&Profile>) -> 
     commit(p, profile, ucs::build_gamut_lut_single_thread)
 }
 
+/// The matrix and builder of a gamut table, and the table.
+type GamutTable = (([[u32; 4]; 4], usize), [f32; LUT_ELEM]);
+
 fn commit(
     p: &Params,
     profile: Option<&Profile>,
@@ -149,7 +155,17 @@ fn commit(
 
     if let Some(profile) = profile {
         let input = ucs::mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
-        build_gamut(&input, &mut data.gamut_lut);
+        // The table depends on the profile only, and callers use one profile.
+        static LAST: Mutex<Option<GamutTable>> = Mutex::new(None);
+        let key = (input.map(|row| row.map(f32::to_bits)), build_gamut as usize);
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*last {
+            Some((cached, table)) if *cached == key => data.gamut_lut = *table,
+            _ => {
+                build_gamut(&input, &mut data.gamut_lut);
+                *last = Some((key, data.gamut_lut));
+            }
+        }
         data.lut_inited = true;
     }
     data
@@ -203,29 +219,14 @@ pub fn process(
     let mut b_corrections = vec![0.0f32; npixels];
     let mut lscharr = vec![0.0f32; npixels];
     let mut saturation = vec![0.0f32; npixels];
+    let filtering = data.use_filter && !run_fast;
+    let mut scratch = parbuf::Scratch::new(if filtering { npixels * 4 } else { npixels });
 
-    {
-        let sat_sync = parbuf::SyncBuf::from_mut(&mut saturation);
-        let uv_sync = parbuf::SyncBuf::from_mut(&mut uv);
-        let l_sync = parbuf::SyncBuf::from_mut(&mut lscharr);
-        lx_par::par_index(npixels, 1_024, |k| {
-            let pix = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2]];
-            let xyz = ucs::dot_matrix(pix, &input_m);
-            let xyy = ucs::xyz_to_xyy(xyz);
-            let uv_k = ucs::xyy_to_uv(xyy);
-            // SAFETY: each pixel index is written by one worker.
-            unsafe {
-                *sat_sync.at(k) = ucs::saturation_of(&pix);
-                *uv_sync.at(2 * k) = uv_k[0];
-                *uv_sync.at(2 * k + 1) = uv_k[1];
-                *l_sync.at(k) = ucs::y_to_l(xyy[2]);
-            }
-        });
-    }
-    gauss::mean_blur(&mut saturation, width, height, 1, sat_sigma);
+    enter(input, &input_m, &mut saturation, &mut uv, &mut lscharr);
+    gauss::mean_blur(&mut saturation, &mut scratch, width, height, 1, sat_sigma);
 
-    if data.use_filter && !run_fast {
-        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, &weights);
+    if filtering {
+        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, &weights, &mut scratch);
     }
 
     let scharr_ok = width >= 3 && height >= 3;
@@ -268,8 +269,8 @@ pub fn process(
         });
     }
 
-    if data.use_filter && !run_fast {
-        gauss::mean_blur(&mut lscharr, width, height, 1, scharr_sigma);
+    if filtering {
+        gauss::mean_blur(&mut lscharr, &mut scratch, width, height, 1, scharr_sigma);
         filter::guide(
             &mut uv,
             &mut corrections,
@@ -283,8 +284,11 @@ pub fn process(
             bright_shift,
             sat_shift,
             &weights,
+            &mut scratch,
         );
     }
+
+    drop(scratch);
 
     // The finish stage is pixel independent. Keep its band coordinates global
     // so each output lane indexes the matching full-frame scratch pixel. The
@@ -292,22 +296,128 @@ pub fn process(
     // their neighborhoods must be evaluated with the complete image (or with
     // the corresponding halo if the filter is tiled in the future).
     lx_par::par_bands_mut(output, 4, 1_024, |start, band| {
-      for (local, pixel) in band.chunks_exact_mut(4).enumerate() {
-        let k = start + local;
+        let pixels = band.len() / 4;
+        let corrections = &corrections[2 * start..][..2 * pixels];
+        leave(band, corrections, &b_corrections[start..][..pixels], &data.gamut_lut, white, &output_m, lx_vmath::available());
+    });
+    true
+}
+
+/// Saturation, UV and L* of each pixel.
+fn enter(input: &[f32], matrix: &[[f32; 4]; 4], saturation: &mut [f32], uv: &mut [f32], l: &mut [f32]) {
+    let npixels = saturation.len();
+    let sat_sync = parbuf::SyncBuf::from_mut(saturation);
+    let uv_sync = parbuf::SyncBuf::from_mut(uv);
+    let l_sync = parbuf::SyncBuf::from_mut(l);
+    // Blocks and not single pixels, so that a block can run eight at a time.
+    const BLOCK: usize = 512;
+    lx_par::par_index(npixels.div_ceil(BLOCK), 2, |block| {
+        let start = block * BLOCK;
+        let len = BLOCK.min(npixels - start);
+        // SAFETY: each block of pixels is written by one worker.
+        let (saturation, uv, l) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(sat_sync.ptr().add(start), len),
+                std::slice::from_raw_parts_mut(uv_sync.ptr().add(2 * start), 2 * len),
+                std::slice::from_raw_parts_mut(l_sync.ptr().add(start), len),
+            )
+        };
+        enter_block(&input[4 * start..][..4 * len], matrix, saturation, uv, l, lx_vmath::available());
+    });
+}
+
+fn enter_block(input: &[f32], matrix: &[[f32; 4]; 4], saturation: &mut [f32], uv: &mut [f32], l: &mut [f32], vectors: bool) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `vectors` is only set where they are available.
+    let done = if vectors { unsafe { wide::enter(input, matrix, saturation, uv, l) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = { let _ = vectors; 0 };
+    for k in done..saturation.len() {
+        let pix = [input[k * 4], input[k * 4 + 1], input[k * 4 + 2]];
+        let xyz = ucs::dot_matrix(pix, matrix);
+        let xyy = ucs::xyz_to_xyy(xyz);
+        let uv_k = ucs::xyy_to_uv(xyy);
+        saturation[k] = ucs::saturation_of(&pix);
+        uv[2 * k] = uv_k[0];
+        uv[2 * k + 1] = uv_k[1];
+        l[k] = ucs::y_to_l(xyy[2]);
+    }
+}
+
+/// Apply the corrections to HSB pixels, map them into the gamut and return RGB.
+fn leave(
+    band: &mut [f32], corrections: &[f32], b_corrections: &[f32], gamut: &[f32; LUT_ELEM], white: f32,
+    matrix: &[[f32; 4]; 4], vectors: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `vectors` is only set where they are available.
+    let done = if vectors { unsafe { wide::leave(band, corrections, b_corrections, gamut, white, matrix) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = { let _ = vectors; 0 };
+    for (k, pixel) in band.chunks_exact_mut(4).enumerate().skip(done) {
         let mut hsb = [pixel[0], pixel[1], pixel[2]];
         hsb[0] += corrections[2 * k];
         let sat = hsb[1] * (1.0 + 2.0 * (corrections[2 * k + 1] - 1.0));
         let bri = hsb[2] * (1.0 + 8.0 * b_corrections[k]);
         hsb[1] = if 0.0 > sat { 0.0 } else { sat };
         hsb[2] = if 0.0 > bri { 0.0 } else { bri };
-        ucs::gamut_map(&mut hsb, &data.gamut_lut, white);
+        ucs::gamut_map(&mut hsb, gamut, white);
         let xyz = ucs::hsb_to_xyz(hsb, white);
-        let rgb = ucs::dot_matrix(xyz, &output_m);
+        let rgb = ucs::dot_matrix(xyz, matrix);
         pixel[0] = rgb[0];
         pixel[1] = rgb[1];
         pixel[2] = rgb[2];
-      }
-    });
-    true
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use lx_vmath::testing::{assert_same, Random};
+
+    #[test]
+    fn eight_pixels_match_single_pixels() {
+        if !lx_vmath::available() { return; }
+        const N: usize = 400_003;
+        let mut random = Random::new(45);
+        let profile = Some(&WORK_REC2020);
+        let input_m = ucs::mat_mul(&CAT_D50_TO_D65, &WORK_REC2020.matrix_in);
+        let output_m = ucs::mat_mul(&WORK_REC2020.matrix_out, &CAT_D65_TO_D50);
+        let params = Params {
+            threshold: 0.1, smoothing_hue: 1.0, contrast: 0.0, white_level: 1.0, chroma_size: 1.5, param_size: 1.0,
+            use_filter: 1, saturation: [1.0; NODES], hue: [0.0; NODES], brightness: [1.0; NODES], hue_shift: 0.0,
+        };
+        let data = commit_single_thread_reference(&params, profile);
+        let white = ucs::y_to_l(data.white_level);
+
+        let input = random.pixels(N);
+        let run = |vectors| {
+            let (mut saturation, mut uv, mut l) = (vec![0.0; N], vec![0.0; 2 * N], vec![0.0; N]);
+            enter_block(&input, &input_m, &mut saturation, &mut uv, &mut l, vectors);
+            (0..N).flat_map(|k| [saturation[k], uv[2 * k], uv[2 * k + 1], l[k]]).collect::<Vec<_>>()
+        };
+        let (one, eight) = (run(false), run(true));
+        assert_same(&input, &eight, &one, "enter");
+
+        // HSB pixels of the photo kind, and the arbitrary ones as they are.
+        let mut hsb = random.pixels(N);
+        for (k, pixel) in hsb.chunks_exact_mut(4).enumerate() {
+            if k % 3 > 0 {
+                let l = one[4 * k + 3];
+                let ([h, s, b], _) = ucs::luv_to_hsb(l, white, [one[4 * k + 1], one[4 * k + 2]], true);
+                pixel[..3].copy_from_slice(&[h, s, b]);
+            }
+        }
+        let other = random.pixels(N);
+        let corrections: Vec<f32> = other.chunks_exact(4).enumerate().flat_map(|(k, p)| {
+            if k % 5 == 0 { [p[0], p[1]] } else { [(p[0] - 0.5) * 0.4, 0.5 + p[1]] }
+        }).collect();
+        let brightness: Vec<f32> = other.chunks_exact(4).enumerate()
+            .map(|(k, p)| if k % 5 == 0 { p[2] } else { (p[2] - 0.5) * 0.2 }).collect();
+        let (mut one, mut eight) = (hsb.clone(), hsb.clone());
+        leave(&mut one, &corrections, &brightness, &data.gamut_lut, white, &output_m, false);
+        leave(&mut eight, &corrections, &brightness, &data.gamut_lut, white, &output_m, true);
+        assert_same(&hsb, &eight, &one, "leave");
+    }
 }
 

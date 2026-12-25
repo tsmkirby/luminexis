@@ -215,14 +215,9 @@ pub(super) fn lab_to_working(lab: &[f32]) -> Vec<f32> {
 pub(super) fn lab_to_working_into(lab: &[f32], working: &mut [f32]) {
     let columns: [[f32; 4]; 3] =
         std::array::from_fn(|c| std::array::from_fn(|r| LIN_REC2020.matrix_out[r][c]));
-    lx_par::par_bands_mut(working, 4, 1_024, |i0, band| {
-        for (i, rgb) in band.chunks_exact_mut(4).enumerate() {
-            let src = &lab[(i0 + i) * 4..(i0 + i) * 4 + 4];
-            let pixel = [src[0], src[1], src[2], src[3]];
-            let converted =
-                lx_op_colorout::lab_to_linear_rgb(pixel, &columns[0], &columns[1], &columns[2]);
-            rgb[..3].copy_from_slice(&converted[..3]);
-            rgb[3] = src[3];
-        }
-    });
+    lx_op_colorout::lab_to_linear(&columns, lab, working);
+}
+
+pub(super) fn working_to_lab_into(working: &[f32], lab: &mut [f32]) {
+    lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, working, lab);
 }

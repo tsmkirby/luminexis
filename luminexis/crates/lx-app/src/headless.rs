@@ -398,7 +398,9 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
         }
         wheel_reports.push(format!("{label}: {}", stats(&wheel)));
     }
-    h.ui.invoke_zoom_to(2., stage[0], stage[1]);
+    h.ui.invoke_zoom_to(1., stage[0], stage[1]);
+    h.wait(timeout, |h| h.ui.get_zoom_ready() && (h.ui.get_actual_zoom() - 1.).abs() < 1e-5)?;
+    h.repaint()?;
     h.ui.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
     h.ui.window().dispatch_event(WindowEvent::PointerPressed { position: pos, button: PointerEventButton::Left });
     let mut pan = Vec::new();
@@ -420,7 +422,7 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
     h.wait(timeout, |h| h.ui.get_zoom_ready() && h.ctrl.settled())?;
     h.repaint()?;
     let zoomed_edit = edit.elapsed().as_secs_f64() * 1000.;
-    Ok(format!("{} {}x{} first 100% {:.2} ms; zoomed exposure {:.2} ms; wheel to presented (n=60): {}; pan to presented (n=60): {}\n", raw.display(), h.ui.get_detail_width(), h.ui.get_detail_height(), first, zoomed_edit, wheel_reports.join("; "), stats(&pan)))
+    Ok(format!("{} {}x{} first 100% {:.2} ms; zoomed exposure {:.2} ms; wheel to presented (n=60): {}; pan at 100% to presented (n=60): {}\n", raw.display(), h.ui.get_detail_width(), h.ui.get_detail_height(), first, zoomed_edit, wheel_reports.join("; "), stats(&pan)))
 }
 
 pub fn run_loupe_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
@@ -1047,9 +1049,15 @@ fn drag_visible_samples(
         let t0 = Instant::now();
         apply(h, i);
         h.wait(Duration::from_secs(60), |h| h.ctrl.live_frame_count() > n0)?;
+        let ready = t0.elapsed();
         h.repaint();
-        samples.push(t0.elapsed().as_secs_f64() * 1e3);
+        let visible = t0.elapsed();
+        samples.push(visible.as_secs_f64() * 1e3);
         last = h.ctrl.last_frame_info();
+        if std::env::var_os("LX_FIT_TIMELINE").is_some() {
+            eprintln!("fit-paint sample={i} ready_ms={:.3} paint_ms={:.3} visible_ms={:.3}",
+                ready.as_secs_f64() * 1e3, (visible - ready).as_secs_f64() * 1e3, visible.as_secs_f64() * 1e3);
+        }
     }
     Ok((samples, last))
 }

@@ -19,6 +19,7 @@ pub(super) struct Loupe {
     serial: u64,
     idle_since: Option<std::time::Instant>,
     skip_prefetch: bool,
+    initial_extent: Option<(u32, u32)>,
     pending: Option<(u64, SemanticState, Option<crate::worker::DetailView>)>,
     source: Option<FullFrame>,
     baseline: Option<FullFrame>,
@@ -77,8 +78,10 @@ impl Controller {
         }
     }
 
-    pub(super) fn set_loupe_prefetch(&self, enabled: bool) {
-        self.loupe.borrow_mut().skip_prefetch = !enabled;
+    pub(super) fn set_loupe_prefetch(&self, enabled: bool, extent: Option<(u32, u32)>) {
+        let mut l = self.loupe.borrow_mut();
+        l.skip_prefetch = !enabled;
+        l.initial_extent = extent;
     }
 
     pub(super) fn wire_loupe(self: &Rc<Self>, ui: &MainWindow) {
@@ -148,6 +151,7 @@ impl Controller {
         }
         let mut l = self.loupe.borrow_mut();
         l.serial += 1;
+        l.initial_extent = None;
         l.idle_since = None;
         l.pending = None;
         l.source = None;
@@ -317,6 +321,15 @@ impl Controller {
         } else {
             None
         };
+        // Resolve Slint's pending pointer anchor before picking the first
+        // window. Otherwise the worker renders the centre, then the anchor
+        // moves outside its pan margin and requests a second graph.
+        if ui.get_zoomed() && ui.get_detail_width() == 0
+            && crate::worker::detail_region_eligible(&state)
+            && let Some((w, h)) = l.initial_extent
+        {
+            ui.invoke_detail_arrived(w as i32, h as i32);
+        }
         let wanted_view = detail_view(&ui);
         // The full photo extent in pixels, once any full-resolution frame has
         // reported it. Until then only a full frame can serve a view.

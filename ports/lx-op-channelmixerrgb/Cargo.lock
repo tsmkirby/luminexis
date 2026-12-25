@@ -45,6 +45,7 @@ version = "0.1.0"
 dependencies = [
  "lx-op-demosaic-rcd",
  "lx-par",
+ "lx-vmath",
  "serde_json",
 ]
 
@@ -69,6 +70,10 @@ version = "0.1.0"
 dependencies = [
  "rayon",
 ]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

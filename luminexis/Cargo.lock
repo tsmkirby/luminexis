@@ -3290,6 +3290,7 @@ version = "0.1.0"
 dependencies = [
  "lx-op-demosaic-rcd",
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3297,6 +3298,7 @@ name = "lx-op-colorbalancergb"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
  "rayon",
 ]
 
@@ -3305,6 +3307,7 @@ name = "lx-op-colorequal"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3313,6 +3316,7 @@ version = "0.1.0"
 dependencies = [
  "lx-cms",
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3321,6 +3325,7 @@ version = "0.1.0"
 dependencies = [
  "lx-cms",
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3455,6 +3460,7 @@ name = "lx-op-sigmoid"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3559,6 +3565,10 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "lyon_algorithms"

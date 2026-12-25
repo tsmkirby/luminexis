@@ -5,6 +5,183 @@ use lx_op_channelmixerrgb as mixer;
 
 const LANES: usize = 1024 * 4;
 
+// A strip walk overlaps different stages on different workers. Report
+// summed worker time separately from the wall clock around the whole walk.
+#[derive(Default)]
+struct StripTimes([std::sync::atomic::AtomicU64; 8]);
+
+impl StripTimes {
+    fn enabled() -> Option<Self> {
+        std::env::var_os("LX_FIT_TIMELINE").map(|_| Self::default())
+    }
+
+    fn report(&self) {
+        let ms = self.0.each_ref().map(|t| t.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        eprintln!("fit-strip worker_ms exposure/colorin/lab-rgb/mixer/balance/sigmoid/rgb-lab/colorout {ms:.2?}");
+    }
+}
+
+#[inline]
+fn mark(start: &mut Option<Instant>, totals: &Option<StripTimes>, index: usize) {
+    if let (Some(t), Some(totals)) = (start, totals) {
+        let now = Instant::now();
+        totals.0[index].fetch_add((now - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        *t = now;
+    }
+}
+
+/// The exposure stage when it is the only work between demosaic and input colour.
+pub(super) fn single_exposure(source: &RawSource, history: &History, export: bool)
+    -> Result<Option<lx_op_exposure::Data>, String>
+{
+    let mut exposure = None;
+    for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic")
+        .skip(1).take_while(|id| id.operation != "colorin")
+    {
+        let state = history.effective(id).map_err(|e| e.to_string())?;
+        if !state.enabled { continue; }
+        match id.operation.as_str() {
+            "flip" if super::super::geometry::flip_orientation(source, &state)?.is_none() => {}
+            "exposure" if exposure.is_none() && (state.blend.is_empty()
+                || state.blend.get(..4) == Some(&[0; 4])) => {
+                exposure = Some(super::super::commit_pipe_exposure(source, &state, export)?);
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(exposure)
+}
+
+type PointStage<'a> = Box<dyn Fn(&[f32], &mut [f32]) -> Result<(), String> + Sync + 'a>;
+
+/// What [`run_points`] left in the camera buffer.
+pub(super) struct Points {
+    /// The last stage of the history that it covers.
+    pub last: Instance,
+    pub in_lab: bool,
+}
+
+/// Run an unobserved export from the camera picture through every leading
+/// stage that works on single pixels, strip by strip and in place. A strip
+/// passes all stages while it is in the cache, and no stage needs a second
+/// full-size picture.
+pub(super) fn run_points(
+    source: &RawSource,
+    history: &History,
+    camera: &mut Arc<Vec<f32>>,
+    exposure: &lx_op_exposure::Data,
+    own_size: bool,
+) -> Result<Option<Points>, String> {
+    use lx_op_colorbalancergb as balance;
+    let (colorin, correction) = super::super::color::commit_colorin(source, history)?;
+    let input = history.effective(&Instance::base("colorin")).map_err(|e| e.to_string())?;
+    if !colorin.matrix_valid || word(&input.params, 528) != lx_op_colorin::ProfileKind::LinRec2020 as u32 {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let profile = balance::WorkProfile::linear_rec2020();
+    let mut points = Points { last: Instance::base("colorin"), in_lab: true };
+    let mut enabled = Vec::new();
+    for id in history.order().entries().iter().skip_while(|id| **id != points.last).skip(1) {
+        let state = history.effective(id).map_err(|e| e.to_string())?;
+        if !state.enabled { continue; }
+        // An export at the picture's own size leaves finalscale without work.
+        let point = matches!(id.operation.as_str(), "channelmixerrgb" | "colorbalancergb" | "sigmoid")
+            || (own_size && id.operation == "finalscale");
+        let output = id.operation == "colorout";
+        enabled.push((id, state));
+        if !point { if !output { enabled.pop(); } break; }
+    }
+    let grades = enabled.iter().filter(|(id, _)| id.operation == "colorbalancergb")
+        .map(|(_, state)| Ok(balance::commit_params(&edit_params::color_balance(&state.params)?, &profile)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut grades = grades.iter();
+
+    let to_lab: fn(&[f32], &mut [f32]) -> Result<(), String> = |src, dst| {
+        lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, src, dst);
+        Ok(())
+    };
+    let to_rgb: fn(&[f32], &mut [f32]) -> Result<(), String> = |src, dst| {
+        lab_to_working_into(src, dst);
+        Ok(())
+    };
+    let mut stages: Vec<PointStage<'_>> = Vec::new();
+    stages.push(Box::new(move |src, dst| {
+        lx_op_exposure::process(exposure, src, src.len() / 4, 4, dst);
+        Ok(())
+    }));
+    let colorin = &colorin;
+    stages.push(Box::new(move |src, dst| {
+        colorin.process(src, dst, correction).then_some(())
+            .ok_or_else(|| "colorin could not process the camera input profile matrix".into())
+    }));
+    for (id, state) in enabled {
+        if id.operation == "colorout" {
+            // Its input is Lab. The caller finishes it.
+            if !points.in_lab { stages.push(Box::new(to_lab)); }
+            points.in_lab = true;
+            break;
+        }
+        if points.in_lab { stages.push(Box::new(to_rgb)); }
+        points.in_lab = false;
+        match id.operation.as_str() {
+            "channelmixerrgb" => {
+                let (settings, context, profiles) =
+                    super::super::color::commit_channel_context(source, history, id)?;
+                let piece = mixer::commit_params(&settings, &context);
+                stages.push(Box::new(move |src, dst| {
+                    mixer::process(&piece, &context, &profiles, src, dst).map_err(|e| e.to_string())
+                }));
+            }
+            "colorbalancergb" => {
+                let grade = balance::strip_processor(grades.next().expect("one grade per stage"), &profile);
+                stages.push(Box::new(move |src, dst| {
+                    grade(src, dst);
+                    Ok(())
+                }));
+            }
+            "sigmoid" => {
+                let data = sigmoid::commit_params(&sigmoid_params(&state.params)?);
+                stages.push(Box::new(move |src, dst| {
+                    sigmoid::process(&data, src, src.len() / 4, dst);
+                    Ok(())
+                }));
+            }
+            _ => {}
+        }
+        points.last = id.clone();
+    }
+
+    let error = std::sync::OnceLock::new();
+    let cancelled = crate::cancel::strip_cancelled();
+    let pixels = Arc::make_mut(camera);
+    let mut strips: Vec<_> = pixels.chunks_mut(LANES).collect();
+    lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
+        let mut scratch = [[0.0; LANES]; 2];
+        for strip in batch {
+            if cancelled() || error.get().is_some() { return; }
+            let len = strip.len();
+            for (i, stage) in stages.iter().enumerate() {
+                let [a, b] = &mut scratch;
+                let (src, dst): (&[f32], &mut [f32]) = if i % 2 == 0 { (&b[..len], &mut a[..len]) } else { (&a[..len], &mut b[..len]) };
+                let src = if i == 0 { &**strip } else { src };
+                if let Err(e) = stage(src, dst) {
+                    let _ = error.set(e);
+                    return;
+                }
+            }
+            strip.copy_from_slice(&scratch[(stages.len() + 1) % 2][..len]);
+        }
+    });
+    crate::cancel::check()?;
+    if let Some(error) = error.into_inner() { return Err(error); }
+    if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+        eprintln!("lx-pipe stage points-through-{} {} pixels, {} steps, {:.2} ms",
+            points.last.operation, pixels.len() / 4, stages.len(), started.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(Some(points))
+}
+
 pub(super) fn render_default(
     source: &RawSource,
     history: &History,
@@ -12,6 +189,7 @@ pub(super) fn render_default(
     camera: &CameraRgb,
     cache: &mut super::super::StockCache,
     spare: &mut Vec<Vec<f32>>,
+    exposure: Option<&lx_op_exposure::Data>,
 ) -> Result<Option<Arc<ImageF32>>, String> {
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| id.operation != "colorin") {
@@ -39,6 +217,9 @@ pub(super) fn render_default(
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
     let len = camera.pixels.len();
+    // The successful default walk replaces this checkpoint anyway.
+    // Reclaim its pages only if no other reader still owns them.
+    cache.retire_colorin(spare);
     let mut allocate = || super::super::overwrite_buffer(spare, len);
     // A detail or one-shot full render never resumes an intermediate stage.
     // Keep its three checkpoint planes in worker scratch only.
@@ -56,6 +237,7 @@ pub(super) fn render_default(
     let mut strips: Vec<_> = camera.pixels.chunks(LANES).zip(output.chunks_mut(LANES))
         .map(|(src, dst)| (src, dst, inputs.next())).collect();
     let error = std::sync::OnceLock::new();
+    let timings = StripTimes::enabled();
     let cancelled = crate::cancel::strip_cancelled();
     lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
         let mut scratch = [0.0; LANES];
@@ -70,23 +252,38 @@ pub(super) fn render_default(
             };
             if cancelled() || error.get().is_some() { return; }
             let temp = &mut scratch[..src.len()];
-            if !colorin.process(src, lab, correction) {
+            let mut stamp = timings.as_ref().map(|_| Instant::now());
+            let input = if let Some(data) = exposure {
+                lx_op_exposure::process(data, src, src.len() / 4, 4, temp);
+                mark(&mut stamp, &timings, 0);
+                &*temp
+            } else {
+                *src
+            };
+            if !colorin.process(input, lab, correction) {
                 let _ = error.set(String::from("colorin failed to process camera matrix"));
                 return;
             }
+            mark(&mut stamp, &timings, 1);
             lab_to_working_into(lab, temp);
+            mark(&mut stamp, &timings, 2);
             if let Err(e) = mixer::process(&piece, &context, &profiles, temp, rgb) {
                 let _ = error.set(e.to_string());
                 return;
             }
+            mark(&mut stamp, &timings, 3);
             sigmoid::process(&sigmoid, rgb, src.len() / 4, tone);
+            mark(&mut stamp, &timings, 5);
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, temp);
+            mark(&mut stamp, &timings, 6);
             if let Err(e) = colorout::process(&colorout, temp, dst, 4, src.len() / 4) {
                 let _ = error.set(e.to_string());
                 return;
             }
+            mark(&mut stamp, &timings, 7);
         }
     });
+    if let Some(timings) = timings { timings.report(); }
     crate::cancel::check()?;
     if let Some(error) = error.into_inner() { return Err(error); }
     let roi = camera.roi;
@@ -100,7 +297,8 @@ pub(super) fn render_default(
     cache.store_stage_shared(tone_key, Arc::new(mapped), w, h, false, roi);
     cache.store_stock_shared(history, fit, Arc::clone(&image))?;
     if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
-        eprintln!("lx-pipe stage colorin-through-colorout {w}x{h} {:.2} ms",
+        let first = if exposure.is_some() { "exposure" } else { "colorin" };
+        eprintln!("lx-pipe stage {first}-through-colorout {w}x{h} {:.2} ms",
             started.elapsed().as_secs_f64() * 1e3);
     }
     Ok(Some(image))
@@ -142,21 +340,28 @@ pub(super) fn render_balance(
     let mut strips: Vec<_> = frame.pixels.chunks(LANES).zip(graded.chunks_mut(LANES))
         .zip(mapped.chunks_mut(LANES)).zip(output.chunks_mut(LANES)).collect();
     let error = std::sync::OnceLock::new();
+    let timings = StripTimes::enabled();
     let cancelled = crate::cancel::strip_cancelled();
     lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
         let mut scratch = [0.0; LANES];
         for (((src, rgb), tone), dst) in batch {
             if cancelled() || error.get().is_some() { return; }
             let temp = &mut scratch[..src.len()];
+            let mut stamp = timings.as_ref().map(|_| Instant::now());
             process(src, rgb);
+            mark(&mut stamp, &timings, 4);
             sigmoid::process(&sigmoid, rgb, src.len() / 4, tone);
+            mark(&mut stamp, &timings, 5);
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, temp);
+            mark(&mut stamp, &timings, 6);
             if let Err(e) = colorout::process(&colorout, temp, dst, 4, src.len() / 4) {
                 let _ = error.set(e.to_string());
                 return;
             }
+            mark(&mut stamp, &timings, 7);
         }
     });
+    if let Some(timings) = timings { timings.report(); }
     crate::cancel::check()?;
     if let Some(error) = error.into_inner() { return Err(error); }
     let (w, h, roi) = (frame.w, frame.h, frame.roi);

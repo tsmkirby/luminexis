@@ -201,10 +201,10 @@ impl NativeGpuSourceCache {
     // Neighbouring bands overlap by two halos. Only publish their interiors.
     fn render_bands(
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
-        display: NativeGpuDisplay, w: u32, h: u32,
+        display: NativeGpuDisplay, w: u32, h: u32, lab: bool,
     ) -> Result<ImageF32, String> {
         let stride = w as usize * 4;
-        let mut data = Vec::with_capacity(stride * h as usize);
+        let mut data = vec![0.0; stride * h as usize];
         let bands: Vec<_> = if source.input.filters == 9 {
             xtrans_sensor_bands(h).collect()
         } else {
@@ -212,12 +212,19 @@ impl NativeGpuSourceCache {
         };
         for (y, height, first, rows) in bands {
             crate::cancel::check()?;
-            let band = self.render_window(pipe, source, history, [0, y, w, height], display)?;
-            if (band.w, band.h, band.channels) != (w, height, 4) {
+            self.prepare_window(pipe, source, history, [0, y, w, height], display)?;
+            pipe.set_transient_frame(true);
+            let rendered = pipe.run().map_err(|e| e.to_string());
+            pipe.set_transient_frame(false);
+            rendered?;
+            self.camera_renders = pipe.native_camera_renders();
+            if pipe.native_frame_size().map_err(|e| e.to_string())? != (w, height) {
                 return Err("unexpected native band extent".into());
             }
-            data.extend_from_slice(&band.data[first as usize * stride..(first + rows) as usize * stride]);
-            pipe.memory_trace("band", (data.len() + band.data.len()) * 4);
+            let start = (y + first) as usize * stride;
+            pipe.read_native_band([0, first, w, rows], &mut data[start..start + rows as usize * stride], lab)
+                .map_err(|e| e.to_string())?;
+            pipe.memory_trace("band", data.len() * 4);
         }
         ImageF32::new(w, h, 4, data).map_err(|e| e.to_string())
     }
@@ -225,18 +232,64 @@ impl NativeGpuSourceCache {
     /// A 1:1 sensor window, including the caller's processing halo.
     pub fn render_window(
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
-        rect: [u32; 4], mut display: NativeGpuDisplay,
+        rect: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<ImageF32, String> {
+        self.run_window(pipe, source, history, rect, display)?;
+        pipe.read_native_linear_rec2020().map_err(|e| e.to_string())
+    }
+
+    /// Publish the pan margin, excluding processing overlap, in one copy.
+    pub fn render_detail(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
+    ) -> Result<ImageF32, String> {
+        self.run_window(pipe, source, history, window, display)?;
+        let [x, y, w, h] = inner;
+        let [left, top, width, height] = window;
+        if pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height)
+            || x < left || y < top || w > width || h > height || x - left > width - w || y - top > height - h
+        {
+            return Err("unexpected native detail extent".into());
+        }
+        let mut data = vec![0.0; w as usize * h as usize * 4];
+        pipe.read_native_rows([x - left, y - top, w, h], &mut data).map_err(|e| e.to_string())?;
+        ImageF32::new(w, h, 4, data).map_err(|e| e.to_string())
+    }
+
+    pub fn resident_detail(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
+    ) -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>), String> {
+        self.run_window(pipe, source, history, window, display)?;
+        let [left, top, width, height] = window;
+        let [x, y, w, h] = inner;
+        if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
+            return Err("unexpected detail bounds".into());
+        }
+        pipe.detail_snapshot([x - left, y - top, w, h]).map_err(|e| e.to_string())
+    }
+
+    fn run_window(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        rect: [u32; 4], display: NativeGpuDisplay,
+    ) -> Result<(), String> {
+        self.prepare_window(pipe, source, history, rect, display)?;
+        pipe.run().map_err(|e| e.to_string())?;
+        self.camera_renders = pipe.native_camera_renders();
+        Ok(())
+    }
+
+    fn prepare_window(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        rect: [u32; 4], mut display: NativeGpuDisplay,
+    ) -> Result<(), String> {
         self.bind_source(source);
         let uploaded = self.mosaic.is_none();
         prepare_gpu_with_mosaic(pipe, source, history, None, Some(&mut self.mosaic),
-            false, None, Some(rect))?;
+            false, Some(rect))?;
         if uploaded && self.mosaic.is_some() { self.mosaic_uploads += 1; }
         display.scale = 1.0;
-        apply_native_display(pipe, display)?;
-        pipe.run().map_err(|e| e.to_string())?;
-        self.camera_renders = pipe.native_camera_renders();
-        pipe.read_native_linear_rec2020().map_err(|e| e.to_string())
+        apply_native_display(pipe, display)
     }
 
     pub fn render_shared(
@@ -369,7 +422,7 @@ impl NativeGpuSourceCache {
                     if std::env::var_os("LX_PIPE_MEMORY").is_some() {
                         eprintln!("native full render {w}x{h}: sensor bands");
                     }
-                    let image = Arc::new(self.render_bands(pipe, source, history, display, w, h)?);
+                    let image = Arc::new(self.render_bands(pipe, source, history, display, w, h, false)?);
                     self.full = Some((key, Arc::downgrade(&image)));
                     return Ok(image);
                 }
@@ -446,12 +499,25 @@ impl NativeGpuSourceCache {
         pipe: &mut GpuPipe,
         source: &RawSource,
         history: &History,
-        fit: Option<(u32, u32, f32)>,
     ) -> Result<ImageF32, String> {
         self.bind_source(source);
         let uploaded = self.mosaic.is_none();
+        // The Lab export also ends at a host image. Bound the graph and
+        // staging allocations just as for linear export. No per-band scale
+        // plans or per-band changes to the global highlight reduction.
+        let [l, t, r, b] = source.input.crop;
+        let w = source.input.width.saturating_sub(l).saturating_sub(r);
+        let h = source.input.height.saturating_sub(t).saturating_sub(b);
+        if !pipe.tracing_native_stages() && u64::from(w) * u64::from(h) > 16_000_000
+            && history.active_forms().is_empty() && super::supports_detail_window(source, history)
+            && history.order().entries().iter().all(|id| history.effective(id).is_ok_and(|state| {
+                !state.enabled || state.blend.is_empty() || state.blend.get(..4) == Some(&[0; 4])
+            }))
+        {
+            return self.render_bands(pipe, source, history, NativeGpuDisplay::default(), w, h, true);
+        }
         let image = render_gpu_lab_with_mosaic(
-            pipe, source, history, fit, Some(&mut self.mosaic),
+            pipe, source, history, Some(&mut self.mosaic),
         )?;
         if uploaded && self.mosaic.is_some() {
             self.mosaic_uploads += 1;
@@ -518,22 +584,54 @@ pub fn render_gpu_lab(
     pipe: &mut GpuPipe,
     source: &RawSource,
     history: &History,
-    fit: Option<(u32, u32, f32)>,
 ) -> Result<ImageF32, String> {
-    render_gpu_lab_with_mosaic(pipe, source, history, fit, None)
+    NativeGpuSourceCache::default().render_lab(pipe, source, history)
+}
+
+/// Finalscale for a full-size Lab export, as the CPU export graph runs it:
+/// on the finished working RGB picture, after tone mapping. Resampling the
+/// sensor picture instead, as Develop does for Fit, gives other pixels.
+pub fn resize_export_lab(
+    lab: ImageF32,
+    output_roi: impl Fn(u32, u32) -> Result<lx_op_finalscale::Roi, String>,
+) -> Result<ImageF32, String> {
+    use lx_op_finalscale::{Interpolator, Roi, Sampling};
+    let output = output_roi(lab.w, lab.h)?;
+    if output == Roi::new(0, 0, lab.w as i32, lab.h as i32, 1.0) {
+        return Ok(lab);
+    }
+    let input = stock::export_input(&output, [lab.w, lab.h]);
+    let mut lab = lab;
+    let (from, to) = (lab.w as usize * 4, input.width as usize * 4);
+    if from != to {
+        for row in 1..input.height as usize {
+            lab.data.copy_within(row * from..row * from + to, row * to);
+        }
+    }
+    lab.data.truncate(to * input.height as usize);
+    let mut rgb = vec![0.0; lab.data.len()];
+    super::color::lab_to_working_into(&lab.data, &mut rgb);
+    let channels = lab.channels;
+    drop(lab);
+    let mut scaled = vec![0.0; output.width as usize * output.height as usize * 4];
+    lx_op_finalscale::process(
+        Interpolator::FRESH_CONFIG, Sampling::Export, &mut scaled, &output, &rgb, &input,
+    )
+    .map_err(|error| format!("Finalscale: {error:?}"))?;
+    rgb.resize(scaled.len(), 0.0);
+    super::color::working_to_lab_into(&scaled, &mut rgb);
+    Ok(ImageF32 { w: output.width as u32, h: output.height as u32, channels, data: rgb })
 }
 
 /// Same Lab export graph, reusing a resident mosaic upload when one exists.
-/// `fit` is the exact export size and isotropic scale, not a Develop Fit box.
 pub fn render_gpu_lab_with_mosaic(
     pipe: &mut GpuPipe,
     source: &RawSource,
     history: &History,
-    fit: Option<(u32, u32, f32)>,
     mosaic: Option<&mut Option<wgpu::Buffer>>,
 ) -> Result<ImageF32, String> {
     let prepare = std::time::Instant::now();
-    prepare_gpu_with_mosaic(pipe, source, history, None, mosaic, false, fit, None)?;
+    prepare_gpu_with_mosaic(pipe, source, history, None, mosaic, false, None)?;
     apply_native_display(pipe, NativeGpuDisplay::default())?;
     let commit = prepare.elapsed();
     let report = pipe.run().map_err(|error| error.to_string())?;
@@ -577,7 +675,7 @@ fn run_gpu_with_mosaic(
     display: NativeGpuDisplay,
 ) -> Result<(), String> {
     let prepare = std::time::Instant::now();
-    let size = prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None, None)?;
+    let size = prepare_gpu_with_mosaic(pipe, source, history, fit, mosaic, gpu_masks, None)?;
     let mut display = display;
     if display.scale == NativeGpuDisplay::PHOTO_SCALE {
         let rotate = history.effective(&Instance::base("rotatepixels")).map_err(|e| e.to_string())?.enabled;
@@ -611,7 +709,7 @@ pub fn prepare_gpu(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<(), String> {
-    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None, None).map(|_| ())
+    prepare_gpu_with_mosaic(pipe, source, history, fit, None, false, None).map(|_| ())
 }
 
 fn prepare_gpu_with_mosaic(
@@ -621,7 +719,6 @@ fn prepare_gpu_with_mosaic(
     fit: Option<[u32; 2]>,
     mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
-    exact: Option<(u32, u32, f32)>,
     window: Option<[u32; 4]>,
 ) -> Result<(u32, u32), String> {
     let map_error = |error: crate::gpu::GpuError| error.to_string();
@@ -702,17 +799,13 @@ fn prepare_gpu_with_mosaic(
             || geometry.after_crop.height != geometry.after_flip.height);
     // Plan the same sensor window at unity as at Fit. Cropping after
     // RCD changes its border neighbourhood and the highlights reduction.
-    let fitting = fit.is_some() || exact.is_some();
+    let fitting = fit.is_some();
     let rotate_on = geometry.rotate.is_some();
     if planned_crop && input.filters != 9 && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
     }
     let output = if let Some([x, y, w, h]) = window {
         demosaic::Roi::new(x.into(), y.into(), w.into(), h.into())
-    } else if let Some((width, height, scale)) = exact {
-        let mut output = demosaic::Roi::new(0, 0, i64::from(width), i64::from(height));
-        output.scale = scale;
-        output
     } else if planned_crop || rotate_on {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
@@ -763,14 +856,10 @@ fn prepare_gpu_with_mosaic(
     // One device pipe can alternate between multiple decoded documents.
     let roi_key = |hash| {
         let key = super::hash::mix_u64(hash, source.cache_id);
-        match (window, exact) {
-            (Some(rect), _) => rect.into_iter().fold(super::hash::mix_u64(key, 0x524f49),
+        match window {
+            Some(rect) => rect.into_iter().fold(super::hash::mix_u64(key, 0x524f49),
                 |hash, value| super::hash::mix_u64(hash, value.into())),
-            (_, None) => key,
-            (_, Some((w, h, scale))) => {
-                let key = super::hash::mix_u64(key, (u64::from(w) << 32) | u64::from(h));
-                super::hash::mix_u64(key, u64::from(scale.to_bits()))
-            }
+            None => key,
         }
     };
     let camera_key = roi_key(cache_hash(history, fit, |op| through_camera(op) || op == "crop")?);
@@ -1057,9 +1146,7 @@ fn commit_denoise(
 // lcm(92, 32) = 736. Keep at least one complete RCD tile and
 // one capture block on both sides of a seam.
 fn sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
-    const STEP: u32 = 1472;
-    const HALO: u32 = 160;
-    band_rows(h, STEP, HALO)
+    band_rows(h, 736, 160, 1856)
 }
 
 // Dual Markesteijn reaches 17 mosaic pixels; the dual mask then reads
@@ -1067,17 +1154,32 @@ fn sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
 // early-stop on 32-row tiles, so the published interior sits one capture
 // block past that reach. Origins stay on the 6×6 CFA and the 32-row block.
 fn xtrans_sensor_bands(h: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
-    const STEP: u32 = 1536;
-    const HALO: u32 = 54;
-    band_rows(h, STEP, HALO)
+    band_rows(h, 96, 54, 1644)
 }
 
-fn band_rows(h: u32, step: u32, halo: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
-    (0..h).step_by(step as usize).filter_map(move |y| {
-        let first = if y == 0 { 0 } else { halo };
-        let end = (y + step + halo).min(h);
-        let height = (end + halo).min(h) - y;
-        (y + first < end).then(|| (y, height, first, end - y - first))
+/// Bands of one common height, each starting on a multiple of `grid`, as
+/// `(y, height, first interior row, interior rows)`. A shorter last band would
+/// free every plane of the graph and allocate it again at the new size. The
+/// last band therefore starts early enough to fill the height, and the height
+/// is the one up to `max` that renders the fewest rows in total.
+fn band_rows(h: u32, grid: u32, halo: u32, max: u32) -> impl Iterator<Item = (u32, u32, u32, u32)> {
+    let least = 2 * halo + grid;
+    let plan = |last: u32| {
+        let height = h - last;
+        let step = (height - 2 * halo) / grid * grid;
+        (height, step, last.div_ceil(step) + 1)
+    };
+    let (height, step, count) = (1..=h / grid)
+        .map(|k| k * grid)
+        .filter(|&last| h > max && (least..=max).contains(&(h - last)))
+        .map(plan)
+        .min_by_key(|&(height, _, count)| (height * count, height))
+        .unwrap_or((h, h, 1));
+    (0..count).map(move |i| {
+        let start = |i: u32| (i * step).min(h - height);
+        let end = |i: u32| if i + 1 == count { h } else { start(i) + height - halo };
+        let first = if i == 0 { 0 } else { end(i - 1) };
+        (start(i), height, first - start(i), end(i) - first)
     })
 }
 

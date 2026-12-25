@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub fn workers() -> usize {
     worker_count(std::env::var("LX_THREADS").ok().as_deref(),
@@ -44,27 +44,28 @@ where
             })
             .collect();
     }
-    let chunk = items.len().div_ceil(n);
+    // Files differ in size, so each worker takes the next free item.
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
     std::thread::scope(|scope| {
-        let mut joins = Vec::new();
-        for slice in items.chunks(chunk) {
-            let f = &f;
-            joins.push(scope.spawn(move || {
-                slice
-                    .iter()
-                    .map(|item| {
-                        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                            None
-                        } else {
-                            Some(f(item))
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            }));
+        let workers: Vec<_> = (0..n)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else { break };
+                        done.push((index, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (index, result) in worker.join().unwrap_or_default() {
+                results[index] = Some(result);
+            }
         }
-        joins
-            .into_iter()
-            .flat_map(|join| join.join().unwrap_or_default())
-            .collect()
-    })
+    });
+    results
 }

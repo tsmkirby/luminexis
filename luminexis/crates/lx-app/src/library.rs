@@ -1,5 +1,5 @@
 //! Library navigation and viewport. Decisions are owned by lx-library.
-use lx_library::{Catalogue, CullCommand, Culler, Filter, Flag, Photo, PhotoId, Result};
+use lx_library::{Catalogue, CullCommand, Culler, Flag, Photo, PhotoId, Result};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -58,14 +58,16 @@ impl LibrarySnapshot {
             hashes: HashMap::new(),
             decks: HashMap::new(),
         };
-        for id in catalogue.query(&Filter::default())? {
-            if let Some(photo) = catalogue.photo(id)? {
-                snapshot.hashes.entry(*photo.file.hash.as_bytes()).or_default().push(id);
-                if let Some(burst) = photo.burst {
-                    snapshot.decks.entry(burst).or_default().push(id);
-                }
-                snapshot.photos.insert(id, photo);
+        let photos = catalogue.photos()?;
+        snapshot.photos.reserve(photos.len());
+        snapshot.hashes.reserve(photos.len());
+        for photo in photos {
+            let id = photo.id;
+            snapshot.hashes.entry(*photo.file.hash.as_bytes()).or_default().push(id);
+            if let Some(burst) = photo.burst {
+                snapshot.decks.entry(burst).or_default().push(id);
             }
+            snapshot.photos.insert(id, photo);
         }
         Ok(snapshot)
     }

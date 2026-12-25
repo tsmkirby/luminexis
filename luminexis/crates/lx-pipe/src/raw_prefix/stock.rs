@@ -84,7 +84,33 @@ pub fn render_export_lab(
     history: &History,
     output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
 ) -> Result<ImageF32, String> {
-    render_export_lab_stages(source, history, output_roi, |_, _| {})
+    render_export_lab_with_resize_policy(source, history, output_roi, false)
+}
+
+/// [`render_export_lab`] with the Highlights policy of
+/// [`render_export_lab_stages_with_resize_policy`].
+pub fn render_export_lab_with_resize_policy(
+    source: &RawSource,
+    history: &History,
+    output_roi: impl Fn(u32, u32) -> Result<Roi, String>,
+    serial_resized_highlights: bool,
+) -> Result<ImageF32, String> {
+    let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: false };
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None)?))
+}
+
+/// The part of the photo that Finalscale reads for an export of this size.
+/// It can end a few pixels before the photo does.
+pub(super) fn export_input(destination: &Roi, extent: [u32; 2]) -> Roi {
+    let context = finalscale::RoiContext {
+        buf_in_w: extent[0] as i32,
+        buf_in_h: extent[1] as i32,
+        process_cl_ready: false,
+    };
+    let mut requested = finalscale::modify_roi_in(destination, &context).roi;
+    requested.width = requested.width.min(context.buf_in_w);
+    requested.height = requested.height.min(context.buf_in_h);
+    requested
 }
 
 /// Observe packed stages for the high-quality export graph.
@@ -106,13 +132,14 @@ pub fn render_export_lab_stages_with_resize_policy(
     serial_resized_highlights: bool,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights };
+    let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: true };
     Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None)?))
 }
 
 struct ExportPlan<'a> {
     output_roi: &'a dyn Fn(u32, u32) -> Result<Roi, String>,
     serial_resized_highlights: bool,
+    observed: bool,
 }
 
 /// Develop checkpoint for a single decoded document. Fit and Loupe keep
@@ -207,6 +234,7 @@ fn render(
 ) -> Result<Arc<ImageF32>, String> {
     if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
     let fit_key = fit;
+    let stage_key = super::cache::render_keys(history, fit_key);
     if presence.is_none() {
         if let Some(cache) = cache.as_deref() {
             if let Some(image) = cache.cached_stock_shared(history, fit_key)? {
@@ -239,7 +267,7 @@ fn render(
                         return false;
                     }
                     history.effective(instance).ok().is_some_and(|state| state.enabled)
-                        && super::cache::stage_hash(history, fit_key, instance)
+                        && stage_key(instance)
                             .ok()
                             .and_then(|hash| cache.cached_stage(hash))
                             .is_some()
@@ -316,15 +344,7 @@ fn render(
         {
             return Err("invalid native export ROI".into());
         }
-        let context = finalscale::RoiContext {
-            buf_in_w: extent[0] as i32,
-            buf_in_h: extent[1] as i32,
-            process_cl_ready: false,
-        };
-        let mut requested = finalscale::modify_roi_in(&destination, &context).roi;
-        requested.width = requested.width.min(context.buf_in_w);
-        requested.height = requested.height.min(context.buf_in_h);
-        requested
+        export_input(&destination, extent)
     } else {
         let fit = fit_roi(extent, fit)?;
         Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
@@ -340,7 +360,7 @@ fn render(
                     continue;
                 }
                 if history.effective(instance).ok().is_some_and(|state| state.enabled) {
-                    if let Ok(hash) = super::cache::stage_hash(history, fit_key, instance) {
+                    if let Ok(hash) = stage_key(instance) {
                         if let Some(frame) = cache.cached_stage(hash) {
                             hit = Some(frame);
                         }
@@ -404,7 +424,7 @@ fn render(
                 let camera = camera_rgb_roi(
                     source, history,
                     Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
-                    requested, reference_workers, lx_op_finalscale::Interpolator::FRESH_CONFIG,
+                    requested, window.is_some(), reference_workers, lx_op_finalscale::Interpolator::FRESH_CONFIG,
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
                         if cache.is_some() && fit.is_some() && roi.x == 0 && roi.y == 0
@@ -500,14 +520,27 @@ fn render(
                 if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
                     continue;
                 }
-                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                let hash = stage_key(instance)?;
                 current.push((instance.clone(), hash));
             }
             let keys: Vec<_> = current.iter().map(|(_, hash)| *hash).collect();
             spare = cache.retain_stages(&keys);
         }
     }
-    let (roi, mut src, mut in_lab) = if let Some(frame) = later_hit {
+    // Nobody sees the pictures between the stages of an unobserved export, so
+    // its leading point stages run together in the camera buffer.
+    let mut points = None;
+    if export.as_ref().is_some_and(|plan| !plan.observed)
+        && !raster && !needs_masks && presence.is_none() && cache.is_none()
+        && let Some(exposure) = strips::single_exposure(source, history, true)?
+    {
+        let own_size = export_destination
+            == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
+        points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size)?;
+    }
+    let (roi, mut src, mut in_lab) = if let Some(points) = &points {
+        (camera.roi, std::mem::take(&mut camera.pixels), points.in_lab)
+    } else if let Some(frame) = later_hit {
         if let Some(dimensions_cached) = cache.as_deref().and_then(|cache| cache.cached_dimensions()) {
             dimensions = dimensions_cached;
         }
@@ -536,6 +569,18 @@ fn render(
             } else {
                 camera.replace_pixels(lab);
             }
+        }
+        // Only fuse a single point exposure with the default tail. Any
+        // spatial, blended, repeated or independently observed stage takes
+        // the ordinary ordered walk, as does export with its own bias.
+        if !raster && !needs_masks && export.is_none() && presence.is_none()
+            && adjust_colorout.is_none() && let Some(cache) = cache.as_deref_mut()
+            && let Some(exposure) = strips::single_exposure(source, history, false)?
+            && let Some(image) = strips::render_default(
+                source, history, fit_key, &camera, cache, &mut spare, Some(&exposure),
+            )?
+        {
+            return Ok(image);
         }
         let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
         pre_color_suffix(
@@ -571,7 +616,7 @@ fn render(
             if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
                 && let Some(cache) = cache.as_deref_mut()
                 && let Some(image) = strips::render_default(
-                    source, history, fit_key, &camera, cache, &mut spare,
+                    source, history, fit_key, &camera, cache, &mut spare, None,
                 )?
             {
                 return Ok(image);
@@ -639,7 +684,8 @@ fn render(
             }
         }
     }
-    let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone());
+    let resume_last = resume_stage.as_ref().map(|(last, _)| last.clone())
+        .or(points.map(|points| points.last));
     if let Some((last, frame)) = resume_stage {
         if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
             && let Some(cache) = cache.as_deref_mut()
@@ -755,7 +801,7 @@ fn render(
             observe(operation, src.as_slice());
             if !needs_masks && presence.is_none() {
                 if let Some(cache) = cache.as_mut() {
-                    let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                    let hash = stage_key(instance)?;
                     cache.store_stage_shared(
                         hash,
                         src.clone(),
@@ -1037,7 +1083,7 @@ fn render(
         }
         if !needs_masks && presence.is_none() {
             if let Some(cache) = cache.as_mut() {
-                let hash = super::cache::stage_hash(history, fit_key, instance)?;
+                let hash = stage_key(instance)?;
                 cache.store_stage_shared(
                     hash,
                     src.clone(),

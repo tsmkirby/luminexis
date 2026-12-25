@@ -220,6 +220,14 @@ impl StockCache {
         Ok(())
     }
 
+    pub(super) fn retire_colorin(&mut self, spare: &mut Vec<Vec<f32>>) {
+        if let Some(frame) = self.colorin.take()
+            && let Ok(pixels) = Arc::try_unwrap(frame.pixels)
+        {
+            spare.push(pixels);
+        }
+    }
+
     pub(super) fn retain_stages(&mut self, current: &[u64]) -> Vec<Vec<f32>> {
         // Reuse only retired, exclusively owned storage within this render.
         // Never zero or overwrite a checkpoint that another view still holds.
@@ -297,6 +305,39 @@ fn colorin_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> 
 
 fn stock_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
     cache_hash(history, fit, |_| true)
+}
+
+/// A render borrows one immutable history. Build all stage keys on first use
+/// and discard them with this render. Duplicate operation names use the
+/// original name-based inclusion rule, including later instances.
+pub(super) fn render_keys(history: &History, fit: Option<[u32; 2]>)
+    -> impl Fn(&lx_history::Instance) -> Result<u64, String> + '_
+{
+    use super::hash::{mix_bytes, mix_u64, piece_hash};
+    let order = history.order().entries();
+    let keys = std::cell::OnceCell::new();
+    move |last| {
+        let table = keys.get_or_init(|| {
+            let mut names = std::collections::HashSet::with_capacity(order.len());
+            let mut hash = cache_hash(history, None, |_| false).ok()?;
+            let mut table = Vec::with_capacity(order.len());
+            for instance in order {
+                if !names.insert(instance.operation.as_str()) { return None; }
+                hash = mix_u64(hash, piece_hash(instance, &history.effective(instance).ok()?));
+                let mut key = hash;
+                if let Some([w, h]) = fit {
+                    key = mix_u64(mix_u64(key, u64::from(w)), u64::from(h));
+                }
+                key = mix_bytes(key, instance.operation.as_bytes());
+                table.push(mix_u64(key, instance.priority as u32 as u64));
+            }
+            Some(table)
+        });
+        if let Some(table) = table {
+            if let Some(i) = order.iter().position(|id| id == last) { return Ok(table[i]); }
+        }
+        stage_hash(history, fit, last)
+    }
 }
 
 pub(super) fn stage_hash(

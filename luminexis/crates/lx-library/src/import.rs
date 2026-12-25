@@ -366,12 +366,16 @@ fn check_cancel(cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
-fn stream(path: &Path, mut output: impl Write, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
+pub(crate) fn stream(
+    path: &Path,
+    mut output: impl Write,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<blake3::Hash> {
     let mut source = fs::File::open(path)?;
     let mut hash = blake3::Hasher::new();
     let mut buffer = vec![0; 256 * 1024];
     loop {
-        check_cancel(cancel)?;
+        check()?;
         let n = source.read(&mut buffer)?;
         if n == 0 {
             return Ok(hash.finalize());
@@ -382,7 +386,7 @@ fn stream(path: &Path, mut output: impl Write, cancel: &AtomicBool) -> io::Resul
 }
 
 fn hash_cancellable(path: &Path, cancel: &AtomicBool) -> io::Result<blake3::Hash> {
-    stream(path, io::sink(), cancel)
+    stream(path, io::sink(), || check_cancel(cancel))
 }
 
 fn validate_stamp(file: &ImportFile) -> Result<fs::Metadata> {
@@ -557,7 +561,7 @@ impl PreparedCopy {
             Err(error) => return Err(error.into()),
         }
         let mut temp = tempfile::NamedTempFile::new_in(&directory).map_err(|error| disk_full_or(error, directory.as_path()))?;
-        let copied = stream(&file.path, temp.as_file_mut(), cancel)?;
+        let copied = stream(&file.path, temp.as_file_mut(), || check_cancel(cancel))?;
         if copied != expected || hash_cancellable(temp.path(), cancel)? != expected {
             return Err("Copy verification failed".into());
         }
@@ -699,6 +703,46 @@ impl Catalogue {
             ),
             None => (DestinationFiles::default(), DestinationFiles::default()),
         };
+        if copy.is_none() {
+            // Nothing is written here, so the files can be read side by side.
+            let block = 2 * crate::parallel::workers();
+            'blocks: for (number, files) in records.chunks(block).enumerate() {
+                if cancelled(cancel) {
+                    break;
+                }
+                progress(number * block, total);
+                let read = crate::parallel::map(files, Some(cancel), |(file, _)| -> Result<_> {
+                    let stat = validate_stamp(file)?;
+                    let mut content = Vec::with_capacity(stat.len() as usize);
+                    let hash = stream(&file.path, &mut content, || check_cancel(cancel))?;
+                    validate_stamp(file)?;
+                    let record = FileRecord {
+                        path: file.path.clone(),
+                        hash,
+                        size: i64::try_from(stat.len())?,
+                        mtime_ns: stamp(&stat)?,
+                        metadata: file.metadata.clone(),
+                    };
+                    // An error matters only if the photo is new.
+                    let xmp = match ImportedXmp::sidecar(&file.path) {
+                        Ok(None) => reader.xmp_in(&file.path, &content),
+                        Ok(Some(_)) => Ok(None),
+                        Err(error) => Err(error),
+                    };
+                    Ok((file.root.clone(), record, false, xmp))
+                });
+                for ((file, _), result) in files.iter().zip(read) {
+                    match result {
+                        Some(Ok(record)) => pending.push(record),
+                        Some(Err(error)) if !cancelled(cancel) => report
+                            .issues
+                            .push(format!("{}: {error}", file.path.display())),
+                        None | Some(Err(_)) => break 'blocks,
+                    }
+                }
+            }
+            records.clear();
+        }
         for (number, (file, relative)) in records.into_iter().enumerate() {
             if cancelled(cancel) {
                 break;
@@ -763,6 +807,7 @@ impl Catalogue {
                         metadata: file.metadata.clone(),
                     },
                     duplicate,
+                    Ok(None),
                 ))
             })();
             match result {
@@ -783,7 +828,7 @@ impl Catalogue {
         }
         let tx = self.db.transaction()?;
         let mut roots = HashMap::new();
-        for (root, record, duplicate) in pending {
+        for (root, record, duplicate, xmp) in pending {
             if copy.is_none() && cancelled(cancel) {
                 report.cancelled = true;
                 report.imported = 0;
@@ -804,10 +849,8 @@ impl Catalogue {
             )?;
             if !old {
                 let id = upsert_photo(&tx, rid, &record, copy.is_none())?;
-                if copy.is_none() && ImportedXmp::sidecar(&record.path)?.is_none() {
-                    if let Some(xmp) = reader.xmp(&record.path)? {
-                        xmp.apply(&tx, id)?;
-                    }
+                if let Some(xmp) = xmp? {
+                    xmp.apply(&tx, id)?;
                 }
             }
             if duplicate || old {

@@ -12,6 +12,9 @@
 
 pub use lx_par::threads as kernel_threads;
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 mod crt {
     #[link(name = "ucrt")]
     unsafe extern "C" {
@@ -153,14 +156,26 @@ impl Piece {
         let nonlinear = self.nonlinear_lut;
         let clipping = self.nmatrix[0].is_finite();
         lx_par::par_bands_mut(&mut output[..n], 4, 1024, |i0, band| {
-            for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-                let s = (i0 + i) * 4;
-                let px = [input[s], input[s + 1], input[s + 2], input[s + 3]];
-                let lab = pixel(self, px, corr, blue, nonlinear, clipping);
-                dst.copy_from_slice(&lab);
-            }
+            render(self, corr, blue, nonlinear, clipping, &input[i0 * 4..][..band.len()], band);
         });
         true
+    }
+}
+
+fn render(p: &Piece, corr: [f32; 4], blue: bool, nonlinear: bool, clipping: bool, src: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    let done = if !lx_vmath::available() || (nonlinear || blue && p.lut.is_some()) { 0 } else {
+        // SAFETY: `available` includes the check for AVX2 and FMA.
+        unsafe { wide::camera(p, corr, blue, clipping, src, dst) }
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    scalar(p, corr, blue, nonlinear, clipping, &src[done..], &mut dst[done..]);
+}
+
+fn scalar(p: &Piece, corr: [f32; 4], blue: bool, nonlinear: bool, clipping: bool, src: &[f32], dst: &mut [f32]) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&pixel(p, [src[0], src[1], src[2], src[3]], corr, blue, nonlinear, clipping));
     }
 }
 
@@ -276,6 +291,34 @@ fn mul_rows(cmatrix: &[f32; 16], cam: [f32; 4], sum: Sum) -> [f32; 4] {
     xyz
 }
 
+/// UCRT cbrtf for positive normal Lab inputs, with separate f32 operations.
+/// Other runtimes and exceptional values retain their platform implementation.
+#[inline(always)]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn normal_root(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let e = (bits >> 23) as i32 - 126;
+    // ceil(e / 3) over the normal exponent range.
+    let q = ((e + 302) * 43691 >> 17) - 100;
+    let m = f32::from_bits((bits & 0x7fffff) | (((126 + e - 3 * q) as u32) << 23));
+    let a = m * f32::from_bits(0x3e79a416) + f32::from_bits(0x3f754413);
+    let c = a * m + f32::from_bits(0x3da1a0cf);
+    let est = c / (m + f32::from_bits(0x3e8f2a5a));
+    let d = est * est + (0.5 * m) / est;
+    let r = (est + (1.5 * m) / d) * 0.5;
+    f32::from_bits((r.to_bits() as i32 + (q << 23)) as u32)
+}
+
+/// One guard per group keeps the positive-normal polynomial vectorizable.
+#[inline(always)]
+pub fn lab_roots<const N: usize>(values: [f32; N]) -> [f32; N] {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if values.iter().all(|&x| x.is_normal() && x > 0.0) {
+        return values.map(normal_root);
+    }
+    values.map(crt::cbrt)
+}
+
 /// `dt_XYZ_to_Lab` (`colorspaces_inline_conversions.h`). UCRT `cbrtf`.
 fn xyz_to_lab(xyz: [f32; 4]) -> [f32; 4] {
     // Constant-folded in libcolorin.dll .rdata (not a runtime divss).
@@ -288,10 +331,12 @@ fn xyz_to_lab(xyz: [f32; 4]) -> [f32; 4] {
     let epsilon = f32::from_bits(0x3c11_1aa7);
     let kappa = f32::from_bits(0x4461_d2f7);
     let mut f = [0.0; 4];
+    let v: [f32; 4] = std::array::from_fn(|i| xyz[i] * d50_inv[i]);
+    let roots = lab_roots([v[0], v[1], v[2]].map(|x| if x > epsilon { x } else { 1.0 }));
     for i in 0..4 {
-        let x = xyz[i] * d50_inv[i];
+        let x = v[i];
         f[i] = if x > epsilon {
-            crt::cbrt(x)
+            roots[i]
         } else {
             // `-ffast-math` turns `/ 116` into a multiply by the folded reciprocal.
             let inv_116 = 1.0f32 / 116.0;
@@ -315,12 +360,20 @@ pub fn linear_rgb_to_lab(matrix: &[[f32; 4]; 4], input: &[f32], output: &mut [f3
     let n = (input.len().min(output.len()) / 4) * 4;
     let rows: [f32; 16] = std::array::from_fn(|i| matrix[i / 4][i % 4]);
     lx_par::par_bands_mut(&mut output[..n], 4, 1024, |start, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let offset = (start + i) * 4;
-            let rgb = [input[offset], input[offset + 1], input[offset + 2], 0.0];
-            dst.copy_from_slice(&xyz_to_lab(mul_rows(&rows, rgb, Sum::Fast)));
-        }
+        let src = &input[start * 4..][..band.len()];
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` includes the check for AVX2 and FMA.
+        let done = if lx_vmath::available() { unsafe { wide::working(&rows, src, band) } } else { 0 };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        working_scalar(&rows, &src[done..], &mut band[done..]);
     });
+}
+
+fn working_scalar(rows: &[f32; 16], src: &[f32], dst: &mut [f32]) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&xyz_to_lab(mul_rows(rows, [src[0], src[1], src[2], 0.0], Sum::Fast)));
+    }
 }
 
 fn clip4(mut v: [f32; 4]) -> [f32; 4] {
@@ -834,4 +887,32 @@ pub fn commit_icc(profile: &lx_cms::Profile, format: lx_cms::Format,
     piece.lab_copy = false;
     piece.icc = Some(IccFallback { first, normalized_to_lab });
     Ok(piece)
+}
+
+/// Every lane of the eight-pixel path must return the scalar path's bits.
+#[test]
+fn eight_pixels_match_one_by_one() {
+    let mut random = lx_vmath::testing::Random::new(4);
+    let mut matrix = |scale: f32| -> [f32; 16] {
+        std::array::from_fn(|i| if i % 4 == 3 || i > 11 { 0.0 } else if i % 5 == 0 { 1.0 } else { (random.unit() - 0.5) * scale })
+    };
+    for case in 0..40 {
+        let p = Piece {
+            cmatrix: matrix(0.6), nmatrix: matrix(0.6), lmatrix: matrix(0.6), unbounded: [[0.0; 3]; 3],
+            blue_mapping: true, matrix_correction_supported: true, nonlinear_lut: false, matrix_valid: true,
+            lab_copy: false, working: [[0.0; 3]; 3], lut: None, icc: None,
+        };
+        let corr = if case % 3 == 0 { [1.0; 4] } else { [1.1, 0.97, 1.4, 1.0] };
+        let rows = matrix(0.4);
+        let input = lx_vmath::testing::Random::new(case).pixels(1 << 14);
+        let (mut fast, mut reference) = (vec![1.0; input.len()], vec![2.0; input.len()]);
+        for (blue, clipping) in [(false, false), (false, true), (true, false), (true, true)] {
+            render(&p, corr, blue, false, clipping, &input, &mut fast);
+            scalar(&p, corr, blue, false, clipping, &input, &mut reference);
+            lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("blue {blue}, clipping {clipping}"));
+        }
+        linear_rgb_to_lab(&std::array::from_fn(|r| std::array::from_fn(|c| rows[r * 4 + c])), &input, &mut fast);
+        working_scalar(&rows, &input, &mut reference);
+        lx_vmath::testing::assert_same(&input, &fast, &reference, "working RGB");
+    }
 }

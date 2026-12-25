@@ -2016,11 +2016,14 @@ impl super::GpuPipe {
     // RAW preparation, WB and RCD borders feed the next dispatch directly.
     // Queue order protects their results. Retain explicit waits for probes,
     // readbacks and the independently timed RCD batch watchdog.
-    pub(super) fn submit_prefix(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
-        if !self.native_running || self.native_trace.is_some()
+    pub(super) fn profile_native_submission(&self) -> bool {
+        !self.native_running || self.native_trace.is_some()
             || std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some()
             || std::env::var_os("LX_PIPELINE_PROBE_STAGE_TIMINGS").is_some()
-        {
+    }
+
+    pub(super) fn submit_prefix(&mut self, f: impl FnOnce(&Self, &mut wgpu::CommandEncoder)) -> Duration {
+        if self.profile_native_submission() {
             return self.time_encoder(f);
         }
         let mut encoder = self.core.device.create_command_encoder(&Default::default());

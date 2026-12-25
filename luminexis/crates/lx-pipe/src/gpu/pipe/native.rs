@@ -121,6 +121,22 @@ pub(super) struct NativeDisplay {
     lab: bool,
 }
 impl GpuPipe {
+    pub(super) fn native_colorout_pipeline(&mut self) -> &super::StagePipe {
+        self
+            .native_colorout
+            .get_or_insert_with(|| {
+                build_stage(
+                    &self.core.device,
+                    "native colorout",
+                    include_str!("../native_colorout.wgsl"),
+                    "cs",
+                    &[(0, true), (1, false), (2, true), (3, true)],
+                )
+            })
+    }
+
+    pub(crate) fn tracing_native_stages(&self) -> bool { self.native_trace.is_some() }
+
     /// Save packed stage outputs from a native render for offscreen comparisons.
     pub fn set_native_stage_trace(&mut self, prefix: Option<std::path::PathBuf>) {
         self.native_trace = prefix;
@@ -385,6 +401,22 @@ impl GpuPipe {
         self.native.as_ref().is_some_and(|native| native.raw.is_some())
     }
 
+    /// Render the prepared graph once, without keeping any resume checkpoint.
+    /// Call after the cache keys are set.
+    pub(crate) fn set_transient_frame(&mut self, on: bool) {
+        self.transient_frame = on;
+        if on {
+            self.set_native_cache_keys(0, 0);
+            // A checkpoint from an earlier frame would only hold memory.
+            let held = [self.native_prefix.take().map(|prefix| prefix.buf), self.native_pre_tail.take(),
+                self.grouped_camera.take().map(|camera| camera.pixels)];
+            for buffer in held.into_iter().flatten() {
+                let bytes = buffer.size();
+                self.pool.recycle(buffer, bytes, IMAGE);
+            }
+        }
+    }
+
     pub fn set_native_cache_keys(&mut self, camera: u64, prefix: u64) {
         self.native_camera_key = camera;
         self.native_prefix_key = prefix;
@@ -424,9 +456,7 @@ impl GpuPipe {
             self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
             lab
         };
-        let output = super::with_readback(&self.core, &lab, bytes, |mapped| {
-            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
-        });
+        let output = self.read_packed(&lab, w, h);
         if converted {
             self.pool.recycle(lab, bytes, IMAGE);
         }
@@ -480,33 +510,144 @@ impl GpuPipe {
     pub fn snapshot_native_linear(&mut self)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
+        self.snapshot_linear(false)
+    }
+
+    /// Encode the very same immutable linear pixels used for later sampling.
+    /// A non-Lab tail keeps its original display path, since sampling that
+    /// tail includes a Lab round trip which display does not perform.
+    pub fn snapshot_native_for_display(&mut self)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    {
+        self.snapshot_linear(true)
+    }
+
+    fn snapshot_linear(&mut self, display: bool)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    {
         let (rgb, w, h) = self.native_linear_buffer(true)?;
+        if display {
+            if self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
+                let gamma = self.native.as_ref().map(|native| native.options.gamma).unwrap_or_default();
+                let linear = NativeDisplay { buf: rgb.clone(), width: w, height: h, lab: false };
+                self.finish_native_display(&linear, &gamma, &mut Vec::new())?;
+            } else {
+                self.ensure_native_display()?;
+            }
+        }
         let core = self.core.clone();
         Ok(move || {
-            let bytes = u64::from(w) * u64::from(h) * 16;
-            let staging = super::readback_buffer(&core, bytes);
-            let output = super::copy_readback(&core, &rgb, &staging, bytes, |mapped| {
-                bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
-            })?;
+            let output = read_packed_once(&core, &rgb, w, h)?;
             ImageF32::new(w, h, 4, output).map_err(|error| GpuError::Message(error.to_string()))
         })
+    }
+
+    /// Only the cropped linear result escapes the graph. The texture
+    /// belongs to the UI and has no dependency on a mutable Fit slot.
+    pub(crate) fn detail_snapshot(&mut self, [x, y, w, h]: [u32; 4])
+        -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>), GpuError>
+    {
+        let (width, height) = self.native_frame_size()?;
+        let limit = self.core.device.limits().max_texture_dimension_2d;
+        if w == 0 || h == 0 || w > limit || h > limit || w > width || h > height
+            || x > width - w || y > height - h
+        {
+            return Err(GpuError::Message("invalid detail viewport".into()));
+        }
+        // Crop before the pointwise Lab round-trip. No halo is needed
+        // after sharpening, and only the published pixels need conversion.
+        let frame = self.native_scaled.as_ref().unwrap().clone();
+        let bytes = u64::from(w) * u64::from(h) * 16;
+        let crop = self.geometry_buffer(&frame.buf, [width, height, w, h, 4, 0, x, y], width, w)?;
+        let lab = if frame.lab {
+            crop
+        } else {
+            let lab = self.pooled("detail Lab", bytes);
+            self.native_lab_convert(&crop, &lab, [w, h, w], false, true);
+            self.pool.recycle(crop, bytes, IMAGE);
+            lab
+        };
+        let cropped = self.pooled("detail linear", bytes);
+        self.native_lab_convert(&lab, &cropped, [w, h, w], true, true);
+        self.pool.recycle(lab, bytes, IMAGE);
+        self.pool.transfer_out(bytes);
+        let packed = self.pooled("detail display", bytes / 4);
+        let params = pack_display(w, h, w);
+        let uniform = param_buffer(&self.core.device, "detail display params", std::mem::size_of_val(&params) as u64);
+        self.core.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
+        let group = bind_n(&self.core.device, &self.display_pipe.layout,
+            &[&cropped, &packed, &self.lut_buf, &uniform]);
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        self.record(&mut encoder, &self.display_pipe.pipeline, &group, w.div_ceil(16), h.div_ceil(16), None, None);
+        self.core.queue.submit([encoder.finish()]);
+        let texture = self.texture_from_display(&packed, w, h);
+        self.pool.recycle(packed, bytes / 4, IMAGE);
+        let core = self.core.clone();
+        Ok((texture?, move || {
+            let pixels = read_packed_once(&core, &cropped, w, h)?;
+            ImageF32::new(w, h, 4, pixels).map_err(|e| GpuError::Message(e.to_string()))
+        }))
+    }
+
+    /// Read only published rows, trimming any horizontal halo while the
+    /// staging view is mapped. Do not allocate an intermediate host image.
+    pub(crate) fn read_native_rows(&mut self, rect: [u32; 4], out: &mut [f32]) -> Result<(), GpuError> {
+        self.read_native_band(rect, out, false)
+    }
+
+    pub(crate) fn read_native_band(&mut self, rect: [u32; 4], out: &mut [f32], lab: bool) -> Result<(), GpuError> {
+        let [left, first, cols, rows] = rect;
+        let (w, h) = self.native_frame_size()?;
+        if rows == 0 || first > h || rows > h - first || cols == 0 || left > w || cols > w - left
+            || out.len() != cols as usize * rows as usize * 4
+        {
+            return Err(GpuError::Message("invalid native row range".into()));
+        }
+        let stride = u64::from(w) * 16;
+        let (buffer, owned) = if lab {
+            let frame = self.native_scaled.as_ref().unwrap().clone();
+            if frame.lab {
+                (frame.buf, false)
+            } else {
+                let dst = self.pooled("export band Lab", stride * u64::from(h));
+                self.native_lab_convert(&frame.buf, &dst, [w, h, w], false, true);
+                (dst, true)
+            }
+        } else {
+            (self.native_linear_buffer(false)?.0, true)
+        };
+        let pitch = w as usize * 4;
+        let width = cols as usize * 4;
+        let result = super::read_rows(&self.core, &mut self.linear_readback, &buffer,
+            stride * u64::from(first), stride, u64::from(rows), |at, view| {
+            let src = bytemuck::cast_slice::<u8, f32>(view);
+            let count = src.len() / pitch;
+            copy_rows(&mut out[at * width..(at + count) * width], width, src, pitch, left as usize * 4);
+        });
+        if owned { self.pool.recycle(buffer, stride * u64::from(h), IMAGE); }
+        self.memory_trace("interior", out.len() * 4);
+        result
     }
 
     /// Return floating-point linear Rec.2020 after native finalscale.
     pub fn read_native_linear_rec2020(&mut self) -> Result<ImageF32, GpuError> {
         let (rgb, w, h) = self.native_linear_buffer(false)?;
         let bytes = u64::from(w) * u64::from(h) * 16;
-        if self.linear_readback.as_ref().is_none_or(|buffer| buffer.size() != bytes) {
-            self.linear_readback = Some(super::readback_buffer(&self.core, bytes));
-        }
-        let staging = self.linear_readback.as_ref().unwrap();
-        let output = super::copy_readback(&self.core, &rgb, staging, bytes, |mapped| {
-            bytemuck::cast_slice::<u8, f32>(mapped).to_vec()
-        });
+        let output = self.read_packed(&rgb, w, h);
         self.pool.recycle(rgb, bytes, IMAGE);
         self.memory_trace("linear", bytes as usize);
-        if bytes > 192 << 20 { self.linear_readback = None; }
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
+    }
+
+    fn read_packed(&mut self, src: &wgpu::Buffer, w: u32, h: u32) -> Result<Vec<f32>, GpuError> {
+        let pitch = w as usize * 4;
+        let mut out = vec![0.0; pitch * h as usize];
+        super::read_rows(&self.core, &mut self.linear_readback, src, 0, pitch as u64 * 4, h.into(), |at, view| {
+            let src = bytemuck::cast_slice::<u8, f32>(view);
+            let start = at * pitch;
+            copy_rows(&mut out[start..start + src.len()], pitch, src, pitch, 0);
+        })?;
+        Ok(out)
     }
 
     /// Update geometry and display parameters without uploading the source.
@@ -964,12 +1105,20 @@ impl GpuPipe {
             },
         );
         let ri = Roi::new(0, 0, cw as i32, ch as i32, 1.0);
-        let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
         let lab = fit_lab.is_some();
-        if let Some(buffer) = fit_lab {
-            let size = buffer.size();
-            self.pool.recycle(buffer, size, IMAGE);
-        }
+        // A packed Lab result is already an owned scratch allocation. Move
+        // that lease into the frame. The graph's ping buffer is never lent.
+        let scaled = if lab && cs == cw && ro == ri {
+            self.last_twin_time = Duration::ZERO;
+            Ok(fit_lab.unwrap())
+        } else {
+            let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
+            if let Some(buffer) = fit_lab {
+                let size = buffer.size();
+                self.pool.recycle(buffer, size, IMAGE);
+            }
+            scaled
+        };
         times.push((Stage::Finalscale, self.last_twin_time));
         let scaled = NativeDisplay { buf: scaled?, width: ro.width as u32, height: ro.height as u32, lab };
         if !native.linear_output {
@@ -1157,7 +1306,7 @@ impl GpuPipe {
             let size = tone.size();
             self.pool.recycle(tone, size, IMAGE);
         }
-        self.restore_native_exposure();
+        self.restore_native_exposure_queued();
         Ok((width, height, scale))
     }
 
@@ -1549,18 +1698,7 @@ impl GpuPipe {
         if let Some(out) = self.native_proof_buffer(src, w, h) {
             return Ok(out);
         }
-        let pipe = self
-            .native_colorout
-            .get_or_insert_with(|| {
-                build_stage(
-                    &self.core.device,
-                    "native colorout",
-                    include_str!("../native_colorout.wgsl"),
-                    "cs",
-                    &[(0, true), (1, false), (2, true), (3, true)],
-                )
-            })
-            .clone();
+        let pipe = self.native_colorout_pipeline().clone();
         let dst = self.pooled("native colorout", u64::from(w) * u64::from(h) * 16);
         let params = param_buffer(
             &self.core.device,
@@ -1588,6 +1726,37 @@ impl GpuPipe {
         });
         Ok(dst)
     }
+}
+
+fn read_packed_once(core: &super::Core, src: &wgpu::Buffer, w: u32, h: u32) -> Result<Vec<f32>, GpuError> {
+    let pitch = w as usize * 4;
+    let mut out = vec![0.0; pitch * h as usize];
+    super::read_rows(core, &mut Vec::new(), src, 0, pitch as u64 * 4, h.into(), |at, view| {
+        let src = bytemuck::cast_slice::<u8, f32>(view);
+        let start = at * pitch;
+        copy_rows(&mut out[start..start + src.len()], pitch, src, pitch, 0);
+    })?;
+    Ok(out)
+}
+
+/// Copy rows of `width` floats starting `left` floats into each source row.
+/// The destination is usually fresh memory, so the pages fault in parallel.
+fn copy_rows(dst: &mut [f32], width: usize, src: &[f32], pitch: usize, left: usize) {
+    if dst.len() < 262144 && width == pitch {
+        dst.copy_from_slice(src);
+        return;
+    }
+    lx_par::par_bands_mut(dst, width, 4, |y, band| {
+        let start = y * pitch + left;
+        if width == pitch {
+            band.copy_from_slice(&src[start..start + band.len()]);
+        } else {
+            for (dy, row) in band.chunks_exact_mut(width).enumerate() {
+                let base = start + dy * pitch;
+                row.copy_from_slice(&src[base..base + width]);
+            }
+        }
+    });
 }
 
 fn bayer_input_roi(output: Roi) -> Roi {

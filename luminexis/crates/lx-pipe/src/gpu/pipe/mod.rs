@@ -268,7 +268,7 @@ pub struct GpuPipe {
     lut_buf: wgpu::Buffer,
     timestamps: Option<Timestamps>,
     display_readback: Option<wgpu::Buffer>,
-    linear_readback: Option<wgpu::Buffer>,
+    linear_readback: Vec<wgpu::Buffer>,
     display_hash_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
     display_hash_acc: Option<wgpu::Buffer>,
     display_hash_readback: Option<wgpu::Buffer>,
@@ -316,6 +316,9 @@ pub struct GpuPipe {
     recovered_sensor: Option<(u64, wgpu::Buffer)>,
     native_prefix_key: u64,
     native_camera_renders: u64,
+    /// The frame is one export band. No later edit resumes from it, so the
+    /// camera, prefix and pre-tail checkpoints are neither copied nor kept.
+    transient_frame: bool,
     /// True after a native colour graph has left later-stage images resident.
     native_suffix_ready: bool,
     /// Sharpen/pre-colorequal image. Colorbalance and rgbcurve overwrite
@@ -444,7 +447,7 @@ impl GpuPipe {
             lut_buf,
             timestamps,
             display_readback: None,
-            linear_readback: None,
+            linear_readback: Vec::new(),
             display_hash_pipeline: Default::default(),
             display_hash_acc: None,
             display_hash_readback: None,
@@ -490,6 +493,7 @@ impl GpuPipe {
             recovered_sensor: None,
             native_prefix_key: 0,
             native_camera_renders: 0,
+            transient_frame: false,
             native_suffix_ready: false,
             native_pre_tail: None,
             native_colorout: None,
@@ -712,7 +716,7 @@ impl GpuPipe {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
             self.fold_sharpen_into_exposure();
-            if self.native_running {
+            if self.native_running && !self.transient_frame {
                 self.store_native_pre_tail();
             }
             if self.twins.live[stages::LIVE_SHARP] {
@@ -761,7 +765,7 @@ impl GpuPipe {
             if work.contains(&Stage::Sharpen) {
                 self.prepare_history_sharpen()?;
             }
-            if self.native_running {
+            if self.native_running && !self.transient_frame {
                 self.store_native_pre_tail();
             }
             self.alloc_tail()?;
@@ -877,9 +881,10 @@ impl GpuPipe {
             label: Some("lx-pipe frame"),
         });
         let mut query_index = 0u32;
+        let profile = self.profile_native_submission();
         let mut timed_here = Vec::new();
         for stage in work {
-            let stamp = timed.contains(stage) && self.timestamps.is_some();
+            let stamp = profile && timed.contains(stage) && self.timestamps.is_some();
             let (begin, end) = if stamp {
                 let begin = query_index;
                 query_index += 2;
@@ -899,6 +904,9 @@ impl GpuPipe {
         }
         let t0 = Instant::now();
         let submission = self.core.queue.submit([encoder.finish()]);
+        // Native intermediates stay on this queue. The terminal readback
+        // or presentation fence still observes completion and device loss.
+        if !profile { return Ok((t0.elapsed(), Vec::new())); }
         let stage_gpu = self.read_timestamps(&timed_here, query_index, submission)?;
         let wall = t0.elapsed();
         Ok((wall, stage_gpu))
@@ -996,6 +1004,10 @@ impl GpuPipe {
     /// A fresh texture keeps earlier frames immutable while subsequent edits run.
     pub fn display_texture(&self) -> Result<wgpu::Texture, GpuError> {
         let (display, width, height) = self.display_plane()?;
+        self.texture_from_display(display, width, height)
+    }
+
+    fn texture_from_display(&self, display: &wgpu::Buffer, width: u32, height: u32) -> Result<wgpu::Texture, GpuError> {
         let device = &self.core.device;
         let pipeline = self.presentation_pipeline();
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1166,7 +1178,7 @@ impl GpuPipe {
         let stats = self.memory();
         eprintln!("lx-memory {point} {}x{} host_output={} upload_source={} readback={} display_staging={} sensor={} pool_live={} pool_idle={} pool_peak={} allocator={:?}",
             self.width, self.height, host_bytes, self.native.as_ref().map_or(0, |n| n.mosaic.size()),
-            self.linear_readback.as_ref().map_or(0, |b| b.size()),
+            self.linear_readback.iter().map(wgpu::Buffer::size).sum::<u64>(),
             self.display_readback.as_ref().map_or(0, |b| b.size()),
             self.recovered_sensor.as_ref().map_or(0, |(_, b)| b.size()),
             self.pool.steady(), self.pool.idle_bytes(), self.pool.peak(), stats.allocator_bytes);
@@ -1184,6 +1196,8 @@ impl GpuPipe {
 
     /// Destroy idle buffers and wait until the device has released them.
     pub fn reclaim_idle(&mut self) {
+        self.capture_sharpen.release();
+        self.linear_readback.clear();
         self.pool.drop_idle();
         self.twins.release_base_fusion_workspace();
         self.core.wait();
@@ -1268,7 +1282,7 @@ impl GpuPipe {
         }
         if let Some(old) = self.images.take() {
             self.display_readback = None;
-            self.linear_readback = None;
+            self.capture_sharpen.release();
             self.twins.release_base_fusion_workspace();
             self.destroy_images(old);
             self.release_raw_graph();
@@ -1743,7 +1757,7 @@ impl GpuPipe {
         let taken = self.images.as_mut().map(|images| (images.sharpen_temp.take(), images.line_bytes));
         let Some((temp, bytes)) = taken else { return };
         if let Some(buf) = temp {
-            self.destroy_buf(buf, bytes);
+            self.pool.recycle(buf, bytes, IMAGE);
         }
     }
 
@@ -1802,7 +1816,9 @@ impl GpuPipe {
         Ok(())
     }
 
-    /// Keep the sharpened pixels in the exposure buffer and drop the exposure-bit copy.
+    /// Keep the sharpened pixels in the exposure buffer. The old plane becomes
+    /// the next frame's sharpen output: destroying it here made every colour
+    /// edit wait for the device and allocate a full plane again.
     fn fold_sharpen_into_exposure(&mut self) {
         let (stale, bytes) = {
             let images = self.images.as_mut().expect("frame");
@@ -1810,7 +1826,7 @@ impl GpuPipe {
             let stale = std::mem::replace(&mut images.exposure, sharpened);
             (stale, images.f32_bytes)
         };
-        self.destroy_buf(stale, bytes);
+        self.pool.recycle(stale, bytes, IMAGE);
     }
 
     /// Drop the working image from the device. The CPU copy brings it back.
@@ -2274,10 +2290,15 @@ pub(super) fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
 }
 
 pub(super) fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::Buffer, bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
+    copy_readback_at(core, src, 0, staging, bytes, copy)
+}
+
+fn copy_readback_at<T>(core: &Core, src: &wgpu::Buffer, offset: u64, staging: &wgpu::Buffer,
+    bytes: u64, copy: impl FnOnce(&[u8]) -> T) -> Result<T, GpuError> {
     let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("lx-pipe readback"),
     });
-    encoder.copy_buffer_to_buffer(src, 0, staging, 0, bytes);
+    encoder.copy_buffer_to_buffer(src, offset, staging, 0, bytes);
     core.queue.submit([encoder.finish()]);
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2295,9 +2316,88 @@ pub(super) fn copy_readback<T>(core: &Core, src: &wgpu::Buffer, staging: &wgpu::
     Ok(out)
 }
 
+/// Host-visible bytes per staging slot. Large planes pass through a few slots
+/// in turn: creating one staging buffer as large as the plane costs more than
+/// the transfer, and it would be thrown away after each export band.
+const STAGING_SLOT: u64 = 16 << 20;
+const STAGING_SLOTS: usize = 3;
+
+/// Copy whole rows of `src` to the host. `copy(row, view)` receives consecutive
+/// rows, starting at `row` relative to `offset`. One slot is mapped while the
+/// next transfers are already queued.
+pub(super) fn read_rows(
+    core: &Core, slots: &mut Vec<wgpu::Buffer>, src: &wgpu::Buffer, offset: u64,
+    row_bytes: u64, rows: u64, mut copy: impl FnMut(usize, &[u8]),
+) -> Result<(), GpuError> {
+    if row_bytes == 0 || rows == 0 { return Ok(()); }
+    let step = (STAGING_SLOT / row_bytes).clamp(1, rows);
+    let bytes = step * row_bytes;
+    let wanted = (rows.div_ceil(step) as usize).min(STAGING_SLOTS);
+    slots.retain(|slot| slot.size() >= bytes);
+    while slots.len() < wanted { slots.push(readback_buffer(core, bytes.max(STAGING_SLOT.min(rows * row_bytes)))); }
+    let mut pending = std::collections::VecDeque::with_capacity(wanted);
+    let mut next = 0;
+    let mut turn = 0;
+    let result = loop {
+        while next < rows && pending.len() < wanted {
+            let count = step.min(rows - next);
+            let slot = &slots[turn % wanted];
+            turn += 1;
+            let mut encoder = core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lx-pipe row readback"),
+            });
+            encoder.copy_buffer_to_buffer(src, offset + next * row_bytes, slot, 0, count * row_bytes);
+            let submission = core.queue.submit([encoder.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slot.slice(..count * row_bytes).map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            pending.push_back((slot, next, count, submission, rx));
+            next += count;
+        }
+        let Some((slot, first, count, submission, rx)) = pending.pop_front() else { break Ok(()) };
+        let mapped = core.try_wait(Some(submission)).and_then(|()| {
+            rx.recv_timeout(Duration::from_secs(5))
+                .map_err(|err| GpuError::Message(format!("readback map: {err}")))?
+                .map_err(|err| GpuError::Message(err.to_string()))?;
+            let view = slot.slice(..count * row_bytes).get_mapped_range()
+                .map_err(|err| GpuError::Message(err.to_string()))?;
+            copy(first as usize, &view);
+            Ok(())
+        });
+        if mapped.is_err() { break mapped; }
+        slot.unmap();
+    };
+    // A failed transfer can leave slots mapped or pending. Start afresh.
+    if result.is_err() { slots.clear(); }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_rows_match_a_whole_plane_readback() {
+        let core = Core::headless().unwrap();
+        // More rows than fit all slots, a partial last slot and an offset.
+        let (row, rows) = (4096_u64 * 16, 1000_u64);
+        let words: Vec<u32> = (0..(row * (rows + 1) / 4) as u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
+        let src = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: row * (rows + 1), usage: IMAGE, mapped_at_creation: false,
+        });
+        core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&words));
+        let mut slots = Vec::new();
+        for (first, count) in [(1, rows), (0, 3), (5, 700)] {
+            let mut out = vec![0_u8; (row * count) as usize];
+            read_rows(&core, &mut slots, &src, first * row, row, count, |at, view| {
+                let start = at * row as usize;
+                out[start..start + view.len()].copy_from_slice(view);
+            }).unwrap();
+            let start = (first * row) as usize;
+            assert!(out == bytemuck::cast_slice::<u32, u8>(&words)[start..start + out.len()]);
+        }
+    }
 
     #[test]
     fn display_texture_matches_packed_pixels() {

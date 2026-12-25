@@ -370,58 +370,63 @@ fn tiff_payload(bytes: &[u8]) -> Option<(&[u8], usize)> {
 
 /// Read scan tags. `Ok(None)` means this container is not handled yet.
 pub fn scan_tags(path: &Path) -> io::Result<Option<ScanTags>> {
-    let bytes = read_all(path)?;
-    if !supported_native(&bytes) {
-        return Ok(None);
+    Ok(scan_tags_in(&read_all(path)?))
+}
+
+/// [`scan_tags`] for a file whose content is already in memory.
+pub fn scan_tags_in(bytes: &[u8]) -> Option<ScanTags> {
+    if !supported_native(bytes) {
+        return None;
     }
-    if let Some(jpeg) = jpeg::scan(&bytes) {
+    if let Some(jpeg) = jpeg::scan(bytes) {
         if let Some(exif) = jpeg.exif {
-            return Ok(collect_tags(exif).or_else(|| collect_tags(&bytes)));
+            return collect_tags(exif).or_else(|| collect_tags(bytes));
         }
-        return Ok(Some(ScanTags {
+        return Some(ScanTags {
             pixel_x: jpeg.width.to_string(),
             pixel_y: jpeg.height.to_string(),
             image_width: jpeg.width.to_string(),
             image_length: jpeg.height.to_string(),
             orientation: "1".into(),
             ..ScanTags::default()
-        }));
+        });
     }
-    Ok(collect_tags(&bytes))
+    collect_tags(bytes)
 }
 
 pub fn xmp_packet(path: &Path) -> io::Result<Option<Option<String>>> {
-    let bytes = read_all(path)?;
-    if !supported_classic(&bytes) {
-        return Ok(None);
+    Ok(xmp_packet_in(&read_all(path)?))
+}
+
+/// [`xmp_packet`] for a file whose content is already in memory.
+pub fn xmp_packet_in(bytes: &[u8]) -> Option<Option<String>> {
+    if !supported_classic(bytes) {
+        return None;
     }
-    if let Some(jpeg) = jpeg::scan(&bytes) {
+    if let Some(jpeg) = jpeg::scan(bytes) {
         if let Some(packet) = jpeg.xmp {
-            let text = String::from_utf8_lossy(packet).into_owned();
-            return Ok(Some(Some(text)));
+            return Some(Some(String::from_utf8_lossy(packet).into_owned()));
         }
-        if let Some(exif) = jpeg.exif {
-            return Ok(Some(xmp_from_tiff(exif)));
-        }
-        return Ok(Some(None));
+        return Some(jpeg.exif.and_then(xmp_from_tiff));
     }
-    Ok(Some(xmp_from_tiff(&bytes)))
+    Some(xmp_from_tiff(bytes))
 }
 
 pub fn previews(path: &Path) -> io::Result<Option<Vec<Preview>>> {
-    let bytes = read_all(path)?;
-    if !supported_classic(&bytes) {
-        return Ok(None);
+    Ok(previews_in(&read_all(path)?))
+}
+
+/// [`previews`] for a file whose content is already in memory.
+pub fn previews_in(bytes: &[u8]) -> Option<Vec<Preview>> {
+    if !supported_classic(bytes) {
+        return None;
     }
-    if let Some((tiff_bytes, base)) = tiff_payload(&bytes) {
-        let mut list = collect_previews(&bytes, tiff_bytes, base);
+    if let Some((tiff_bytes, base)) = tiff_payload(bytes) {
+        let mut list = collect_previews(bytes, tiff_bytes, base);
         list.retain(|preview| preview.mime == "image/jpeg" && !preview.bytes.is_empty());
-        return Ok(Some(list));
+        return Some(list);
     }
-    if jpeg::scan(&bytes).is_some() {
-        return Ok(Some(Vec::new()));
-    }
-    Ok(None)
+    jpeg::scan(bytes).map(|_| Vec::new())
 }
 
 /// Largest JPEG preview by pixel count, matching darktable `dt_exif_get_thumbnail`.

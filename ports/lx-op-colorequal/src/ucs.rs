@@ -4,16 +4,24 @@
 
 use crate::crt::{self, clampf, gmax, gmin, DT_2PI_F, FLT_MIN, LUT_ELEM, M_PI_F, NORM_MIN};
 
-const L_RANGE: f32 = 2.098883786377;
-const L_LIMIT: f32 = 2.09885;
-const CHROMA_SCALE: f32 = 15.932993652962535;
-const L_EXP: f32 = 0.6523997524738018;
-const M_EXP: f32 = 0.6007557017508491;
-const M_INV: f32 = 0.8322850678616855;
-const Y_EXP: f32 = 0.631651345306265;
-const Y_OFF: f32 = 1.12426773749357;
-const Y_INV: f32 = 1.5831518565279648;
-const HK: f32 = 1.33654221029386;
+pub const L_RANGE: f32 = 2.098883786377;
+pub const L_LIMIT: f32 = 2.09885;
+pub const CHROMA_SCALE: f32 = 15.932993652962535;
+pub const L_EXP: f32 = 0.6523997524738018;
+pub const M_EXP: f32 = 0.6007557017508491;
+pub const M_INV: f32 = 0.8322850678616855;
+pub const Y_EXP: f32 = 0.631651345306265;
+pub const Y_OFF: f32 = 1.12426773749357;
+pub const Y_INV: f32 = 1.5831518565279648;
+pub const HK: f32 = 1.33654221029386;
+pub const X_FACTORS: [f32; 3] = [-0.783941002840055, 0.745273540913283, 0.318707282433486];
+pub const Y_FACTORS: [f32; 3] = [0.277512987809202, -0.205375866083878, 2.16743692732158];
+pub const OFFSETS: [f32; 3] = [0.153836578598858, -0.165478376301988, 0.291320554395942];
+pub const UV_FACTORS: [f32; 2] = [1.39656225667, 1.4513954287];
+pub const UV_HALF: [f32; 2] = [1.49217352929, 1.52488637914];
+pub const U_FACTORS: [f32; 3] = [0.167171472114775, -0.150959086409163, 0.940254742367256];
+pub const V_FACTORS: [f32; 3] = [0.141299802443708, -0.155185060382272, 1.0];
+pub const XYD_OFFSETS: [f32; 3] = [-0.00801531300850582, -0.00843312433578007, -0.0256325967652889];
 
 pub fn y_to_l(y: f32) -> f32 {
     let y_hat = crt::pow(y, Y_EXP);
@@ -46,21 +54,16 @@ fn safe_div(v: f32) -> f32 {
 
 /// `xyY_to_dt_UCS_UV`. Returns UV'.
 pub fn xyy_to_uv(xyy: [f32; 3]) -> [f32; 2] {
-    let x_factors = [-0.783941002840055, 0.745273540913283, 0.318707282433486];
-    let y_factors = [0.277512987809202, -0.205375866083878, 2.16743692732158];
-    let offsets = [0.153836578598858, -0.165478376301988, 0.291320554395942];
     let mut uvd = [0.0f32; 3];
     for c in 0..3 {
-        uvd[c] = (x_factors[c] * xyy[0] + y_factors[c] * xyy[1]) + offsets[c];
+        uvd[c] = (X_FACTORS[c] * xyy[0] + Y_FACTORS[c] * xyy[1]) + OFFSETS[c];
     }
     let div = safe_div(uvd[2]);
     uvd[0] /= div;
     uvd[1] /= div;
-    let factors = [1.39656225667, 1.4513954287];
-    let half = [1.49217352929, 1.52488637914];
     let mut uv_star = [0.0f32; 2];
     for c in 0..2 {
-        uv_star[c] = factors[c] * uvd[c] / (uvd[c].abs() + half[c]);
+        uv_star[c] = UV_FACTORS[c] * uvd[c] / (uvd[c].abs() + UV_HALF[c]);
     }
     [
         -1.124983854323892 * uv_star[0] - 0.980483721769325 * uv_star[1],
@@ -107,18 +110,13 @@ fn jch_to_xyz(jch: [f32; 3], l_white: f32) -> [f32; 3] {
         -5.037522385190711 * u - 2.504856328185843 * v,
         4.760029407436461 * u + 2.874012963239247 * v,
     ];
-    let factors = [1.39656225667, 1.4513954287];
-    let half = [1.49217352929, 1.52488637914];
     let mut uv = [0.0f32; 2];
     for c in 0..2 {
-        uv[c] = -half[c] * uv_star[c] / (uv_star[c].abs() - factors[c]);
+        uv[c] = -UV_HALF[c] * uv_star[c] / (uv_star[c].abs() - UV_FACTORS[c]);
     }
-    let u_factors = [0.167171472114775, -0.150959086409163, 0.940254742367256];
-    let v_factors = [0.141299802443708, -0.155185060382272, 1.0];
-    let offsets = [-0.00801531300850582, -0.00843312433578007, -0.0256325967652889];
     let mut xyd = [0.0f32; 3];
     for c in 0..3 {
-        xyd[c] = (u_factors[c] * uv[0] + v_factors[c] * uv[1]) + offsets[c];
+        xyd[c] = (U_FACTORS[c] * uv[0] + V_FACTORS[c] * uv[1]) + XYD_OFFSETS[c];
     }
     let div = safe_div(xyd[2]);
     let y = xyd[1] / div;

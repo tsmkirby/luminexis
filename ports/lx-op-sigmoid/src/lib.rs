@@ -9,6 +9,9 @@
 
 pub use lx_par::threads as kernel_threads;
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 /// UCRT math, the same imports `libsigmoid.dll` and `libdarktable.dll` tail-call.
 mod crt {
     #[link(name = "ucrt")]
@@ -26,9 +29,19 @@ mod crt {
     #[inline]
     pub fn pow(x: f32, y: f32) -> f32 { unsafe { powf(x, y) } }
     #[inline]
-    pub fn min(x: f32, y: f32) -> f32 { unsafe { fminf(x, y) } }
+    pub fn min(x: f32, y: f32) -> f32 {
+        // UCRT keeps the first signed zero on equality.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if !x.is_nan() && !y.is_nan() { return if x <= y { x } else { y }; }
+        unsafe { fminf(x, y) }
+    }
     #[inline]
-    pub fn max(x: f32, y: f32) -> f32 { unsafe { fmaxf(x, y) } }
+    pub fn max(x: f32, y: f32) -> f32 {
+        // UCRT keeps the first signed zero on equality.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if !x.is_nan() && !y.is_nan() { return if x >= y { x } else { y }; }
+        unsafe { fmaxf(x, y) }
+    }
     #[inline]
     pub fn atan2(y: f32, x: f32) -> f32 { unsafe { atan2f(y, x) } }
     #[inline]
@@ -95,7 +108,14 @@ fn sigmoid(value: f32, magnitude: f32, paper_exp: f32, fog: f32, film_power: f32
     let clamped = crt::max(value, 0.0);
     let film = crt::pow(fog + clamped, film_power);
     // paper_exp + film, then film/sum, then * magnitude. NaN test is after the multiply.
-    let paper = magnitude * crt::pow(film / (paper_exp + film), paper_power);
+    let ratio = film / (paper_exp + film);
+    // Zero skew gives unit paper power. Preserve the normal powf path for
+    // exceptional values, including inf/inf, before the final NaN rule.
+    let paper = magnitude * if paper_power == 1.0 && ratio.is_finite() {
+        ratio
+    } else {
+        crt::pow(ratio, paper_power)
+    };
     nan_to(paper, magnitude)
 }
 
@@ -574,50 +594,63 @@ pub fn rendering_matrices(d: &Data) -> Option<[[[f32; 4]; 4]; 3]> {
 pub fn process(d: &Data, input: &[f32], pixels: usize, out: &mut [f32]) {
     let n = pixels.saturating_mul(4);
     if input.len() < n || out.len() < n { return; }
-    // Snapshot per-frame values before entering the pixel loop. Keep the calls to `sigmoid`
-    // and all floating-point operations in their original order; only remove repeated Data
-    // loads and the per-pixel choice of processing mode.
-    let white = d.white_target;
-    let black = d.black_target;
-    let exposure = d.paper_exposure;
-    let fog = d.film_fog;
-    let film_power = d.film_power;
-    let paper_power = d.paper_power;
-    let hue = d.hue_preservation;
-    if d.color_processing == 0 {
-        let (pipe_to_base, base_to_rendering, rendering_to_pipe) = adjusted_primaries(d);
-        lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
-            for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-                let k = (i0 + i) * 4;
-                let px = [input[k], input[k + 1], input[k + 2]];
-                let alpha = input[k + 3];
-                let in_base = apply(&pipe_to_base, px);
-                let positive = desaturate(in_base);
-                let rendering = apply(&base_to_rendering, positive);
-                let pc = [
-                    sigmoid(rendering[0], white, exposure, fog, film_power, paper_power),
-                    sigmoid(rendering[1], white, exposure, fog, film_power, paper_power),
-                    sigmoid(rendering[2], white, exposure, fog, film_power, paper_power),
-                ];
-                let corrected = preserve_hue(rendering, pc, hue);
-                let rgb = apply(&rendering_to_pipe, corrected);
-                dst[0] = rgb[0];
-                dst[1] = rgb[1];
-                dst[2] = rgb[2];
-                dst[3] = alpha;
-            }
-        });
-    } else {
-        lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
-            for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-                let k = (i0 + i) * 4;
-                let px = [input[k], input[k + 1], input[k + 2]];
-                let rgb = rgb_ratio_values(white, black, exposure, fog, film_power, paper_power, desaturate(px));
-                dst[0] = rgb[0];
-                dst[1] = rgb[1];
-                dst[2] = rgb[2];
-                dst[3] = input[k + 3];
-            }
-        });
+    let matrices = (d.color_processing == 0).then(|| adjusted_primaries(d));
+    lx_par::par_bands_mut(&mut out[..n], 4, 1_024, |i0, band| {
+        let src = &input[i0 * 4..][..band.len()];
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` includes the check for AVX2 and FMA.
+        let done = if !lx_vmath::available() { 0 } else if let Some(m) = &matrices {
+            unsafe { wide::per_channel(d, m, src, band) }
+        } else {
+            unsafe { wide::ratio(d, src, band) }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        scalar(d, matrices.as_ref(), &src[done..], &mut band[done..]);
+    });
+}
+
+fn scalar(d: &Data, matrices: Option<&(Mat, Mat, Mat)>, src: &[f32], dst: &mut [f32]) {
+    let curve = |v| sigmoid(v, d.white_target, d.paper_exposure, d.film_fog, d.film_power, d.paper_power);
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let px = [src[0], src[1], src[2]];
+        let rgb = if let Some((pipe_to_base, base_to_rendering, rendering_to_pipe)) = matrices {
+            let positive = desaturate(apply(pipe_to_base, px));
+            let rendering = apply(base_to_rendering, positive);
+            apply(rendering_to_pipe, preserve_hue(rendering, rendering.map(curve), d.hue_preservation))
+        } else {
+            rgb_ratio_values(d.white_target, d.black_target, d.paper_exposure, d.film_fog, d.film_power,
+                d.paper_power, desaturate(px))
+        };
+        dst[..3].copy_from_slice(&rgb);
+        dst[3] = src[3];
+    }
+}
+
+/// Every lane of the eight-pixel path must return the scalar path's bits.
+#[test]
+fn eight_pixels_match_one_by_one() {
+    let mut random = lx_vmath::testing::Random::new(1);
+    for case in 0..60 {
+        let mut p = Params { color_processing: case % 2, ..Params::default() };
+        if case >= 4 {
+            let mut unit = || random.unit();
+            p.middle_grey_contrast = 0.7 + unit() * 2.0;
+            p.contrast_skewness = if case % 3 == 0 { 0.0 } else { unit() * 2.0 - 1.0 };
+            p.display_white_target = 20.0 + unit() * 400.0;
+            p.display_black_target = unit() * 0.5;
+            p.hue_preservation = unit() * 100.0;
+            for v in [&mut p.red_inset, &mut p.green_inset, &mut p.blue_inset] { *v = unit() * 0.5; }
+            for v in [&mut p.red_rotation, &mut p.green_rotation, &mut p.blue_rotation] { *v = unit() * 0.4 - 0.2; }
+            p.purity = unit();
+            p.base_primaries = case % 5;
+        }
+        let d = commit_params(&p);
+        let matrices = (d.color_processing == 0).then(|| adjusted_primaries(&d));
+        let input = random.pixels(1 << 15);
+        let (mut fast, mut reference) = (vec![1.0; input.len()], vec![2.0; input.len()]);
+        process(&d, &input, input.len() / 4, &mut fast);
+        scalar(&d, matrices.as_ref(), &input, &mut reference);
+        lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("{p:?}"));
     }
 }

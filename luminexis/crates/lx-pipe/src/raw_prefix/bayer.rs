@@ -60,6 +60,7 @@ pub fn camera_rgb_stages(
         history,
         input,
         output,
+        false,
         1,
         interpolation,
         observe_highlights,
@@ -93,6 +94,7 @@ pub(super) fn camera_rgb_roi(
     history: &History,
     mut input: RawPrefix,
     roi_out: demosaic::Roi,
+    detail_window: bool,
     reference_workers: usize,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
@@ -140,18 +142,37 @@ pub(super) fn camera_rgb_roi(
             ));
         }
     }
-    let roi_in = demosaic::modify_roi_in(&roi_out);
+    let state = history
+        .effective(&Instance::base("demosaic"))
+        .map_err(|error| error.to_string())?;
+    let params =
+        demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
+    let requested = demosaic::modify_roi_in(&roi_out);
+    let mut roi_in = requested;
+    // The CPU Markesteijn tile step differs from the GPU band grid. Preserve
+    // the full-frame tile phase, CFA phase and scalar tail on both axes.
+    if detail_window && input.filters == 9 && requested.scale == 1.0 && requested == roi_out {
+        let step = match params.demosaicing_method {
+            demosaic::method::MARKESTEIJN => Some((98, 12)),
+            demosaic::method::MARKESTEIJN_3 => Some((88, 17)),
+            _ => None,
+        };
+        if let Some((stride, border)) = step {
+            let align = |start: i64, size: i64, bound: u32| {
+                let first = start.div_euclid(3 * stride) * (3 * stride);
+                let last = ((start + size + stride - 1) / stride * stride + border).min(i64::from(bound));
+                (first, last - first)
+            };
+            (roi_in.x, roi_in.width) = align(requested.x, requested.width, input.width);
+            (roi_in.y, roi_in.height) = align(requested.y, requested.height, input.height);
+        }
+    }
     let size_in = [roi_in.width as u32, roi_in.height as u32];
     if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
     }
-    let state = history
-        .effective(&Instance::base("demosaic"))
-        .map_err(|error| error.to_string())?;
-    let params =
-        demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
     // pixelpipe_hb.c phases each RAW piece's CFA at its negotiated input origin.
     // Highlights uses the full mosaic's phase before supplying this ROI.
     let (left, top) = (roi_in.x as usize, roi_in.y as usize);
@@ -209,6 +230,17 @@ pub(super) fn camera_rgb_roi(
             &mut pixels,
         )
         .map_err(|error| error.to_string())?;
+    }
+    if requested != roi_in {
+        let width = requested.width as usize * 4;
+        let x = (requested.x - roi_in.x) as usize;
+        let y = (requested.y - roi_in.y) as usize;
+        for row in 0..requested.height as usize {
+            let start = 4 * ((row + y) * roi_in.width as usize + x);
+            pixels.copy_within(start..start + width, row * width);
+        }
+        pixels.truncate(requested.samples() * 4);
+        roi_in = requested;
     }
     let pixels = Arc::new(pixels);
     observe_unscaled(&roi_in, &pixels);

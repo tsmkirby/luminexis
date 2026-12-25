@@ -533,9 +533,19 @@ fn direction(centre: V, neighbours: V) -> V {
         .min(V::splat(1.0))
 }
 
+/// Check the outermost two taps once per group. Every gather below
+/// reads eight adjacent floats. Inlining makes each relative offset a
+/// constant within the checked window, including the diagonal corners.
+#[inline(always)]
+fn stencil<const R: usize>(plane: &[f32], i: usize) -> impl Fn(usize) -> V + Copy + '_ {
+    let base = i - R;
+    let window = &plane[base..][..2 * R + 8];
+    move |j| V::gather(window, j - base)
+}
+
 #[inline(always)]
 fn vh_direction(vh: &[f32], i: usize) -> V {
-    let tap = |j| V::gather(vh, j);
+    let tap = stencil::<{ W1 + 1 }>(vh, i);
     let neighbours = ((tap(i - W1 - 1) + tap(i - W1 + 1)) + (tap(i + W1 + 1) + tap(i + W1 - 1)))
         * V::splat(0.25);
     direction(tap(i), neighbours)
@@ -580,7 +590,7 @@ impl Kernel {
     ) -> usize {
         let body = cells / 4 * 4;
         for i in (start..start + 2 * body).step_by(8) {
-            let tap = |j| V::gather(c, j);
+            let tap = stencil::<W4>(c, i);
             let centre = tap(i);
             let n = tap(i - W1);
             let s = tap(i + W1);
@@ -627,8 +637,8 @@ impl Kernel {
                 + (V::load(pq, lower + 1) + V::load(pq, lower)))
                 * V::splat(0.25);
             let disc = direction(V::load(pq, i / 2), nb);
-            let tap = |j| V::gather(plane, j);
-            let green = |j| V::gather(g, j);
+            let tap = stencil::<{ W3 + 3 }>(plane, i);
+            let green = stencil::<{ W2 + 2 }>(g, i);
             let nw = tap(i - W1 - 1);
             let ne = tap(i - W1 + 1);
             let sw = tap(i + W1 - 1);
@@ -661,7 +671,7 @@ impl Kernel {
         let body = cells / 4 * 4;
         let [red, blue] = planes;
         for i in (start..start + 2 * body).step_by(8) {
-            let green = |j| V::gather(g, j);
+            let green = stencil::<W2>(g, i);
             let gc = green(i);
             let disc = vh_direction(vh, i);
             let n1 = gc - green(i - W2);
@@ -670,7 +680,7 @@ impl Kernel {
             let e1 = gc - green(i + 2);
             let (gn, gs, gw, ge) = (green(i - W1), green(i + W1), green(i - 1), green(i + 1));
             for plane in [&mut *red, &mut *blue] {
-                let tap = |j| V::gather(plane, j);
+                let tap = stencil::<W3>(plane, i);
                 let (n, s, w, e) = (tap(i - W1), tap(i + W1), tap(i - 1), tap(i + 1));
                 let sn = n - s;
                 let ew = w - e;

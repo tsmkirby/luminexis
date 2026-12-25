@@ -8,6 +8,7 @@
 //! and writes the source.
 
 use crate::crt::{self, clampf};
+use crate::parbuf::{Scratch, SyncBuf};
 
 fn params(sigma: f32) -> [f32; 8] {
     // `_compute_gauss_params`, `DT_IOP_GAUSSIAN_ZERO` (`gaussian.c:29-87`).
@@ -27,138 +28,358 @@ fn params(sigma: f32) -> [f32; 8] {
     [a0, a1, a2, a3, b1, b2, coefp, coefn]
 }
 
+/// The limit of `CLAMPF` on each recursion input.
+const RANGE: f32 = 1.0e9;
+/// Lanes of a vertical and of a horizontal step. Each is a multiple of every
+/// channel count, so lane `k` always holds channel `k % ch`.
+const COLUMN_LANES: usize = 64;
+const ROW_LANES: usize = 16;
+
+/// Both recursions over `n` steps of `L` neighbouring, independent lanes. A
+/// lane runs in serial order with the arithmetic of a single sample.
+///
+/// The four-channel vector recurrence and lane zero of the general loop pair
+/// each forward term with its feedback term; other general lanes group input
+/// and feedback sums separately (gaussian.gimple:2?2339, 2909?3680). `TWO` is
+/// the two-channel case, where that alternates.
+///
+/// SAFETY: `src` must be readable and `dst` writable for `L` elements at each
+/// of `n` steps, `n` is not zero, and nothing else may use those of `dst`.
+#[inline(always)]
+unsafe fn recurse<const L: usize, const TWO: bool>(
+    src: *const f32, src_step: usize, dst: *mut f32, dst_step: usize, n: usize, c: &[f32; 8],
+) {
+    let [a0, a1, a2, a3, b1, b2, coefp, coefn] = *c;
+    let read = |i: usize| -> [f32; L] { unsafe { src.add(i * src_step).cast::<[f32; L]>().read() } };
+    let mut xp = read(0);
+    let mut yb = [0.0f32; L];
+    for k in 0..L {
+        xp[k] = clampf(xp[k], -RANGE, RANGE);
+        yb[k] = xp[k] * coefp;
+    }
+    let mut yp = yb;
+    for i in 0..n {
+        let mut xc = read(i);
+        let mut yc = [0.0f32; L];
+        for k in 0..L {
+            xc[k] = clampf(xc[k], -RANGE, RANGE);
+            let paired = (a0 * xc[k] - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k]);
+            let grouped = (a0 * xc[k] + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k]);
+            yc[k] = if TWO && k % 2 == 1 { grouped } else { paired };
+        }
+        unsafe { dst.add(i * dst_step).cast::<[f32; L]>().write(yc) };
+        xp = xc;
+        yb = yp;
+        yp = yc;
+    }
+    let mut xn = read(n - 1);
+    let mut yn = [0.0f32; L];
+    for k in 0..L {
+        xn[k] = clampf(xn[k], -RANGE, RANGE);
+        yn[k] = xn[k] * coefn;
+    }
+    let mut xa = xn;
+    let mut ya = yn;
+    for i in (0..n).rev() {
+        let mut xc = read(i);
+        let mut yc = [0.0f32; L];
+        let out = unsafe { dst.add(i * dst_step).cast::<[f32; L]>() };
+        let mut sum = unsafe { out.read() };
+        for k in 0..L {
+            xc[k] = clampf(xc[k], -RANGE, RANGE);
+            let paired = (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k]);
+            let grouped = (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k]);
+            yc[k] = if TWO && k % 2 == 1 { grouped } else { paired };
+            sum[k] += yc[k];
+        }
+        unsafe { out.write(sum) };
+        xa = xn;
+        xn = xc;
+        ya = yn;
+        yn = yc;
+    }
+}
+
+/// [`recurse`] with 256-bit registers where the processor has them. The
+/// operations and so the results are the same.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn recurse_avx2<const L: usize, const TWO: bool>(
+    src: *const f32, src_step: usize, dst: *mut f32, dst_step: usize, n: usize, c: &[f32; 8],
+) {
+    unsafe { recurse::<L, TWO>(src, src_step, dst, dst_step, n, c) }
+}
+
+/// SAFETY: as [`recurse`].
+unsafe fn run<const L: usize>(
+    two: bool, src: *const f32, src_step: usize, dst: *mut f32, dst_step: usize, n: usize, c: &[f32; 8],
+) {
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return if two {
+                recurse_avx2::<L, true>(src, src_step, dst, dst_step, n, c)
+            } else {
+                recurse_avx2::<L, false>(src, src_step, dst, dst_step, n, c)
+            };
+        }
+        if two {
+            recurse::<L, true>(src, src_step, dst, dst_step, n, c)
+        } else {
+            recurse::<L, false>(src, src_step, dst, dst_step, n, c)
+        }
+    }
+}
+
 /// In-place blur. `ch` is 1, 2 or 4. A non-positive size leaves `buf` unchanged
 /// (the C helpers require a positive intermediate; a zero-size downsample is
 /// undefined upstream).
-pub fn mean_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) {
+pub fn mean_blur(buf: &mut [f32], scratch: &mut Scratch, width: i32, height: i32, ch: i32, sigma: f32) {
     if width <= 0 || height <= 0 || ch <= 0 {
         return;
     }
-    let ch = ch.min(4);
-    let cu = ch as usize;
-    let wu = width as usize;
+    let cu = ch.min(4) as usize;
+    assert!(cu != 3, "one, two or four channels");
     let hu = height as usize;
-    let n = wu * hu * cu;
+    let row = width as usize * cu;
+    let n = row * hu;
     if buf.len() < n {
         return;
     }
-    let range = 1.0e9;
-    let [a0, a1, a2, a3, b1, b2, coefp, coefn] = params(sigma);
-    let mut temp = vec![0.0f32; n];
+    let coefficients = params(sigma);
+    let c = &coefficients;
+    let two = cu == 2;
+    let mut temp = scratch.take(n);
+    // Small pictures stay on the calling thread.
+    let min = if n <= 16_384 { usize::MAX } else { 1 };
 
-    // Columns are independent. Each column keeps the serial IIR order.
-    let temp_sync = crate::parbuf::SyncBuf::from_mut(&mut temp);
-
-    // The four-channel vector recurrence and lane zero of the general loop
-    // pair each forward term with its feedback term; other general lanes
-    // group input and feedback sums separately (gaussian.gimple:2?2339, 2909?3680).
-    lx_par::par_index(wu, 16, |i| {
-        // SAFETY: vertical pass reads buf and writes a disjoint column of temp.
-        let mut xp = [0.0f32; 4];
-        let mut yb = [0.0f32; 4];
-        let mut yp = [0.0f32; 4];
-        for k in 0..cu {
-            xp[k] = clampf(buf[i * cu + k], -range, range);
-            yb[k] = xp[k] * coefp;
-            yp[k] = yb[k];
-        }
-        for j in 0..hu {
-            let offset = (j * wu + i) * cu;
-            for k in 0..cu {
-                let xc = clampf(buf[offset + k], -range, range);
-                let yc = if cu == 4 || k == 0 {
-                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
-                } else {
-                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
-                };
-                unsafe { *temp_sync.at(offset + k) = yc };
-                xp[k] = xc;
-                yb[k] = yp[k];
-                yp[k] = yc;
+    let blocks = row.div_ceil(COLUMN_LANES);
+    {
+        let src = &*buf;
+        let out = SyncBuf::from_mut(&mut temp);
+        lx_par::par_index(blocks, min, |block| {
+            let first = block * COLUMN_LANES;
+            let lanes = COLUMN_LANES.min(row - first);
+            if lanes == COLUMN_LANES {
+                // SAFETY: the block lies inside every row of both buffers and
+                // belongs to this worker.
+                unsafe { run::<COLUMN_LANES>(two, src.as_ptr().add(first), row, out.ptr().add(first), row, hu, c) };
+                return;
             }
-        }
-        let mut xn = [0.0f32; 4];
-        let mut xa = [0.0f32; 4];
-        let mut yn = [0.0f32; 4];
-        let mut ya = [0.0f32; 4];
-        let edge = ((hu - 1) * wu + i) * cu;
-        for k in 0..cu {
-            xn[k] = clampf(buf[edge + k], -range, range);
-            xa[k] = xn[k];
-            yn[k] = xn[k] * coefn;
-            ya[k] = yn[k];
-        }
-        for j in (0..hu).rev() {
-            let offset = (j * wu + i) * cu;
-            for k in 0..cu {
-                let xc = clampf(buf[offset + k], -range, range);
-                let yc = if cu == 4 || k == 0 {
-                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
-                } else {
-                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
-                };
-                xa[k] = xn[k];
-                xn[k] = xc;
-                ya[k] = yn[k];
-                yn[k] = yc;
-                unsafe { *temp_sync.at(offset + k) += yc };
+            let mut from = vec![0.0f32; hu * COLUMN_LANES];
+            let mut to = vec![0.0f32; hu * COLUMN_LANES];
+            for (j, line) in from.chunks_exact_mut(COLUMN_LANES).enumerate() {
+                line[..lanes].copy_from_slice(&src[j * row + first..][..lanes]);
+            }
+            // SAFETY: both blocks hold `hu` full steps.
+            unsafe { run::<COLUMN_LANES>(two, from.as_ptr(), COLUMN_LANES, to.as_mut_ptr(), COLUMN_LANES, hu, c) };
+            for (j, line) in to.chunks_exact(COLUMN_LANES).enumerate() {
+                // SAFETY: these columns belong to this worker.
+                unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), out.ptr().add(j * row + first), lanes) };
+            }
+        });
+    }
+
+    // Rows are gathered so that a step holds the same pixel of several rows.
+    let rows = ROW_LANES / cu;
+    let steps = width as usize;
+    let groups = hu.div_ceil(rows);
+    let bands = groups.min(4 * lx_par::threads());
+    let src = &temp;
+    let out = SyncBuf::from_mut(&mut buf[..n]);
+    lx_par::par_index(bands, min, |band| {
+        let mut from = vec![0.0f32; steps * ROW_LANES];
+        let mut to = vec![0.0f32; steps * ROW_LANES];
+        for group in band * groups / bands..(band + 1) * groups / bands {
+            let first = group * rows;
+            let count = rows.min(hu - first);
+            for r in 0..count {
+                let line = &src[(first + r) * row..][..row];
+                for (step, pixel) in from.chunks_exact_mut(ROW_LANES).zip(line.chunks_exact(cu)) {
+                    for k in 0..cu { step[r * cu + k] = pixel[k]; }
+                }
+            }
+            // SAFETY: both blocks hold `steps` full steps.
+            unsafe { run::<ROW_LANES>(two, from.as_ptr(), ROW_LANES, to.as_mut_ptr(), ROW_LANES, steps, c) };
+            for r in 0..count {
+                // SAFETY: these rows belong to this worker.
+                let line = unsafe { std::slice::from_raw_parts_mut(out.ptr().add((first + r) * row), row) };
+                for (step, pixel) in to.chunks_exact(ROW_LANES).zip(line.chunks_exact_mut(cu)) {
+                    for k in 0..cu { pixel[k] = step[r * cu + k]; }
+                }
             }
         }
     });
+    scratch.give(temp);
+}
 
-    let buf_sync = crate::parbuf::SyncBuf::from_mut(buf);
-    lx_par::par_index(hu, 8, |j| {
-        // SAFETY: horizontal pass reads temp and writes a disjoint row of buf.
-        let mut xp = [0.0f32; 4];
-        let mut yb = [0.0f32; 4];
-        let mut yp = [0.0f32; 4];
-        let row0 = j * wu * cu;
-        for k in 0..cu {
-            xp[k] = clampf(temp[row0 + k], -range, range);
-            yb[k] = xp[k] * coefp;
-            yp[k] = yb[k];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The blur one column and one row at a time, which the DLL captures and
+    /// fixtures were first checked with.
+    fn single_lane_blur(buf: &mut [f32], width: i32, height: i32, ch: i32, sigma: f32) {
+        if width <= 0 || height <= 0 || ch <= 0 {
+            return;
         }
-        for i in 0..wu {
-            let offset = (j * wu + i) * cu;
+        let ch = ch.min(4);
+        let cu = ch as usize;
+        let wu = width as usize;
+        let hu = height as usize;
+        let n = wu * hu * cu;
+        if buf.len() < n {
+            return;
+        }
+        let range = 1.0e9;
+        let [a0, a1, a2, a3, b1, b2, coefp, coefn] = params(sigma);
+        let mut temp = vec![0.0f32; n];
+
+        // Columns are independent. Each column keeps the serial IIR order.
+        let temp_sync = crate::parbuf::SyncBuf::from_mut(&mut temp);
+
+        // The four-channel vector recurrence and lane zero of the general loop
+        // pair each forward term with its feedback term; other general lanes
+        // group input and feedback sums separately (gaussian.gimple:2?2339, 2909?3680).
+        lx_par::par_index(wu, 16, |i| {
+            // SAFETY: vertical pass reads buf and writes a disjoint column of temp.
+            let mut xp = [0.0f32; 4];
+            let mut yb = [0.0f32; 4];
+            let mut yp = [0.0f32; 4];
             for k in 0..cu {
-                let xc = clampf(temp[offset + k], -range, range);
-                let yc = if cu == 4 || k == 0 {
-                    (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
-                } else {
-                    (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
-                };
-                unsafe { *buf_sync.at(offset + k) = yc };
-                xp[k] = xc;
-                yb[k] = yp[k];
-                yp[k] = yc;
+                xp[k] = clampf(buf[i * cu + k], -range, range);
+                yb[k] = xp[k] * coefp;
+                yp[k] = yb[k];
             }
-        }
-        let mut xn = [0.0f32; 4];
-        let mut xa = [0.0f32; 4];
-        let mut yn = [0.0f32; 4];
-        let mut ya = [0.0f32; 4];
-        let edge = ((j + 1) * wu - 1) * cu;
-        for k in 0..cu {
-            xn[k] = clampf(temp[edge + k], -range, range);
-            xa[k] = xn[k];
-            yn[k] = xn[k] * coefn;
-            ya[k] = yn[k];
-        }
-        for i in (0..wu).rev() {
-            let offset = (j * wu + i) * cu;
+            for j in 0..hu {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(buf[offset + k], -range, range);
+                    let yc = if cu == 4 || k == 0 {
+                        (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
+                    } else {
+                        (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
+                    };
+                    unsafe { *temp_sync.at(offset + k) = yc };
+                    xp[k] = xc;
+                    yb[k] = yp[k];
+                    yp[k] = yc;
+                }
+            }
+            let mut xn = [0.0f32; 4];
+            let mut xa = [0.0f32; 4];
+            let mut yn = [0.0f32; 4];
+            let mut ya = [0.0f32; 4];
+            let edge = ((hu - 1) * wu + i) * cu;
             for k in 0..cu {
-                let xc = clampf(temp[offset + k], -range, range);
-                let yc = if cu == 4 || k == 0 {
-                    (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
-                } else {
-                    (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
-                };
+                xn[k] = clampf(buf[edge + k], -range, range);
                 xa[k] = xn[k];
-                xn[k] = xc;
+                yn[k] = xn[k] * coefn;
                 ya[k] = yn[k];
-                yn[k] = yc;
-                unsafe { *buf_sync.at(offset + k) += yc };
+            }
+            for j in (0..hu).rev() {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(buf[offset + k], -range, range);
+                    let yc = if cu == 4 || k == 0 {
+                        (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
+                    } else {
+                        (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
+                    };
+                    xa[k] = xn[k];
+                    xn[k] = xc;
+                    ya[k] = yn[k];
+                    yn[k] = yc;
+                    unsafe { *temp_sync.at(offset + k) += yc };
+                }
+            }
+        });
+
+        let buf_sync = crate::parbuf::SyncBuf::from_mut(buf);
+        lx_par::par_index(hu, 8, |j| {
+            // SAFETY: horizontal pass reads temp and writes a disjoint row of buf.
+            let mut xp = [0.0f32; 4];
+            let mut yb = [0.0f32; 4];
+            let mut yp = [0.0f32; 4];
+            let row0 = j * wu * cu;
+            for k in 0..cu {
+                xp[k] = clampf(temp[row0 + k], -range, range);
+                yb[k] = xp[k] * coefp;
+                yp[k] = yb[k];
+            }
+            for i in 0..wu {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(temp[offset + k], -range, range);
+                    let yc = if cu == 4 || k == 0 {
+                        (a0 * xc - b1 * yp[k]) + (a1 * xp[k] - b2 * yb[k])
+                    } else {
+                        (a0 * xc + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k])
+                    };
+                    unsafe { *buf_sync.at(offset + k) = yc };
+                    xp[k] = xc;
+                    yb[k] = yp[k];
+                    yp[k] = yc;
+                }
+            }
+            let mut xn = [0.0f32; 4];
+            let mut xa = [0.0f32; 4];
+            let mut yn = [0.0f32; 4];
+            let mut ya = [0.0f32; 4];
+            let edge = ((j + 1) * wu - 1) * cu;
+            for k in 0..cu {
+                xn[k] = clampf(temp[edge + k], -range, range);
+                xa[k] = xn[k];
+                yn[k] = xn[k] * coefn;
+                ya[k] = yn[k];
+            }
+            for i in (0..wu).rev() {
+                let offset = (j * wu + i) * cu;
+                for k in 0..cu {
+                    let xc = clampf(temp[offset + k], -range, range);
+                    let yc = if cu == 4 || k == 0 {
+                        (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k])
+                    } else {
+                        (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k])
+                    };
+                    xa[k] = xn[k];
+                    xn[k] = xc;
+                    ya[k] = yn[k];
+                    yn[k] = yc;
+                    unsafe { *buf_sync.at(offset + k) += yc };
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn blocks_of_lanes_match_single_lanes() {
+        let mut seed = 0x2545_f491u32;
+        let mut temp = Scratch::new(0);
+        for (w, h) in [(1, 1), (1, 9), (9, 1), (3, 5), (16, 16), (17, 33), (65, 8), (300, 210), (1169, 61)] {
+            for ch in [1usize, 2, 4] {
+                for sigma in [0.02f32, 0.2, 0.5, 1.3, 4.0, 30.0] {
+                    let input: Vec<f32> = (0..w * h * ch).map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        match seed % 97 {
+                            0 => f32::from_bits(seed.rotate_left(7)),
+                            1 => f32::NAN,
+                            2 => -3.0e12,
+                            // Long flat areas run into the smallest numbers.
+                            _ if i / 700 % 2 == 0 => 0.0,
+                            _ => (seed >> 8) as f32 / 16_777_216.0 - 0.3,
+                        }
+                    }).collect();
+                    let mut want = input.clone();
+                    single_lane_blur(&mut want, w as i32, h as i32, ch as i32, sigma);
+                    let mut got = input;
+                    mean_blur(&mut got, &mut temp, w as i32, h as i32, ch as i32, sigma);
+                    let differ = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    assert_eq!(differ, 0, "{w}x{h}x{ch} sigma {sigma}");
+                }
             }
         }
-    });
+    }
 }

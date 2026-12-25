@@ -43,27 +43,20 @@ fn cm_wgsl(device: &wgpu::Device) -> String {
     if !precise_f64(device) {
         return CM_WGSL.to_string();
     }
-    let mut source = CM_WGSL
+    // Vulkan NoContraction supplies the rounding barrier. Keep the
+    // residual-corrected f32 division and reserve f64 for general powers.
+    let mut source = CM_WGSL.replace("\r\n", "\n")
+        .replace("var<workgroup> ieee_round: array<atomic<u32>, 256>;", "")
         .replace(
-            "fn hdiv(a: f32, b: f32) -> f32 { return ieee_div(a, b); }",
-            "fn hdiv(a: f32, b: f32) -> f32 { return f32(f64(a) / f64(b)); }",
+            "let i = ieee_lane & 255u;\n    atomicStore(&ieee_round[i], bitcast<u32>(v));\n    return bitcast<f32>(atomicLoad(&ieee_round[i]));",
+            "return v;",
         )
-        .replace(
-            "fn hsqrt(x: f32) -> f32 { return ieee_sqrt(x); }",
-            "fn hsqrt(x: f32) -> f32 { return f32(sqrt(f64(x))); }",
-        )
-        .replace(
-            "fn hmul(a: f32, b: f32) -> f32 { return ieee_mul(a, b); }",
-            "fn hmul(a: f32, b: f32) -> f32 { return f32(f64(a) * f64(b)); }",
-        )
-        .replace(
-            "fn hadd(a: f32, b: f32) -> f32 { return ieee_add(a, b); }",
-            "fn hadd(a: f32, b: f32) -> f32 { return f32(f64(a) + f64(b)); }",
-        )
-        .replace(
-            "fn hsub(a: f32, b: f32) -> f32 { return ieee_sub(a, b); }",
-            "fn hsub(a: f32, b: f32) -> f32 { return f32(f64(a) - f64(b)); }",
-        )
+        .replace("fn hsqrt(x: f32) -> f32 { return ieee_sqrt(x); }", r#"
+fn hsqrt(x: f32) -> f32 {
+    if (!(x > 0.0)) { return x; }
+    let y = sqrt(x);
+    return fma(fma(-y, y, x), 0.5 / y, y);
+}"#)
         .replace(
             "if (base > 0.0) { return df_pow_cw(base, expn); }",
             "if (base > 0.0) { return f32(exp_cw(f64c(expn) * ln_cw(f64c(base)))); }",
@@ -457,17 +450,12 @@ fn build_multi(
         super::LazyPipeline::new(move || {
             let (device, label, source, entry) = (&device, label.as_str(), source.as_str(), entry.as_str());
             let start = std::time::Instant::now();
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let precise;
-            let module = if label == "toneequal"
+            let module = if matches!(label, "toneequal" | "channelmixerrgb")
                 && !matches!(entry, "pack" | "mm_init")
                 && device
                     .features()
@@ -496,19 +484,21 @@ fn build_multi(
                             &format!("mm[{i}] = {value};"),
                         );
                     }
-                    precise = super::filmic::precise_shader(device, label, &gauss_source, entry, &bindings);
+                    super::filmic::precise_shader(device, label, &gauss_source, entry, &bindings)
                 } else {
-                    precise = super::filmic::precise_shader(device, label, source, entry, &bindings);
+                    super::filmic::precise_shader(device, label, source, entry, &bindings)
                 }
-                &precise
             } else {
-                &module
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
             };
             let shader = start.elapsed();
             let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
-                module,
+                module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
                 cache: cache.as_ref(),

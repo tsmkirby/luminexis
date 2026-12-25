@@ -16,10 +16,10 @@ pub use color::{camera_adaptation, colorin_lab};
 pub use gpu::{
     GpuHistoryEligibility, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache,
     gpu_history_eligibility, mixer_analysis_settings, prepare_gpu, render_gpu, render_gpu_display,
-    render_gpu_lab, render_gpu_lab_with_mosaic,
+    render_gpu_lab, render_gpu_lab_with_mosaic, resize_export_lab,
 };
 pub use stock::{
-    PresencePreview, render_export_lab, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
+    PresencePreview, render_export_lab, render_export_lab_with_resize_policy, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
     render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
     render_with_colorout_input,
     stock_output,
@@ -523,16 +523,7 @@ fn pre_color_suffix(
                 instance.operation
             ));
         }
-        let highlight_preservation = source.metadata.highlight_preservation_ev;
-        let data = commit_exposure_with_highlight_bias(
-            source,
-            &state,
-            if export {
-                source.export_highlight_bias(highlight_preservation)
-            } else {
-                highlight_preservation
-            },
-        )?;
+        let data = commit_pipe_exposure(source, &state, export)?;
         let exposure_started = std::time::Instant::now();
         output = overwrite_buffer(spare, frame.pixels.len());
         exposure::process(&data, &frame.pixels, frame.roi.samples(), 4, &mut output);
@@ -619,7 +610,14 @@ fn blend_camera_stage(
 }
 
 fn commit_exposure(source: &RawSource, state: &ModuleDefaults) -> Result<exposure::Data, String> {
-    commit_exposure_with_highlight_bias(source, state, source.metadata.highlight_preservation_ev)
+    commit_pipe_exposure(source, state, false)
+}
+
+/// Export may carry its own highlight bias.
+fn commit_pipe_exposure(source: &RawSource, state: &ModuleDefaults, export: bool) -> Result<exposure::Data, String> {
+    let native = source.metadata.highlight_preservation_ev;
+    let bias = if export { source.export_highlight_bias(native) } else { native };
+    commit_exposure_with_highlight_bias(source, state, bias)
 }
 
 fn commit_exposure_with_highlight_bias(
@@ -673,7 +671,16 @@ fn require_unblended(state: &ModuleDefaults, instance: &Instance) -> Result<(), 
 /// the halo for its separate capture sharpener and aligns its block grid.
 pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
     use lx_op_demosaic_rcd as rcd;
-    if matches!(source.input.filters, 0 | 9) || source.metadata.four_bayer { return false; }
+    if source.input.filters == 9 {
+        // Only modes with matching CPU and GPU window implementations.
+        return supports_xtrans_sensor_bands(source, history)
+            && history.effective(&Instance::base("demosaic")).ok()
+                .filter(|state| state.enabled)
+                .and_then(|state| rcd::Params::from_bytes(&state.params))
+                .is_some_and(|d| matches!(d.demosaicing_method,
+                    rcd::method::MARKESTEIJN | rcd::method::MARKESTEIJN_3 | rcd::method::VNG));
+    }
+    if source.input.filters == 0 || source.metadata.four_bayer { return false; }
     // Opposed reduces over the full sensor before packing the requested
     // rectangle. Other highlight modes do not all honour a nonzero origin.
     let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };

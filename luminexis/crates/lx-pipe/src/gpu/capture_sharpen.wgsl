@@ -27,7 +27,7 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> capture_gain: array<f32>;
 @group(0) @binding(4) var<storage, read> scharr: array<f32>;
 @group(0) @binding(5) var<storage, read_write> response: array<f32>;
-@group(0) @binding(6) var<storage, read> usm: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> usm: array<f32>;
 @group(0) @binding(7) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read_write> global_planes: array<f32>;
 
@@ -344,7 +344,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocati
     let i = index(id.xy);
     let pixel = lab[i];
     var unsharp = pixel.x;
-    if p.has_usm != 0u { unsharp = usm[i].x; }
+    if p.has_usm != 0u { unsharp = usm[i]; }
     var m = 1.0;
     if p.has_mask != 0u {
         m = blurred_mask(id.xy, i);

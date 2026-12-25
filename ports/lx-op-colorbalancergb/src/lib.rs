@@ -19,6 +19,8 @@ use std::time::Instant;
 
 mod color;
 mod math;
+#[cfg(target_arch = "x86_64")]
+mod wide;
 
 pub use color::{pipe_matrices, y_to_dt_ucs_l_star};
 use color::*;
@@ -512,18 +514,21 @@ fn store_pixel(dst: &mut [f32], px: Pix) {
 }
 
 fn render_row(src: &[f32], dst: &mut [f32], pipe: &Pipe<'_>) {
-    let mut src_px = src.chunks_exact(4);
-    let mut dst_px = dst.chunks_exact_mut(4);
-    // Two pixels per step keeps the next RGBA load in flight while the current
-    // pixel runs the UCS/Jz maths. Each pixel still uses the same scalar path.
-    while let (Some(s0), Some(d0)) = (src_px.next(), dst_px.next()) {
-        match (src_px.next(), dst_px.next()) {
-            (Some(s1), Some(d1)) => {
-                store_pixel(d0, process_pixel(load_pixel(s0), pipe));
-                store_pixel(d1, process_pixel(load_pixel(s1), pipe));
-            }
-            _ => store_pixel(d0, process_pixel(load_pixel(s0), pipe)),
-        }
+    #[cfg(target_arch = "x86_64")]
+    let done = if wide::covers(pipe) {
+        // SAFETY: `covers` includes the check for AVX2 and FMA.
+        unsafe { wide::render(src, dst, pipe) }
+    } else {
+        0
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    render_scalar(&src[done..], &mut dst[done..], pipe);
+}
+
+fn render_scalar(src: &[f32], dst: &mut [f32], pipe: &Pipe<'_>) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        store_pixel(dst, process_pixel(load_pixel(src), pipe));
     }
 }
 
@@ -666,5 +671,46 @@ fn global_sliders_match_explicit_zone_masks() {
             assert_eq!(process_pixel(px, &fast).map(f32::to_bits),
                        process_pixel(px, &reference).map(f32::to_bits));
         }
+    }
+}
+
+/// Every lane of the eight-pixel path must return the scalar path's bits, on
+/// ordinary colours, on extreme and special values, and on every control.
+#[test]
+fn eight_pixels_match_one_by_one() {
+    let profile = WorkProfile::linear_rec2020();
+    let mut random = lx_vmath::testing::Random::new(3);
+    for case in 0..48 {
+        let mut p = Params::default();
+        let mut unit = || random.unit() * 2.0 - 1.0;
+        if case >= 2 {
+            let k = if case % 3 == 0 { 1.0 } else { 0.3 };
+            for v in [&mut p.shadows_Y, &mut p.midtones_Y, &mut p.highlights_Y, &mut p.global_Y,
+                &mut p.chroma_shadows, &mut p.chroma_midtones, &mut p.chroma_highlights, &mut p.chroma_global,
+                &mut p.saturation_shadows, &mut p.saturation_midtones, &mut p.saturation_highlights,
+                &mut p.saturation_global, &mut p.brilliance_shadows, &mut p.brilliance_midtones,
+                &mut p.brilliance_highlights, &mut p.brilliance_global, &mut p.vibrance, &mut p.contrast] {
+                *v = unit() * k;
+            }
+            for v in [&mut p.shadows_C, &mut p.midtones_C, &mut p.highlights_C, &mut p.global_C] { *v = unit().abs() * k; }
+            for v in [&mut p.shadows_H, &mut p.midtones_H, &mut p.highlights_H, &mut p.global_H, &mut p.hue_angle] {
+                *v = unit() * 180.0;
+            }
+            p.white_fulcrum = unit() * 2.0;
+            p.shadows_weight = 1.0 + unit();
+            p.highlights_weight = 1.0 + unit();
+        }
+        match case % 4 {
+            1 => p = Params { contrast: p.contrast, saturation_global: p.saturation_global, ..Params::default() },
+            2 => p = Params { vibrance: p.vibrance, chroma_global: p.chroma_global, ..Params::default() },
+            _ => {}
+        }
+        let input = random.pixels(1 << 16);
+        let committed = commit_params(&p, &profile);
+        let pipe = pipe_from(&committed, &profile);
+        let (mut fast, mut reference) = (vec![1.0; input.len()], vec![2.0; input.len()]);
+        render_row(&input, &mut fast, &pipe);
+        render_scalar(&input, &mut reference, &pipe);
+        lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("{p:?}"));
     }
 }

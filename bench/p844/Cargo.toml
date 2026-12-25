@@ -1,0 +1,13 @@
+﻿[package]
+name = "p844-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lx-par = { path = "../../ports/lx-par" }
+lx-op-demosaic-rcd = { path = "../../ports/lx-op-demosaic-rcd" }
+lx-op-demosaic-xtrans = { path = "../../ports/lx-op-demosaic-xtrans" }
+sha2 = "0.10"
+bytemuck = "1"
+

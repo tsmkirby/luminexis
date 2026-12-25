@@ -16,9 +16,11 @@ use std::{
 use tiff::{
     Directory,
     encoder::{
-        Compression, DeflateLevel, DirectoryEncoder, Rational, TiffEncoder, TiffKind, colortype,
+        Compression, DeflateLevel, DirectoryEncoder, Rational, TiffEncoder, TiffKind, TiffValue,
+        colortype::{self, ColorType},
+        compression::{CompressionAlgorithm, Deflate, Lzw},
     },
-    tags::{ResolutionUnit, Tag, Type},
+    tags::{CompressionMethod, Predictor, ResolutionUnit, Tag, Type},
 };
 
 /// Deflate level for PNG image data. darktable's PNG slider defaults to 5 and
@@ -197,10 +199,7 @@ pub(super) fn write(
             // this encoder does not implement, so float stays unpredicted.
             let predictor = matches!(compression, Compression::Deflate(_))
                 && !matches!(depth, TiffDepth::Float);
-            let mut encoder = TiffEncoder::new(&mut writer)?.with_compression(compression);
-            if predictor {
-                encoder = encoder.with_predictor(tiff::tags::Predictor::Horizontal);
-            }
+            let mut encoder = TiffEncoder::new(&mut writer)?;
             let (photo, gps) = if let Some(exif) = &camera_exif {
                 let mut photo_ifd = exif.photo.clone();
                 if !exif.interop.is_empty() {
@@ -238,7 +237,8 @@ pub(super) fn write(
             };
             macro_rules! write_tiff {
                 ($color:ty, $convert:expr, $sample_size:expr) => {{
-                    let mut tiff = encoder.new_image::<$color>(image.w, image.h)?;
+                    let mut directory = encoder.image_directory()?;
+                    let dir = &mut directory;
                     // darktable writes one row per strip (TIFFDefaultStripSize
                     // with no rows-per-strip hint). Wider strips give deflate
                     // more context: at 1 MiB a 16-bit row pair costs 1.8% less
@@ -248,8 +248,7 @@ pub(super) fn write(
                         .max(1)
                         .min(u64::from(image.h))
                         as u32;
-                    tiff.rows_per_strip(strip_rows)?;
-                    let dir = tiff.encoder();
+                    tiff_image_tags::<$color, _, _>(dir, image, compression, predictor)?;
                     write_raw_tiff_tag(dir, Tag::IccProfile, Type::UNDEFINED, icc)?;
                     dir.write_tag(Tag::NewSubfileType, 0u32)?;
                     dir.write_tag(Tag::PlanarConfiguration, 1u16)?;
@@ -318,10 +317,13 @@ pub(super) fn write(
                             dir.write_tag(Tag::from_u16_exhaustive(tag), text)?;
                         }
                     }
-                    // The TIFF encoder activates compression in write_data.
                     check_cancelled(cancelled)?;
                     let rgb = pack_tiff(image, $convert);
-                    tiff.write_data(&rgb)?;
+                    let row = image.w as usize * 3;
+                    write_tiff_strips::<$color, _, _>(
+                        dir, &rgb, row, strip_rows as usize * row, compression, predictor, cancelled,
+                    )?;
+                    directory.finish()?;
                 }};
             }
             match depth {
@@ -361,6 +363,92 @@ fn png_icc(icc: &[u8]) -> Result<Vec<u8>> {
     let mut compressed = ZlibEncoder::new(keyword, ZlibLevel::default());
     compressed.write_all(icc)?;
     Ok(compressed.finish()?)
+}
+
+/// The tags that `ImageEncoder` writes before the pixels, in its order.
+fn tiff_image_tags<C: ColorType, W: Write + std::io::Seek, K: TiffKind>(
+    dir: &mut DirectoryEncoder<'_, W, K>,
+    image: &ImageF32,
+    compression: Compression,
+    predictor: bool,
+) -> Result<()> {
+    let method = match compression {
+        Compression::Deflate(_) => CompressionMethod::Deflate,
+        Compression::Lzw => CompressionMethod::LZW,
+        _ => CompressionMethod::None,
+    };
+    let predictor = if predictor { Predictor::Horizontal } else { Predictor::None };
+    dir.write_tag(Tag::ImageWidth, image.w)?;
+    dir.write_tag(Tag::ImageLength, image.h)?;
+    dir.write_tag(Tag::Compression, method.to_u16())?;
+    dir.write_tag(Tag::Predictor, predictor.to_u16())?;
+    dir.write_tag(Tag::PhotometricInterpretation, C::TIFF_VALUE.to_u16())?;
+    dir.write_tag(Tag::SamplesPerPixel, C::BITS_PER_SAMPLE.len() as u16)?;
+    // Replaced by the caller. A tag of this size is written to the file at
+    // once, so leaving it out would move everything after it.
+    for tag in [Tag::XResolution, Tag::YResolution] {
+        dir.write_tag(tag, Rational { n: 1, d: 1 })?;
+    }
+    Ok(())
+}
+
+/// `ImageEncoder::write_data` with the strips compressed across the pool. Each
+/// strip is a stream of its own, so the file has the same bytes.
+fn write_tiff_strips<C: ColorType, W: Write + std::io::Seek, K: TiffKind>(
+    dir: &mut DirectoryEncoder<'_, W, K>,
+    samples: &[C::Inner],
+    row: usize,
+    strip: usize,
+    compression: Compression,
+    predictor: bool,
+    cancelled: &AtomicBool,
+) -> Result<()>
+where
+    C::Inner: Sync,
+    [C::Inner]: TiffValue,
+{
+    let strips: Vec<_> = samples.chunks(strip).collect();
+    let mut offsets = Vec::with_capacity(strips.len());
+    let mut lengths = Vec::with_capacity(strips.len());
+    // A batch bounds the finished strips in memory and lets a cancel through.
+    for batch in strips.chunks(4 * lx_par::threads()) {
+        check_cancelled(cancelled)?;
+        if compression == Compression::Uncompressed {
+            for &strip in batch {
+                offsets.push(u32::try_from(dir.write_data(strip)?)?);
+                lengths.push(u32::try_from(strip.bytes())?);
+            }
+            continue;
+        }
+        let packed = lx_par::par_map_index(batch.len(), 1, |index| -> std::io::Result<Vec<u8>> {
+            let mut predicted = Vec::new();
+            let mut strip = batch[index];
+            if predictor {
+                predicted.reserve_exact(strip.len());
+                for row in strip.chunks_exact(row) {
+                    C::horizontal_predict(row, &mut predicted);
+                }
+                strip = &predicted;
+            }
+            let mut out = Vec::new();
+            match compression {
+                Compression::Deflate(level) => Deflate::with_level(level).write_to(&mut out, &strip.data())?,
+                _ => Lzw.write_to(&mut out, &strip.data())?,
+            };
+            Ok(out)
+        });
+        for bytes in packed {
+            let bytes = bytes?;
+            offsets.push(u32::try_from(dir.write_data(&bytes[..])?)?);
+            lengths.push(u32::try_from(bytes.len())?);
+        }
+    }
+    dir.write_tag(Tag::BitsPerSample, C::BITS_PER_SAMPLE)?;
+    let formats: Vec<_> = C::SAMPLE_FORMAT.iter().map(|format| format.to_u16()).collect();
+    dir.write_tag(Tag::SampleFormat, &formats[..])?;
+    dir.write_tag(Tag::StripOffsets, &offsets[..])?;
+    dir.write_tag(Tag::StripByteCounts, &lengths[..])?;
+    Ok(())
 }
 
 fn write_exif_ifd<W: Write + std::io::Seek, K: TiffKind>(

@@ -761,12 +761,14 @@ fn deconvolve(
 
 /// Fixed three-tap, two-iteration full-blend path used by Develop.
 /// Keep the original block-wide stopping decision, including partial edges.
-/// The four 42x42 planes are private to the calling worker.
+/// Four radius-one blurs can reach at most four samples outside the
+/// block. Shrink the valid rectangle after each blur, never changing the
+/// 32x32 early-stop population or the order of the three tap sums.
 pub fn develop_block(
     w: usize, h: usize, x0: usize, y0: usize, taps: [f32; 3], pedestal: f32,
     sample: impl Fn(usize) -> f32, mut emit: impl FnMut(usize, usize, f32, f32),
 ) {
-    const B: usize = 5;
+    const B: usize = 4;
     const N: usize = BLOCK + 2 * B;
     type Plane = [[f32; N]; N];
     let mut original = [[0.0; N]; N];
@@ -781,30 +783,31 @@ pub fn develop_block(
         }
     }
     let mut estimate = original;
-    #[inline]
-    fn horizontal(src: &Plane, dst: &mut Plane, [a, b, c]: [f32; 3]) {
-        for (s, d) in src.iter().zip(dst) {
-            d[0] = (a * s[0] + b * s[0]) + c * s[1];
-            for x in 1..N - 1 {
+    #[inline(always)]
+    fn horizontal(src: &Plane, dst: &mut Plane, [a, b, c]: [f32; 3], edge: usize) {
+        for y in edge - 1..N - edge + 1 {
+            let (s, d) = (&src[y], &mut dst[y]);
+            for x in edge..N - edge {
                 d[x] = (a * s[x - 1] + b * s[x]) + c * s[x + 1];
             }
-            d[N - 1] = (a * s[N - 2] + b * s[N - 1]) + c * s[N - 1];
         }
     }
     let [a, b, c] = taps;
     for iteration in 0..2 {
-        horizontal(&estimate, &mut tmp, taps);
-        for y in 0..N {
-            let (u, v, z) = (&tmp[y.saturating_sub(1)], &tmp[y], &tmp[(y + 1).min(N - 1)]);
-            for x in 0..N {
+        let edge = 2 * iteration + 1;
+        horizontal(&estimate, &mut tmp, taps, edge);
+        for y in edge..N - edge {
+            let (u, v, z) = (&tmp[y - 1], &tmp[y], &tmp[y + 1]);
+            for x in edge..N - edge {
                 let blur = (a * u[x] + b * v[x]) + c * z[x];
                 ratio[y][x] = original[y][x] / blur.max(1e-6);
             }
         }
-        horizontal(&ratio, &mut tmp, taps);
-        for y in 0..N {
-            let (u, v, z) = (&tmp[y.saturating_sub(1)], &tmp[y], &tmp[(y + 1).min(N - 1)]);
-            for x in 0..N {
+        let edge = edge + 1;
+        horizontal(&ratio, &mut tmp, taps, edge);
+        for y in edge..N - edge {
+            let (u, v, z) = (&tmp[y - 1], &tmp[y], &tmp[y + 1]);
+            for x in edge..N - edge {
                 estimate[y][x] *= (a * u[x] + b * v[x]) + c * z[x];
             }
         }

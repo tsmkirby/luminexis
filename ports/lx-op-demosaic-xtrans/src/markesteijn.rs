@@ -431,8 +431,23 @@ fn markesteijn<const PASSES: usize>(
         (8, 17, 13)
     };
     let stride = (TS - 2 * pad_tile) as usize;
-    let render_band = |tile_row: usize, band: &mut [f32]| {
-        let top = (tile_row * stride) as i32 - pad_tile;
+    // Split long tile rows too. This avoids leaving the last width of tiles
+    // to one worker, even when height is an exact multiple of the step.
+    let mut jobs = Vec::new();
+    let span = stride * 16;
+    for (ty, band) in out.chunks_mut(stride * width * 4).enumerate() {
+        let mut rows: Vec<_> = band.chunks_mut(width * 4).collect();
+        for x in (0..width).step_by(span) {
+            let n = (width - x).min(span) * 4;
+            let dst: Vec<_> = rows.iter_mut().map(|row| {
+                let (a, b) = std::mem::take(row).split_at_mut(n);
+                *row = b;
+                a
+            }).collect();
+            jobs.push(((ty * stride) as i32, x as i32, dst));
+        }
+    }
+    lx_par::par_bands_mut(&mut jobs, 1, 1, |_, jobs| {
         let mut rgb = vec![vec![[0.0; 3]; N]; ndir];
         let mut gmin = vec![0.0; N];
         let mut gmax = vec![0.0; N];
@@ -440,163 +455,171 @@ fn markesteijn<const PASSES: usize>(
         let mut yuv = vec![[0.0; 3]; N];
         let mut limits = vec![0.0; N];
         let mut homo = vec![vec![0u8; N]; ndir];
-        for left in (-pad_tile..w - pad_tile).step_by(stride) {
-            let mrow = (top + TS).min(h + pad_tile);
-            let mcol = (left + TS).min(w + pad_tile);
-            let tile = Tile {
-                top,
-                left,
-                mrow,
-                mcol,
-            };
-            rgb[0].fill([0.0; 3]);
-            tile.sample(&mut rgb[0], None, input, w, h, pattern);
-            gmin.fill(0.0);
-            gmax.fill(0.0);
-            tile.interpolate::<PASSES, false>(&mut rgb, &mut gmin, &mut gmax, pattern, &hex);
-            let (mr, mc) = (mrow - top, mcol - left);
-            let pad_drv = pad_yuv + 1;
-            let drv_cols = mc - 2 * pad_drv;
-            for d in 0..ndir {
-                let f = [1, TS, TS + 1, TS - 1][d % 4];
-                for row in pad_yuv..mr - pad_yuv {
-                    for col in pad_yuv..mc - pad_yuv {
-                        let p = (row * TS + col) as usize;
-                        let rx = rgb[d][p];
-                        // GCC vectorizes pairs/quads and reassociates Y; scalar tail keeps source order.
-                        let y = if col - pad_yuv < (mc - 2 * pad_yuv) / 2 * 2 {
-                            0.0593 * rx[2] + 0.6780 * rx[1] + 0.2627 * rx[0]
-                        } else {
-                            0.2627 * rx[0] + 0.6780 * rx[1] + 0.0593 * rx[2]
-                        };
-                        yuv[p] = [y, (rx[2] - y) * 0.56433, (rx[0] - y) * 0.67815];
+        for (y, x, rows) in jobs {
+            let top = *y - pad_tile;
+            let stop = (*x + span as i32).min(w) - pad_tile;
+            for left in (*x - pad_tile..stop).step_by(stride) {
+                let mrow = (top + TS).min(h + pad_tile);
+                let mcol = (left + TS).min(w + pad_tile);
+                let tile = Tile {
+                    top,
+                    left,
+                    mrow,
+                    mcol,
+                };
+                if top >= 0 && left >= 0 && top + TS <= h && left + TS <= w {
+                    // Complete interior tiles need neither mirror interpolation
+                    // nor a zero pass. Precompute the six repeating CFA lanes.
+                    let start = left as usize % 6;
+                    for (dy, dst) in rgb[0].chunks_exact_mut(TS as usize).enumerate() {
+                        let y = top as usize + dy;
+                        let line = &input[y * width + left as usize..][..TS as usize];
+                        let lanes: [usize; 6] = std::array::from_fn(|i| pattern[y % 6][(start + i) % 6] as usize);
+                        for (i, (pixel, &value)) in dst.iter_mut().zip(line).enumerate() {
+                            *pixel = [0.0; 3];
+                            pixel[lanes[i % 6]] = value.max(0.0);
+                        }
+                    }
+                } else {
+                    rgb[0].fill([0.0; 3]);
+                    tile.sample(&mut rgb[0], None, input, w, h, pattern);
+                }
+                gmin.fill(0.0);
+                gmax.fill(0.0);
+                tile.interpolate::<PASSES, false>(&mut rgb, &mut gmin, &mut gmax, pattern, &hex);
+                let (mr, mc) = (mrow - top, mcol - left);
+                let pad_drv = pad_yuv + 1;
+                let drv_cols = mc - 2 * pad_drv;
+                for d in 0..ndir {
+                    let f = [1, TS, TS + 1, TS - 1][d % 4];
+                    for row in pad_yuv..mr - pad_yuv {
+                        for col in pad_yuv..mc - pad_yuv {
+                            let p = (row * TS + col) as usize;
+                            let rx = rgb[d][p];
+                            // GCC vectorizes pairs/quads and reassociates Y; scalar tail keeps source order.
+                            let y = if col - pad_yuv < (mc - 2 * pad_yuv) / 2 * 2 {
+                                0.0593 * rx[2] + 0.6780 * rx[1] + 0.2627 * rx[0]
+                            } else {
+                                0.2627 * rx[0] + 0.6780 * rx[1] + 0.0593 * rx[2]
+                            };
+                            yuv[p] = [y, (rx[2] - y) * 0.56433, (rx[0] - y) * 0.67815];
+                        }
+                    }
+                    for row in pad_drv..mr - pad_drv {
+                        for col in pad_drv..mc - pad_drv {
+                            let p = (row * TS + col) as usize;
+                            let before = yuv[offset(p, -f)];
+                            let after = yuv[offset(p, f)];
+                            let col_index = col - pad_drv;
+                            // The two-lane GCC epilogue groups the neighbors and
+                            // adds Pr/Pb before Y (GIMPLE vect__2382.3845).
+                            drv[d][p] = if (drv_cols / 4 * 4..drv_cols / 2 * 2).contains(&col_index) {
+                                let delta = |c| sq(2.0 * yuv[p][c] - (after[c] + before[c]));
+                                delta(2) + delta(1) + delta(0)
+                            } else {
+                                let delta = |c| sq(2.0 * yuv[p][c] - after[c] - before[c]);
+                                delta(0) + delta(1) + delta(2)
+                            };
+                        }
                     }
                 }
-                for row in pad_drv..mr - pad_drv {
-                    for col in pad_drv..mc - pad_drv {
-                        let p = (row * TS + col) as usize;
-                        let before = yuv[offset(p, -f)];
-                        let after = yuv[offset(p, f)];
-                        let col_index = col - pad_drv;
-                        // The two-lane GCC epilogue groups the neighbors and
-                        // adds Pr/Pb before Y (GIMPLE vect__2382.3845).
-                        drv[d][p] = if (drv_cols / 4 * 4..drv_cols / 2 * 2).contains(&col_index) {
-                            let delta = |c| sq(2.0 * yuv[p][c] - (after[c] + before[c]));
-                            delta(2) + delta(1) + delta(0)
-                        } else {
-                            let delta = |c| sq(2.0 * yuv[p][c] - after[c] - before[c]);
-                            delta(0) + delta(1) + delta(2)
-                        };
-                    }
-                }
-            }
-            for values in &mut homo {
-                values.fill(0);
-            }
-            let pad_homo = pad_drv + 1;
-            for row in pad_homo..mr - pad_homo {
-                for col in pad_homo..mc - pad_homo {
-                    let p = (row * TS + col) as usize;
-                    limits[p] = drv.iter().fold(f32::MAX, |a, d| a.min(d[p])) * 8.0;
-                }
-            }
-            // Walk contiguous derivative rows so adjacent homogeneity counts
-            // can be computed together without gathers from different directions.
-            let cols = (mc - 2 * pad_homo).max(0) as usize;
-            for (derivatives, scores) in drv.iter().zip(&mut homo) {
+                // Each cell consumed by the 5x5 window is overwritten below:
+                // pad_homo == pad_tile - 2 for both pass counts.
+                debug_assert_eq!(pad_drv + 1, pad_tile - 2);
+                let pad_homo = pad_drv + 1;
                 for row in pad_homo..mr - pad_homo {
-                    let p = (row * TS + pad_homo) as usize;
-                    let previous = p - TS as usize - 1;
-                    let current = p - 1;
-                    let next = p + TS as usize - 1;
-                    let above = derivatives[previous..previous + cols + 2].windows(3);
-                    let center = derivatives[current..current + cols + 2].windows(3);
-                    let below = derivatives[next..next + cols + 2].windows(3);
-                    for ((score, &limit), ((a, b), c)) in scores[p..p + cols]
-                        .iter_mut()
-                        .zip(&limits[p..p + cols])
-                        .zip(above.zip(center).zip(below))
-                    {
-                        let count = |taps: &[f32]| {
-                            u8::from(taps[0] <= limit)
-                                + u8::from(taps[1] <= limit)
-                                + u8::from(taps[2] <= limit)
-                        };
-                        *score = count(a) + count(b) + count(c);
+                    for col in pad_homo..mc - pad_homo {
+                        let p = (row * TS + col) as usize;
+                        limits[p] = drv.iter().fold(f32::MAX, |a, d| a.min(d[p])) * 8.0;
                     }
                 }
-            }
-            let columns = (pad_tile - 2) as usize..(mc - pad_tile + 2) as usize;
-            let mut vertical = [[0u8; TS as usize]; 8];
-            for (values, sum) in homo.iter().zip(&mut vertical) {
-                for row in pad_tile - 2..pad_tile + 3 {
-                    let start = (row * TS) as usize;
-                    for col in columns.clone() {
-                        sum[col] += values[start + col];
+                // Walk contiguous derivative rows so adjacent homogeneity counts
+                // can be computed together without gathers from different directions.
+                let cols = (mc - 2 * pad_homo).max(0) as usize;
+                for (derivatives, scores) in drv.iter().zip(&mut homo) {
+                    for row in pad_homo..mr - pad_homo {
+                        let p = (row * TS + pad_homo) as usize;
+                        let previous = p - TS as usize - 1;
+                        let current = p - 1;
+                        let next = p + TS as usize - 1;
+                        let above = derivatives[previous..previous + cols + 2].windows(3);
+                        let center = derivatives[current..current + cols + 2].windows(3);
+                        let below = derivatives[next..next + cols + 2].windows(3);
+                        for ((score, &limit), ((a, b), c)) in scores[p..p + cols]
+                            .iter_mut()
+                            .zip(&limits[p..p + cols])
+                            .zip(above.zip(center).zip(below))
+                        {
+                            let count = |taps: &[f32]| {
+                                u8::from(taps[0] <= limit)
+                                    + u8::from(taps[1] <= limit)
+                                    + u8::from(taps[2] <= limit)
+                            };
+                            *score = count(a) + count(b) + count(c);
+                        }
                     }
                 }
-            }
-            for row in pad_tile..mr - pad_tile {
-                let mut row_sums = [[0u8; 8]; TS as usize];
-                for (d, (values, sum)) in homo.iter().zip(&mut vertical).enumerate() {
-                    if row != pad_tile {
-                        let leave = ((row - 3) * TS) as usize;
-                        let enter = ((row + 2) * TS) as usize;
+                let columns = (pad_tile - 2) as usize..(mc - pad_tile + 2) as usize;
+                let mut vertical = [[0u8; TS as usize]; 8];
+                for (values, sum) in homo.iter().zip(&mut vertical) {
+                    for row in pad_tile - 2..pad_tile + 3 {
+                        let start = (row * TS) as usize;
                         for col in columns.clone() {
-                            sum[col] = sum[col] - values[leave + col] + values[enter + col];
+                            sum[col] += values[start + col];
                         }
-                    }
-                    let first = pad_tile as usize;
-                    let last = (mc - pad_tile) as usize;
-                    let mut window = sum[first - 2..first + 3].iter().sum::<u8>();
-                    row_sums[first][d] = window;
-                    for col in first + 1..last {
-                        window = window - sum[col - 3] + sum[col + 2];
-                        row_sums[col][d] = window;
                     }
                 }
-                for col in pad_tile..mc - pad_tile {
-                    let p = (row * TS + col) as usize;
-                    let mut hm = row_sums[col as usize];
-                    let hm = &mut hm[..ndir];
-                    let mut maxval = *hm.iter().max().unwrap();
-                    maxval -= maxval >> 3;
-                    for d in 0..ndir - 4 {
-                        if hm[d] < hm[d + 4] {
-                            hm[d] = 0;
-                        } else if hm[d] > hm[d + 4] {
-                            hm[d + 4] = 0;
-                        }
-                    }
-                    let mut avg = [0.0; 4];
-                    for d in 0..ndir {
-                        if hm[d] >= maxval {
-                            for c in 0..3 {
-                                avg[c] += rgb[d][p][c];
+                for row in pad_tile..mr - pad_tile {
+                    let mut row_sums = [[0u8; 8]; TS as usize];
+                    for (d, (values, sum)) in homo.iter().zip(&mut vertical).enumerate() {
+                        if row != pad_tile {
+                            let leave = ((row - 3) * TS) as usize;
+                            let enter = ((row + 2) * TS) as usize;
+                            for col in columns.clone() {
+                                sum[col] = sum[col] - values[leave + col] + values[enter + col];
                             }
-                            avg[3] += 1.0;
+                        }
+                        let first = pad_tile as usize;
+                        let last = (mc - pad_tile) as usize;
+                        let mut window = sum[first - 2..first + 3].iter().sum::<u8>();
+                        row_sums[first][d] = window;
+                        for col in first + 1..last {
+                            window = window - sum[col - 3] + sum[col + 2];
+                            row_sums[col][d] = window;
                         }
                     }
-                    let dest = 4 * ((row - pad_tile) * w + col + left) as usize;
-                    for c in 0..3 {
-                        band[dest + c] = (avg[c] * (1.0 / avg[3])).max(0.0);
+                    for col in pad_tile..mc - pad_tile {
+                        let p = (row * TS + col) as usize;
+                        let mut hm = row_sums[col as usize];
+                        let hm = &mut hm[..ndir];
+                        let mut maxval = *hm.iter().max().unwrap();
+                        maxval -= maxval >> 3;
+                        for d in 0..ndir - 4 {
+                            if hm[d] < hm[d + 4] {
+                                hm[d] = 0;
+                            } else if hm[d] > hm[d + 4] {
+                                hm[d + 4] = 0;
+                            }
+                        }
+                        let mut avg = [0.0; 4];
+                        for d in 0..ndir {
+                            if hm[d] >= maxval {
+                                for c in 0..3 {
+                                    avg[c] += rgb[d][p][c];
+                                }
+                                avg[3] += 1.0;
+                            }
+                        }
+                        let band = &mut rows[(row - pad_tile) as usize];
+                        let dest = 4 * (col + left - *x) as usize;
+                        for c in 0..3 {
+                            band[dest + c] = (avg[c] * (1.0 / avg[3])).max(0.0);
+                        }
                     }
                 }
             }
-        }
-    };
-    // Full output bands are disjoint; the remainder owns the last partial tile row.
-    let group = stride * width * 4;
-    let complete = out.len() / group;
-    let (full, tail) = out.split_at_mut(complete * group);
-    lx_par::par_bands_mut(full, group, 1, |start, bands| {
-        for (index, band) in bands.chunks_mut(group).enumerate() {
-            render_band(start + index, band);
         }
     });
-    if !tail.is_empty() {
-        render_band(complete, tail);
-    }
     linear_border(out, input, w, h, pattern, pad_tile);
 }
 

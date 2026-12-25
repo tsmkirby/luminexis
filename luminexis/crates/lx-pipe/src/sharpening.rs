@@ -42,7 +42,9 @@ impl Sharpening {
             return image.clone();
         }
         let (w, h) = (image.w as usize, image.h as usize);
-        let data = if w * h > 16_000_000 {
+        let data = if w >= 512 && h >= 384 && scale <= 1.0 && output == Output::Image {
+            self.render_tiles(&image.data, w, h, scale)
+        } else if w * h > 16_000_000 {
             self.render_bands(&image.data, w, h, scale, output)
         } else {
             self.render_rows(&image.data, w, h, scale, output)
@@ -55,18 +57,62 @@ impl Sharpening {
         // One block covers USM, Scharr + smoothing and capture dependencies.
         const ROWS: usize = 1024;
         let stride = w * 4;
-        let mut out = Vec::with_capacity(src.len());
+        let mut out = vec![0.0; src.len()];
         for y in (0..h).step_by(ROWS) {
             let top = y.saturating_sub(capture::BLOCK);
             let end = (y + ROWS).min(h);
             let bottom = (end + capture::BLOCK).min(h);
             let band = self.render_rows(&src[top * stride..bottom * stride], w, bottom - top, scale, output);
-            out.extend_from_slice(&band[(y - top) * stride..(end - top) * stride]);
+            // First-touch and copy disjoint rows on the existing worker pool.
+            lx_par::par_bands_mut(&mut out[y * stride..end * stride], stride, 4, |row, dst| {
+                let start = (y - top + row) * stride;
+                dst.copy_from_slice(&band[start..start + dst.len()]);
+            });
         }
         out
     }
 
+    fn render_tiles(self, src: &[f32], w: usize, h: usize, scale: f32) -> Vec<f32> {
+        // Keep capture phase (32) and the four-column USM epilogue aligned.
+        // Even a one-pixel tail must have room for the whole USM diameter.
+        let halo = if self.commit(scale).usm.radius * 2.5 * scale <= 4.0 { 8 } else { 16 };
+        let mut out = vec![0.0; src.len()];
+        let mut jobs = Vec::new();
+        for (iy, band) in out.chunks_mut(128 * w * 4).enumerate() {
+            let mut rows: Vec<_> = band.chunks_mut(w * 4).collect();
+            for x in (0..w).step_by(256) {
+                let n = 4 * (w - x).min(256);
+                let dst: Vec<_> = rows.iter_mut().map(|row| {
+                    let (left, rest) = std::mem::take(row).split_at_mut(n);
+                    *row = rest;
+                    left
+                }).collect();
+                jobs.push((x, iy * 128, dst));
+            }
+        }
+        lx_par::par_bands_mut(&mut jobs, 1, 1, |_, jobs| lx_par::within_tile(|| {
+            for (x, y, rows) in jobs {
+                let (x, y) = (*x, *y);
+                let (left, top) = (x.saturating_sub(halo), y.saturating_sub(halo));
+                let (tw, th) = ((x + 256 + halo).min(w) - left, (y + 128 + halo).min(h) - top);
+                let core = [x - left, y - top, rows[0].len() / 4, rows.len()];
+                let tile = self.render_strided(&src[4 * (top * w + left)..], w, tw, th,
+                    scale, Output::Image, core, false);
+                for (dy, row) in rows.iter_mut().enumerate() {
+                    let i = ((core[1] + dy) * tw + core[0]) * 4;
+                    row.copy_from_slice(&tile[i..i + row.len()]);
+                }
+            }
+        }));
+        out
+    }
+
     fn render_rows(self, src: &[f32], w: usize, h: usize, scale: f32, output: Output) -> Vec<f32> {
+        self.render_strided(src, w, w, h, scale, output, [0, 0, w, h], true)
+    }
+
+    fn render_strided(self, src: &[f32], stride: usize, w: usize, h: usize, scale: f32,
+                      output: Output, core: [usize; 4], trace: bool) -> Vec<f32> {
         use lx_op_filmicrgb::color::LIN_REC2020;
         const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];
         const KAPPA: f32 = 24389.0 / 27.0;
@@ -79,20 +125,37 @@ impl Sharpening {
         fn inverse(v: f32) -> f32 {
             if v > 6.0 / 29.0 { v * v * v } else { (116.0 * v - 16.0) / KAPPA }
         }
-        let mut lab = vec![0.0; src.len()];
-        lx_par::par_bands_mut(&mut lab, 4, 4096, |start, band| {
-            for (p, q) in src[start * 4..][..band.len()].chunks_exact(4)
-                .zip(band.chunks_exact_mut(4))
-            {
-                let xyz = matrix(&LIN_REC2020.matrix_in, p);
-                let [x, y, z] = std::array::from_fn(|i| {
-                    let v = xyz[i] / WHITE[i];
-                    if v <= 216.0 / 24389.0 { (KAPPA * v + 16.0) / 116.0 } else { v.cbrt() }
-                });
-                q.copy_from_slice(&[116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z), p[3]]);
+        let timing = trace.then(|| std::env::var_os("LX_FIT_TIMELINE")).flatten().map(|_| std::time::Instant::now());
+        let mut lab = vec![0.0; w * h * 4];
+        lx_par::par_bands_mut(&mut lab, w * 4, 4, |start, band| {
+            for (dy, dst) in band.chunks_mut(w * 4).enumerate() {
+                let i = 4 * (start + dy) * stride;
+                let input = &src[i..i + w * 4];
+                for (pixels, out) in input.chunks(32).zip(dst.chunks_mut(32)) {
+                    let mut values = [1.0; 24];
+                    for (p, xyz) in pixels.chunks_exact(4).zip(values.chunks_exact_mut(3)) {
+                        let v = matrix(&LIN_REC2020.matrix_in, p);
+                        for c in 0..3 { xyz[c] = v[c] / WHITE[c]; }
+                    }
+                    let low = |x: f32| x <= 216.0 / 24389.0;
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    let roots = lx_op_colorin::lab_roots(values.map(|x| if low(x) { 1.0 } else { x }));
+                    #[cfg(not(all(windows, target_arch = "x86_64")))]
+                    let roots = values.map(|x| if low(x) { 1.0 } else { x.cbrt() });
+                    for (j, q) in out.chunks_exact_mut(4).enumerate() {
+                        let [x, y, z] = std::array::from_fn(|c| {
+                            let k = 3 * j + c;
+                            let v = values[k];
+                            if low(v) { (KAPPA * v + 16.0) / 116.0 } else { roots[k] }
+                        });
+                        q.copy_from_slice(&[116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z), pixels[4 * j + 3]]);
+                    }
+                }
             }
         });
-        let mut data = self.render(&lab, w, h, scale, output, None);
+        let converted = timing.map(|t| t.elapsed());
+        let mut data = self.render_core(&lab, w, h, scale, output, None, core);
+        let sharpened = timing.map(|t| t.elapsed());
         lx_par::par_bands_mut(&mut data, 4, 4096, |_, band| {
             for p in band.chunks_exact_mut(4) {
                 let y = (p[0] + 16.0) / 116.0;
@@ -106,6 +169,10 @@ impl Sharpening {
                 p[..3].copy_from_slice(&rgb);
             }
         });
+        if let (Some(t), Some(entry), Some(mid)) = (timing, converted, sharpened) {
+            eprintln!("fit-sharpen {w}x{h} rgb-lab={entry:?} filter={:?} lab-rgb={:?}",
+                mid - entry, t.elapsed() - mid);
+        }
         data
     }
 }
@@ -160,6 +227,11 @@ impl Sharpening {
         output: Output,
         scharr: Option<&[f32]>,
     ) -> Vec<f32> {
+        self.render_core(lab, width, height, scale, output, scharr, [0, 0, width, height])
+    }
+
+    fn render_core(self, lab: &[f32], width: usize, height: usize, scale: f32,
+                   output: Output, scharr: Option<&[f32]>, core: [usize; 4]) -> Vec<f32> {
         validate(lab, width, height, scale, scharr);
         let p = self.commit(scale);
         if output == Output::Image && p.usm.amount == 0.0 {
@@ -193,7 +265,7 @@ impl Sharpening {
             debug_assert!(p.capture.stop_early && p.capture.iterations == 2);
             p.capture.kernel(None).try_into().expect("three-tap capture kernel")
         });
-        p.compose(
+        p.compose_core(
             lab,
             width,
             height,
@@ -201,6 +273,7 @@ impl Sharpening {
             usm,
             capture,
             mask.as_deref(),
+            core,
         )
     }
 }
@@ -281,6 +354,7 @@ impl Committed {
         (16.0f64 / f64::from(threshold).max(1e-7)) as f32
     }
 
+    #[cfg(test)]
     fn compose(
         self,
         lab: &[f32],
@@ -291,16 +365,30 @@ impl Committed {
         capture: Option<[f32; 3]>,
         mask: Option<&[f32]>,
     ) -> Vec<f32> {
+        self.compose_core(lab, width, height, output, usm, capture, mask, [0, 0, width, height])
+    }
+
+    fn compose_core(
+        self,
+        lab: &[f32],
+        width: usize,
+        height: usize,
+        output: Output,
+        usm: Option<Vec<f32>>,
+        capture: Option<[f32; 3]>,
+        mask: Option<&[f32]>,
+        [left, top, cw, ch]: [usize; 4],
+    ) -> Vec<f32> {
         let has_usm = usm.is_some();
         let mut result = usm.unwrap_or_else(|| vec![0.0; lab.len()]);
         let pedestal = self.capture.pedestal();
         let row = width * 4;
-        let mut bands: Vec<_> = result.chunks_mut(row * capture::BLOCK).collect();
+        let mut bands: Vec<_> = result[top * row..(top + ch) * row].chunks_mut(row * capture::BLOCK).collect();
         lx_par::par_bands_mut(&mut bands, 1, 1, |first, jobs| {
             for (offset, band) in jobs.iter_mut().enumerate() {
-                let y0 = (first + offset) * capture::BLOCK;
+                let y0 = top + (first + offset) * capture::BLOCK;
                 let rows = band.len() / row;
-                for x0 in (0..width).step_by(capture::BLOCK) {
+                for x0 in (left..left + cw).step_by(capture::BLOCK) {
                     let cols = capture::BLOCK.min(width - x0);
                     let skip = output == Output::Image && mask.is_some_and(|m| {
                         (0..rows).all(|dy| {
@@ -428,5 +516,21 @@ fn sharpen_bands_preserve_partial_blocks_and_seams() {
         let bands = edit.render_bands(&src, w, h, 1.0, mode);
         assert_eq!(bands.len(), full.len());
         assert!(bands.iter().zip(full).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn fused_tiles_match_whole_frame_at_partial_blocks() {
+    let (w, h) = (515, 385);
+    let src: Vec<_> = (0..w * h * 4)
+        .map(|i| (((i % 997) * 5917) % 997) as f32 / 997.0)
+        .collect();
+    for (scale, radius) in [(0.35, 1.0), (1.0, 3.0)] {
+        let edit = Sharpening { radius, ..Default::default() };
+        let expected = edit.render_rows(&src, w, h, scale, Output::Image);
+        let actual = edit.render_tiles(&src, w, h, scale);
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "sample {i} at {scale}");
+        }
     }
 }

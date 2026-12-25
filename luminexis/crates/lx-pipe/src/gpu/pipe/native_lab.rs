@@ -150,7 +150,7 @@ impl GpuPipe {
         }
         if let Some(settings) = sharpening {
             let dst = self.pooled("native Lab sharpening result", bytes);
-            let elapsed = self.time_encoder(|this, encoder| {
+            let elapsed = self.submit_prefix(|this, encoder| {
                 let frame = super::capture_sharpen::Frame { src: &lab, dst: &dst, extent, scharr: None };
                 this.encode_sharpening(encoder, settings, frame, Some(0), Some(1));
             });
@@ -163,7 +163,12 @@ impl GpuPipe {
         }
         let exit_time = self.native_lab_convert(&lab, working, extent, true, reference);
         self.pool.recycle(lab, bytes, IMAGE);
-        times.last_mut().expect("one Lab stage is enabled").1 += exit_time;
+        // A grade alone also passes through Lab. No earlier stage has run
+        // when the graph held everything up to here.
+        match times.last_mut() {
+            Some((_, time)) => *time += exit_time,
+            None => times.push((Stage::Grade, entry_time + exit_time)),
+        }
         Ok(None)
     }
 
@@ -234,7 +239,7 @@ impl GpuPipe {
             self.core.queue.write_buffer(&params_buf, 0, bytemuck::bytes_of(&params));
             bands.push((count, bind_n(&self.core.device, &stage.layout, &[from, to, &params_buf])));
         }
-        self.time_encoder(|this, encoder| {
+        self.submit_prefix(|this, encoder| {
             for (index, (count, group)) in bands.iter().enumerate() {
                 this.record(
                     encoder,

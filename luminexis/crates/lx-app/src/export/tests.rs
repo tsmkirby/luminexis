@@ -1113,3 +1113,63 @@ fn finishing_applies_all_output_profiles_and_sharpening() {
     }
     assert_eq!(before, hash(&source));
 }
+
+/// The strips are compressed in parallel. They must be the bytes that the TIFF
+/// crate writes when it compresses them one after the other.
+#[test]
+fn tiff_strips_match_the_serial_encoder() {
+    use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
+    fn strips(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut list = |tag| decoder.get_tag_u32_vec(tag).unwrap();
+        let (offsets, lengths) = (list(tiff::tags::Tag::StripOffsets), list(tiff::tags::Tag::StripByteCounts));
+        offsets.iter().zip(&lengths).map(|(&at, &len)| bytes[at as usize..(at + len) as usize].to_vec()).collect()
+    }
+    let folder = scratch();
+    let source = folder.path().join("strips.nef");
+    fs::write(&source, b"original").unwrap();
+    let icc = lx_cms::Profile::darktable_srgb_output().rgb_bytes().unwrap();
+    let image = sample_image(3001, 401);
+    for depth in [TiffDepth::Eight, TiffDepth::Sixteen, TiffDepth::Float] {
+        for (compression, reference) in [
+            (TiffCompression::None, Compression::Uncompressed),
+            (TiffCompression::Deflate, Compression::Deflate(DeflateLevel::Balanced)),
+            (TiffCompression::Lzw, Compression::Lzw),
+        ] {
+            let settings = Settings {
+                destination: folder.path().into(),
+                format: Format::Tiff { depth, compression },
+                metadata: MetadataMode::None,
+                filename: format!("{depth:?}-{compression:?}"),
+                ..Settings::default()
+            };
+            let output = publish(&image, &icc, &settings, &Metadata::default(), &source, 1, &AtomicBool::new(false)).unwrap();
+            let written = fs::read(&output).unwrap();
+            // The pixels as written, so that this compares only the encoding.
+            let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(&written)).unwrap();
+            let rows = decoder.get_tag_u32(tiff::tags::Tag::RowsPerStrip).unwrap();
+            let pixels = decoder.read_image().unwrap();
+            let mut serial = std::io::Cursor::new(Vec::new());
+            let mut encoder = TiffEncoder::new(&mut serial).unwrap().with_compression(reference);
+            if matches!(reference, Compression::Deflate(_)) && !matches!(depth, TiffDepth::Float) {
+                encoder = encoder.with_predictor(tiff::tags::Predictor::Horizontal);
+            }
+            macro_rules! encode {
+                ($color:ty, $pixels:expr) => {{
+                    let mut tiff = encoder.new_image::<$color>(image.w, image.h).unwrap();
+                    tiff.rows_per_strip(rows).unwrap();
+                    tiff.write_data($pixels).unwrap();
+                }};
+            }
+            match &pixels {
+                tiff::decoder::DecodingResult::U8(data) => encode!(colortype::RGB8, data),
+                tiff::decoder::DecodingResult::U16(data) => encode!(colortype::RGB16, data),
+                tiff::decoder::DecodingResult::F32(data) => encode!(colortype::RGB32Float, data),
+                _ => panic!("unexpected sample type"),
+            }
+            let (parallel, serial) = (strips(&written), strips(serial.get_ref()));
+            assert!(parallel.len() > 1, "{depth:?} {compression:?}: one strip only");
+            assert!(parallel == serial, "{depth:?} {compression:?}: strips differ");
+        }
+    }
+}

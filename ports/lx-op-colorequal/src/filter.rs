@@ -6,6 +6,7 @@
 use crate::crt::{self, clip01, gmax};
 use crate::gauss::mean_blur;
 use crate::lut::satweight;
+use crate::parbuf::Scratch;
 
 /// `floorf(sigma - 1.5)` clamped to [1, 4] with GLib `MIN`/`MAX`.
 pub fn get_scaling(sigma: f32) -> f32 {
@@ -53,9 +54,9 @@ pub fn bilinear(input: &[f32], w_in: usize, h_in: usize, output: &mut [f32], w_o
     });
 }
 
-fn init_covariance(uv: &[f32]) -> Vec<f32> {
+fn init_covariance(uv: &[f32], scratch: &mut Scratch) -> Vec<f32> {
     let pixels = uv.len() / 2;
-    let mut cov = vec![0.0f32; pixels * 4];
+    let mut cov = scratch.take(pixels * 4);
     let cov_sync = crate::parbuf::SyncBuf::from_mut(&mut cov);
     lx_par::par_index(pixels, 1_024, |k| {
         let u = uv[2 * k];
@@ -91,10 +92,10 @@ fn finish_covariance(uv: &[f32], cov: &mut [f32]) {
 /// come from `coeff`, which is `cov` itself in the prefilter and the
 /// correction/UV correlations in the guide. `tu`/`tv` are per-pixel targets;
 /// when `tu` is `None` the target is the UV sample (prefilter).
-fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Option<&[f32]>, eps: f32) -> (Vec<f32>, Vec<f32>) {
+fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Option<&[f32]>, eps: f32, scratch: &mut Scratch) -> (Vec<f32>, Vec<f32>) {
     let pixels = uv.len() / 2;
-    let mut a = vec![0.0f32; pixels * 4];
-    let mut b = vec![0.0f32; pixels * 2];
+    let mut a = scratch.take(pixels * 4);
+    let mut b = scratch.take(pixels * 2);
     let thresh = 4.0 * f32::EPSILON;
     let a_sync = crate::parbuf::SyncBuf::from_mut(&mut a);
     let b_sync = crate::parbuf::SyncBuf::from_mut(&mut b);
@@ -143,7 +144,7 @@ fn solve_ab(cov: &[f32], coeff: &[f32], uv: &[f32], tu: Option<&[f32]>, tv: Opti
 
 /// `_prefilter_chromaticity`. `uv` is updated in place. When not resized, the
 /// blend baseline is the already-blurred UV.
-pub fn prefilter(uv: &mut [f32], saturation: &[f32], width: i32, height: i32, sigma: f32, eps: f32, sat_shift: f32, weights: &[f32]) {
+pub fn prefilter(uv: &mut [f32], saturation: &[f32], width: i32, height: i32, sigma: f32, eps: f32, sat_shift: f32, weights: &[f32], scratch: &mut Scratch) {
     let scaling = get_scaling(sigma);
     let gsigma = gmax(0.2, sigma / scaling);
     let ds_w = ds_dim(width, scaling);
@@ -155,30 +156,32 @@ pub fn prefilter(uv: &mut [f32], saturation: &[f32], width: i32, height: i32, si
     let pixels = (width as usize) * (height as usize);
 
     let (a, b) = if resized {
-        let mut ds = vec![0.0f32; (ds_w as usize) * (ds_h as usize) * 2];
+        let mut ds = scratch.take((ds_w as usize) * (ds_h as usize) * 2);
         bilinear(uv, width as usize, height as usize, &mut ds, ds_w as usize, ds_h as usize, 2);
-        let (mut a, mut b) = prefilter_ab(&mut ds, ds_w, ds_h, gsigma, eps);
-        let mut af = vec![0.0f32; pixels * 4];
-        let mut bf = vec![0.0f32; pixels * 2];
+        let (a, b) = prefilter_ab(&mut ds, ds_w, ds_h, gsigma, eps, scratch);
+        let mut af = scratch.take(pixels * 4);
+        let mut bf = scratch.take(pixels * 2);
         bilinear(&a, ds_w as usize, ds_h as usize, &mut af, width as usize, height as usize, 4);
         bilinear(&b, ds_w as usize, ds_h as usize, &mut bf, width as usize, height as usize, 2);
-        a = af;
-        b = bf;
-        (a, b)
+        for done in [ds, a, b] { scratch.give(done); }
+        (af, bf)
     } else {
-        prefilter_ab(uv, width, height, gsigma, eps)
+        prefilter_ab(uv, width, height, gsigma, eps, scratch)
     };
     apply_prefilter(uv, saturation, &a, &b, sat_shift, weights);
+    scratch.give(a);
+    scratch.give(b);
 }
 
-fn prefilter_ab(ds_uv: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32) -> (Vec<f32>, Vec<f32>) {
-    let mut cov = init_covariance(ds_uv);
-    mean_blur(ds_uv, w, h, 2, gsigma);
-    mean_blur(&mut cov, w, h, 4, gsigma);
+fn prefilter_ab(ds_uv: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32, scratch: &mut Scratch) -> (Vec<f32>, Vec<f32>) {
+    let mut cov = init_covariance(ds_uv, scratch);
+    mean_blur(ds_uv, scratch, w, h, 2, gsigma);
+    mean_blur(&mut cov, scratch, w, h, 4, gsigma);
     finish_covariance(ds_uv, &mut cov);
-    let (mut a, mut b) = solve_ab(&cov, &cov, ds_uv, None, None, eps);
-    mean_blur(&mut a, w, h, 4, gsigma);
-    mean_blur(&mut b, w, h, 2, gsigma);
+    let (mut a, mut b) = solve_ab(&cov, &cov, ds_uv, None, None, eps, scratch);
+    scratch.give(cov);
+    mean_blur(&mut a, scratch, w, h, 4, gsigma);
+    mean_blur(&mut b, scratch, w, h, 2, gsigma);
     (a, b)
 }
 
@@ -215,6 +218,7 @@ pub fn guide(
     bright_shift: f32,
     sat_shift: f32,
     weights: &[f32],
+    scratch: &mut Scratch,
 ) {
     let scaling = get_scaling(sigma);
     let gsigma = gmax(0.2, sigma / scaling);
@@ -228,20 +232,21 @@ pub fn guide(
 
     let (a, b) = if resized {
         let dsn = (ds_w as usize) * (ds_h as usize);
-        let mut ds_uv = vec![0.0f32; dsn * 2];
-        let mut ds_corr = vec![0.0f32; dsn * 2];
-        let mut ds_b = vec![0.0f32; dsn];
+        let mut ds_uv = scratch.take(dsn * 2);
+        let mut ds_corr = scratch.take(dsn * 2);
+        let mut ds_b = scratch.take(dsn);
         bilinear(uv, width as usize, height as usize, &mut ds_uv, ds_w as usize, ds_h as usize, 2);
         bilinear(corrections, width as usize, height as usize, &mut ds_corr, ds_w as usize, ds_h as usize, 2);
         bilinear(b_corrections, width as usize, height as usize, &mut ds_b, ds_w as usize, ds_h as usize, 1);
-        let (a, b) = guide_ab(&mut ds_uv, &mut ds_corr, &mut ds_b, ds_w, ds_h, gsigma, eps);
-        let mut af = vec![0.0f32; pixels * 4];
-        let mut bf = vec![0.0f32; pixels * 2];
+        let (a, b) = guide_ab(&mut ds_uv, &mut ds_corr, &mut ds_b, ds_w, ds_h, gsigma, eps, scratch);
+        let mut af = scratch.take(pixels * 4);
+        let mut bf = scratch.take(pixels * 2);
         bilinear(&a, ds_w as usize, ds_h as usize, &mut af, width as usize, height as usize, 4);
         bilinear(&b, ds_w as usize, ds_h as usize, &mut bf, width as usize, height as usize, 2);
+        for done in [ds_uv, ds_corr, ds_b, a, b] { scratch.give(done); }
         (af, bf)
     } else {
-        guide_ab(uv, corrections, b_corrections, width, height, gsigma, eps)
+        guide_ab(uv, corrections, b_corrections, width, height, gsigma, eps, scratch)
     };
 
     let corr_sync = crate::parbuf::SyncBuf::from_mut(corrections);
@@ -260,10 +265,10 @@ pub fn guide(
     });
 }
 
-fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32) -> (Vec<f32>, Vec<f32>) {
+fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32, scratch: &mut Scratch) -> (Vec<f32>, Vec<f32>) {
     let pixels = ds_b.len();
-    let mut cov = init_covariance(ds_uv);
-    let mut corr = vec![0.0f32; pixels * 4];
+    let mut cov = init_covariance(ds_uv, scratch);
+    let mut corr = scratch.take(pixels * 4);
     {
         let corr_sync = crate::parbuf::SyncBuf::from_mut(&mut corr);
         lx_par::par_index(pixels, 1_024, |k| {
@@ -279,11 +284,11 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             }
         });
     }
-    mean_blur(ds_uv, w, h, 2, gsigma);
-    mean_blur(&mut cov, w, h, 4, gsigma);
-    mean_blur(ds_corr, w, h, 2, gsigma);
-    mean_blur(ds_b, w, h, 1, 0.1 * gsigma);
-    mean_blur(&mut corr, w, h, 4, gsigma);
+    mean_blur(ds_uv, scratch, w, h, 2, gsigma);
+    mean_blur(&mut cov, scratch, w, h, 4, gsigma);
+    mean_blur(ds_corr, scratch, w, h, 2, gsigma);
+    mean_blur(ds_b, scratch, w, h, 1, 0.1 * gsigma);
+    mean_blur(&mut corr, scratch, w, h, 4, gsigma);
     finish_covariance(ds_uv, &mut cov);
     let corr_sync = crate::parbuf::SyncBuf::from_mut(&mut corr);
     lx_par::par_index(pixels, 1_024, |k| {
@@ -298,7 +303,7 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             *corr_sync.at(4 * k + 3) -= v * ds_b[k];
         }
     });
-    let mut t_sat = vec![0.0f32; pixels];
+    let mut t_sat = scratch.take(pixels);
     let t_sync = crate::parbuf::SyncBuf::from_mut(&mut t_sat);
     lx_par::par_index(pixels, 1_024, |k| {
         // SAFETY: each pixel writes its own saturation target.
@@ -306,8 +311,9 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             *t_sync.at(k) = ds_corr[2 * k + 1];
         }
     });
-    let (mut a, mut b) = solve_ab(&cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps);
-    mean_blur(&mut a, w, h, 4, gsigma);
-    mean_blur(&mut b, w, h, 2, gsigma);
+    let (mut a, mut b) = solve_ab(&cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps, scratch);
+    for done in [cov, corr, t_sat] { scratch.give(done); }
+    mean_blur(&mut a, scratch, w, h, 4, gsigma);
+    mean_blur(&mut b, scratch, w, h, 2, gsigma);
     (a, b)
 }

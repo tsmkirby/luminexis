@@ -54,7 +54,7 @@ pub fn render_native_export(
     grade: lx_grade::GradeV1,
     settings: &Settings,
 ) -> Result<(ImageF32, Vec<u8>)> {
-    render_native_export_stages(source, history, grade, settings, |_, _| {})
+    render_native_export_stages_on(source, history, grade, settings, None, None)
 }
 
 /// Native Export on an already prepared Develop pipe, reusing its mosaic upload.
@@ -66,7 +66,7 @@ pub fn render_native_export_on(
     pipe: &mut GpuPipe,
     cache: &mut lx_pipe::raw_prefix::NativeGpuSourceCache,
 ) -> Result<(ImageF32, Vec<u8>)> {
-    render_native_export_stages_on(source, history, grade, settings, Some((pipe, cache)), |_, _| {})
+    render_native_export_stages_on(source, history, grade, settings, Some((pipe, cache)), None)
 }
 
 /// Observe packed stages from the same render used by Native Export.
@@ -75,9 +75,9 @@ pub fn render_native_export_stages(
     history: &lx_history::History,
     grade: lx_grade::GradeV1,
     settings: &Settings,
-    observe: impl FnMut(&str, &[f32]),
+    mut observe: impl FnMut(&str, &[f32]),
 ) -> Result<(ImageF32, Vec<u8>)> {
-    render_native_export_stages_on(source, history, grade, settings, None, observe)
+    render_native_export_stages_on(source, history, grade, settings, None, Some(&mut observe))
 }
 
 fn render_native_export_stages_on(
@@ -86,36 +86,52 @@ fn render_native_export_stages_on(
     grade: lx_grade::GradeV1,
     settings: &Settings,
     gpu: Option<(&mut GpuPipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache)>,
-    mut observe: impl FnMut(&str, &[f32]),
+    mut observe: Option<&mut dyn FnMut(&str, &[f32])>,
 ) -> Result<(ImageF32, Vec<u8>)> {
     let (kind, custom_profile, icc) = export_profile(settings)?;
     let piece = commit_colorout(kind, custom_profile.as_ref(), settings.intent)?;
     let float_tiff = matches!(settings.format, super::Format::Tiff { depth: super::TiffDepth::Float, .. });
-    let lab = match try_gpu_export_lab(source, history, settings, gpu) {
+    let output_roi = |width: u32, height: u32| {
+        let (w, h, scale) = settings
+            .size
+            .dimensions(width, height, settings.dont_enlarge)
+            .map_err(|error| error.to_string())?;
+        Ok(Roi::new(0, 0, w as i32, h as i32, scale))
+    };
+    let mut lab = match try_gpu_export_lab(source, history, output_roi, gpu) {
         Ok(lab) => lab,
         Err(reason) => {
             eprintln!("Native Export: backend=cpu fallback={reason}");
-            lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(source, history, |width, height| {
-                let (w, h, scale) = settings
-                    .size
-                    .dimensions(width, height, settings.dont_enlarge)
-                    .map_err(|error| error.to_string())?;
-                Ok(Roi::new(0, 0, w as i32, h as i32, scale))
-            }, float_tiff, &mut observe)?
+            if let Some(observe) = observe.as_deref_mut() {
+                lx_pipe::raw_prefix::render_export_lab_stages_with_resize_policy(
+                    source, history, output_roi, float_tiff, observe,
+                )?
+            } else {
+                lx_pipe::raw_prefix::render_export_lab_with_resize_policy(source, history, output_roi, float_tiff)?
+            }
         }
     };
-    let mut data = vec![0.0; lab.data.len()];
-    process_export_colorout(
-        &piece,
-        &grade,
-        output_sharpen(settings).as_ref(),
-        &lab.data,
-        lab.w as usize,
-        lab.h as usize,
-        &mut data,
-    )?;
-    observe("colorout", &data);
-    Ok((ImageF32 { data, ..lab }, icc))
+    let sharpen = output_sharpen(settings);
+    if grade.is_identity() && sharpen.is_none() {
+        // Each pixel of Color Output depends on its own input only.
+        lx_op_colorout::process_in_place(&piece, &mut lab.data)?;
+    } else {
+        let mut data = vec![0.0; lab.data.len()];
+        process_export_colorout(
+            &piece,
+            &grade,
+            sharpen.as_ref(),
+            &lab.data,
+            lab.w as usize,
+            lab.h as usize,
+            &mut data,
+        )?;
+        lab.data = data;
+    }
+    if let Some(observe) = observe {
+        observe("colorout", &lab.data);
+    }
+    Ok((lab, icc))
 }
 
 struct ExportGpu {
@@ -174,22 +190,10 @@ pub(crate) fn with_export_pipe<T>(
     })
 }
 
-fn export_fit(source: &lx_pipe::raw_input::RawSource, settings: &Settings) -> Result<Option<(u32, u32, f32)>> {
-    let [left, top, right, bottom] = source.input.crop;
-    let width = source.input.width.saturating_sub(left + right);
-    let height = source.input.height.saturating_sub(top + bottom);
-    let (w, h, scale) = settings.size.dimensions(width, height, settings.dont_enlarge)?;
-    if settings.size == Size::Original || (w, h, scale) == (width, height, 1.0) {
-        Ok(None)
-    } else {
-        Ok(Some((w, h, scale)))
-    }
-}
-
 fn try_gpu_export_lab(
     source: &lx_pipe::raw_input::RawSource,
     history: &lx_history::History,
-    settings: &Settings,
+    output_roi: impl Fn(u32, u32) -> std::result::Result<Roi, String>,
     gpu: Option<(&mut GpuPipe, &mut lx_pipe::raw_prefix::NativeGpuSourceCache)>,
 ) -> std::result::Result<ImageF32, String> {
     if std::env::var_os("LX_EXPORT_TRACE_STAGES").is_some() {
@@ -204,28 +208,23 @@ fn try_gpu_export_lab(
             .reason
             .unwrap_or_else(|| "history is not GPU-plan eligible".into()));
     }
-    let fit = export_fit(source, settings).map_err(|error| error.to_string())?;
-    let render = |pipe: &mut GpuPipe, cache: Option<&mut lx_pipe::raw_prefix::NativeGpuSourceCache>| {
+    let render = |pipe: &mut GpuPipe, cache: Option<&mut lx_pipe::raw_prefix::NativeGpuSourceCache>| -> std::result::Result<ImageF32, String> {
         let started = std::time::Instant::now();
         let lab = match cache {
-            Some(cache) => cache.render_lab(pipe, source, history, fit)?,
-            None => lx_pipe::raw_prefix::render_gpu_lab(pipe, source, history, fit)?,
+            Some(cache) => cache.render_lab(pipe, source, history)?,
+            None => lx_pipe::raw_prefix::render_gpu_lab(pipe, source, history)?,
         };
         eprintln!(
             "Native Export: backend=gpu {}x{} {:?}",
             lab.w, lab.h, started.elapsed()
         );
-        if let Some((w, h, _)) = fit {
-            if lab.w != w || lab.h != h {
-                return Err(format!("GPU export size {}x{} != {w}x{h}", lab.w, lab.h));
-            }
-        }
         Ok(lab)
     };
-    match gpu {
+    let lab = match gpu {
         Some((pipe, cache)) => render(pipe, Some(cache)),
         None => with_export_pipe(|pipe| render(pipe, None))?,
-    }
+    }?;
+    lx_pipe::raw_prefix::resize_export_lab(lab, output_roi)
 }
 
 fn export_profile(settings: &Settings) -> Result<(ProfileType, Option<Profile>, Vec<u8>)> {

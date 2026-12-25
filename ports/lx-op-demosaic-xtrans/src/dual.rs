@@ -247,48 +247,72 @@ pub fn dual_gaussian_coefficients() -> [f32; 25] {
 /// Darktable's sigma-two single-channel detail-mask blur.
 pub fn smooth_detail_mask(input: &[f32], w: usize, h: usize) -> Vec<f32> {
     let k = dual_gaussian_coefficients();
+    #[inline(always)]
+    fn taps(k: &[f32], at: impl Fn(isize, isize) -> f32) -> f32 {
+        let axis = |a: isize| (at(-a, 0) + at(0, -a)) + (at(0, a) + at(a, 0));
+        let diag = |a: isize| (at(-a, -a) + at(-a, a)) + (at(a, -a) + at(a, a));
+        let mixed = |a: isize, b: isize| {
+            ((at(-a, -b) + at(-a, b)) + (at(-b, -a) + at(-b, a)))
+                + ((at(b, -a) + at(b, a)) + (at(a, -b) + at(a, b)))
+        };
+        // GIMPLE 6090â€“6393: pairwise symmetric tap groups and
+        // reassociated sum of the 13 weighted terms.
+        let t0 = k[14] * mixed(4, 2);
+        let t1 = k[9] * mixed(4, 1);
+        let t2 = k[4] * axis(4);
+        let t3 = k[18] * diag(3);
+        let t4 = k[13] * mixed(3, 2);
+        let t5 = k[8] * mixed(3, 1);
+        let t6 = k[3] * axis(3);
+        let t7 = k[12] * diag(2);
+        let t8 = k[7] * mixed(2, 1);
+        let t9 = k[2] * axis(2);
+        let t10 = k[6] * diag(1);
+        let t11 = k[1] * axis(1);
+        let t12 = k[0] * at(0, 0);
+        (t10 + (t4 + (t12 + (t2 + t6))))
+            + (((t1 + (t9 + t11)) + t5) + (t8 + (t0 + (t3 + t7))))
+    }
     let mut out = vec![0.0; w * h];
     lx_par::par_bands_mut(&mut out, w.max(1), 4, |y0, band| {
         for (local, row) in band.chunks_exact_mut(w.max(1)).enumerate() {
             let y = y0 + local;
-            for x in 0..w {
-                let at = |dy: isize, dx: isize| {
-                    input[((y as isize + dy) as usize) * w + (x as isize + dx) as usize]
-                };
-                let val = if y >= 4 && x >= 4 && y + 4 < h && x + 4 < w {
-                    let axis = |a: isize| (at(-a, 0) + at(0, -a)) + (at(0, a) + at(a, 0));
-                    let diag = |a: isize| (at(-a, -a) + at(-a, a)) + (at(a, -a) + at(a, a));
-                    let mixed = |a: isize, b: isize| {
-                        ((at(-a, -b) + at(-a, b)) + (at(-b, -a) + at(-b, a)))
-                            + ((at(b, -a) + at(b, a)) + (at(a, -b) + at(a, b)))
-                    };
-                    // GIMPLE 6090â€“6393: pairwise symmetric tap groups and
-                    // reassociated sum of the 13 weighted terms.
-                    let t0 = k[14] * mixed(4, 2);
-                    let t1 = k[9] * mixed(4, 1);
-                    let t2 = k[4] * axis(4);
-                    let t3 = k[18] * diag(3);
-                    let t4 = k[13] * mixed(3, 2);
-                    let t5 = k[8] * mixed(3, 1);
-                    let t6 = k[3] * axis(3);
-                    let t7 = k[12] * diag(2);
-                    let t8 = k[7] * mixed(2, 1);
-                    let t9 = k[2] * axis(2);
-                    let t10 = k[6] * diag(1);
-                    let t11 = k[1] * axis(1);
-                    let t12 = k[0] * at(0, 0);
-                    (t10 + (t4 + (t12 + (t2 + t6))))
-                        + (((t1 + (t9 + t11)) + t5) + (t8 + (t0 + (t3 + t7))))
-                } else {
+            let border = |x: usize| {
                     let mut v = 0.0;
                     for yy in y.saturating_sub(4)..=(y + 4).min(h - 1) {
                         for xx in x.saturating_sub(4)..=(x + 4).min(w - 1) {
                             v += input[yy * w + xx] * k[5 * y.abs_diff(yy) + x.abs_diff(xx)];
                         }
                     }
-                    v
+                    v.clamp(0.0, 1.0)
+            };
+            if y < 4 || y + 4 >= h || w < 9 {
+                for (x, dst) in row.iter_mut().enumerate() { *dst = border(x); }
+                continue;
+            }
+            for x in 0..4 {
+                row[x] = border(x);
+                row[w - 1 - x] = border(w - 1 - x);
+            }
+            // Give the vectorizer fixed, bounds-checked source windows.
+            // Each 8-wide group needs four extra taps on either side.
+            let mut x = 4;
+            while x + 12 <= w {
+                let rows: [&[f32; 16]; 9] = std::array::from_fn(|r| {
+                    let start = (y + r - 4) * w + x - 4;
+                    input[start..start + 16].try_into().unwrap()
+                });
+                for (lane, dst) in row[x..x + 8].iter_mut().enumerate() {
+                    let at = |dy: isize, dx: isize| rows[(4 + dy) as usize][lane + (4 + dx) as usize];
+                    *dst = taps(&k, at).clamp(0.0, 1.0);
+                }
+                x += 8;
+            }
+            for x in x..w - 4 {
+                let at = |dy: isize, dx: isize| {
+                    input[((y as isize + dy) as usize) * w + (x as isize + dx) as usize]
                 };
-                row[x] = val.clamp(0.0, 1.0);
+                row[x] = taps(&k, at).clamp(0.0, 1.0);
             }
         }
     });

@@ -3,6 +3,21 @@ use super::{
 };
 
 impl GpuPipe {
+    pub(super) fn gamma_pipeline(&mut self) -> &super::StagePipe {
+        self
+            .gamma
+            .get_or_insert_with(|| {
+                build_stage_with_rounding(
+                    &self.core.device,
+                    "gamma",
+                    include_str!("../gamma.wgsl"),
+                    "cs",
+                    &[(0, true), (1, false), (2, true)],
+                    true,
+                )
+            })
+    }
+
     /// Gamma's BGR byte conversion, preserving the caller's fourth byte.
     pub fn eval_gamma(
         &mut self,
@@ -160,19 +175,7 @@ impl GpuPipe {
         canary: u8,
         flags: u32,
     ) {
-        let pipe = self
-            .gamma
-            .get_or_insert_with(|| {
-                build_stage_with_rounding(
-                    &self.core.device,
-                    "gamma",
-                    include_str!("../gamma.wgsl"),
-                    "cs",
-                    &[(0, true), (1, false), (2, true)],
-                    true,
-                )
-            })
-            .clone();
+        let pipe = self.gamma_pipeline().clone();
         let uniform = param_buffer(&self.core.device, "gamma-params", 32);
         let params = [
             width,

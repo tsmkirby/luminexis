@@ -80,6 +80,63 @@ pub struct Catalogue {
 }
 const SCHEMA_VERSION: i64 = 5;
 
+macro_rules! photo_columns {
+    () => {
+        "id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,exposure,
+                    aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
+                    l,a,b,day,session,burst,bracket,latitude,longitude,gps_override"
+    };
+}
+
+fn read_photo(r: &rusqlite::Row) -> rusqlite::Result<Photo> {
+    let hash: Vec<u8> = r.get(2)?;
+    let hash = blake3::Hash::from_bytes(
+        hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
+    );
+    let metadata = PhotoMetadata {
+        camera: r.get(5)?,
+        lens: r.get(6)?,
+        capture_us: r.get(7)?,
+        offset_minutes: r.get(8)?,
+        exposure: r.get(9)?,
+        aperture: r.get(10)?,
+        iso: r.get(11)?,
+        focal_length: r.get(12)?,
+        width: r.get(13)?,
+        height: r.get(14)?,
+        orientation: r.get(15)?,
+        gps: geography::read_coordinate(r, 27)?,
+    };
+    let file = FileRecord {
+        path: PathBuf::from(r.get::<_, String>(1)?),
+        hash,
+        size: r.get(3)?,
+        mtime_ns: r.get(4)?,
+        metadata,
+    };
+    let decision = Decision {
+        rating: r.get(17)?,
+        flag: Flag::from_db(r.get(18)?),
+        label: r.get(19)?,
+    };
+    let colour = match r.get::<_, Option<f64>>(20)? {
+        Some(l) => Some([l, r.get(21)?, r.get(22)?]),
+        None => None,
+    };
+    Ok(Photo {
+        id: r.get(0)?,
+        file,
+        present: r.get(16)?,
+        decision,
+        colour,
+        day: r.get(23)?,
+        session: r.get(24)?,
+        burst: r.get(25)?,
+        bracket: r.get(26)?,
+        gps_override: r.get(29)?,
+    })
+}
+
 impl Catalogue {
     pub fn default_store() -> Result<PathBuf> {
         std::env::var_os("LX_LIBRARY_STORE")
@@ -206,60 +263,20 @@ impl Catalogue {
     pub fn photo(&self, id: PhotoId) -> Result<Option<Photo>> {
         Ok(self
             .db
-            .prepare_cached(
-                "SELECT id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,exposure,
-                    aperture,iso,focal_length,width,height,orientation,present,rating,flag,label,
-                    l,a,b,day,session,burst,bracket,latitude,longitude,gps_override FROM photos WHERE id=?",
-            )?
-            .query_row([id], |r| {
-                let hash: Vec<u8> = r.get(2)?;
-                let hash = blake3::Hash::from_bytes(
-                    hash.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
-                );
-                let metadata = PhotoMetadata {
-                    camera: r.get(5)?,
-                    lens: r.get(6)?,
-                    capture_us: r.get(7)?,
-                    offset_minutes: r.get(8)?,
-                    exposure: r.get(9)?,
-                    aperture: r.get(10)?,
-                    iso: r.get(11)?,
-                    focal_length: r.get(12)?,
-                    width: r.get(13)?,
-                    height: r.get(14)?,
-                    orientation: r.get(15)?,
-                    gps: geography::read_coordinate(r, 27)?,
-                };
-                let file = FileRecord {
-                    path: PathBuf::from(r.get::<_, String>(1)?),
-                    hash,
-                    size: r.get(3)?,
-                    mtime_ns: r.get(4)?,
-                    metadata,
-                };
-                let decision = Decision {
-                    rating: r.get(17)?,
-                    flag: Flag::from_db(r.get(18)?),
-                    label: r.get(19)?,
-                };
-                let colour = match r.get::<_, Option<f64>>(20)? {
-                    Some(l) => Some([l, r.get(21)?, r.get(22)?]),
-                    None => None,
-                };
-                Ok(Photo {
-                    id: r.get(0)?,
-                    file,
-                    present: r.get(16)?,
-                    decision,
-                    colour,
-                    day: r.get(23)?,
-                    session: r.get(24)?,
-                    burst: r.get(25)?,
-                    bracket: r.get(26)?,
-                    gps_override: r.get(29)?,
-                })
-            })
+            .prepare_cached(concat!("SELECT ", photo_columns!(), " FROM photos WHERE id=?"))?
+            .query_row([id], read_photo)
             .optional()?)
+    }
+    /// Every present photo in capture order, as [`Filter::default`] selects them.
+    pub fn photos(&self) -> Result<Vec<Photo>> {
+        Ok(self
+            .db
+            .prepare(concat!(
+                "SELECT ", photo_columns!(),
+                " FROM photos WHERE present=1 ORDER BY capture_us IS NULL,capture_us,id"
+            ))?
+            .query_map([], read_photo)?
+            .collect::<rusqlite::Result<_>>()?)
     }
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         let mut s = self.db.prepare("SELECT path FROM roots ORDER BY path")?;
@@ -363,11 +380,9 @@ fn upsert(db: &Connection, root: i64, f: &FileRecord) -> Result<PhotoId> {
 
 fn upsert_photo(db: &Connection, root: i64, f: &FileRecord, read_sidecar: bool) -> Result<PhotoId> {
     let m = &f.metadata;
-    let existing: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM photos WHERE path=?)",
-        [path_text(&f.path)?],
-        |r| r.get(0),
-    )?;
+    let existing: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM photos WHERE path=?)")?
+        .query_row([path_text(&f.path)?], |r| r.get(0))?;
 
     let mut statement = db.prepare_cached(
         "INSERT INTO photos(root_id,path,hash,size,mtime_ns,camera,lens,capture_us,offset_minutes,
@@ -417,10 +432,9 @@ fn upsert_photo(db: &Connection, root: i64, f: &FileRecord, read_sidecar: bool) 
     Ok(id)
 }
 pub fn hash_file(path: &Path) -> Result<blake3::Hash> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    io::copy(&mut file, &mut hasher)?;
-    Ok(hasher.finalize())
+    // Large blocks let the hash use every vector lane.
+    import::stream(path, io::sink(), || Ok(()))
+        .map_err(Into::into)
 }
 fn stamp(m: &fs::Metadata) -> Result<i64> {
     let time = m.modified()?;
@@ -514,33 +528,42 @@ impl Catalogue {
             });
         }
         let mapped = parallel::map(&work, None, |item| {
-            (|| -> Result<FileRecord> {
-                let hash = hash_file(&item.path)?;
-                let metadata = reader.read(&item.path)?;
+            (|| -> Result<_> {
+                let content = fs::read(&item.path)?;
+                let hash = blake3::hash(&content);
+                let metadata = reader.read_in(&item.path, &content)?;
+                // Embedded XMP counts for new photos without a sidecar. Its
+                // error matters only if the photo turns out not to have moved.
+                let xmp = if item.modified || ImportedXmp::sidecar(&item.path)?.is_some() {
+                    Ok(None)
+                } else {
+                    reader.xmp_in(&item.path, &content)
+                };
                 let after = fs::metadata(&item.path)?;
                 if i64::try_from(after.len())? != item.size || stamp(&after)? != item.mtime_ns {
                     return Err("File changed during scan".into());
                 }
-                Ok(FileRecord {
+                let record = FileRecord {
                     path: item.path.clone(),
                     hash,
                     size: item.size,
                     mtime_ns: item.mtime_ns,
                     metadata,
-                })
+                };
+                Ok((record, xmp))
             })()
         });
         for (item, result) in work.iter().zip(mapped) {
-            let record = result.ok_or("Scan worker stopped")??;
+            let (record, xmp) = result.ok_or("Scan worker stopped")??;
             old.remove(path_text(&item.path)?);
             if item.modified {
                 upsert(&tx, rid, &record)?;
                 report.modified += 1;
             } else {
-                pending.push(record);
+                pending.push((record, xmp));
             }
         }
-        for record in pending {
+        for (record, xmp) in pending {
             let matches: Vec<_> = old
                 .iter()
                 .filter(|(_, (_, hash, _, _, _, _))| hash.as_slice() == record.hash.as_bytes())
@@ -557,8 +580,8 @@ impl Catalogue {
                 report.added += 1;
             }
             let id = upsert(&tx, rid, &record)?;
-            if matches.len() != 1 && ImportedXmp::sidecar(&record.path)?.is_none() {
-                if let Some(xmp) = reader.xmp(&record.path)? {
+            if matches.len() != 1 {
+                if let Some(xmp) = xmp? {
                     xmp.apply(&tx, id)?;
                 }
             }

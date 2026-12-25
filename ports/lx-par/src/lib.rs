@@ -41,6 +41,20 @@ fn env_width() -> Option<usize> {
     }
 }
 
+thread_local! {
+    static IN_TILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run nested kernels locally when the outer tile loop already owns parallelism.
+pub fn within_tile<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { IN_TILE.set(self.0); }
+    }
+    let _restore = Restore(IN_TILE.replace(true));
+    work()
+}
+
 fn single_thread_override() -> bool {
     env_width() == Some(1)
 }
@@ -75,7 +89,7 @@ pub fn threads() -> usize {
 }
 
 fn band_len(count: usize, min_count: usize) -> Option<usize> {
-    if count <= min_count { return None; }
+    if count <= min_count || IN_TILE.get() { return None; }
     let workers = threads();
     if workers <= 1 {
         None

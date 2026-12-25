@@ -309,7 +309,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -1277,6 +1277,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             });
                         mixer.use_source(doc.source.clone());
                         let menu = doc.wb_menu();
+                        let detail_extent = doc.initial_detail_extent(&selected);
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -1287,7 +1288,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
                             menu: Box::new(wb_menu_for(&menu)),
-                            early_harmony, saved_history, prefetch_full: true,
+                            early_harmony, saved_history, prefetch_full: true, detail_extent,
                         })
                     })();
                     let _ = tx.send(result.unwrap_or_else(Msg::LoadFailed));
@@ -1355,14 +1356,17 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let view = view.filter(|_| {
                             doc.source.metadata.orientation <= 0 && detail_region_eligible(&state)
                         });
-                        let (photo, region) = if let Some(view) = view {
+                        let (photo, region, resident) = if let Some(view) = view {
                             doc.develop_view(gpu.as_mut(), &state, view)?
                         } else {
-                            (doc.develop_full(gpu.as_mut(), &state)?, None)
+                            (doc.develop_full(gpu.as_mut(), &state)?, None, None)
                         };
                         let rendered = started.elapsed();
                         lx_pipe::cancel::check()?;
-                        let texture = crate::loupe::upload(&core, &photo.linear(), &lut)?;
+                        let texture = match resident {
+                            Some(texture) => texture,
+                            None => crate::loupe::upload(&core, &photo.linear(), &lut)?,
+                        };
                         if profile {
                             eprintln!(
                                 "Loupe {token} {}x{} render {:?}, upload {:?}",

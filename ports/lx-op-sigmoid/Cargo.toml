@@ -9,6 +9,7 @@ path = "src/lib.rs"
 
 [dependencies]
 lx-par = { path = "../lx-par" }
+lx-vmath = { path = "../lx-vmath" }
 
 [dev-dependencies]
 serde_json = "1"

@@ -13,11 +13,20 @@ pub(super) struct Settings {
 
 #[derive(Default)]
 pub(super) struct Pipelines {
+    horizontal_l: std::sync::OnceLock<StagePipe>,
+    // Same-queue scratch only. No frame or readback can observe these.
+    scratch: std::sync::Mutex<[Option<wgpu::Buffer>; 3]>,
     prepare: std::sync::OnceLock<StagePipe>,
     capture: std::sync::OnceLock<StagePipe>,
     local_mask: std::sync::OnceLock<StagePipe>,
     registered_mask: std::sync::OnceLock<StagePipe>,
     compose: std::sync::OnceLock<StagePipe>,
+}
+
+impl Pipelines {
+    pub(super) fn release(&mut self) {
+        *self.scratch.get_mut().unwrap() = Default::default();
+    }
 }
 
 pub(super) struct Frame<'a> {
@@ -28,6 +37,88 @@ pub(super) struct Frame<'a> {
 }
 
 impl GpuPipe {
+    pub(super) fn stock_sharpen_pipelines(&self) -> [super::LazyPipeline; 6] {
+        [&self.twins.sharp_v, self.horizontal_l_pipeline(), self.prepare_pipeline(),
+            self.capture_pipeline(), self.local_mask_pipeline(), self.compose_pipeline()]
+            .map(|stage| stage.pipeline.clone())
+    }
+
+    fn horizontal_l_pipeline(&self) -> &StagePipe {
+        let device = &self.core.device;
+        self.capture_sharpen.horizontal_l.get_or_init(|| {
+            let source = include_str!("../sharpen.wgsl")
+                .replace("dst: array<vec4<f32>>", "dst: array<f32>")
+                .replace("dst[i] = p;", "dst[i] = p.x;")
+                .replace("vec4<f32>(add(p.x, mul(detail, params.amount)), p.y, p.z, 0.0)",
+                         "add(p.x, mul(detail, params.amount))");
+            build_stage_with_rounding(device, "capture USM lightness", &source, "horizontal",
+                &[(0, true), (1, false), (2, false), (3, true), (4, true)], true)
+        })
+    }
+
+    fn prepare_pipeline(&self) -> &StagePipe {
+        let device = &self.core.device;
+        self.capture_sharpen.prepare.get_or_init(|| {
+            stage(
+                device,
+                "prepare_capture",
+                &[(0, true), (1, true), (2, false)],
+            )
+        })
+    }
+
+    fn capture_pipeline(&self) -> &StagePipe {
+        let device = &self.core.device;
+        let global_scratch = self.core.info.backend == wgpu::Backend::Dx12;
+        self.capture_sharpen.capture.get_or_init(|| {
+            let source = include_str!("../capture_sharpen.wgsl");
+            let global_source;
+            let source = if global_scratch {
+                global_source = source.replacen(
+                    "const global_scratch = false;",
+                    "const global_scratch = true;",
+                    1,
+                );
+                &global_source
+            } else {
+                source
+            };
+            build_stage_with_rounding(
+                device,
+                "capture sharpening",
+                source,
+                "capture_sharpen",
+                &[(1, true), (2, false), (3, false), (8, false)],
+                true,
+            )
+        })
+    }
+
+    fn local_mask_pipeline(&self) -> &StagePipe {
+        let device = &self.core.device;
+        self.capture_sharpen.local_mask.get_or_init(|| {
+            stage(device, "local_mask", &[(0, true), (1, true), (5, false)])
+        })
+    }
+
+    fn compose_pipeline(&self) -> &StagePipe {
+        let device = &self.core.device;
+        self.capture_sharpen.compose.get_or_init(|| {
+            stage(
+                device,
+                "compose",
+                &[
+                    (0, true),
+                    (1, true),
+                    (3, false),
+                    (5, false),
+                    (6, true),
+                    (7, false),
+                ],
+            )
+        })
+    }
+
     /// Replay capture sharpening on the resident mapped Rec.2020 checkpoint
     /// seeded by upload_mapped_image. The result stays on the device.
     pub fn run_mapped_sharpening(
@@ -109,6 +200,7 @@ impl GpuPipe {
             settings.validate()?;
         }
         if settings != self.sharpening {
+            if settings.is_none_or(|s| !s.active()) { self.capture_sharpen.release(); }
             self.sharpening = settings;
             self.plan.touch(Stage::Sharpen);
         }
@@ -209,9 +301,21 @@ impl GpuPipe {
         let capture = params.needs_capture(settings.output);
         let mask = params.masking > 0.0
             && (params.usm.amount != 0.0 || settings.output == Output::Masking);
-        let usm_result = storage("sharpening USM output", if usm { bytes * 4 } else { 16 });
+        // Vertical USM ends before gain starts. Capture finishes reading
+        // luminance before mask response writes. Three scalar planes suffice.
+        let mut slots = self.capture_sharpen.scratch.lock().unwrap();
+        let mut plane = |index: usize, label, needed| {
+            let size = if needed { bytes } else { 4 };
+            let slot = &mut slots[index];
+            if slot.as_ref().is_some_and(|buf| buf.size() != size) { *slot = None; }
+            slot.get_or_insert_with(|| storage(label, size)).clone()
+        };
+        let usm_result = plane(0, "sharpening USM lightness", usm);
+        let gain = plane(1, "sharpening vertical / gain", usm || capture);
+        let response = plane(2, "sharpening luminance / response", capture || mask);
+        drop(slots);
         if usm {
-            let temp = storage("sharpening USM vertical", bytes);
+            let temp = gain.clone();
             let (sharp, kernel) =
                 super::stages::sharpen_gpu_params(&params.usm, settings.scale, 1.0);
             let sharp = initialized(
@@ -225,7 +329,7 @@ impl GpuPipe {
                 bytemuck::cast_slice(&kernel),
             );
             let vertical = &self.twins.sharp_v;
-            let horizontal = &self.twins.sharp_h;
+            let horizontal = self.horizontal_l_pipeline();
             let gv = bind_at(
                 device,
                 &vertical.layout,
@@ -275,39 +379,11 @@ impl GpuPipe {
         packed[39] = params.capture.iterations as u32;
         packed[40] = 42 * 42;
         let config = initialized(device, "sharpening controls", bytemuck::cast_slice(&packed));
-        let gain = storage("sharpening capture gain", if capture { bytes } else { 4 });
         if capture {
-            let prepare = pipelines.prepare.get_or_init(|| {
-                stage(
-                    device,
-                    "prepare_capture",
-                    &[(0, true), (1, true), (2, false)],
-                )
-            });
+            let prepare = self.prepare_pipeline();
             let global_scratch = self.core.info.backend == wgpu::Backend::Dx12;
-            let deconvolve = pipelines.capture.get_or_init(|| {
-                let source = include_str!("../capture_sharpen.wgsl");
-                let global_source;
-                let source = if global_scratch {
-                    global_source = source.replacen(
-                        "const global_scratch = false;",
-                        "const global_scratch = true;",
-                        1,
-                    );
-                    &global_source
-                } else {
-                    source
-                };
-                build_stage_with_rounding(
-                    device,
-                    "capture sharpening",
-                    source,
-                    "capture_sharpen",
-                    &[(1, true), (2, false), (3, false), (8, false)],
-                    true,
-                )
-            });
-            let y = storage("sharpening luminance", bytes);
+            let deconvolve = self.capture_pipeline();
+            let y = response.clone();
             let group = bind_at(device, &prepare.layout, &[(0, src), (1, &config), (2, &y)]);
             self.record(
                 encoder,
@@ -363,7 +439,6 @@ impl GpuPipe {
                 self.record(encoder, &deconvolve.pipeline, &group, nx, ny, None, None);
             }
         }
-        let response = storage("sharpening sigmoid response", if mask { bytes } else { 4 });
         if mask {
             let (mask, source, binding) = if let Some(scharr) = scharr {
                 (
@@ -379,9 +454,7 @@ impl GpuPipe {
                 )
             } else {
                 (
-                    pipelines.local_mask.get_or_init(|| {
-                        stage(device, "local_mask", &[(0, true), (1, true), (5, false)])
-                    }),
+                    self.local_mask_pipeline(),
                     src,
                     0,
                 )
@@ -393,20 +466,7 @@ impl GpuPipe {
             );
             self.record(encoder, &mask.pipeline, &group, nx, ny, first.take(), None);
         }
-        let compose = pipelines.compose.get_or_init(|| {
-            stage(
-                device,
-                "compose",
-                &[
-                    (0, true),
-                    (1, true),
-                    (3, false),
-                    (5, false),
-                    (6, true),
-                    (7, false),
-                ],
-            )
-        });
+        let compose = self.compose_pipeline();
         let group = bind_at(
             device,
             &compose.layout,

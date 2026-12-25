@@ -71,25 +71,42 @@ CPU ports at parity preserve their output bits across worker counts.
   each worker reuses scratch memory across tile rows. As with highlight segmentation, the port will follow darktable's
   single-thread result.
 
-## Develop in the app: speed and memory (24 December 2026)
+## Develop: speed and memory against darktable (25 December 2026)
 
-Measured offscreen through the app's own code, 32 threads, Nikon D750 (24 MP) / D850 (45 MP). Methods and every row:
-[P8-32 round 4](tasks/P8-32-result-r4.md), [P8-36](tasks/P8-36-result.md). "Before" is the version this replaced.
+**Matched render times**, darktable 5.6.2 → LUMINEXIS, milliseconds, median of seven runs in turn, 32 threads, i9-13900K and RTX 4090,
+1080p window. Both programs do the same work on the same settings, and each row first proves that the pictures agree (P8-44). The time is the
+render, without painting the window or writing a file. darktable's GPU column is OpenCL, ours Vulkan.
 
-| | Before | Now | darktable 5.6.2 |
-|---|---:|---:|---:|
-| Exposure drag, 1920x1080, GPU | 47 / 64 ms | 14 / 13 ms | 13 / 14 ms (CPU) |
-| Exposure drag, 1920x1080, CPU | 82 / 95 ms | 30 / 30 ms | 13 / 14 ms |
-| Exposure drag, 4K screen at 150 %, CPU | 297 / 312 ms | 106 / 110 ms | 61 / 68 ms |
-| First 100 % zoom, CPU | not measured | 283 / 425 ms | 361 / 676 ms (full render) |
-| First 100 % zoom, GPU | 457 / 836 ms | 463 / 706 ms | 102 / 164 ms (OpenCL, visible region) |
-| JPEG export, whole process, CPU | 4.0 / 8.1 s (other harness) | 1.2 / 2.2 s | 1.5 / 2.2 s |
-| JPEG export, whole process, GPU | 3.2 / 6.6 s (other harness) | 1.3 / 2.2 s | 1.7 / 2.4 s |
-| Peak private memory, GPU export | 5.7 / 10.0 GB | 5.6 / 8.0 GB | not measured on this counter |
-| Peak private memory, CPU export | 2.7 / 5.1 GB | 1.6 / 2.8 GB | not measured on this counter |
+| | D750 CPU | D750 GPU | D850 CPU | D850 GPU | X-T5 CPU | X-T5 GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| First Fit | 184 → 118 | 98 → 55 | 265 → 160 | 161 → 103 | 308 → 284 | 239 → 141 |
+| Exposure | 35 → 15 | 23 → 5 | 35 → 16 | 21 → 6 | 34 → 17 | 20 → 5 |
+| Contrast | 28 → 8 | 16 → 5 | 28 → 8 | 15 → 6 | 28 → 8 | 15 → 6 |
+| Saturation | 28 → 8 | 16 → 5 | 28 → 8 | 15 → 6 | 27 → 9 | 15 → 6 |
+| Highlights | 14 → 5 | 98 → 5 | 12 → 5 | 158 → 6 | 11 → 6 | 236 → 6 |
+| First 100 % view | 41 → 23 | 42 → 13 | 43 → 23 | 58 → 18 | **46 → 48** | no fair row |
+| Pan at 100 % | 42 → 22 | 43 → 8 | 43 → 22 | 57 → 9 | **45 → 47** | no fair row |
+| Loupe | 15 → 9 | 33 → 8 | 14 → 9 | 48 → 11 | **15 → 23** | no fair row |
+| Full-size export | 850 → 362 | 309 → 207 | 1565 → 634 | 529 → 391 | 1388 → 676 | 558 → 369 |
+| Peak private memory, export (GB) | 0.9 → 0.8 | **2.7 → 3.3** | 1.6 → 1.5 | **4.4 → 5.2** | 1.5 → 1.3 | 6.7 → 5.3 |
 
-darktable's drag figure is its pipe without the RAW steps, because neither program repeats those while a slider moves.
-The GPU drag row uses software window presentation; the pipeline-only figures are in the report.
+Bold: LUMINEXIS is behind. "No fair row": darktable's OpenCL picture departs from its own CPU picture there. The game client of the
+owner was open (up to 10 % background load, logged per row). darktable does not reuse its cache for the Highlights edit on OpenCL.
+
+**In the app, from input to the painted frame**, offscreen, before → now, median of five fresh runs:
+
+| | D750 CPU | D750 GPU | D850 CPU | D850 GPU |
+|---|---:|---:|---:|---:|
+| Open a photo | 323 → 231 | 328 → 309 | 512 → 346 | 382 → 364 |
+| Exposure drag | 26 → 21 | 13 → 11 | 27 → 21 | 13 → 12 |
+| Mixer drag | 137 → 70 | 23 → 24 | 135 → 69 | 22 → 23 |
+| First 100 % zoom | 121 → 101 | 80 → 23 | 247 → 221 | 56 → 25 |
+| Loupe | 57 → 50 | 30 → 17 | 207 → 189 | 32 → 20 |
+| JPEG export with file | 991 → 880 | 973 → 799 | 1921 → 1674 | 1670 → 1398 |
+
+Also: 45 MP 16-bit Deflate TIFF 4.0 → 0.8 s, import of 69 cached RAWs 1.7 → 0.3 s, 56 thumbnails 3.9 → 1.3 s. 2,336 CPU pictures from eight
+cameras are bit-identical to the version before. Reports: [P8-44](tasks/P8-44-result.md), [P8-45](tasks/P8-45-result.md),
+[independent test](tasks/P8-45-verify.md), [earlier rounds](tasks/P8-32-result-r4.md).
 
 Losing the graphics card while it still has work queued could crash the next window repaint. The loss is now seen before every
 repaint and the window switches to CPU painting. The new test fails without the fix; with it, it passed 10 of 10 runs on each engine.
@@ -113,26 +130,21 @@ Fujifilm X-Trans and rotated Fuji sensors render on the GPU in Develop and expor
 the CPU's on six cameras; drags, first zoom, Loupe and export take 0.5 to 0.8 of the time they took. Large X-Trans photos render in bands,
 which cut the X-T5 export peak from 10.5 to 6.4 GB. Lossy compressed RAF files (X-S10, X-T30 III) now open.
 
-**The comparisons with darktable below are withdrawn until they are measured again (P8-44).** An audit found that the two programs were not
-timed on the same work. darktable's first-zoom figures (102 / 164 ms) were the whole photo scaled down to the window, not a 100 % view; its
-CPU zoom figure was a full-size render; the drag figures subtract steps from one cold run; some export figures leave out writing the file;
-memory was read from different counters. LUMINEXIS's own times, and its times against earlier versions, are not affected. Matched tests that
-must first prove equal pictures are being written.
+Resized GPU exports now follow the CPU's order (resize after tone mapping), which is right but slower: 44 → 161 ms at half size on the D750.
+At some sizes up to 485 pixels along the border still differ from the CPU's (colour difference up to 2.3): the CPU, like darktable, stops
+reading a few pixels before the edge, while the GPU develops the whole photo. Edits could stop answering on the GPU when a colour grade was the
+only Lab step; fixed, with a test.
 
-**Open gaps, being worked on before any new module (comparisons provisional):**
-- CPU drags of Exposure, Contrast, Saturation and Highlights are 1.1 to 2.8 times slower than darktable at every window size.
-- The first 100 % zoom on the GPU is about 4 times slower than darktable's OpenCL region.
+**Open gaps, being worked on before any new module:**
+- X-T5 on the CPU: the Loupe is 8 ms slower than darktable, 100 % view and pan about 2 ms (X-Trans demosaic alone 151 against 138 ms).
+- GPU export memory is above darktable's on Bayer photos (3.3 against 2.7 GB at 24 MP, 5.2 against 4.4 GB at 45 MP).
+- The matched table at 4K, and X-T5 in the app, are not measured yet.
+- A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).
 - A continuous CPU drag in a 5760x3240 window shows 4.4 updates a second; on the GPU the 45 MP file shows 17 to 18.
-- RAW demosaic (RCD) on the CPU was 183 / 335 ms against 113 / 186 when last measured.
-- Memory of a GPU export is still far above the CPU export's.
 - Two Phase One IIQ "Sv2" files do not open; rawspeed itself does not support the format.
-- Fujifilm on the GPU, X-T5: a drag in a 4K window takes 53 ms against darktable's 45 on OpenCL (57 on its CPU); a full-size export
-  takes 1.8 s, file writing included, against a 0.68 s (CPU) or 0.76 s (OpenCL) render in darktable.
-- Fujifilm memory on the GPU: the X-T5 export peaks at 6.4 GB (darktable 1.7 GB on its CPU, 6.9 GB on OpenCL), the X-T4 at 5.8 GB. That is
-  1.0 to 1.7 times our own CPU render, and at Fit it is about twice as much.
 - Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
 
-**Reduced previews in darktable.** The figures above come from darktable-cli's export pipe, which demosaics at full quality and then resizes.
+**Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.
 They contain no lower-quality previews. The darktable application does use them:
 - A second, small preview render (at most 1440x900, or 1920x1200 with `highres_preview_mip`) replaces the demosaic with a half-size
   (Bayer) or third-size (X-Trans) shortcut when small enough, and simplifies profiled denoise. It feeds the navigator, scopes and pickers.

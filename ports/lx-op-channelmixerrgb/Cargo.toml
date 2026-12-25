@@ -9,6 +9,7 @@ description = "CPU port of darktable 5.6.2 iop/channelmixerrgb.c (color calibrat
 [dependencies]
 lx-op-demosaic-rcd = { path = "../lx-op-demosaic-rcd" }
 lx-par = { path = "../lx-par" }
+lx-vmath = { path = "../lx-vmath" }
 
 [dev-dependencies]
 serde_json = "1"

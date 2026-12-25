@@ -156,10 +156,20 @@ impl ThumbnailCache {
         let thumb = if let Ok(img) = image::open(&path) {
             img
         } else {
-            if hash_file(&f.path)? != f.hash {
+            let content = fs::read(&f.path)?;
+            if blake3::hash(&content) != f.hash {
                 return Err("Source changed since catalogue scan".into());
             }
-            let img = match self.exiv2.preview_in(&f.path, edge, &dir)? {
+            let embedded = Exiv2::content_preview(&content, edge);
+            drop(content);
+            // The checked bytes gave this preview. The other ways read the
+            // file again, so it is checked again after them.
+            let checked = embedded.is_some();
+            let embedded = match embedded {
+                Some(image) => Some(image),
+                None => self.exiv2.preview_via_executable(&f.path, edge, &dir)?,
+            };
+            let img = match embedded {
                 Some(img) => orient(img, f.metadata.orientation),
                 None => match self.renderer.render(&f.path, edge) {
                     Ok(image) => image,
@@ -181,7 +191,7 @@ impl ThumbnailCache {
                 },
             };
             let img = fit_embedded_preview(img, edge);
-            if hash_file(&f.path)? != f.hash {
+            if !checked && hash_file(&f.path)? != f.hash {
                 return Err("Source changed while generating thumbnail".into());
             }
             // Unique temporary files, then atomic rename. Another worker may win.
@@ -254,10 +264,13 @@ impl ThumbnailCache {
 impl Catalogue {
     pub fn save_signature(&self, thumbnail: &Thumbnail) -> Result<()> {
         let [l, a, b] = thumbnail.colour;
-        self.db.execute(
-            "UPDATE photos SET l=?,a=?,b=? WHERE hash=?",
-            params![l, a, b, thumbnail.hash.as_bytes().as_slice()],
-        )?;
+        // A write waits for the disk, so an unchanged signature is not written.
+        self.db
+            .prepare_cached(
+                "UPDATE photos SET l=?1,a=?2,b=?3
+                 WHERE hash=?4 AND (l IS NOT ?1 OR a IS NOT ?2 OR b IS NOT ?3)",
+            )?
+            .execute(params![l, a, b, thumbnail.hash.as_bytes().as_slice()])?;
         Ok(())
     }
 }

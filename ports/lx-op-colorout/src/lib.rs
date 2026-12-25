@@ -63,6 +63,9 @@ pub use colorspaces::{
 pub use lx_par::threads as kernel_threads;
 
 #[allow(unsafe_code)]
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 mod crt {
     #[link(name = "ucrt")]
     unsafe extern "C" {
@@ -699,39 +702,88 @@ pub fn process(piece: &Piece, input: &[f32], output: &mut [f32], channels: usize
         }
         Branch::Matrix | Branch::MatrixAndCurves => {
             let t = transpose_3xsse(&piece.cmatrix);
-            let m0 = [t[0], t[1], t[2], t[3]];
-            let m1 = [t[4], t[5], t[6], t[7]];
-            let m2 = [t[8], t[9], t[10], t[11]];
+            let m = [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]];
             let curves = branch == Branch::MatrixAndCurves;
             lx_par::par_bands_mut(&mut output[..need_out], 4, 1024, |i0, band| {
-                for (k, dst) in band.chunks_exact_mut(4).enumerate() {
-                    let s = (i0 + k) * 4;
-                    let px = [input[s], input[s + 1], input[s + 2], input[s + 3]];
-                    let mut rgb = lab_to_linear_rgb(px, &m0, &m1, &m2);
-                    if curves {
-                        for c in 0..3 {
-                            // `_transform_cmatrix_tonecurve`'s per-channel sentinel test.
-                            if let Some(lut) = piece.lut[c].as_ref() {
-                                rgb[c] = if rgb[c] < 1.0 {
-                                    lerp_lut(lut, rgb[c])
-                                } else {
-                                    eval_exp(&piece.unbounded[c], rgb[c])
-                                };
-                            }
-                        }
-                    } else {
-                        // `_process_fastpath_apply_tonecurves` runs only when the matrix pass
-                        // reported "not done", which is the all-nonlinear case; the matrix-only
-                        // pass leaves the three lanes as they are.
-                    }
-                    // `copy_pixel_nontemporal(out + 4*k, rgb)` writes four lanes; the fourth is the
-                    // zero the `d50[3] == 0` chain leaves in `RGB[3]`.
-                    dst.copy_from_slice(&rgb);
-                }
+                render(piece, &m, curves, &input[i0 * 4..][..band.len()], band);
             });
         }
     }
     Ok(Outcome { branch, channels })
+}
+
+/// [`process`] on four-lane pixels without a second picture. Strips leave the
+/// buffer through a small copy.
+pub fn process_in_place(piece: &Piece, pixels: &mut [f32]) -> Result<Outcome, Error> {
+    const STRIP: usize = 1024 * 4;
+    let branch = piece.branch(4);
+    let mut strips: Vec<&mut [f32]> = pixels.chunks_mut(STRIP).collect();
+    let error = std::sync::OnceLock::new();
+    lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
+        let mut source = [0.0; STRIP];
+        for strip in batch {
+            let source = &mut source[..strip.len()];
+            source.copy_from_slice(strip);
+            if let Err(e) = process(piece, source, strip, 4, source.len() / 4) {
+                let _ = error.set(e);
+                return;
+            }
+        }
+    });
+    match error.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(Outcome { branch, channels: 4 }),
+    }
+}
+
+fn render(piece: &Piece, m: &[[f32; 4]; 3], curves: bool, src: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `available` includes the check for AVX2 and FMA.
+    let done = if lx_vmath::available() { unsafe { wide::render(piece, m, curves, src, dst) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    scalar(piece, m, curves, &src[done..], &mut dst[done..]);
+}
+
+fn scalar(piece: &Piece, m: &[[f32; 4]; 3], curves: bool, src: &[f32], dst: &mut [f32]) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let mut rgb = lab_to_linear_rgb([src[0], src[1], src[2], src[3]], &m[0], &m[1], &m[2]);
+        // `_process_fastpath_apply_tonecurves` runs only when all three channels
+        // have a curve. The matrix-only pass leaves the lanes as they are.
+        if curves {
+            for c in 0..3 {
+                // `_transform_cmatrix_tonecurve`'s per-channel sentinel test.
+                if let Some(lut) = piece.lut[c].as_ref() {
+                    rgb[c] = if rgb[c] < 1.0 { lerp_lut(lut, rgb[c]) } else { eval_exp(&piece.unbounded[c], rgb[c]) };
+                }
+            }
+        }
+        // `copy_pixel_nontemporal(out + 4*k, rgb)` writes four lanes; the fourth is the
+        // zero the `d50[3] == 0` chain leaves in `RGB[3]`.
+        dst.copy_from_slice(&rgb);
+    }
+}
+
+/// Lab to linear RGB over the shared pool, with the transposed matrix of
+/// [`lab_to_linear_rgb`]. The fourth lane is copied.
+pub fn lab_to_linear(m: &[[f32; 4]; 3], input: &[f32], output: &mut [f32]) {
+    let n = input.len().min(output.len()) / 4 * 4;
+    lx_par::par_bands_mut(&mut output[..n], 4, 1024, |i0, band| {
+        let src = &input[i0 * 4..][..band.len()];
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `available` includes the check for AVX2 and FMA.
+        let done = if lx_vmath::available() { unsafe { wide::working(m, src, band) } } else { 0 };
+        #[cfg(not(target_arch = "x86_64"))]
+        let done = 0;
+        linear_scalar(m, &src[done..], &mut band[done..]);
+    });
+}
+
+fn linear_scalar(m: &[[f32; 4]; 3], src: &[f32], dst: &mut [f32]) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let rgb = lab_to_linear_rgb([src[0], src[1], src[2], src[3]], &m[0], &m[1], &m[2]);
+        dst.copy_from_slice(&[rgb[0], rgb[1], rgb[2], src[3]]);
+    }
 }
 
 /// The profile-resolution outcomes `commit_params` can reach (`COUT:548-763`).
@@ -1095,4 +1147,33 @@ pub fn commit_print_proof(
     piece.unbounded = [[-1.0, 0.0, 0.0]; 3];
     piece.icc = Some(transform);
     Ok(piece)
+}
+
+/// Every lane of the eight-pixel path must return the scalar path's bits.
+#[test]
+fn eight_pixels_match_one_by_one() {
+    for (case, kind) in [ProfileType::Srgb, ProfileType::LinRec2020, ProfileType::AdobeRgb, ProfileType::DisplayP3,
+        ProfileType::ProphotoRgb].into_iter().enumerate() {
+        let piece = commit(kind, Intent::RelativeColorimetric).unwrap();
+        let t = transpose_3xsse(&piece.cmatrix);
+        let m: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| t[r * 4 + c]));
+        let mut input = lx_vmath::testing::Random::new(case as u64).pixels(1 << 16);
+        for (i, px) in input.chunks_exact_mut(4).enumerate() {
+            // Ordinary colours in Lab's own range, beside the raw special values.
+            if i % 16 > 1 { px[0] *= 110.0; px[1] = px[1] * 200.0 - 100.0; px[2] = px[2] * 200.0 - 100.0; }
+        }
+        let (mut fast, mut reference) = (vec![1.0; input.len()], vec![2.0; input.len()]);
+        for curves in [false, true] {
+            render(&piece, &m, curves, &input, &mut fast);
+            scalar(&piece, &m, curves, &input, &mut reference);
+            lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("{kind:?}, curves {curves}"));
+        }
+        process(&piece, &input, &mut reference, 4, input.len() / 4).unwrap();
+        fast.copy_from_slice(&input);
+        process_in_place(&piece, &mut fast).unwrap();
+        lx_vmath::testing::assert_same(&input, &fast, &reference, "in place");
+        lab_to_linear(&m, &input, &mut fast);
+        linear_scalar(&m, &input, &mut reference);
+        lx_vmath::testing::assert_same(&input, &fast, &reference, "working RGB");
+    }
 }

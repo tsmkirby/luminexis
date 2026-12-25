@@ -28,6 +28,8 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn playing(&self) -> bool { self.session.is_some() }
+
     fn now(&self) -> Duration {
         self.mock_time
             .or_else(|| self.epoch.map(|epoch| epoch.elapsed()))

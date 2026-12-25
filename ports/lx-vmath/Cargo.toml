@@ -1,0 +1,9 @@
+[package]
+name = "lx-vmath"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Eight-lane versions of the C runtime's f32 maths with the same results, bit for bit"
+
+[dependencies]

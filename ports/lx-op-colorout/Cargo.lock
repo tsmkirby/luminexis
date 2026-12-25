@@ -121,6 +121,7 @@ version = "0.1.0"
 dependencies = [
  "lx-cms",
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -130,6 +131,7 @@ dependencies = [
  "lx-cms",
  "lx-op-colorin",
  "lx-par",
+ "lx-vmath",
  "serde_json",
 ]
 
@@ -139,6 +141,10 @@ version = "0.1.0"
 dependencies = [
  "rayon",
 ]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

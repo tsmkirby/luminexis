@@ -30,6 +30,9 @@
 
 use lx_par::par_bands_mut;
 
+#[cfg(target_arch = "x86_64")]
+mod wide;
+
 mod crt {
     #[link(name = "ucrt")]
     unsafe extern "C" {
@@ -49,10 +52,18 @@ mod crt {
     }
     #[inline]
     pub fn max(x: f32, y: f32) -> f32 {
+        // Strict order needs no call. Ties (whose zero sign the UCRT decides)
+        // and NaN go to the runtime.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if x > y { return x; } else if y > x { return y; }
         unsafe { fmaxf(x, y) }
     }
     #[inline]
     pub fn min(x: f32, y: f32) -> f32 {
+        // Strict order needs no call. Ties (whose zero sign the UCRT decides)
+        // and NaN go to the runtime.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if x < y { return x; } else if y < x { return y; }
         unsafe { fminf(x, y) }
     }
     #[inline]
@@ -919,12 +930,16 @@ pub fn colormatrix_mul(m1: &Matrix, m2: &Matrix) -> Matrix {
 }
 
 /// `dt_colormatrix_transpose` (common/dttypes.h:218-228).
-pub fn colormatrix_transpose(src: &Matrix) -> Matrix {
+pub const fn colormatrix_transpose(src: &Matrix) -> Matrix {
     let mut dst = [[0.0f32; 4]; 4];
-    for c in 0..4 {
-        for r in 0..4 {
+    let mut c = 0;
+    while c < 4 {
+        let mut r = 0;
+        while r < 4 {
             dst[r][c] = src[c][r];
+            r += 1;
         }
+        c += 1;
     }
     dst
 }
@@ -968,32 +983,32 @@ fn apply_transposed_back(m: &Matrix, v: &[f32; 4]) -> [f32; 4] {
 /// `convert_XYZ_to_bradford_LMS` (chromatic_adaptation.h:60-64).
 #[inline]
 pub fn xyz_to_bradford_lms(xyz: [f32; 3]) -> [f32; 3] {
-    let m = colormatrix_transpose(&XYZ_TO_BRADFORD_LMS);
-    let out = apply_transposed(&m, &[xyz[0], xyz[1], xyz[2], 0.0]);
+    const M: Matrix = colormatrix_transpose(&XYZ_TO_BRADFORD_LMS);
+    let out = apply_transposed(&M, &[xyz[0], xyz[1], xyz[2], 0.0]);
     [out[0], out[1], out[2]]
 }
 
 /// `convert_bradford_LMS_to_XYZ` (chromatic_adaptation.h:72-76).
 #[inline]
 pub fn bradford_lms_to_xyz(lms: [f32; 3]) -> [f32; 3] {
-    let m = colormatrix_transpose(&BRADFORD_LMS_TO_XYZ);
-    let out = apply_transposed(&m, &[lms[0], lms[1], lms[2], 0.0]);
+    const M: Matrix = colormatrix_transpose(&BRADFORD_LMS_TO_XYZ);
+    let out = apply_transposed(&M, &[lms[0], lms[1], lms[2], 0.0]);
     [out[0], out[1], out[2]]
 }
 
 /// `convert_XYZ_to_CAT16_LMS` (chromatic_adaptation.h:111-115).
 #[inline]
 pub fn xyz_to_cat16_lms(xyz: [f32; 3]) -> [f32; 3] {
-    let m = colormatrix_transpose(&XYZ_TO_CAT16_LMS);
-    let out = apply_transposed(&m, &[xyz[0], xyz[1], xyz[2], 0.0]);
+    const M: Matrix = colormatrix_transpose(&XYZ_TO_CAT16_LMS);
+    let out = apply_transposed(&M, &[xyz[0], xyz[1], xyz[2], 0.0]);
     [out[0], out[1], out[2]]
 }
 
 /// `convert_CAT16_LMS_to_XYZ` (chromatic_adaptation.h:123-127).
 #[inline]
 pub fn cat16_lms_to_xyz(lms: [f32; 3]) -> [f32; 3] {
-    let m = colormatrix_transpose(&CAT16_LMS_TO_XYZ);
-    let out = apply_transposed(&m, &[lms[0], lms[1], lms[2], 0.0]);
+    const M: Matrix = colormatrix_transpose(&CAT16_LMS_TO_XYZ);
+    let out = apply_transposed(&M, &[lms[0], lms[1], lms[2], 0.0]);
     [out[0], out[1], out[2]]
 }
 
@@ -1295,7 +1310,13 @@ fn gamut_mapping(input: &[f32; 4], compression: f32, clip: bool) -> [f32; 4] {
     let delta = [D50_UV[0] - uvy[0], D50_UV[1] - uvy[1]];
     // `0x286026420`: `(du² + dv²) · Y`, then `powf(Delta, compression)`.
     let big_delta = (delta[0] * delta[0] + delta[1] * delta[1]) * y;
-    let correction = if compression == 0.0 { 0.0 } else { crt::pow(big_delta, compression) };
+    let correction = if compression == 0.0 {
+        0.0
+    } else if compression == 1.0 && big_delta.is_finite() {
+        big_delta
+    } else {
+        crt::pow(big_delta, compression)
+    };
     let mut uv = [uvy[0], uvy[1]];
     for c in 0..2 {
         // DT_FMA is `((x) * (y) + (z))` because x86-64 does not define FP_FAST_FMAF
@@ -1676,13 +1697,24 @@ pub fn process(
     let out = &mut output[..n];
     let src = &input[..n];
     par_bands_mut(out, 4, 1024, |i0, band| {
-        for (i, dst) in band.chunks_exact_mut(4).enumerate() {
-            let s = (i0 + i) * 4;
-            let px = [src[s], src[s + 1], src[s + 2], src[s + 3]];
-            dst.copy_from_slice(&pixel(&eff, &m, &px));
-        }
+        render(&eff, &m, &src[i0 * 4..][..band.len()], band);
     });
     Ok(())
+}
+
+fn render(piece: &Piece, m: &LoopMatrices, src: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `available` includes the check for AVX2 and FMA. `process` refuses full Bradford.
+    let done = if lx_vmath::available() { unsafe { wide::render(piece, m, src, dst) } } else { 0 };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    scalar(piece, m, &src[done..], &mut dst[done..]);
+}
+
+fn scalar(piece: &Piece, m: &LoopMatrices, src: &[f32], dst: &mut [f32]) {
+    for (src, dst) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        dst.copy_from_slice(&pixel(piece, m, &[src[0], src[1], src[2], src[3]]));
+    }
 }
 
 /// The piece `process` actually runs: CAMERA replaces only the LMS white
@@ -1767,3 +1799,39 @@ pub fn process_taps(
 
 
 
+
+/// Every lane of the eight-pixel path must return the scalar path's bits.
+#[test]
+fn eight_pixels_match_one_by_one() {
+    let mut random = lx_vmath::testing::Random::new(2);
+    // Linear Rec.2020, as in the pipe's work profile.
+    let rgb_to_xyz = [[0.6734741, 0.1656514, 0.1251, 0.0], [0.2790276, 0.6753471, 0.0456, 0.0],
+        [-0.0019324, 0.0299817, 0.7968512, 0.0], [0.0; 4]];
+    let xyz_to_rgb = [[1.6472, -0.39363, -0.23597, 0.0], [-0.68261, 1.64761, 0.01281, 0.0],
+        [0.029679, -0.06291, 1.25388, 0.0], [0.0; 4]];
+    for case in 0..160 {
+        let mut piece = Piece {
+            mix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]],
+            saturation: [0.0; 4], lightness: [0.0; 4], grey: [0.0; 4],
+            illuminant: [0.95, 1.02, 0.85, 0.0], p: 1.0,
+            gamut: [1.0, 0.0, 0.7, 2.5][case % 4],
+            apply_grey: case % 7 == 6,
+            clip: case % 3 != 0,
+            adaptation: [Adaptation::Cat16, Adaptation::LinearBradford, Adaptation::Xyz, Adaptation::Rgb][case / 4 % 4],
+            illuminant_type: Illuminant::Custom,
+            version: [Version::V3, Version::V2, Version::V1][case / 16 % 3],
+        };
+        if case % 5 != 0 {
+            for v in piece.mix[..3].iter_mut().flat_map(|r| &mut r[..3]).chain(&mut piece.saturation[..3])
+                .chain(&mut piece.lightness[..3]).chain(&mut piece.grey[..3]) {
+                *v += random.unit() - 0.5;
+            }
+        }
+        let m = loop_matrices(&rgb_to_xyz, &xyz_to_rgb, &piece.mix, piece.adaptation);
+        let input = random.pixels(1 << 14);
+        let (mut fast, mut reference) = (vec![1.0; input.len()], vec![2.0; input.len()]);
+        render(&piece, &m, &input, &mut fast);
+        scalar(&piece, &m, &input, &mut reference);
+        lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("{piece:?}"));
+    }
+}

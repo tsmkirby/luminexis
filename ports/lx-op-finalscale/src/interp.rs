@@ -367,11 +367,10 @@ pub fn clip01(x: f32) -> f32 {
 /// what the hardware produces.
 #[inline]
 pub fn flush(x: f32) -> f32 {
-    if x.is_subnormal() {
-        x * 0.0
-    } else {
-        x
-    }
+    // Keep the sign on flushed subnormals, and preserve NaN payloads.
+    let bits = x.to_bits();
+    let normal = u32::from(bits & 0x7f80_0000 != 0);
+    f32::from_bits(bits & (0x8000_0000 | normal.wrapping_neg()))
 }
 
 /// One axis of a resampling plan (`_prepare_resampling_plan`, `INTERP:796-977`).
@@ -595,46 +594,7 @@ pub fn resample_rgba(
 
     let out_w = roi_out.width.max(0) as usize;
     let out_h = roi_out.height.max(0) as usize;
-    // Rows are independent and every output pixel starts from zero, so the pool width cannot
-    // change a value. Each pixel's cursor is its own plan offset (`meta`), which is the source's
-    // `hlidx/hkidx` cursor walked forward across a row.
-    let n = out_w * out_h;
-    let w = out_w.max(1);
-    par_bands_mut(&mut out[..n * 4], 4, 1024, |i0, band| {
-        for (k, dst) in band.chunks_exact_mut(4).enumerate() {
-            let p = i0 + k;
-            let oy = p / w;
-            let ox = p % w;
-            let m = vplan.meta[oy];
-            let mut viidx = m[2] as usize;
-            let mut vkidx = m[1] as usize;
-            let vl = vplan.lengths[m[0] as usize] as usize;
-            let hm = hplan.meta[ox];
-            let hl = hplan.lengths[hm[0] as usize] as usize;
-            let hk0 = hm[1] as usize;
-            let hi0 = hm[2] as usize;
-            let mut vs = [0.0f32; 4];
-            for _iy in 0..vl {
-                let base_v = vplan.index[viidx] as usize * in_stride;
-                viidx += 1;
-                let mut vhs = [0.0f32; 4];
-                for ix in 0..hl {
-                    let base = base_v + hplan.index[hi0 + ix] as usize * 4;
-                    let htap = hplan.kernel[hk0 + ix];
-                    let px = &input[base..base + 4];
-                    for c in 0..4 {
-                        vhs[c] = flush(vhs[c] + flush(px[c] * htap));
-                    }
-                }
-                let vtap = vplan.kernel[vkidx];
-                vkidx += 1;
-                for c in 0..4 {
-                    vs[c] = flush(vs[c] + flush(vhs[c] * vtap));
-                }
-            }
-            dst.copy_from_slice(&vs);
-        }
-    });
+    filtered::<4>(out, input, in_stride, out_w, out_h, &hplan, &vplan);
     Ok(Outcome { branch: Branch::Filtered, fits: false })
 }
 
@@ -694,51 +654,90 @@ pub fn resample_mask(
     };
     let out_w = roi_out.width.max(0) as usize;
     let out_h = roi_out.height.max(0) as usize;
-    let n = out_w * out_h;
-    let w = out_w.max(1);
-    par_bands_mut(&mut out[..n], 1, 1024, |i0, band| {
-        for (k, dst) in band.iter_mut().enumerate() {
-            let p = i0 + k;
-            let oy = p / w;
-            let ox = p % w;
-            let m = vplan.meta[oy];
-            let mut viidx = m[2] as usize;
-            let mut vkidx = m[1] as usize;
-            let vl = vplan.lengths[m[0] as usize] as usize;
-            let hm = hplan.meta[ox];
-            let hl = hplan.lengths[hm[0] as usize] as usize;
-            let hk0 = hm[1] as usize;
-            let hi0 = hm[2] as usize;
-            let mut vs = 0.0f32;
-            for _iy in 0..vl {
-                let line = vplan.index[viidx] as usize * in_stride;
-                viidx += 1;
-                // The mask's inner `vhs += i[baseidx] * htap` is a plain scalar loop with no
-                // `omp simd` pragma, so the shipped build vectorises it four taps at a time and
-                // reduces the four lanes with `.REDUC_PLUS`, which on SSE2 is `(l0+l2)+(l1+l3)`.
-                // The RGBA loop's `for_each_channel` carries the pragma and stays scalar across
-                // channels, which is why the two loops are transcribed differently: with the RGBA
-                // form here, `tests/gate3.rs`'s mask captures differ by one ulp.
-                let bnd = hl / 4;
-                let mut lanes = [0.0f32; 4];
-                for b in 0..bnd {
-                    for c in 0..4 {
-                        let base = line + hplan.index[hi0 + 4 * b + c] as usize;
-                        lanes[c] = flush(lanes[c] + flush(input[base] * hplan.kernel[hk0 + 4 * b + c]));
+    filtered::<1>(out, input, in_stride, out_w, out_h, &hplan, &vplan);
+    Ok(Outcome { branch: Branch::Filtered, fits: false })
+}
+
+/// Reuse horizontal convolutions across neighbouring output rows. Tags are
+/// physical input rows, so reflected/repeated edge taps are ordinary hits.
+/// A collision only recomputes a sum. Keep the original vertical order.
+fn filtered<const C: usize>(out: &mut [f32], input: &[f32], in_stride: usize,
+    w: usize, h: usize, hp: &AxisPlan, vp: &AxisPlan) {
+    if w == 0 || h == 0 { return; }
+    const COLS: usize = 128;
+    let slots = vp.lengths.iter().copied().max().unwrap_or(1).clamp(1, 64) as usize;
+    let band_height = h.div_ceil(lx_par::threads() * 2).clamp(1, 64);
+    let mut jobs: Vec<_> = out[..w * h * C].chunks_mut(w * C * band_height).collect();
+    par_bands_mut(&mut jobs, 1, 1, |first, jobs| {
+        let mut cache = vec![[0.0; C]; slots * COLS];
+        let mut tags = [usize::MAX; 64];
+        for (j, band) in jobs.iter_mut().enumerate() {
+            for x0 in (0..w).step_by(COLS) {
+                let cols = (w - x0).min(COLS);
+                tags.fill(usize::MAX);
+                for (dy, row) in band.chunks_exact_mut(w * C).enumerate() {
+                    let m = vp.meta[(first + j) * band_height + dy];
+                    let dst = &mut row[x0 * C..(x0 + cols) * C];
+                    dst.fill(0.0);
+                    for tap in 0..vp.lengths[m[0] as usize] as usize {
+                        let y = vp.index[m[2] as usize + tap] as usize;
+                        let slot = y % slots;
+                        let sums = &mut cache[slot * COLS..][..cols];
+                        if tags[slot] != y {
+                            tags[slot] = y;
+                            for (dx, sum) in sums.iter_mut().enumerate() {
+                                *sum = horizontal(input, y * in_stride, hp, x0 + dx);
+                            }
+                        }
+                        let weight = vp.kernel[m[1] as usize + tap];
+                        for (v, &s) in dst.iter_mut().zip(sums.as_flattened()) {
+                            *v = flush(*v + flush(s * weight));
+                        }
+                    }
+                    if C == 1 {
+                        for v in dst { *v = clip01(*v); }
                     }
                 }
-                let mut vhs = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
-                for ix in 4 * bnd..hl {
-                    let base = line + hplan.index[hi0 + ix] as usize;
-                    vhs = flush(vhs + flush(input[base] * hplan.kernel[hk0 + ix]));
-                }
-                let vtap = vplan.kernel[vkidx];
-                vkidx += 1;
-                vs = flush(vs + flush(vhs * vtap));
             }
-            // "masks never want under/overshoots from resampling".
-            *dst = clip01(vs);
         }
     });
-    Ok(Outcome { branch: Branch::Filtered, fits: false })
+}
+
+#[inline]
+fn horizontal<const C: usize>(input: &[f32], line: usize, hplan: &AxisPlan, ox: usize) -> [f32; C] {
+    let [l, k, i] = hplan.meta[ox];
+    let (hl, hk0, hi0) = (hplan.lengths[l as usize] as usize, k as usize, i as usize);
+    let mut sum = [0.0; C];
+    if C == 1 {
+        // The mask's inner `vhs += i[baseidx] * htap` is a plain scalar loop with no
+        // `omp simd` pragma, so the shipped build vectorises it four taps at a time and
+        // reduces the four lanes with `.REDUC_PLUS`, which on SSE2 is `(l0+l2)+(l1+l3)`.
+        // The RGBA loop's `for_each_channel` carries the pragma and stays scalar across
+        // channels, which is why the two loops are transcribed differently: with the RGBA
+        // form here, `tests/gate3.rs`'s mask captures differ by one ulp.
+        let bnd = hl / 4;
+        let mut lanes = [0.0f32; 4];
+        for b in 0..bnd {
+            for c in 0..4 {
+                let base = line + hplan.index[hi0 + 4 * b + c] as usize;
+                lanes[c] = flush(lanes[c] + flush(input[base] * hplan.kernel[hk0 + 4 * b + c]));
+            }
+        }
+        let mut vhs = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+        for ix in 4 * bnd..hl {
+            let base = line + hplan.index[hi0 + ix] as usize;
+            vhs = flush(vhs + flush(input[base] * hplan.kernel[hk0 + ix]));
+        }
+        sum[0] = vhs;
+    } else {
+        for ix in 0..hl {
+            let base = line + hplan.index[hi0 + ix] as usize * C;
+            let htap = hplan.kernel[hk0 + ix];
+            let px = &input[base..base + C];
+            for c in 0..C {
+                sum[c] = flush(sum[c] + flush(px[c] * htap));
+            }
+        }
+    }
+    sum
 }

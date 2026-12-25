@@ -86,25 +86,12 @@ pub fn through_crop(name: &str) -> bool {
 }
 
 pub fn through_stage<'a>(history: &'a History, last: &'a Instance) -> impl Fn(&str) -> bool + 'a {
-    let last_name = last.operation.clone();
-    let last_priority = last.priority;
-    let order: Vec<(String, i32)> = history
-        .order()
-        .entries()
-        .iter()
-        .map(|instance| (instance.operation.clone(), instance.priority))
-        .collect();
-    move |name| {
-        let Some(limit) = order.iter().position(|(op, priority)| {
-            op == &last_name && *priority == last_priority
-        }) else {
-            return false;
-        };
-        order
-            .iter()
-            .position(|(op, _)| op == name)
-            .is_some_and(|index| index <= limit)
-    }
+    let order = history.order().entries();
+    let prefix = order.iter().position(|id| id == last)
+        .map_or(&order[..0], |last| &order[..=last]);
+    // Preserve the existing duplicate-name rule: all instances of a name
+    // are hashed when its first occurrence is in this prefix.
+    move |name| prefix.iter().any(|id| id.operation == name)
 }
 
 #[cfg(test)]

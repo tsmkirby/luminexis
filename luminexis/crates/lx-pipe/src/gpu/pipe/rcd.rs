@@ -5,6 +5,9 @@ use super::{
 };
 const BATCH: u32 = 32;
 const BATCHES_PER_SUBMISSION: usize = 8;
+/// RCD submissions recorded ahead of the oldest unfinished one.
+const QUEUED_SUBMISSIONS: usize = 3;
+const WATCHDOG: std::time::Duration = std::time::Duration::from_millis(100);
 const TILE: u32 = 112;
 const VALID: u32 = 92;
 const SHADER: &str = include_str!("../rcd.wgsl");
@@ -57,12 +60,18 @@ impl GpuPipe {
         let lab = self.lab_pipeline(true).pipeline.clone();
         let resize = self.finalscale_pipeline().pipeline.clone();
         let geometry = self.geometry_pipeline().pipeline.clone();
-        let stages: Vec<_> = [border.pipeline, tiles.pipeline].into_iter()
+        let mut stages: Vec<_> = [border.pipeline, tiles.pipeline].into_iter()
             .chain(self.raw.native_bayer_pipelines().cloned())
             .chain([lab, resize, geometry, self.copy_pipe.pipeline.clone(),
                 self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone()])
             .chain(self.cmte.bayer_pipelines().into_iter().cloned())
             .chain(self.twins.colorequal_pipelines()).collect();
+        if drawn_masks {
+            stages.extend(self.stock_sharpen_pipelines());
+            stages.push(self.native_colorout_pipeline().pipeline.clone());
+            stages.push(self.gamma_pipeline().pipeline.clone());
+            stages.push(self.display_pipe.pipeline.clone());
+        }
         let masks = drawn_masks.then(|| (self.grouped_mask_kernels.clone(), self.core.device.clone()));
         Some(std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -299,6 +308,12 @@ impl GpuPipe {
             })
         }).collect();
         let tiles_per_submission = BATCH * batches_per_submission as u32;
+        // Product renders keep the queue fed: each submission stays as small as
+        // before, but the next ones are recorded while it runs. The watchdog
+        // measures the spacing of completions instead of device timestamps.
+        let overlap = !self.profile_native_submission();
+        let mut queued = std::collections::VecDeque::new();
+        let mut completed = std::time::Instant::now();
         for first in (0..tile_count).step_by(tiles_per_submission as usize) {
             let batch_count = (tile_count - first).min(tiles_per_submission).div_ceil(BATCH);
             let batch_start = |index: usize| first + index as u32 * BATCH;
@@ -324,6 +339,23 @@ impl GpuPipe {
                     }
                 }
             };
+            if overlap {
+                let mut encoder = self.core.device.create_command_encoder(&Default::default());
+                encode(self, &mut encoder);
+                queued.push_back((self.core.queue.submit([encoder.finish()]), batch_count));
+                if queued.len() < QUEUED_SUBMISSIONS { continue; }
+                let (submission, batches) = queued.pop_front().unwrap();
+                let waited = self.core.try_wait(Some(submission));
+                let late = completed.elapsed() >= WATCHDOG * batches;
+                completed = std::time::Instant::now();
+                if waited.is_err() || late {
+                    self.pool.recycle(work, work_bytes, IMAGE);
+                    self.pool.recycle(dst, dst_bytes, IMAGE);
+                    waited?;
+                    return Err(GpuError::Message("RCD tile batch exceeded 100 ms".into()));
+                }
+                continue;
+            }
             let timings = if let Some(ts) = self.timestamps.as_ref().filter(|_| batch_count > 1) {
                 let started = std::time::Instant::now();
                 let mut encoder = self.core.device.create_command_encoder(&Default::default());
@@ -342,7 +374,7 @@ impl GpuPipe {
                 Ok(vec![self.time_encoder(encode)])
             };
             match timings {
-                Ok(times) if times.iter().all(|time| *time < std::time::Duration::from_millis(100)) => {
+                Ok(times) if times.iter().all(|time| *time < WATCHDOG) => {
                     self.last_twin_time += times.into_iter().sum::<std::time::Duration>();
                 }
                 other => {

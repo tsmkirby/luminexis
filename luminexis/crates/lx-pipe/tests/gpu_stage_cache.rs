@@ -2,7 +2,7 @@
 
 use lx_pipe::gpu::{compare_linear, Core, GpuPipe};
 use lx_pipe::raw_input::open;
-use lx_pipe::raw_prefix::{render_stock, NativeGpuSession};
+use lx_pipe::raw_prefix::{render_stock, NativeGpuDisplay, NativeGpuSession, NativeGpuSourceCache};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -76,4 +76,30 @@ fn contrast_edit_reuses_gpu_camera_and_matches_cpu() {
         "cached GPU exposure exceeded perceptual parity: max_abs={abs} dE={de}"
     );
     assert_eq!(hash_file(path), "F90DEB2819863F5A6CA9913C255FDD83A94963F4284EB88DF9D389DA7A6C7665");
+}
+
+/// Sharpening at zero leaves the grade as the only reason to enter Lab. The
+/// render worker used to panic there when no earlier stage had to run.
+#[test]
+fn a_grade_alone_renders_again_on_a_resident_graph() {
+    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), r"\..\..\..\bench\work\corpus\d750.nef"));
+    let source = open(path, lx_par::threads()).unwrap();
+    let history = source.history(Default::default()).unwrap();
+    let mut pipe = GpuPipe::with_core(Core::headless_vulkan().expect("Vulkan")).unwrap();
+    let mut cache = NativeGpuSourceCache::default();
+    let fit = Some([1169, 782]);
+    let mut render = |radius| {
+        let mut grade = lx_grade::GradeV1::default();
+        grade.handles[1].hue = 40.0;
+        grade.handles[1].radius = radius;
+        let display = NativeGpuDisplay { sharpening: None, grade, scale: 1.0 };
+        cache.render_shared_display(&mut pipe, &source, &history, fit, display).unwrap()
+    };
+    let plain = render(0.0);
+    let first = render(0.1);
+    assert_ne!(plain.data, first.data);
+    for radius in [0.2, 0.3, 0.2] {
+        assert_ne!(first.data, render(radius).data);
+    }
+    assert_eq!(first.data, render(0.1).data);
 }
