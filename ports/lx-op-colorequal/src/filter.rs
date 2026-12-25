@@ -4,7 +4,7 @@
 //! `corrections` is left blurred for STEP 5.
 
 use crate::crt::{self, clip01, gmax};
-use crate::gauss::mean_blur;
+use crate::gauss::{mean_blur, narrow_blur};
 use crate::lut::satweight;
 use crate::parbuf::Scratch;
 
@@ -287,7 +287,7 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
     mean_blur(ds_uv, scratch, w, h, 2, gsigma);
     mean_blur(&mut cov, scratch, w, h, 4, gsigma);
     mean_blur(ds_corr, scratch, w, h, 2, gsigma);
-    mean_blur(ds_b, scratch, w, h, 1, 0.1 * gsigma);
+    narrow_blur(ds_b, scratch, w, h, 0.1 * gsigma);
     mean_blur(&mut corr, scratch, w, h, 4, gsigma);
     finish_covariance(ds_uv, &mut cov);
     let corr_sync = crate::parbuf::SyncBuf::from_mut(&mut corr);

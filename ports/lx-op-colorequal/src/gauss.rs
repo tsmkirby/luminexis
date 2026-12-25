@@ -131,6 +131,32 @@ unsafe fn run<const L: usize>(
     }
 }
 
+/// Widest Gaussian that [`narrow_blur`] treats as no blur at all.
+const NO_BLUR_SIGMA: f32 = 0.05;
+
+/// One-channel [`mean_blur`] that skips the recursion when it cannot matter.
+/// Up to [`NO_BLUR_SIGMA`] a neighbour's weight is at most 7e-14, far below
+/// `f32` precision, while the recursion runs on slow subnormal numbers. The
+/// input limit, which also replaces NaN, still applies. Wider blurs, such as
+/// those of a larger effect radius, are the full [`mean_blur`].
+pub fn narrow_blur(buf: &mut [f32], scratch: &mut Scratch, width: i32, height: i32, sigma: f32) {
+    if !(sigma <= NO_BLUR_SIGMA) {
+        return mean_blur(buf, scratch, width, height, 1, sigma);
+    }
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let n = width as usize * height as usize;
+    if buf.len() < n {
+        return;
+    }
+    let out = SyncBuf::from_mut(&mut buf[..n]);
+    lx_par::par_index(n, 16_384, |k| {
+        // SAFETY: each worker owns its own elements.
+        unsafe { *out.at(k) = clampf(*out.at(k), -RANGE, RANGE) };
+    });
+}
+
 /// In-place blur. `ch` is 1, 2 or 4. A non-positive size leaves `buf` unchanged
 /// (the C helpers require a positive intermediate; a zero-size downsample is
 /// undefined upstream).
@@ -215,6 +241,56 @@ pub fn mean_blur(buf: &mut [f32], scratch: &mut Scratch, width: i32, height: i32
 
 #[cfg(test)]
 mod tests {
+    /// A picture of hard edges and noise in the range of the brightness
+    /// correction, large enough to run on several threads.
+    fn correction(w: usize, h: usize) -> Vec<f32> {
+        let mut seed = 0x9e37_79b9u32;
+        (0..w * h)
+            .map(|k| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let edge = if (k % w / 7 + k / w / 5) % 2 == 0 { 1.0 } else { -1.0 };
+                edge * (seed as f32 / u32::MAX as f32)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn narrow_blur_equals_the_full_blur_up_to_the_limit() {
+        let (w, h) = (331usize, 217usize);
+        let source = correction(w, h);
+        for sigma in [0.02f32, 0.03, 0.04, 0.05, 0.1 * 0.5] {
+            let (mut full, mut got) = (source.clone(), source.clone());
+            let mut scratch = Scratch::new(w * h);
+            super::mean_blur(&mut full, &mut scratch, w as i32, h as i32, 1, sigma);
+            super::narrow_blur(&mut got, &mut scratch, w as i32, h as i32, sigma);
+            let worst = full.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("sigma {sigma}: worst difference {worst:e}");
+            assert!(worst <= 1.0e-12, "sigma {sigma}: {worst:e}");
+        }
+    }
+
+    #[test]
+    fn narrow_blur_is_the_full_blur_above_the_limit() {
+        let (w, h) = (331usize, 217usize);
+        let source = correction(w, h);
+        for sigma in [0.050_000_004f32, 0.1, 0.2, 0.3, 0.8, 1.6] {
+            let (mut full, mut got) = (source.clone(), source.clone());
+            let mut scratch = Scratch::new(w * h);
+            super::mean_blur(&mut full, &mut scratch, w as i32, h as i32, 1, sigma);
+            super::narrow_blur(&mut got, &mut scratch, w as i32, h as i32, sigma);
+            assert!(full.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "sigma {sigma}");
+        }
+    }
+
+    #[test]
+    fn narrow_blur_keeps_the_input_limit() {
+        let mut got = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        super::narrow_blur(&mut got, &mut Scratch::new(4), 2, 2, 0.02);
+        assert_eq!(got, [-1.0e9, 1.0e9, -1.0e9, 0.25]);
+    }
+
     use super::*;
 
     /// The blur one column and one row at a time, which the DLL captures and
