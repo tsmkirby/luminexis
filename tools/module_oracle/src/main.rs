@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 const ROOT: &str = r"C:\Dev\LUMINEXIS";
-const LEICA: &str = r"C:\Users\tsmki\AppData\Local\Temp\claude\ff880137324c2f54\b3604184-b6e5-4642-8a0b-9a7b4f1e0e71\scratchpad\raw_dl\leica_m10.dng";
+const LEICA: &str = r"C:\Dev\LUMINEXIS\spikes\s3_oracle\fixtures\leica_m10.dng";
 const Z62: &str = "C:\\Dev\\LUMINEXIS_data\\corpus\\nikon\\Nikon_-_Z_6_2_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF";
 const FIT: i32 = 512;
 
