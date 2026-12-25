@@ -114,7 +114,8 @@ and colour consistency across a shoot.
 ### Fast, and exact
 Every darktable module is first ported **exactly**: its output matches the shipped darktable build bit for bit. Only
 then is it multithreaded and given a GPU version, without changing the result. The goal is to be at least as fast as
-darktable at its best. Per module, on the GPU:
+darktable at its best. Per module, on the GPU (earlier single-module timings, not yet repeated with the matched method used for
+the whole-render figures below):
 
 | Full-resolution 24 MP photo, on the GPU | LUMINEXIS | darktable |
 |---|---:|---:|
@@ -198,7 +199,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 **In progress:**
 - **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS now renders faster than darktable in every
   Nikon test at 1080p, on the graphics card and on the processor alone. Fujifilm X-Trans on the processor alone is still slightly
-  behind at 100% zoom and in the Loupe, and graphics-card exports of Bayer photos use more memory. 4K windows are being measured.
+  behind at 100% zoom and in the Loupe, and graphics-card exports of Bayer photos use more memory. 4K windows have not been measured this way yet.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
@@ -228,7 +229,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
     - `lx-chroma`: colour analysis.
     - `lx-grade`: the Live wheel grade.
     - `lx-cms`: colour management.
-    - `lx-dtbridge`: the bridge to darktable for the app's current RAW decode and render paths, and the reference for parity tests.
+    - `lx-dtbridge`: the bridge to darktable, used only by tests as the reference. The app does not use it.
   - `ports/`: the exact Rust ports of darktable modules, with their tests. The test images are not included.
     - `lx-rawspeed`: native RAW decoding, faster than darktable's own decoder for every camera family, with a shared camera database, lossy JPEG DNG support, SIMD unpacking and parallel decoding of lossless JPEG tiles and Fujifilm strips. The 88-file decoder corpus matches darktable 5.6.2 at 1, 8 and 16 workers. [Decode timings by camera family](docs/tasks/P4-90-result.md) · [RAW input results](docs/tasks/P4-92-result.md)
   - `prototypes/`: interactive HTML prototypes of the Develop and Library designs.
