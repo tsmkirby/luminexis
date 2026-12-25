@@ -131,6 +131,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         COMMAND_BAR,
         item("&Loupe", "Shift+Z", Image, Loupe),
         item("&Inspect Photo", "I", Image, Stage(2)),
+        item("&Hand", "H", Image, Stage(7)),
     ]),
     ("&View", &[
         item("&Masks", "Shift+W", Image, Masks),

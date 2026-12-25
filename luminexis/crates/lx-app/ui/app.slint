@@ -263,6 +263,10 @@ export component MainWindow inherits Window {
     out property <bool> navigator-marker: root.navigator-active && navigator-map.shows-marker;
     property <bool> space-held;
     property <bool> pan-live;
+    // The Hand tool (H): a left drag moves the zoomed photo and never edits it.
+    in-out property <bool> hand-tool;
+    changed hand-tool => { if (root.hand-tool) { root.mini-open = false; root.probe-leave(); } }
+    changed mask-drawing => { if (root.mask-drawing) { root.hand-tool = false; } }
     out property <bool> zoom-input-active: !root.about-open && !root.slideshow-mode && !root.library-mode && !root.color-mode && !root.map-mode && !root.settings-open && !root.cmd-open && !root.gesture-live && photo-touch.has-hover && photo-touch.on-photo && photo-touch.enabled && !root.zoom-menu;
     out property <float> fit-scale: root.detail-width == 0 ? 0.2 : min(root.fit-width / 1px * root.device-scale / max(1, root.detail-width), root.fit-height / 1px * root.device-scale / max(1, root.detail-height), 1);
     out property <float> actual-zoom: root.zoom-level == 0 ? root.fit-scale : root.zoom-level < 0 ? max(root.fit-scale, min(16, max(canvas.width / 1px * root.device-scale / max(1, root.detail-width), root.stage-content-height / 1px * root.device-scale / max(1, root.detail-height)))) : max(root.fit-scale, root.zoom-level);
@@ -283,7 +287,7 @@ export component MainWindow inherits Window {
     }
     public function refresh-zoom-pointer() {
         root.zoom-update();
-        if (photo-touch.has-hover && !root.gesture-live && !root.mini-open) {
+        if (photo-touch.has-hover && !root.gesture-live && !root.mini-open && !root.hand-tool) {
             if (photo-touch.on-photo && (!root.zoomed || root.zoom-ready)) { root.probe-hover(photo-touch.px, photo-touch.py); }
             else { root.probe-leave(); }
         }
@@ -705,6 +709,7 @@ export component MainWindow inherits Window {
         if (n == 4) { root.range-on = !root.range-on; }
         if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
         if (n == 6) { root.geometry-toggle(); }
+        if (n == 7 && !root.gesture-live) { root.hand-tool = !root.hand-tool; }
     }
     in property <bool> has-image;
     in property <string> camera-title;
@@ -837,7 +842,8 @@ export component MainWindow inherits Window {
 
     function set-mode(mode: int) {
         if (root.gesture-live) { root.canvas-release(false); }
-        root.photo-mode = root.photo-mode == mode ? 0 : mode;
+        root.photo-mode = root.photo-mode == mode && !root.hand-tool ? 0 : mode;
+        root.hand-tool = false;
         root.mini-open = false;
         root.probe-keyboard = root.photo-mode == 1;
         keys.focus();
@@ -1076,6 +1082,7 @@ export component MainWindow inherits Window {
                 if (e.text == "y" || e.text == "Y") { root.stage-action(0); return accept; }
                 if (e.text == "j" || e.text == "J") { root.stage-action(1); return accept; }
                 if (e.text == "q" || e.text == "Q") { root.stage-action(4); return accept; }
+                if (e.text == "h" || e.text == "H") { root.stage-action(7); return accept; }
                 if (e.text == "f" || e.text == "F") { root.focus-mode = !root.focus-mode; return accept; }
                 if (e.text == "s" || e.text == "S") { root.river-pin(); return accept; }
                 if (e.text == "[") { root.undo(); return accept; }
@@ -1098,6 +1105,7 @@ export component MainWindow inherits Window {
             }
             if (e.text == "\\") { root.before-key(true); return accept; }
             if (e.text == Key.Escape && (root.cmd-open || root.preset-open)) { root.cmd-open = false; root.preset-open = false; return accept; }
+            if (e.text == Key.Escape && root.hand-tool) { root.hand-tool = false; return accept; }
             if (e.modifiers.control && (e.text == "z" || e.text == "Z" || e.text == "\u{1a}")) {
                 if (e.modifiers.shift) { root.redo(); } else { root.undo(); }
                 return accept;
@@ -1193,7 +1201,7 @@ export component MainWindow inherits Window {
                 x: root.left-width + (root.center-width - self.width) / 2;
                 y: 10px; width: self.preferred-width;
                 visible: root.wide;
-                split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
+                split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1 && !root.hand-tool; hand: root.hand-tool;
                 compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                 action(n) => { root.stage-action(n); }
             }
@@ -1286,7 +1294,7 @@ export component MainWindow inherits Window {
                         }
                         photo-touch := TouchArea {
                             enabled: !root.geometry-open && !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
-                            mouse-cursor: root.pan-live ? grabbing : root.space-held ? grab : default;
+                            mouse-cursor: root.pan-live ? grabbing : root.space-held || root.hand-tool ? grab : default;
                             property <length> last-x;
                             property <length> last-y;
                             scroll-event(e) => {
@@ -1311,7 +1319,7 @@ export component MainWindow inherits Window {
                                     root.loupe-last-px = self.px; root.loupe-last-py = self.py;
                                     root.loupe-has-sample = true;
                                 }
-                                if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open) {
+                                if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open && !root.hand-tool) {
                                     if (self.on-photo && (!root.zoomed || root.zoom-ready)) {
                                         root.probe-keyboard = false;
                                         root.probe-hover(self.px, self.py);
@@ -1319,7 +1327,8 @@ export component MainWindow inherits Window {
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
-                                    if (root.space-held && self.on-photo) { root.pan-live = true; self.last-x = self.mouse-x; self.last-y = self.mouse-y; }
+                                    if ((root.space-held || root.hand-tool) && self.on-photo) { root.pan-live = true; self.last-x = self.mouse-x; self.last-y = self.mouse-y; }
+                                    else if (root.hand-tool) { }
                                     else if (self.on-photo && root.mask-drawing && !root.before-view && !root.split && (!root.zoomed || root.zoom-ready)) {
                                         root.gesture-live = true;
                                         root.mask-pointer(0, self.px, self.py);
@@ -1603,7 +1612,7 @@ export component MainWindow inherits Window {
                         if !root.wide: StagePills {
                             x: 14px; y: 12px; width: parent.width - 28px;
                             compact: root.width < 1350px;
-                            split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1;
+                            split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1 && !root.hand-tool; hand: root.hand-tool;
                             compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
                             action(n) => { root.stage-action(n); }
                         }

@@ -136,6 +136,38 @@ fn zoom_inputs_mapping_overlays_and_session_restore() {
     key(&h, " ", false);
     close(h.ui.get_photo_x(), old + 25.);
     assert!(!h.ui.get_gesture_live());
+
+    // The Hand tool pans without Space and never edits; H, Escape and a photo mode leave it.
+    let tap = |text: &str| {
+        key(&h, text, true);
+        key(&h, text, false);
+    };
+    tap("h");
+    assert!(h.ui.get_hand_tool());
+    let edits = h.ui.get_canvas_image();
+    for step in [-25., 25.] {
+        let old = (h.ui.get_photo_x(), h.ui.get_photo_y());
+        let target = LogicalPosition::new(p.x + step, p.y + step / 5.);
+        press(&h, p, true);
+        move_to(&h, target);
+        assert!(!h.ui.get_gesture_live());
+        press(&h, target, false);
+        close(h.ui.get_photo_x(), old.0 + step);
+        close(h.ui.get_photo_y(), old.1 + step / 5.);
+        // The drag has ended, so moving on must not pan.
+        move_to(&h, p);
+        close(h.ui.get_photo_x(), old.0 + step);
+    }
+    assert!(h.ui.get_canvas_image() == edits, "the Hand tool edited the photo");
+    tap("h");
+    assert!(!h.ui.get_hand_tool());
+    tap("h");
+    tap(&String::from(char::from(slint::platform::Key::Escape)));
+    assert!(!h.ui.get_hand_tool());
+    tap("h");
+    tap("i");
+    assert!(!h.ui.get_hand_tool());
+    tap("i");
     let nav = navigator_point(&h, 0.82, 0.36);
     press(&h, nav, true);
     press(&h, nav, false);

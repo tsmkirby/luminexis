@@ -57,6 +57,7 @@ export component StagePills inherits HorizontalLayout {
     in property <bool> compare;
     in property <bool> range;
     in property <bool> crop;
+    in property <bool> hand;
     in property <int> surround;
     in property <bool> compact;
     callback action(int);
@@ -67,6 +68,7 @@ export component StagePills inherits HorizontalLayout {
     Pill { label: "Characters"; key-label: root.compact ? "" : "Shift+R"; selected: root.compare; activated => { root.action(3); } }
     Pill { label: "Range"; key-label: root.compact ? "" : "Q"; selected: root.range; activated => { root.action(4); } }
     Pill { label: "Crop"; key-label: root.compact ? "" : "R"; selected: root.crop; activated => { root.action(6); } }
+    Pill { label: "Hand"; key-label: root.compact ? "" : "H"; selected: root.hand; activated => { root.action(7); } }
     Rectangle { horizontal-stretch: 1; min-width: 0px; }
     Pill { label: (root.compact ? "" : "Surround · ") + (root.surround == 0 ? "Black" : root.surround == 2 ? "White" : "18% grey"); activated => { root.action(5); } }
 }

@@ -280,6 +280,8 @@ pointer is, for judging noise, sharpening and fine detail without leaving the fi
   - **Ctrl+= / Ctrl+-** zoom in or out by steps.
   - **Z stays the Loupe** (hold) and Shift+Z its toggle, so zoom has no single-letter key.
 - **Pan:** plain drag on the photo stays **touch editing**, so panning uses:
+  - the **Hand tool** (owner, 2026-12-25): **H**, the Hand button above the photo or Tools > Hand. While it is on, a drag moves the
+    photo and never edits it, and the pointer shows a hand. H, Esc or choosing Inspect or drawing a mask leaves it;
   - **Space + drag** (the hand; the cursor changes while Space is held);
   - **trackpad two-finger scroll**. A precision-touchpad scroll (pixel deltas or phased input) pans, while a notched
     mouse wheel zooms;
