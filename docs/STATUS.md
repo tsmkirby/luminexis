@@ -124,6 +124,14 @@ darktable's CPU picture. In the app a CPU Mixer step takes 32 ms to the painted 
 
 A folder scan or in-place import of 69 RAW files (2.6 GB) peaks at 0.8 GB of memory instead of 1.4, in the same time (0.23 s).
 
+**From the RAW file to the finished JPEG** ([P8-63](tasks/P8-63-result.md)), original size, quality 95, sharpening off, darktable → LUMINEXIS in ms:
+
+| | CPU | GPU |
+|---|---:|---:|
+| D750 (24 MP) | 744 → 288 | 624 → 286 |
+| D850 (45 MP) | 1,471 → 546 | 1,271 → 577 |
+| X-T5 (40 MP) | 1,353 → 559 | 1,210 → 549 |
+
 **In the app, from input to the painted frame**, offscreen, before → now, median of five fresh runs:
 
 | | D750 CPU | D750 GPU | D850 CPU | D850 GPU |
@@ -186,7 +194,8 @@ CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU r
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
 **Open gaps, being worked on before any new module:**
-- GPU modules are not measured alone, nor are the CPU modules outside the default pipeline. JPEG export with the file is not compared either.
+- GPU modules alone: nine rows measured, Exposure is 0.01 ms behind. Highlights, demosaic, output profile and most full-size rows have no equal-work comparison yet. The CPU modules outside the default pipeline are not measured alone.
+- JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - X-T5 in the app is not measured yet.
 - A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.

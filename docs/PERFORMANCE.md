@@ -100,6 +100,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Share planes between stages that are never alive together, and make none for stages that are off. | About 9 to 7 planes per export band. [P8-54 Sol, P8-57 Opus] |
 | Hand an intermediate picture back to the pool once its last reader is encoded, also in Develop. Keep only the checkpoints an edit resumes from. | D750 first Fit at 4K 1.8 → 1.0 GB, same time. [P8-65 Int] |
 | Let a request take an idle plane that is slightly larger, and give buffers back by their own size. | Row padding made planes 0.03 % too small to reuse: the first Exposure edits took 29.7 instead of 24.5 ms. [P8-65 Int] |
+| Size scratch by what can happen, not by the simplest index. Lists that exclude each other can share one block. | Highlights scratch D850 856 → 490 MB, D750 first Fit 60 → 53 ms. [P8-63 Int] |
 | Render large photos in bands of one height, with halo. Reuse the same buffers for each band and make the last one the same height. | D750 export render 347 → 227 ms, together with small transfer buffers and no waits. X-Trans bands are identical to an unbanded render. [P8-39, P8-45 Opus] |
 | Use one encoder and few submissions. Do not wait inside a frame. No timestamps in normal use, only for profiling. | [P8-43, P8-45 Opus] |
 | Keep a single submission well below 100 ms on slow hardware. Split long filters. | Windows resets a device that does not answer. [P8-58 Opus] |
@@ -127,6 +128,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
    `whole` for user actions, `cpu-modules` for modules alone. Without that proof, publish no comparison.
 2. **Same picture.** At most 1e-5 linear, one 16-bit code, or a colour difference below 0.5. Where darktable's OpenCL picture differs from
    its own CPU picture, judge ours by the CPU picture (`--cpu-reference`). [P8-61]
+   Compare pictures before JPEG encoding. One 16-bit code can flip a quantized coefficient and change a whole block. [P8-63]
 3. **Same program name.** NVIDIA keeps compiled shaders per program file. A renamed copy compiles them again and looks 1.5 to 3 times slower.
    Put the two builds in folders `a/` and `b/` under one file name. We fell for this twice. [P8-45, P8-61]
 4. **Alternate** the two builds, at least seven pairs, and report median and range. If the ranges overlap, the result is "level".

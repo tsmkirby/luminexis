@@ -1,19 +1,50 @@
-# P8-63 — source handoff
+# P8-63: GPU modules alone and JPEG exports with the file, against darktable
 
 Added `gpu-modules` and `jpeg-export` to the P8-59 runner with the existing gate, machine checks, fault retry and resumable row journals. The drivers use the pinned darktable 5.6.2 DLL and the native production dispatches and export queue. Build and run commands are in [P8-63-notes.md](P8-63-notes.md).
 
-## Verification and speeds
+## Results
 
-Source inspection only. **0 builds, 0 benchmark runs, 0 tests, 0 speed or memory samples.** The integrator owns the four commands in the notes. No original photo contents were read during authoring. The runner hashes originals and snapshots around each attempted row and checks for sidecars. The checkout's pre-existing `target/` holds 671,818,431 bytes (about 641 MiB). P8-63 created no scratch there and left no stale task output.
+RTX 4090, i9-13900K, run by the integrator outside the sandbox, seven alternating pairs, medians. Sol wrote the harness.
 
-| Comparison | Planned | Eligible to attempt | Blocked in source | Measured speed |
-| --- | ---: | ---: | ---: | --- |
-| Resident GPU modules | 34 | 13 | 21 | Pending |
-| RAW-to-JPEG, CPU and GPU | 18 | 6 | 12 | Pending |
+**RAW file to finished JPEG**, original size, quality 95, 4:4:4, sharpening off, ms (LUMINEXIS through its export queue):
 
-The 13 GPU attempts cover rawprepare and temperature for both cameras and routes, plus the five D750 Fit points from exposure through sigmoid. There is no timing verdict for native output above 1e-5. The journal preserves darktable OpenCL's separate error against the darktable CPU anchor.
+| | darktable CPU | LUMINEXIS CPU | darktable GPU | LUMINEXIS GPU |
+|---|---:|---:|---:|---:|
+| D750 (24 MP) | 744 | 288 | 624 | 286 |
+| D850 (45 MP) | 1,471 | 546 | 1,271 | 577 |
+| X-T5 (40 MP) | 1,353 | 559 | 1,210 | 549 |
 
-The six JPEG attempts cover the sharpening-off control for three cameras on both backends. The runner records total, phase estimates, metadata classes, encoded sizes, peak process memory and the observed coding envelope from the same RGB8 image.
+Peak process memory on the CPU: 1.0 against 1.8 to 1.9 GB (X-T5 0.9 against 1.7). Dedicated graphics memory: D750 1,815 against 1,872 MiB,
+D850 1,782 against 1,946, X-T5 2,270 against 5,080 (measured before the smaller highlights scratch). Each process first exports another
+photo, so the figures include that one.
+
+Proof: the CPU JPEGs are the same picture (no pixel at a colour difference of 0.5, same-encoder check). On the GPU a JPEG comparison is not
+usable: a difference below one 16-bit code can flip a quantized coefficient and change a block. darktable's own GPU and CPU JPEGs differ in
+4,637 pixels for that reason. The GPU rows are proven before the encoder: our GPU and CPU exports as 16-bit TIFF differ by at most 1 of 65,535,
+and our CPU JPEG equals darktable's.
+
+**GPU modules alone**, data on the card, ms per call:
+
+| Module | Photo, picture | darktable OpenCL | LUMINEXIS |
+|---|---|---:|---:|
+| Raw black/white point | D750, sensor | 0.555 | 0.399 |
+| Raw black/white point | X-T5, sensor | 0.658 | 0.652 (level) |
+| White balance | D750, sensor | 0.555 | 0.400 |
+| White balance | X-T5, sensor | 0.733 | 0.646 |
+| Exposure | D750, 1080p Fit | **0.031** | 0.041 |
+| Input profile | D750, 1080p Fit | 0.772 | 0.052 |
+| Color Calibration | D750, 1080p Fit | 0.396 | 0.061 |
+| Color Balance RGB | D750, 1080p Fit | 1.168 | 0.998 |
+| Sigmoid | D750, 1080p Fit | 0.388 | 0.041 |
+
+Exposure alone is 0.01 ms behind. Workgroups along the rows gave 0.038 ms and were not kept. The whole Exposure step takes 6 ms against 22.
+
+**Found and fixed on the way:** the highlights scratch had room for every sensor site in all three colours. A site has one colour, so the three
+lists now share a block (`compact_base` in `highlights.wgsl`): D850 856 → 490 MB, same values bit for bit. First Fit at 1080p on the
+D750: 952 → 775 MiB of graphics memory, 60 → 53 ms.
+
+The benchmark needed three corrections: darktable's image allocator has no memory limit until a pipe claims a device
+(`dt_opencl_check_tuning`), the repeat limit was too low for steps of 0.03 ms, and the GPU proof described above.
 
 ## Remaining work and blockers
 
@@ -23,24 +54,8 @@ The six JPEG attempts cover the sharpening-off control for three cameras on both
 - The default-sharpened JPEG rows need an equivalent darktable edit for Develop's combined Detail sharpening. Turning on darktable's demosaic capture switch alone changes the work.
 - The Windows launchers reuse the existing UCRT64, gate, PSAPI and WDDM tooling. A macOS integrator needs a native darktable plug-in link and process peak counters in place of the Windows launcher and counters. The Rust hooks and offscreen example add no dependency or Windows API.
 
-## PERFORMANCE.md section 9
+## Proposed STATUS and README text
 
-- Parity suite before/after at 1 and 8 workers — pending integrator, no kernel edits and no tolerance changes.
-- CPU SIMD lane tests and NaN/−0 cases — existing kernels only.
-- Assembly and `__mm256_` calls — existing kernels only, assembly generation outside this source handoff.
-- Large allocations per frame, tile or band — replay buffer allocation and image upload precede the timer. Product-managed export allocations remain part of the file action.
-- Serial whole-picture work and 1/32-thread comparison — no new production loops. Runs request the existing 32-worker configuration.
-- Neutral skip — product behavior preserved. The P8-62 fixtures carry explicitly committed stages.
-- Point fusion and neighbourhood halos — production encoders preserved. Rows that need a missing halo replay remain blocked.
-- Stage hashes and edit-sensitive tests — existing production keys. CPU capture SHA-256 covers the footprint, parameters and pixels.
-- Fit, detail, bands, cropped/rotated geometry and CFA matrix — this benchmark attempts Fit and the shared raw export prefix. Other coverage is listed above.
-- App GPU twin and residency — timed module replay keeps the scene data on-device and checks results after the timed finish. JPEG uses the real offscreen worker.
-- CPU, GPU and memory measured on the same work — pending integrator. No measured changes to propose for the guide.
+Applied by the integrator.
 
-## Proposed STATUS row
-
-| P8-63 performance harness | CPU module and JPEG references from darktable 5.6.2 | Resident native GPU replay and offscreen export queue | Source handoff. Timings and parity results pending. |
-
-## Proposed README text
-
-The performance harness includes resident GPU stage replay and offscreen RAW-to-JPEG export comparisons against darktable 5.6.2. The benchmark handoff lists the currently comparable cases and their verification thresholds.
+Suites on the merged code: `lx-pipe` 173 passed, `lx-library` 40, `lx-app` 191.
