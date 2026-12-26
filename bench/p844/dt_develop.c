@@ -10,6 +10,7 @@
 #include "common/image.h"
 #include "common/mipmap_cache.h"
 #include "common/opencl.h"
+#include "control/conf.h"
 #include "develop/develop.h"
 #include "develop/imageop.h"
 #include "develop/pixelpipe_hb.h"
@@ -284,6 +285,7 @@ int main(int argc, char **argv)
     return 2;
   }
   const gboolean gpu = !strcmp(argv[7], "gpu");
+  const gboolean gpu_probe = g_getenv("P863_GPU_REPEATS") != NULL;
   const gboolean export_file = !strcmp(argv[8], "export-file");
   const gboolean full = strncmp(argv[8], "export-", 7) != 0;
   const gboolean sample = !strcmp(argv[9], "sample");
@@ -303,11 +305,11 @@ int main(int argc, char **argv)
     argv[0], "--datadir", argv[2], "--moduledir", argv[3], "--configdir", argv[4],
     "--cachedir", argv[5], "--library", ":memory:", "--threads", "32",
     "--conf", "write_sidecar_files=never", "--conf", "resourcelevel=large",
-    "--conf", gpu ? "opencl=TRUE" : "opencl=FALSE", "--conf", "pixelpipe_cache=TRUE",
+    "--conf", gpu || gpu_probe ? "opencl=TRUE" : "opencl=FALSE", "--conf", "pixelpipe_cache=TRUE",
     "--conf", "plugins/lighttable/export/pixel_interpolator=lanczos3"
   };
   int n = g_strv_length(args);
-  if(!gpu) args[n++] = "--disable-opencl";
+  if(!gpu && !gpu_probe) args[n++] = "--disable-opencl";
   if(event_profile)
   {
     args[n++] = "-d";
@@ -319,7 +321,15 @@ int main(int argc, char **argv)
 #ifdef _WIN32
   AddVectoredExceptionHandler(1, report_access_violation);
 #endif
-  if(gpu && !dt_opencl_running()) { fprintf(stderr, "OpenCL unavailable\n"); return 4; }
+  if((gpu || gpu_probe) && !dt_opencl_running()) { fprintf(stderr, "OpenCL unavailable\n"); return 4; }
+  if(gpu_probe)
+  {
+    if(gpu) return 4;
+    // Keep the reference pipe on CPU. The capture hook enables CL only
+    // while it owns a device for the resident replay.
+    dt_conf_set_bool("opencl", FALSE);
+    darktable.opencl->enabled = FALSE;
+  }
   darktable.color_profiles->display_type = DT_COLORSPACE_LIN_REC2020;
   darktable.color_profiles->display_intent = DT_INTENT_RELATIVE_COLORIMETRIC;
   int workers = 0;

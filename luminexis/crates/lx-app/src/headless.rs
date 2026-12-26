@@ -1361,13 +1361,62 @@ slider input -> first visible frame (live drag frame {}x{}, full-window software
 }
 
 
+/// Prepare the matching sharpening-off darktable history for the JPEG benchmark.
+#[doc(hidden)]
+pub fn p863_jpeg_plan(raw: &Path, xmp: &Path) -> crate::export::Result<()> {
+    crate::worker::jpeg_bench_plan(raw, xmp)
+}
+
+/// Same-process, RAW-to-file replay of two complete export queue batches.
+#[doc(hidden)]
+pub fn p863_jpeg_export(
+    warm: &Path, raw: &Path, destination: &Path, size: crate::export::Size, sharpen: bool,
+) -> crate::export::Result<()> {
+    use crate::export::queue::{Queue, Source};
+    use crate::export::{Format, Intent, JpegSubsampling, Settings, TiffCompression, TiffDepth};
+    let format = if std::env::var_os("P863_TIFF16").is_some() {
+        // The untimed picture proof before JPEG quantization.
+        Format::Tiff { depth: TiffDepth::Sixteen, compression: TiffCompression::None }
+    } else {
+        Format::Jpeg { quality: 95, subsampling: JpegSubsampling::S444 }
+    };
+    let settings = Settings {
+        destination: destination.to_owned(),
+        format,
+        intent: Intent::Relative,
+        size,
+        open_folder: false,
+        add_to_library: false,
+        ..Settings::default()
+    };
+    let source = |path: &Path| -> crate::export::Result<Source> {
+        if sharpen {
+            return Ok(Source::Photo(path.to_owned()));
+        }
+        let mut state = crate::worker::native_edit_root(path)?;
+        state.set_sharpening(lx_semantic::sharpening::Control::Amount, 0.0);
+        Ok(Source::Edited(path.to_owned(), Box::new(state)))
+    };
+    let warm_source = source(warm)?;
+    let source = source(raw)?;
+    let worker = crate::worker::Worker::spawn_offscreen(default_paths());
+    let queue = Queue::new(worker.tx.clone());
+    println!("P863_WARM_BEGIN");
+    export_bench_one(&queue, warm_source, settings.clone())?;
+    println!("P863_SAMPLE_BEGIN");
+    let (total, render, encode, w, h, output) = export_bench_one(&queue, source, settings)?;
+    println!("P863_LX_JPEG\t{}\t{}\t{}\t{w}\t{h}\t{}",
+        total.as_nanos(), render.as_nanos(), encode.as_nanos(), output.display());
+    Ok(())
+}
+
 /// Submit a fresh photo through the normal queue without opening it in Develop.
 /// The timer includes RAW decode, processing, encoding, sync and publication.
 /// The photo has no edit, so capture sharpening is at its default and the export
 /// takes the linear route. `LX_BENCH_EXPORT_SHARPENING=0` measures the Lab route.
 /// It reads the default edit from the RAW first, outside the timer.
 pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result<String> {
-    use crate::export::queue::{Batch, PhotoJob, Queue, Source, Status};
+    use crate::export::queue::{Queue, Source};
     use crate::export::{Format, Settings, Size};
     let size = match std::env::var("LX_BENCH_EXPORT_PERCENT") {
         Ok(percent) => Size::Percent(percent.parse()?),
@@ -1385,19 +1434,30 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
     };
     let worker = crate::worker::Worker::spawn_offscreen(default_paths());
     let queue = Queue::new(worker.tx.clone());
+    let settings = Settings {
+        destination: destination.to_owned(),
+        format: Format::Jpeg { quality: 95, subsampling: Default::default() },
+        size,
+        open_folder: false,
+        add_to_library: false,
+        ..Default::default()
+    };
+    let (elapsed, _, _, w, h, path) = export_bench_one(&queue, source, settings)?;
+    Ok(format!("export_ms={:.2} {w}x{h} JPEG q95 sRGB threads={} {}",
+        elapsed.as_secs_f64() * 1000.0, lx_par::threads(), path.display()))
+}
+
+fn export_bench_one(
+    queue: &crate::export::queue::Queue, source: crate::export::queue::Source,
+    settings: crate::export::Settings,
+) -> crate::export::Result<(Duration, Duration, Duration, u32, u32, std::path::PathBuf)> {
+    use crate::export::queue::{Batch, PhotoJob, Status};
     let (ready, fence) = std::sync::mpsc::channel();
     ready.send(())?;
     let batch = Batch {
         store: None,
         fence,
-        settings: Settings {
-            destination: destination.to_owned(),
-            format: Format::Jpeg { quality: 95, subsampling: Default::default() },
-            size,
-            open_folder: false,
-            add_to_library: false,
-            ..Default::default()
-        },
+        settings,
         preferences: Default::default(),
         photos: vec![PhotoJob {
             id: 0, source, cancelled: Default::default(),
@@ -1407,18 +1467,24 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
     queue.submit.as_ref().ok_or("export queue closed")?.send(batch)
         .map_err(|_| "export queue stopped")?;
     let mut size = None;
+    let mut render_start = start;
+    let mut render_done = start;
+    let mut encode_start = start;
     loop {
         match queue.events.recv_timeout(Duration::from_secs(540))?.1 {
-            Status::Finishing(_, w, h) => size = Some((w, h)),
+            Status::Finishing(_, w, h) => {
+                size = Some((w, h));
+                render_done = Instant::now();
+            }
             Status::Finished(path, _) => {
-                let elapsed = start.elapsed();
+                let end = Instant::now();
                 let (w, h) = size.ok_or("missing output dimensions")?;
-                return Ok(format!("export_ms={:.2} {w}x{h} JPEG q95 sRGB threads={} {}",
-                    elapsed.as_secs_f64() * 1000.0, lx_par::threads(), path.display()));
+                return Ok((end - start, render_done - render_start, end - encode_start, w, h, path));
             }
             Status::Cancelled => return Err("export cancelled".into()),
             Status::Failed(reason) => return Err(reason.into()),
-            Status::Rendering | Status::Encoding => {}
+            Status::Rendering => render_start = Instant::now(),
+            Status::Encoding => encode_start = Instant::now(),
         }
     }
 }

@@ -1108,6 +1108,11 @@ impl super::GpuPipe {
         self.set_colorin_output(piece, corr, None, true)
     }
 
+    #[doc(hidden)]
+    pub fn bench_set_colorin_rec2020(&mut self, piece: &Piece, correction: [f32; 4]) -> Result<(), GpuError> {
+        self.set_colorin_rec2020(piece, correction)
+    }
+
     fn set_colorin_output(
         &mut self,
         piece: &Piece,
@@ -1299,7 +1304,7 @@ impl super::GpuPipe {
                 let blocks_per_band = tiles_per_band.div_ceil(8);
                 let blocks = u64::from(bands) * 3 * blocks_per_band;
                 let partials = 256 + u64::from(bands) * tiles_per_band * 12 + blocks;
-                let mask_words = u64::from(clear_n) + u64::from(width) * u64::from(height) + blocks * 1024;
+                let mask_words = u64::from(clear_n) + u64::from(width) * u64::from(height) + blocks / 3 * 1024;
                 let reduce = if geom.reference_order && !geom.linear && blocks_per_band <= 65535
                     && partials <= PARTIALS_BYTES / 4 && mask_words <= mask.size() / 4
                 {
@@ -1962,7 +1967,8 @@ impl super::GpuPipe {
             let bands = 32.min(height).max(1);
             let tiles = (u64::from(height.div_ceil(bands)) * u64::from(width)).div_ceil(128);
             let blocks = tiles.div_ceil(8) * u64::from(bands) * 3;
-            let compact = gathered + blocks * 1024 * 4;
+            // The three colour lists of a block share its 1024 slots.
+            let compact = gathered + blocks / 3 * 1024 * 4;
             if tiles.div_ceil(8) <= 65535 && compact <= limit && 256 + u64::from(bands) * tiles * 12 + blocks <= PARTIALS_BYTES / 4 {
                 compact
             } else { gathered }
@@ -2696,6 +2702,93 @@ impl super::GpuPipe {
         }
     }
 
+    fn encode_native_raw_point(
+        &self, encoder: &mut wgpu::CommandEncoder, stage: Stage,
+        input: &wgpu::Buffer, output: &wgpu::Buffer, extent: [u32; 2],
+        timestamps: [Option<u32>; 2],
+    ) {
+        let (pipe, params, extra) = match stage {
+            Stage::RawPrepare => (&self.raw.rp, &self.raw.rp_params, &self.raw.gain),
+            Stage::Temperature => (&self.raw.tp, &self.raw.tp_params, &self.raw.xt),
+            _ => unreachable!(),
+        };
+        let group = bind_n(&self.core.device, &pipe.layout, &[input, output, params, extra]);
+        let (nx, ny) = grid32(extent[0], extent[1]);
+        self.record(encoder, &pipe.pipeline, &group, nx, ny, timestamps[0], timestamps[1]);
+    }
+
+    /// Run the native sensor prefix's rawprepare dispatch on a resident fixture.
+    #[doc(hidden)]
+    pub fn bench_resident_rawprepare(
+        &mut self, input: &[u16], data: &RpData, call: &Call, repeats: usize,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        self.require_f64("rawprepare")?;
+        if data.apply_gainmaps || readable_rows(call, input.len(), 1) < call.height {
+            return Err(GpuError::Message("unsupported rawprepare fixture".into()));
+        }
+        let (mut params, gain) = pack_rawprepare(data, call, 1, call.height, &RpCtx::plain(), input.len());
+        params.packed_u16 = 1;
+        self.ensure_gain(&gain);
+        self.core.queue.write_buffer(&self.raw.rp_params, 0, bytemuck::bytes_of(&params));
+        let mut padded = input.to_vec();
+        padded.resize(input.len().next_multiple_of(8), 0);
+        self.bench_resident_raw_point(
+            Stage::RawPrepare, bytemuck::cast_slice(&padded), [params.width, params.height], repeats,
+        )
+    }
+
+    /// Run the native sensor prefix's temperature dispatch on a resident fixture.
+    #[doc(hidden)]
+    pub fn bench_resident_temperature(
+        &mut self, input: &[f32], data: &TpData, filters: u32, xtrans: [u8; 36],
+        [width, height]: [u32; 2], repeats: usize,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        if input.len() as u64 != u64::from(width) * u64::from(height) || filters == 0 {
+            return Err(GpuError::Message("invalid temperature fixture".into()));
+        }
+        let params = tp_params(width, height, width, u32::from(filters == 9), [0, 0], filters, data.coeffs);
+        self.core.queue.write_buffer(&self.raw.tp_params, 0, bytemuck::bytes_of(&params));
+        if filters == 9 {
+            self.core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&xtrans.map(u32::from)));
+        }
+        self.bench_resident_raw_point(
+            Stage::Temperature, bytemuck::cast_slice(input), [width, height], repeats,
+        )
+    }
+
+    fn bench_resident_raw_point(
+        &mut self, stage: Stage, input: &[u8], extent: [u32; 2], repeats: usize,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let bytes = u64::from(extent[0]) * u64::from(extent[1]) * 4;
+        let input_bytes = align_up(input.len() as u64, 16);
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if bytes == 0 || input_bytes == 0 || input_bytes.max(align_up(bytes, 16)) > limit
+            || !(1..=4000).contains(&repeats)
+        {
+            return Err(GpuError::Message("unsupported resident mosaic extent or repeats".into()));
+        }
+        let src = self.pooled("resident mosaic input", input_bytes);
+        let dst = self.pooled("resident mosaic output", align_up(bytes, 16));
+        self.core.queue.write_buffer(&src, 0, input);
+        let submit = |pipe: &Self| {
+            let mut encoder = pipe.core.device.create_command_encoder(&Default::default());
+            pipe.encode_native_raw_point(&mut encoder, stage, &src, &dst, extent, [None, None]);
+            pipe.core.queue.submit([encoder.finish()]);
+        };
+        submit(self);
+        self.core.wait();
+        let start = std::time::Instant::now();
+        for _ in 0..repeats {
+            submit(self);
+        }
+        self.core.wait();
+        let elapsed = start.elapsed();
+        let output = read_bytes(&self.core, &dst, bytes).map(|raw| f32_from_bytes(&raw));
+        self.pool.recycle(src, input_bytes, IMAGE);
+        self.pool.recycle(dst, align_up(bytes, 16), IMAGE);
+        Ok((elapsed, output?))
+    }
+
     pub(super) fn native_raw_prefix(&mut self,src:&wgpu::Buffer,state:&NativeRawState,filters:u32, output: lx_op_finalscale::Roi) -> Result<(wgpu::Buffer,Vec<(Stage,Duration)>),GpuError> {
         let width=state.params.width; let height=state.params.height;
         let [out_w, out_h] = [output.width as u32, output.height as u32];
@@ -2706,19 +2799,16 @@ impl super::GpuPipe {
         let a=self.pooled("native rawprepare",bytes); let b=self.pooled("native temperature",bytes);
         self.ensure_gain(&state.gain);
         self.core.queue.write_buffer(&self.raw.rp_params,0,bytemuck::bytes_of(&state.params));
-        let pipe=self.raw.rp.clone();
-        let group=bind_n(&self.core.device,&pipe.layout,&[src,&a,&self.raw.rp_params,&self.raw.gain]);
-        let (nx,ny)=grid32(width,height);
-        let t1=self.submit_prefix(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let t1=self.submit_prefix(|this,enc|this.encode_native_raw_point(
+            enc, Stage::RawPrepare, src, &a, [width, height], [Some(0), Some(1)]));
         self.trace_native_stage("rawprepare", &a, [width, height, width, 1])?;
         let tp=tp_params(width,height,width,u32::from(filters == 9),[0,0],filters,state.temperature.coeffs);
         self.core.queue.write_buffer(&self.raw.tp_params,0,bytemuck::bytes_of(&tp));
         if filters == 9 {
             self.core.queue.write_buffer(&self.raw.xt, 0, bytemuck::cast_slice(&state.highlights.xt));
         }
-        let pipe=self.raw.tp.clone();
-        let group=bind_n(&self.core.device,&pipe.layout,&[&a,&b,&self.raw.tp_params,&self.raw.xt]);
-        let t2=self.submit_prefix(|this,enc|this.record(enc,&pipe.pipeline,&group,nx,ny,Some(0),Some(1)));
+        let t2=self.submit_prefix(|this,enc|this.encode_native_raw_point(
+            enc, Stage::Temperature, &a, &b, [width, height], [Some(0), Some(1)]));
         self.trace_native_stage("temperature", &b, [width, height, width, 1])?;
         let geom=&state.highlights;
         let profile = std::env::var_os("LX_PIPELINE_PROBE_STAGE_TIMINGS").is_some();

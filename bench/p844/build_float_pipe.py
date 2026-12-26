@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 
 
-def build_float_pipe(run, s4: Path, scratch: Path, environment, cpu_module_probe=False):
+def build_float_pipe(run, s4: Path, scratch: Path, environment, cpu_module_probe=False,
+                     gpu_module_probe=False):
     """Recompile the shipped TU with only its screen backcopy disabled."""
     table = json.loads((s4 / "build/compile_commands.json").read_text(encoding="utf-8"))
     entry = next(row for row in table if row["file"].replace("\\", "/").endswith("/develop/pixelpipe.c"))
@@ -60,11 +61,14 @@ def build_float_pipe(run, s4: Path, scratch: Path, environment, cpu_module_probe
                             "(p844_focus_operation && !strcmp(module->op, p844_focus_operation)))")
     header = ('#include "common/darktable.h"\nvoid *p844_float_buffer;\n'
               'const char *p844_focus_operation;\n')
-    if cpu_module_probe:
+    if cpu_module_probe or gpu_module_probe:
         call = "      module->process(module, piece, input, *output, roi_in, roi_out);"
         if source.count(call) != 1:
             raise RuntimeError("unexpected darktable CPU stage entry")
         hook = (Path(__file__).resolve().parents[1] / "p859/cpu_module_capture.h").read_text()
+        if gpu_module_probe:
+            probe = Path(__file__).resolve().parents[1] / "p863/gpu_capture.h"
+            header += "#define P863_GPU_MODULE_PROBE\n" + probe.read_text() + "\n"
         header += hook + "\n"
         source = source.replace(call, (
             "      p859_cpu_module_capture(module, piece, input, roi_in, roi_out, cst_to);\n" + call))

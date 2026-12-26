@@ -1137,7 +1137,7 @@ impl GpuPipe {
         Ok(())
     }
 
-    fn alloc_cm_out(&mut self) -> Result<(), GpuError> {
+    pub(super) fn alloc_cm_out(&mut self) -> Result<(), GpuError> {
         if self
             .images
             .as_ref()

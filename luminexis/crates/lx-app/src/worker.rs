@@ -65,6 +65,33 @@ pub(crate) fn native_edit_root(path: &std::path::Path) -> Result<SemanticState, 
     native::Document::open(path).map(|document| document.baseline)
 }
 
+pub(crate) fn jpeg_bench_plan(
+    path: &std::path::Path, xmp: &std::path::Path,
+) -> crate::export::Result<()> {
+    use lx_pipe::raw_input::RawPixels;
+    use sha2::{Digest, Sha256};
+    let source = open_source(path)?;
+    let RawPixels::MosaicU16(raw) = &source.input.pixels else {
+        return Err("JPEG benchmark requires an unsigned 16-bit RAW mosaic".into());
+    };
+    let mut history = source.history(Default::default())?;
+    let (mut applier, state) = Applier::prepare_history(&mut history)?;
+    applier.apply_history(&mut history, &state)?;
+    // Develop's native capture sharpening is separate from the darktable
+    // demosaic option. This plan is for the sharpening-off comparison.
+    history.add_module("demosaic")?;
+    history.set_param("demosaic", "cs_enabled", 0.0)?;
+    for entry in history.order().entries().to_vec() {
+        if entry.priority == 0 && history.effective(&entry)?.enabled {
+            history.add_module(&entry.operation)?;
+        }
+    }
+    std::fs::write(xmp, lx_history::write_export_xmp(&history))?;
+    println!("P863_RAW\t{}\t{}\t{:x}", source.input.width, source.input.height,
+        Sha256::digest(bytemuck::cast_slice(raw)));
+    Ok(())
+}
+
 /// Library tiles render on the thumbnail thread so a filmstrip refresh cannot
 /// stall Develop or Export on the engine worker.
 pub(crate) fn library_thumbnail(

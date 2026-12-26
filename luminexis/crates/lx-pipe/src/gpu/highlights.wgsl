@@ -374,6 +374,7 @@ fn gather_tiles(tile0: u32, band: u32, lid: u32, stride: u32) {
 const COMPACT_TILES: u32 = 8u;
 const COMPACT_SITES: u32 = 1024u;
 var<workgroup> compact_offsets: array<u32, 32>;
+var<workgroup> compact_lower: array<u32, 32>;
 var<workgroup> compact_next: vec2<u32>;
 fn compact_blocks() -> u32 {
     return (tiles_per_band() + COMPACT_TILES - 1u) / COMPACT_TILES;
@@ -384,13 +385,15 @@ fn compact_index(band: u32, color: u32, block: u32) -> u32 {
 fn compact_count_index(index: u32) -> u32 {
     return flag_index(params.bands, 0u, tiles_per_band()) + index;
 }
-fn compact_base(index: u32) -> u32 {
-    return params.clear_n + params.width * params.height + index * COMPACT_SITES;
+// A site has one colour, so the three lists of a block share its 1024 slots:
+// first colour 0, then 1, then 2.
+fn compact_base(band: u32, block: u32) -> u32 {
+    return params.clear_n + params.width * params.height + (band * compact_blocks() + block) * COMPACT_SITES;
 }
 fn compact_fits() -> bool {
     let blocks = params.bands * 3u * compact_blocks();
     return compact_blocks() <= 65535u && gather_fits() && compact_count_index(blocks) <= arrayLength(&partials) &&
-        compact_base(blocks) <= arrayLength(&mask);
+        compact_base(params.bands, 0u) <= arrayLength(&mask);
 }
 @compute @workgroup_size(32, 1, 1)
 fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) ieee_lid: u32) {
@@ -402,25 +405,33 @@ fn compact(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id)
     let tpb = tiles_per_band();
     let tile = block * COMPACT_TILES + lid.x / 4u;
     var bits = 0u;
+    var lower = 0u;
     if tile < tpb {
-        bits = partials[flag_index(band, tile, tpb) + color * 4u + lid.x % 4u];
+        let flags = flag_index(band, tile, tpb) + lid.x % 4u;
+        bits = partials[flags + color * 4u];
+        for (var other = 0u; other < color; other++) {
+            lower += countOneBits(partials[flags + other * 4u]);
+        }
     }
     compact_offsets[lid.x] = countOneBits(bits);
+    compact_lower[lid.x] = lower;
     workgroupBarrier();
     let index = compact_index(band, color, block);
     if lid.x == 0u {
-        var offset = 0u;
+        var first = 0u;
+        for (var step = 0u; step < 32u; step++) { first += compact_lower[step]; }
+        var offset = first;
         for (var step = 0u; step < 32u; step++) {
             let count = compact_offsets[step];
             compact_offsets[step] = offset;
             offset += count;
         }
-        partials[compact_count_index(index)] = offset;
+        partials[compact_count_index(index)] = offset - first;
     }
     workgroupBarrier();
     var offset = compact_offsets[lid.x];
     let start = band * params.per * params.width + block * COMPACT_SITES + lid.x * 32u;
-    let dest = compact_base(index);
+    let dest = compact_base(band, block);
     for (var j = 0u; j < 32u; j++) {
         if bits == 0u { break; }
         let site = firstTrailingBit(bits);
@@ -464,8 +475,10 @@ fn reduce_compacted(band: u32, color: u32, lid: u32) {
         let block = workgroupUniformLoad(&compact_next);
         if block.x >= end_tile { break; }
         let n = block.y;
-        let index = compact_index(band, color, block.x / COMPACT_TILES);
-        let base = compact_base(index);
+        var base = compact_base(band, block.x / COMPACT_TILES);
+        for (var other = 0u; other < color; other++) {
+            base += partials[compact_count_index(compact_index(band, other, block.x / COMPACT_TILES))];
+        }
         for (var j = lid; j < n; j += 32u) {
             let value = atomicLoad(&mask[base + j]);
             if params.pad0 == 0.0 {

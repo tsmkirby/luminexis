@@ -124,7 +124,8 @@ def environment():
     return env
 
 
-def build(c_only=False, develop_only=False, cpu_module_probe=False, parallel_compare=False):
+def build(c_only=False, develop_only=False, cpu_module_probe=False, parallel_compare=False,
+          gpu_module_probe=False, jpeg_oracle=None):
     sys.dont_write_bytecode = True
     from build_float_pipe import build_float_pipe
 
@@ -149,14 +150,21 @@ def build(c_only=False, develop_only=False, cpu_module_probe=False, parallel_com
                      "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
                      HERE / "dt_demosaic.c", S4 / "install/bin/libdarktable.dll", *libs,
                      "-o", ORACLE], env=gcc_env)
-            shadow = build_float_pipe(run, S4, Path(tmp), gcc_env, cpu_module_probe)
-            comparison = ["-DP859_PARALLEL_COMPARE"] if parallel_compare else []
-            run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
-                 "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
-                 "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
-                 "-DP844_FLOAT_TERMINAL", *comparison, HERE / "dt_develop.c", shadow,
-                 S4 / "install/bin/libdarktable.dll", *libs, "-ltiff", "-llcms2",
-                 "-o", DEVELOP_DT], env=gcc_env)
+            if jpeg_oracle is None:
+                shadow = build_float_pipe(run, S4, Path(tmp), gcc_env, cpu_module_probe, gpu_module_probe)
+                comparison = ["-DP859_PARALLEL_COMPARE"] if parallel_compare else []
+                run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
+                     "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
+                     "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
+                     "-DP844_FLOAT_TERMINAL", *comparison, HERE / "dt_develop.c", shadow,
+                     S4 / "install/bin/libdarktable.dll", *libs, "-ltiff", "-llcms2",
+                     "-o", DEVELOP_DT], env=gcc_env)
+            else:
+                run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
+                     "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
+                     "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
+                     HERE.parent / "p863/jpeg_export.c", S4 / "install/bin/libdarktable.dll",
+                     *libs, "-ljpeg", "-llcms2", "-o", jpeg_oracle], env=gcc_env)
         if c_only or develop_only:
             return
         run(["cargo", "build", "--offline", "--locked", "--release", "--manifest-path", HERE / "Cargo.toml"],

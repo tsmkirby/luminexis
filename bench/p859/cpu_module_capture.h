@@ -191,6 +191,10 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
     module->dev->chroma = chroma;
   }
 
+#ifdef P863_GPU_MODULE_PROBE
+  p863_gpu_capture(module, piece, input, output, in, out,
+                   rawprepare ? sizeof(uint16_t) : lanes * sizeof(float), lanes);
+#endif
   const uint32_t filters = rawprepare ? descriptor.filters : piece->filters;
   uint32_t header[] = { out->width, out->height, filters, 0, in->width, in->height };
   memcpy(header + 3, &out->scale, sizeof(out->scale));

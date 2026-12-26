@@ -21,6 +21,9 @@ impl Document {
     pub fn open(path: &Path) -> Result<Self, String> {
         let start = Instant::now();
         let source = Arc::new(open_source(path)?);
+        if std::env::var_os("P863_JPEG_DECODE").is_some() {
+            eprintln!("P863_LX_DECODE\t{}", start.elapsed().as_nanos());
+        }
         if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
             eprintln!("lx-native open_source={:?}", start.elapsed());
         }

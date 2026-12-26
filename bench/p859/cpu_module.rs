@@ -18,7 +18,7 @@ fn highlight_cube_root(x: f32) -> f32 {
     lx_op_highlights::cbrtf(x)
 }
 
-fn color_balance(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> {
+pub(crate) fn color_balance(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> {
     let bytes: &[u8; 132] = bytes
         .try_into()
         .map_err(|_| "invalid colorbalancergb v5 parameters")?;
@@ -66,6 +66,47 @@ fn color_balance(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> 
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+pub(crate) fn sigmoid(capture: &[u8]) -> Sigmoid {
+    let f = |offset: usize| f32::from_bits(word(capture, 24 + offset));
+    Sigmoid {
+        middle_grey_contrast: f(0),
+        contrast_skewness: f(4),
+        display_white_target: f(8),
+        display_black_target: f(12),
+        color_processing: word(capture, 40) as i32,
+        hue_preservation: f(20),
+        red_inset: f(24),
+        red_rotation: f(28),
+        green_inset: f(32),
+        green_rotation: f(36),
+        blue_inset: f(40),
+        blue_rotation: f(44),
+        purity: f(48),
+        base_primaries: word(capture, 76) as i32,
+    }
+}
+
+pub(crate) fn mixer_context(capture: &[u8]) -> lx_op_channelmixerrgb::CommitContext {
+    use lx_op_channelmixerrgb::{CameraImage, Chroma, CommitContext};
+    let f = |offset| f32::from_bits(word(capture, 24 + offset));
+    let d = |offset| f64::from_le_bytes(capture[24 + offset..32 + offset].try_into().unwrap());
+    CommitContext {
+        chroma: Chroma {
+            wb_coeffs: std::array::from_fn(|i| f(160 + i * 4)),
+            d65_coeffs: std::array::from_fn(|i| d(176 + i * 8)),
+            as_shot: std::array::from_fn(|i| d(208 + i * 8)),
+            late_correction: word(capture, 264) != 0,
+        },
+        image: Some(CameraImage {
+            wb_coeffs: std::array::from_fn(|i| f(244 + i * 4)),
+            adobe_xyz_to_cam: std::array::from_fn(|r| std::array::from_fn(|c| f(260 + (r * 3 + c) * 4))),
+            d65_color_matrix: std::array::from_fn(|i| f(308 + i * 4)),
+            four_bayer: false,
+            matrix_correction_supported: word(capture, 368) != 0,
+        }),
+    }
 }
 
 fn time_twice(output: &mut [f32], run: impl Fn(&mut [f32])) -> u128 {
@@ -300,21 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if operation == "channelmixerrgb" {
             use lx_op_channelmixerrgb as mixer;
             let params = mixer::Params::from_bytes(&capture[24..184])?;
-            let context = mixer::CommitContext {
-                chroma: mixer::Chroma {
-                    wb_coeffs: std::array::from_fn(|i| f(160 + i * 4)),
-                    d65_coeffs: std::array::from_fn(|i| d(176 + i * 8)),
-                    as_shot: std::array::from_fn(|i| d(208 + i * 8)),
-                    late_correction: word(264) != 0,
-                },
-                image: Some(mixer::CameraImage {
-                    wb_coeffs: std::array::from_fn(|i| f(244 + i * 4)),
-                    adobe_xyz_to_cam: std::array::from_fn(|r| std::array::from_fn(|c| f(260 + (r * 3 + c) * 4))),
-                    d65_color_matrix: std::array::from_fn(|i| f(308 + i * 4)),
-                    four_bayer: false,
-                    matrix_correction_supported: word(368) != 0,
-                }),
-            };
+            let context = mixer_context(&capture);
             let work = &lx_op_filmicrgb::color::LIN_REC2020;
             let profiles = mixer::Profiles { rgb_to_xyz: work.matrix_in, xyz_to_rgb: work.matrix_out };
             let piece = mixer::commit_params(&params, &context);
@@ -356,22 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             });
         } else {
-            let data = commit_params(&Sigmoid {
-                middle_grey_contrast: f(0),
-                contrast_skewness: f(4),
-                display_white_target: f(8),
-                display_black_target: f(12),
-                color_processing: word(40) as i32,
-                hue_preservation: f(20),
-                red_inset: f(24),
-                red_rotation: f(28),
-                green_inset: f(32),
-                green_rotation: f(36),
-                blue_inset: f(40),
-                blue_rotation: f(44),
-                purity: f(48),
-                base_primaries: word(76) as i32,
-            });
+            let data = commit_params(&sigmoid(&capture));
             let stage = strip_processor(data);
             ns = time_twice(&mut output, |output| run_strips(&input, output, &stage));
         }

@@ -23,7 +23,9 @@ import run as legacy
 import processor
 
 MODULE_MODE = bool({"cpu-modules", "build-cpu-modules"}.intersection(sys.argv[1:]))
-TASK = "P8-62" if MODULE_MODE else "P8-59"
+P863_MODES = ("gpu-modules", "build-gpu-modules", "jpeg-export", "build-jpeg-export")
+TASK = ("P8-63" if set(P863_MODES).intersection(sys.argv[1:])
+        else "P8-62" if MODULE_MODE else "P8-59")
 HOME_DIR = Path(os.environ.get("P859_HOME_DIR", f"D:/Dev-temp/luminexis/{TASK}"))
 WORK = HOME_DIR / "target"
 REPORT = legacy.ROOT / "docs/tasks/P8-59-result.md"
@@ -536,7 +538,7 @@ def cpu_parity(cameras):
     return 0 if all(row["bit_identical"] for row in outputs.values()) else 1
 
 
-def build_native_driver(name, source, dependencies, profile=""):
+def build_native_driver(name, source, dependencies, profile="", source_dir="p859"):
     with gate("heavy"), tempfile.TemporaryDirectory(prefix=f"{name}-build-", dir=WORK) as tmp:
         manifest = Path(tmp) / "Cargo.toml"
         root = legacy.ROOT.as_posix()
@@ -550,7 +552,7 @@ publish = false
 
 [[bin]]
 name = "{name}"
-path = "{root}/bench/p859/{source}"
+path = "{root}/bench/{source_dir}/{source}"
 
 [dependencies]
 lx-par = {{ path = "{root}/ports/lx-par" }}
@@ -1269,7 +1271,7 @@ def main():
                                       "build-cpu-points", "whole", "isolated", "gpu-demosaic-proof",
                                       "cpu-modules", "cpu-points", "native-sharpen",
                                       "profile", "cpu-parity", "cpu-cache-check",
-                                      "report", "audit"))
+                                      "report", "audit", *P863_MODES))
     cli.add_argument("--cameras", nargs="+", choices=CAMERAS, default=("xt5", "d750", "d850"))
     cli.add_argument("--backends", nargs="+", choices=("cpu", "gpu"), default=("cpu", "gpu"))
     cli.add_argument("--windows", nargs="+", choices=("1080p", "4k"), default=("1080p", "4k"))
@@ -1284,6 +1286,10 @@ def main():
                                  or args.backends != ["gpu"]):
         cli.error("--seed-highlights requires whole --cases highlights --backends gpu")
     configure()
+    if args.mode in P863_MODES:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "p863"))
+        import task
+        return task.suite(sys.modules[__name__], args)
     if args.mode.startswith("build"):
         if args.mode == "build-profile":
             legacy.DEVELOP_DT = WORK / "p859-dt-profile.exe"

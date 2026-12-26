@@ -1327,6 +1327,67 @@ impl GpuPipe {
         self.take_scratch(src, dst, bytes, width, height, stride)
     }
 
+    /// Replay a prepared point-stage fixture through the production encoder.
+    #[doc(hidden)]
+    pub fn bench_resident_point_stage(
+        &mut self,
+        stage: Stage,
+        repeats: usize,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        if !(1..=4000).contains(&repeats)
+            || !matches!(stage, Stage::Exposure | Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb | Stage::Sigmoid)
+        {
+            return Err(GpuError::Message("invalid resident point-stage request".into()));
+        }
+        if stage == Stage::ChannelMixerRgb {
+            self.alloc_cm_out()?;
+        }
+        if stage == Stage::ColorIn {
+            self.prepare_raw_graph()?;
+        }
+        if matches!(stage, Stage::ColorBalanceRgb | Stage::Sigmoid) {
+            self.alloc_tail()?;
+            self.ensure_bound()?;
+        }
+        self.write_params(&[stage]);
+        let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no fixture image".into()))?;
+        let source = images.source.as_ref().ok_or_else(|| GpuError::Message("no fixture input".into()))?;
+        let mut warmup = self.core.device.create_command_encoder(&Default::default());
+        let seed = match stage {
+            Stage::Sigmoid => images.base.as_ref(),
+            Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb => Some(&images.exposure),
+            _ => None,
+        };
+        if let Some(seed) = seed {
+            warmup.copy_buffer_to_buffer(source, 0, seed, 0, images.f32_bytes);
+        }
+        self.encode(&mut warmup, stage, None, None);
+        self.core.queue.submit([warmup.finish()]);
+        self.core.wait();
+
+        let start = std::time::Instant::now();
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        for _ in 0..repeats {
+            self.encode(&mut encoder, stage, None, None);
+        }
+        self.core.queue.submit([encoder.finish()]);
+        self.core.wait();
+        let elapsed = start.elapsed();
+        let output = match stage {
+            Stage::Exposure => self.read_exposure(),
+            Stage::ColorIn => {
+                let buffer = self.colorin_output().ok_or_else(|| GpuError::Message("no Color Input result".into()))?;
+                let raw = f32_from_bytes(&read_bytes(&self.core, &buffer, images.f32_bytes)?);
+                Ok(super::layout::unpack_rows(&raw, self.width, self.height, self.stride))
+            }
+            Stage::ChannelMixerRgb => self.read_optional(|images| images.channelmix.as_ref(), "mixer"),
+            Stage::ColorBalanceRgb => self.read_optional(|images| images.ping.as_ref(), "balance"),
+            Stage::Sigmoid => self.read_sigmoid(),
+            _ => unreachable!(),
+        }?;
+        Ok((elapsed, output))
+    }
+
     pub fn eval_display(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
         let stride = super::layout::row_stride(width);
         let src_bytes = u64::from(stride) * u64::from(height) * 16;
