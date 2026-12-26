@@ -9,13 +9,13 @@ type V = [F; 3];
 /// `mul_rows` with `Sum::Fast`: `(b + a) + c`
 #[inline(always)]
 fn fast(m: &[f32; 16], v: V) -> V {
-    std::array::from_fn(|r| (m[r * 4 + 1] * v[1] + m[r * 4] * v[0]) + m[r * 4 + 2] * v[2])
+    each3!(r => (m[r * 4 + 1] * v[1] + m[r * 4] * v[0]) + m[r * 4 + 2] * v[2])
 }
 
 /// `mul_rows` with `Sum::Blue` and `Sum::BlueClip`: `(c + b) + a`
 #[inline(always)]
 fn blue_last(m: &[f32; 16], v: V) -> V {
-    std::array::from_fn(|r| (m[r * 4 + 2] * v[2] + m[r * 4 + 1] * v[1]) + m[r * 4] * v[0])
+    each3!(r => (m[r * 4 + 2] * v[2] + m[r * 4 + 1] * v[1]) + m[r * 4] * v[0])
 }
 
 /// `xyz_to_lab`. The fourth lane of Lab is always zero.
@@ -24,7 +24,7 @@ fn lab(xyz: V) -> [F; 4] {
     const D50_INV: [u32; 3] = [0x3f84_c0a6, 0x3f80_0000, 0x3f9b_2b9b];
     let epsilon = f(f32::from_bits(0x3c11_1aa7));
     let kappa = f32::from_bits(0x4461_d2f7);
-    let [x, y, z]: V = std::array::from_fn(|i| {
+    let [x, y, z]: V = each3!(i => {
         let v = xyz[i] * f32::from_bits(D50_INV[i]);
         let above = v.gt(epsilon);
         pick(above, pick(above, v, f(1.0)).cbrt(), (kappa * v + 16.0) * (1.0f32 / 116.0))
@@ -34,7 +34,7 @@ fn lab(xyz: V) -> [F; 4] {
 
 /// `clip4`
 #[inline(always)]
-fn clip(v: V) -> V { v.map(|v| min(max(v, f(0.0)), f(1.0))) }
+fn clip(v: V) -> V { each3!(v in v => min(max(v, f(0.0)), f(1.0))) }
 
 /// `apply_blue_mapping`
 #[inline(always)]
@@ -54,8 +54,10 @@ fn blue_mapping([r, g, b]: V) -> V {
 pub unsafe fn camera(p: &Piece, corr: [f32; 4], blue: bool, clipping: bool, src: &[f32], dst: &mut [f32]) -> usize {
     groups(src, dst, |[r, g, b, _]| {
         let cam = if blue { blue_mapping([r, g, b]) } else { [r * corr[0], g * corr[1], b * corr[2]] };
-        let sum = if blue { blue_last } else { fast };
-        lab(if clipping { fast(&p.lmatrix, clip(sum(&p.nmatrix, cam))) } else { sum(&p.cmatrix, cam) })
+        // Choosing between the two functions first would make them pointers, which are not inlined.
+        let first = if clipping { &p.nmatrix } else { &p.cmatrix };
+        let rgb = if blue { blue_last(first, cam) } else { fast(first, cam) };
+        lab(if clipping { fast(&p.lmatrix, clip(rgb)) } else { rgb })
     })
 }
 

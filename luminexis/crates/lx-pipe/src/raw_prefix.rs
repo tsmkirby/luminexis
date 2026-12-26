@@ -75,6 +75,7 @@ impl RawPrefix {
         history: &History,
         roi: &lx_op_demosaic_rcd::Roi,
         reference_workers: usize,
+        opposed: &mut highlights::opposed::OpposedCache,
     ) -> Result<bool, String> {
         let state = history
             .effective(&Instance::base("highlights"))
@@ -129,8 +130,8 @@ impl RawPrefix {
             {
                 return Err("reference recovery requires mosaic inpaint opposed".into());
             }
-            highlights::opposed::process_opposed_reference(
-                &context, &input_roi, &self.pixels, &output_roi, &mut output,
+            highlights::opposed::process_opposed_reference_cached(
+                &context, opposed, &input_roi, &self.pixels, &output_roi, &mut output,
                 params.clip * highlights::CLIP_MAGICS[highlights::mode::OPPOSED as usize],
                 reference_workers, highlight_cube_root,
             ).map_err(|error| error.to_string())?;

@@ -33,14 +33,14 @@ pub unsafe fn enter(src: &[f32], matrix: &[[f32; 4]; 4], saturation: &mut [f32],
         let dmax = fmax(fmax(r, g), b);
         let delta = dmax - dmin;
         let sat = pick(dmax.gt(f(NORM_MIN)).and(delta.gt(f(NORM_MIN))), delta / dmax, f(0.0));
-        let [x, y, z] = [0, 1, 2].map(|i| max(dot([r, g, b], &matrix[i]), f(0.0)));
+        let [x, y, z] = each3!(i => max(dot([r, g, b], &matrix[i]), f(0.0)));
         let sum = (x + y) + z;
         let some = sum.gt(f(0.0));
         let (cx, cy) = (pick(some, x / sum, f(d65[0])), pick(some, y / sum, f(d65[1])));
-        let uvd = |c: usize| (X_FACTORS[c] * cx + Y_FACTORS[c] * cy) + OFFSETS[c];
-        let div = safe_div(uvd(2));
+        let uvd = each3!(c => (X_FACTORS[c] * cx + Y_FACTORS[c] * cy) + OFFSETS[c]);
+        let div = safe_div(uvd[2]);
         let star = |c: usize| {
-            let v = uvd(c) / div;
+            let v = uvd[c] / div;
             UV_FACTORS[c] * v / (v.abs() + UV_HALF[c])
         };
         let (us, vs) = (star(0), star(1));
@@ -129,9 +129,8 @@ pub unsafe fn leave(
         ];
         let uv = |c: usize| -UV_HALF[c] * star[c] / (star[c].abs() - UV_FACTORS[c]);
         let (u, v) = (uv(0), uv(1));
-        let xyd = |c: usize| (U_FACTORS[c] * u + V_FACTORS[c] * v) + XYD_OFFSETS[c];
-        let (x, y) = (xyd(0), xyd(1));
-        let div = safe_div(xyd(2));
+        let [x, y, div] = each3!(c => (U_FACTORS[c] * u + V_FACTORS[c] * v) + XYD_OFFSETS[c]);
+        let div = safe_div(div);
         let cy = y / div;
         let luminance = (Y_OFF * l_star / (L_RANGE - l_star)).powf(Y_INV);
         let none = cy.eq(f(0.0));

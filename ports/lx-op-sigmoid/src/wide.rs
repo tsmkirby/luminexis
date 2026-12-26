@@ -21,7 +21,7 @@ fn desaturate(px: V) -> V {
     let avg = fmax(((px[0] + px[1]) + px[2]) * ONE_THIRD, f(0.0));
     let least = fmin(fmin(px[0], px[1]), px[2]);
     let factor = pick(least.lt(f(0.0)), -avg / (least - avg), f(1.0));
-    px.map(|v| avg + factor * (v - avg))
+    each3!(v in px => avg + factor * (v - avg))
 }
 
 /// `channel_order` as masks: which lanes have channel 0 or 1 as the smallest,
@@ -52,6 +52,12 @@ fn order(v: V) -> Order {
 #[inline(always)]
 fn at(which: &[F; 2], v: V) -> F { pick(which[0], v[0], pick(which[1], v[1], v[2])) }
 
+/// The lanes in which `which` names channel `c`.
+#[inline(always)]
+fn is(which: &[F; 2], c: usize) -> F {
+    if c < 2 { which[c] } else { f(0.0).eq(f(0.0)).without(which[0].or(which[1])) }
+}
+
 /// `preserve_hue`
 #[inline(always)]
 fn preserve_hue(input: V, pc: V, h: f32) -> V {
@@ -74,10 +80,7 @@ fn preserve_hue(input: V, pc: V, h: f32) -> V {
     let out_lo = pick(below, (target - hi) - first, lo);
     let out_mid = pick(below, first, second);
     let out_hi = pick(below, hi, (target - lo) - second);
-    std::array::from_fn(|c| {
-        let is = |which: &[F; 2]| if c < 2 { which[c] } else { f(0.0).eq(f(0.0)).without(which[0].or(which[1])) };
-        pick(is(&by.lo), out_lo, pick(is(&by.mid), out_mid, out_hi))
-    })
+    each3!(c => pick(is(&by.lo, c), out_lo, pick(is(&by.mid, c), out_mid, out_hi)))
 }
 
 /// `rgb_ratio_values`
@@ -88,7 +91,7 @@ fn rgb_ratio(d: &Data, rgb: V) -> V {
     // The f64 literal 1e-9 lies between 1e-9f32 and the f32 after it.
     let some = luma.gt(f(1e-9));
     let s = mapped / luma;
-    let pre = rgb.map(|v| pick(some, s * v, mapped));
+    let pre = each3!(v in rgb => pick(some, s * v, mapped));
     let by = order(pre);
     let (least, most) = (at(&by.lo, pre), at(&by.hi, pre));
     let epsilon = 1e-6f64 as f32;
@@ -100,7 +103,7 @@ fn rgb_ratio(d: &Data, rgb: V) -> V {
     let hyper = ((mapping + mapping) / (f32::from_bits(0x3f80_0008) - (mapping * mapping))) * adj;
     let z = ((hyper * hyper) + 1.0).sqrt();
     let factor = (hyper / (z + 1.0)) * border;
-    pre.map(|v| mapped + factor * (v - mapped))
+    each3!(v in pre => mapped + factor * (v - mapped))
 }
 
 /// Per-channel mode on the leading groups of eight pixels. Returns their floats.
@@ -111,7 +114,7 @@ fn rgb_ratio(d: &Data, rgb: V) -> V {
 pub unsafe fn per_channel(d: &Data, m: &(Mat, Mat, Mat), src: &[f32], dst: &mut [f32]) -> usize {
     groups(src, dst, |[r, g, b, a]| {
         let rendering = apply(&m.1, desaturate(apply(&m.0, [r, g, b])));
-        let pc = rendering.map(|v| curve(v, d));
+        let pc = each3!(v in rendering => curve(v, d));
         let [r, g, b] = apply(&m.2, preserve_hue(rendering, pc, d.hue_preservation));
         [r, g, b, a]
     })

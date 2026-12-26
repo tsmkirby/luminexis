@@ -4,16 +4,23 @@
 use crate::{LUT_SAMPLES, Piece};
 use lx_vmath::lanes::*;
 
+/// The inverse Lab curve. As a closure it could stay a call of its own, outside
+/// AVX2 code, where every operator is a call too.
+#[inline(always)]
+fn inverse(v: F) -> F {
+    const KAPPA: f32 = 24389.0 / 27.0;
+    pick(v.gt(f(0.20689655172413796)), (v * v) * v, (116.0 * v + -16.0) * (1.0f32 / KAPPA))
+}
+
 /// `lab_to_linear_rgb`.
 #[inline(always)]
 fn linear([l, a, b, _]: [F; 4], m: &[[f32; 4]; 3]) -> [F; 4] {
-    const KAPPA: f32 = 24389.0 / 27.0;
     let y = (l + 16.0) * (1.0f32 / 116.0);
     let x = (a + 0.0) * (1.0f32 / 500.0) + y;
     let z = (b + 0.0) * (-1.0f32 / 200.0) + y;
-    let inverse = |v: F| pick(v.gt(f(0.20689655172413796)), (v * v) * v, (116.0 * v + -16.0) * (1.0f32 / KAPPA));
     let (x, y, z) = (0.9642 * inverse(x), 1.0 * inverse(y + y * 0.0), 0.8249 * inverse(z));
-    std::array::from_fn(|r| m[0][r] * x + m[1][r] * y + m[2][r] * z)
+    let [r, g, b] = each3!(r => m[0][r] * x + m[1][r] * y + m[2][r] * z);
+    [r, g, b, m[0][3] * x + m[1][3] * y + m[2][3] * z]
 }
 
 /// `lerp_lut` below one and `eval_exp` from there on.

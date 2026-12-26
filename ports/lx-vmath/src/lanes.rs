@@ -136,6 +136,24 @@ pub fn pairs<const N: usize>(table: &[f32; N], index: F) -> (F, F) {
     }
 }
 
+/// One value per channel, written out three times: `each3!(c => a[c] * b[c])` by
+/// index, or `each3!(v in rgb => v * 2.0)` by value.
+///
+/// `array::map`, `array::from_fn` and closures used more than once can stay
+/// functions of their own. Those are not AVX2 code, so each operator in them
+/// becomes a call and the kernel runs several times slower.
+#[macro_export]
+macro_rules! each3 {
+    ($v:ident in $values:expr => $body:expr) => {{
+        let [a, b, c] = $values;
+        [{ let $v = a; $body }, { let $v = b; $body }, { let $v = c; $body }]
+    }};
+    ($c:ident => $body:expr) => {
+        [{ let $c = 0usize; $body }, { let $c = 1usize; $body }, { let $c = 2usize; $body }]
+    };
+}
+pub use crate::each3;
+
 /// Eight RGBA pixels as four planes.
 #[inline(always)]
 pub fn load(src: &[f32; LANES * 4]) -> [F; 4] {
@@ -182,6 +200,5 @@ pub fn groups(src: &[f32], dst: &mut [f32], kernel: impl Fn([F; 4]) -> [F; 4]) -
 /// Three-row product with a transposed matrix: `(m[1] v[1] + m[0] v[0]) + m[2] v[2]`.
 #[inline(always)]
 pub fn apply(m: &[[f32; 4]; 4], v: [F; 3]) -> [F; 3] {
-    let row = |r: usize| (m[1][r] * v[1] + m[0][r] * v[0]) + m[2][r] * v[2];
-    [row(0), row(1), row(2)]
+    each3!(r => (m[1][r] * v[1] + m[0][r] * v[0]) + m[2][r] * v[2])
 }

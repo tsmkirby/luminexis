@@ -196,7 +196,11 @@ static int compare_perceptual(const char *left, const char *right, const char *c
   FILE *a = g_fopen(left, "rb");
   FILE *b = g_fopen(right, "rb");
   if(!a || !b) return 21;
+#ifdef P859_PARALLEL_COMPARE
+  static float lhs[65536][4], rhs[65536][4];
+#else
   float lhs[1024][4], rhs[1024][4];
+#endif
   double max_distance = 0.0, max_linear = 0.0;
   uint64_t rejected = 0, linear_pixels = 0, depth = 0, linear_depth = 0;
   for(uint64_t offset = 0; offset < pixels;)
@@ -204,12 +208,17 @@ static int compare_perceptual(const char *left, const char *right, const char *c
     const size_t batch = MIN(G_N_ELEMENTS(lhs), pixels - offset);
     if(fread(lhs, sizeof(lhs[0]), batch, a) != batch ||
        fread(rhs, sizeof(rhs[0]), batch, b) != batch) return 21;
+    int invalid = 0;
+#ifdef P859_PARALLEL_COMPARE
+    #pragma omp parallel for reduction(max: max_distance, max_linear, depth, linear_depth) \
+        reduction(+: rejected, linear_pixels) reduction(|: invalid)
+#endif
     for(size_t i = 0; i < batch; i++)
     {
       double error = 0.0;
       for(int lane = 0; lane < 3; lane++)
       {
-        if(!isfinite(lhs[i][lane]) || !isfinite(rhs[i][lane])) return 21;
+        if(!isfinite(lhs[i][lane]) || !isfinite(rhs[i][lane])) invalid = 1;
         error = MAX(error, fabs((double)lhs[i][lane] - rhs[i][lane]));
       }
       max_linear = MAX(max_linear, error);
@@ -224,7 +233,7 @@ static int compare_perceptual(const char *left, const char *right, const char *c
       const cmsCIELab lab_a = rec2020_lab(lhs[i]);
       const cmsCIELab lab_b = rec2020_lab(rhs[i]);
       const double distance = cmsCIE2000DeltaE(&lab_a, &lab_b, 1.0, 1.0, 1.0);
-      if(!isfinite(distance)) return 21;
+      if(!isfinite(distance)) invalid = 1;
       max_distance = MAX(max_distance, distance);
       if(distance >= 0.5)
       {
@@ -232,6 +241,7 @@ static int compare_perceptual(const char *left, const char *right, const char *c
         depth = MAX(depth, edge);
       }
     }
+    if(invalid) return 21;
     offset += batch;
   }
   if(fgetc(a) != EOF || fgetc(b) != EOF || ferror(a) || ferror(b)) return 21;
@@ -277,6 +287,8 @@ int main(int argc, char **argv)
   const gboolean export_file = !strcmp(argv[8], "export-file");
   const gboolean full = strncmp(argv[8], "export-", 7) != 0;
   const gboolean sample = !strcmp(argv[9], "sample");
+  const gboolean event_profile = gpu && sample && g_getenv("P859_EVENT_PROFILE");
+  const gboolean unprofiled = g_getenv("P859_UNPROFILED") != NULL;
 #ifdef P844_FLOAT_TERMINAL
   if(!sample && g_getenv("P844_STAGE_TRACE")) p844_trace_dir = argv[6];
   if(gpu && full)
@@ -296,6 +308,13 @@ int main(int argc, char **argv)
   };
   int n = g_strv_length(args);
   if(!gpu) args[n++] = "--disable-opencl";
+  if(event_profile)
+  {
+    args[n++] = "-d";
+    args[n++] = "perf";
+    args[n++] = "-d";
+    args[n++] = "opencl";
+  }
   if(dt_init(n, args, FALSE, FALSE, NULL)) return 3;
 #ifdef _WIN32
   AddVectoredExceptionHandler(1, report_access_violation);
@@ -374,7 +393,9 @@ int main(int argc, char **argv)
     printf("P844_BEGIN\t%d\n", i);
     fprintf(stderr, "P844_BEGIN\t%d\n", i);
     fflush(stdout);
-    darktable.unmuted = sample ? DT_DEBUG_PERF | DT_DEBUG_PIPE : DT_DEBUG_PIPE;
+    darktable.unmuted = unprofiled ? 0 : DT_DEBUG_PIPE;
+    if(sample && !unprofiled) darktable.unmuted |= DT_DEBUG_PERF;
+    if(event_profile) darktable.unmuted |= DT_DEBUG_OPENCL;
     const uint64_t hits = pipe.cache.hits, tests = pipe.cache.tests;
     const size_t bytes = (size_t)w * h * 4 * sizeof(float);
     const int halo = full && scale == 1.0f && (x || y) ? 32 : 0;

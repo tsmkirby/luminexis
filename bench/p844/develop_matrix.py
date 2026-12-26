@@ -119,6 +119,8 @@ def records(key, stdout):
 
 
 def execute(api, command, name, log, mode, monitor=None):
+    if mode == "sample" and hasattr(api, "before_sample"):
+        api.before_sample()
     fixed = os.environ.get("P845_FIXED_NATIVE")
     if fixed and (Path(command[0]) == api.DEVELOP_LX or (name == "base" and Path(command[0]).name == "develop.exe")):
         fixed = Path(fixed)
@@ -131,6 +133,8 @@ def execute(api, command, name, log, mode, monitor=None):
         environment["LX_QUIET_CRASH"] = "1"
     if profiling:
         environment.update(LX_PIPE_STAGE_MS="1", LX_PIPELINE_PROBE_GPU_TIMINGS="1", LX_PIPE_MEMORY="1")
+        if os.environ.get("P859_EVENT_PROFILE") == "1":
+            environment["LX_PIPELINE_PROBE_STAGE_TIMINGS"] = "1"
     measured_gpu = bool(fixed and mode == "sample" and "gpu" in command)
     if measured_gpu:
         log.write(f"{name} GPU clock before {gpu_clock()}\n")
@@ -165,7 +169,7 @@ def execute(api, command, name, log, mode, monitor=None):
         log.write(line + "\n")
     log.flush()
     if code:
-        raise RuntimeError(f"{name} exited {code}")
+        raise RuntimeError(f"{name} exited {code} (0x{code & 0xffffffff:08X})")
     return stdout, stderr, peaks
 
 
@@ -232,16 +236,30 @@ def distance(api, left, right, w, h, label, log, results, detail=False):
                                        label, log, "proof")
                 results[key] = (True, next(line for line in output.splitlines() if line.startswith("P844_RGB")))
                 return results[key]
-            except RuntimeError:
-                pass
-        result = subprocess.run(
-            [api.DEVELOP_DT, "--compare-perceptual", left, right, str(w * h), str(w)],
-            capture_output=True, text=True, errors="replace", env=api.environment(),
-            creationflags=api.NO_WINDOW, timeout=590,
-        )
+            except RuntimeError as error:
+                if not re.search(r" exited 1 \(0x00000001\)$", str(error)):
+                    raise
+        def compare(executable):
+            return subprocess.run(
+                [executable, "--compare-perceptual", left, right, str(w * h), str(w)],
+                capture_output=True, text=True, errors="replace", env=api.environment(),
+                creationflags=api.NO_WINDOW, timeout=590)
+
+        executable = getattr(api, "PERCEPTUAL_PROOF", api.DEVELOP_DT)
+        result = compare(executable)
+        proof = ("parallel comparison", label)
+        if executable != api.DEVELOP_DT and proof not in results and result.returncode in (0, 22):
+            reference = compare(api.DEVELOP_DT)
+            if reference.returncode not in (0, 22):
+                raise RuntimeError(f"{label} serial comparator exited {reference.returncode} "
+                                   f"(0x{reference.returncode & 0xffffffff:08X})")
+            if (reference.returncode, reference.stdout) != (result.returncode, result.stdout):
+                raise RuntimeError(f"{label}: parallel and serial perceptual comparators differ")
+            results[proof] = True
+            log.write(f"{label}: parallel and serial perceptual comparators agree\n")
         log.write(f"{label}\n{result.stdout}{result.stderr}")
         if result.returncode not in (0, 22):
-            raise RuntimeError(f"{label} comparator exited {result.returncode}")
+            raise RuntimeError(f"{label} comparator exited {result.returncode} (0x{result.returncode & 0xffffffff:08X})")
         results[key] = (result.returncode == 0, " ".join(result.stdout.splitlines()))
     return results[key]
 
@@ -293,7 +311,7 @@ def validate_pair(dt, lx, backend, expected, api):
 
 
 def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps, reference, distances,
-           memory=False, base_binary=None, saved=None):
+           memory=False, base_binary=None, saved=None, strict=False, diagnostic_mismatch=False, edit_step=None):
     commands = commands_for(api, photo, directory, case, backend, bounds, mode)
     if base_binary is not None:
         commands["base"] = [base_binary, *commands["lx"][1:]]
@@ -319,12 +337,16 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
                 for step in range(len(steps)):
                     shutil.copyfile(directory / f"{engine}-{step}.f32",
                                     directory / f"anchor-{engine}-{step}.f32")
+        except MachineBusy:
+            raise
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             errors.append(str(exc))
     if errors:
         raise RuntimeError(", ".join(errors))
     dt, lx = (outcomes[engine][0] for engine in ("dt", "lx"))
     validate_pair(dt, lx, backend, len(steps), api)
+    if strict and backend == "gpu" and not records("P844_ADAPTER", lx)[0][0].endswith(" Vulkan"):
+        raise RuntimeError("the requested native Vulkan device is not active")
     if base_binary is not None:
         validate_pair(dt, outcomes["base"][0], backend, len(steps), api)
     if reference is not None and records("P844_RAW", lx) != records("P844_RAW", reference):
@@ -357,7 +379,9 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
                 notes.append(f"Vulkan vs CPU: {lx_extent}. OpenCL vs CPU: {dt_extent}. OpenCL vs Vulkan: {cross_extent}.")
                 if not lx_ok:
                     errors.append("native GPU export departs from the matching CPU reference")
-                if not cross_ok:
+                if not cross_ok and strict:
+                    errors.append("OpenCL and Vulkan export pictures differ")
+                elif not cross_ok:
                     notes.append("OpenCL output caveat authorized for export.")
             else:
                 if int(x) or int(y):
@@ -368,6 +392,8 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
                         if not match:
                             errors.append(f"step {step} {label} departs from CPU full crop: {extent}")
                 ok, extent = distance(api, a, b, w, h, f"paired step {step}", log, distances)
+                if strict:
+                    notes.append(f"Step {step}: {extent}")
                 if not ok:
                     errors.append(f"step {step} paired picture differs: {extent}")
         finally:
@@ -376,8 +402,9 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
             base.unlink(missing_ok=True)
     if os.environ.get("P844_STAGE_TRACE") and mode == "proof":
         trace_compare(api, directory, dt, lx, log)
-    if errors:
+    if errors and not diagnostic_mismatch:
         raise RuntimeError("\n".join(errors))
+    notes.extend(errors)
     totals, peaks = {}, {}
     if mode == "sample":
         for engine, (stdout, _, peak) in outcomes.items():
@@ -387,7 +414,8 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
             if len(clocks) != len(steps) or any(int(value) <= 0 for _, value in clocks):
                 raise RuntimeError(f"{engine} missing positive render clock")
             values = [int(value) for _, value in clocks]
-            totals[engine] = statistics.median(values[1:]) if case in EDITS else values[-1]
+            totals[engine] = (values[edit_step] if edit_step is not None
+                              else statistics.median(values[1:]) if case in EDITS else values[-1])
             log.write(f"{engine} measured steps ns {values} selected {totals[engine]}\n")
             if memory:
                 peaks[engine] = peak

@@ -124,7 +124,7 @@ def environment():
     return env
 
 
-def build():
+def build(c_only=False, develop_only=False, cpu_module_probe=False, parallel_compare=False):
     sys.dont_write_bytecode = True
     from build_float_pipe import build_float_pipe
 
@@ -143,17 +143,22 @@ def build():
             headers = [S4 / "build/bin", src, src / "external/LuaAutoC",
                        src / "external/whereami/src", src / "external/OpenCL",
                        src / "external", UCRT.parent / "include/GraphicsMagick"]
+            if not develop_only:
+                run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
+                     "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
+                     "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
+                     HERE / "dt_demosaic.c", S4 / "install/bin/libdarktable.dll", *libs,
+                     "-o", ORACLE], env=gcc_env)
+            shadow = build_float_pipe(run, S4, Path(tmp), gcc_env, cpu_module_probe)
+            comparison = ["-DP859_PARALLEL_COMPARE"] if parallel_compare else []
             run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
                  "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
                  "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
-                 HERE / "dt_demosaic.c", S4 / "install/bin/libdarktable.dll", *libs,
-                 "-o", ORACLE], env=gcc_env)
-            shadow = build_float_pipe(run, S4, Path(tmp), gcc_env)
-            run([UCRT / "gcc.exe", "-DHAVE_CONFIG_H", "-DHAVE_OPENCL", "-DUSE_LUA",
-                 "-D_USE_MATH_DEFINES", "-D__USE_MINGW_ANSI_STDIO=1", "-std=gnu99", "-O2",
-                 "-fopenmp", *[f"-I{path.as_posix()}" for path in headers], *flags,
-                 "-DP844_FLOAT_TERMINAL", HERE / "dt_develop.c", shadow, S4 / "install/bin/libdarktable.dll", *libs, "-ltiff", "-llcms2",
+                 "-DP844_FLOAT_TERMINAL", *comparison, HERE / "dt_develop.c", shadow,
+                 S4 / "install/bin/libdarktable.dll", *libs, "-ltiff", "-llcms2",
                  "-o", DEVELOP_DT], env=gcc_env)
+        if c_only or develop_only:
+            return
         run(["cargo", "build", "--offline", "--locked", "--release", "--manifest-path", HERE / "Cargo.toml"],
             env=env, cwd=ROOT)
         run(["cargo", "build", "--offline", "--locked", "--release",
@@ -168,7 +173,7 @@ def record(tag, output):
     return lines[0].split("\t")[1:]
 
 
-def run_pair(folder, photo, fixture, label, order, mode, log, backend="cpu"):
+def run_pair(folder, photo, fixture, label, order, mode, log, backend="cpu", before_sample=None):
     output = {engine: folder / f"{engine}.f32" for engine in order}
     config, cache = folder / "config", folder / "cache"
     config.mkdir(exist_ok=True)
@@ -196,7 +201,11 @@ def run_pair(folder, photo, fixture, label, order, mode, log, backend="cpu"):
         result.check_returncode()
         return result.stdout
 
-    values = {engine: execute(args[engine], engine) for engine in order}
+    values = {}
+    for engine in order:
+        if mode == "sample" and before_sample is not None:
+            before_sample()
+        values[engine] = execute(args[engine], engine)
     dt = record("P844", values["dt"])
     lx = record("P844", values["lx"])
     if dt != lx or len(dt) != 9 or dt[:1] != ["demosaic"] or dt[2:4] != [backend, "32"]:

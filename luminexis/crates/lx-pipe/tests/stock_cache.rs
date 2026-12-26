@@ -140,3 +140,32 @@ fn edits_after_exposure_match_uncached_without_a_colorin_checkpoint() {
     }
     assert_eq!(before, hash_file(path), "source RAW changed");
 }
+
+/// Detail windows reuse the whole-sensor highlight colour of an X-Trans photo.
+#[test]
+fn xtrans_windows_keep_the_highlight_colour_of_the_current_edit_only() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF");
+    let before = hash_file(&path);
+    let source = raw_input::open(&path, 1).expect("open X-T5");
+    let mut history = source.history(Default::default()).expect("history");
+    let fit = Some([1169, 782]);
+    let rect = [512, 512, 384, 384];
+    let mut cache = StockCache::default();
+    let clip = history.get_param("highlights", "clip").expect("clip");
+    let red = history.get_param("temperature", "red").expect("red");
+    // A lower threshold guarantees clipped pixels inside the window.
+    let edits = [("highlights", "clip", clip), ("highlights", "clip", 0.05), ("temperature", "red", red * 1.2)];
+    let mut previous = Vec::new();
+    for (module, name, value) in edits {
+        history.set_param(module, name, value).expect("edit");
+        let cold = bits(&StockCache::default().render_window(&source, &history, rect).expect("cold window"));
+        // A stale entry of the edit before must not be used.
+        assert_eq!(cold, bits(&cache.render_window(&source, &history, rect).expect("window after edit")));
+        render_stock_cached(&mut cache, &source, &history, fit).expect("Fit");
+        assert_eq!(cold, bits(&cache.render_window(&source, &history, rect).expect("warm window")));
+        assert_ne!(previous, cold, "{module} {name} must change the window");
+        previous = cold;
+    }
+    assert_eq!(before, hash_file(&path), "source RAW changed");
+}

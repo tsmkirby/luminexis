@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use lx_history::{History, Instance};
 use lx_op_demosaic_rcd as demosaic;
+use lx_op_highlights::opposed::OpposedCache;
 use lx_op_finalscale::{self as scale, Interpolator, Sampling};
 
 use crate::raw_input::RawSource;
@@ -62,6 +63,7 @@ pub fn camera_rgb_stages(
         output,
         false,
         1,
+        &mut OpposedCache::cold(),
         interpolation,
         observe_highlights,
         |roi, pixels| observe_unscaled(roi, pixels),
@@ -96,6 +98,7 @@ pub(super) fn camera_rgb_roi(
     roi_out: demosaic::Roi,
     detail_window: bool,
     reference_workers: usize,
+    opposed: &mut OpposedCache,
     interpolation: Interpolator,
     mut observe_highlights: impl FnMut(&RawPrefix),
     observe_unscaled: impl FnOnce(&demosaic::Roi, &Arc<Vec<f32>>),
@@ -170,7 +173,7 @@ pub(super) fn camera_rgb_roi(
         }
     }
     let size_in = [roi_in.width as u32, roi_in.height as u32];
-    if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers)? {
+    if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers, opposed)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());

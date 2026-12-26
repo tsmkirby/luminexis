@@ -500,6 +500,12 @@ fn markesteijn<const PASSES: usize>(
     render_tiles::<PASSES>(out, input, width, height, pattern, PASSES == 1);
 }
 
+type Scratch = (Vec<Vec<[f32; 3]>>, Vec<f32>, Vec<f32>, Vec<Vec<f32>>, Vec<f32>, Vec<Vec<u8>>);
+
+/// One-pass scratch of the last render, 1.2 MB per worker. A Loupe has about
+/// one tile per worker, so mapping fresh pages took as long as the tiles.
+static SPARE: std::sync::Mutex<Vec<Scratch>> = std::sync::Mutex::new(Vec::new());
+
 fn render_tiles<const PASSES: usize>(
     out: &mut [f32], input: &[f32], width: usize, height: usize, pattern: &XTrans,
     detail_jobs: bool,
@@ -540,7 +546,11 @@ fn render_tiles<const PASSES: usize>(
     }
     // Rayon may give one worker several batches. Return scratch between
     // batches, with no lock held during allocation or pixel processing.
-    let pool = std::sync::Mutex::new(Vec::new());
+    let pool = std::sync::Mutex::new(if PASSES == 1 {
+        std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        Vec::new()
+    });
     lx_par::par_bands_mut(&mut jobs, 1, 1, |_, jobs| {
         let spare = pool.lock().unwrap().pop();
         let (mut rgb, mut gmin, mut gmax, mut drv, mut limits, mut homo) =
@@ -697,7 +707,11 @@ fn render_tiles<const PASSES: usize>(
     });
     let job_count = jobs.len();
     drop(jobs);
-    let buffers = pool.into_inner().unwrap().len();
+    let scratch = pool.into_inner().unwrap();
+    let buffers = scratch.len();
+    if PASSES == 1 {
+        *SPARE.lock().unwrap_or_else(|e| e.into_inner()) = scratch;
+    }
     let border_start = started.map(|_| std::time::Instant::now());
     linear_border(out, input, w, h, pattern, pad_tile);
     if let (Some(start), Some(border)) = (started, border_start) {

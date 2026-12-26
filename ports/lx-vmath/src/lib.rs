@@ -20,6 +20,30 @@ pub mod lanes;
 #[doc(hidden)]
 pub mod testing;
 
+/// Copy past the processor's caches. For results larger than the caches: a plain
+/// store reads every line of the destination before it writes it.
+pub fn stream_copy(src: &[f32], dst: &mut [f32]) {
+    assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: `align_to_mut` gives four-lane blocks at the alignment the store needs,
+        // and `head + i * 4 + 4` stays inside `src`, which is as long as `dst`. SSE is part of x86-64.
+        unsafe {
+            let (first, blocks, last) = dst.align_to_mut::<__m128>();
+            let (head, tail) = (first.len(), src.len() - last.len());
+            first.copy_from_slice(&src[..head]);
+            last.copy_from_slice(&src[tail..]);
+            for (i, block) in blocks.iter_mut().enumerate() {
+                _mm_stream_ps((block as *mut __m128).cast(), _mm_loadu_ps(src.as_ptr().add(head + i * 4)));
+            }
+            _mm_sfence();
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dst.copy_from_slice(src);
+}
+
 /// Whether [`avx2`] may be called and reproduces this machine's C runtime.
 #[inline]
 pub fn available() -> bool {

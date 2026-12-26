@@ -704,8 +704,21 @@ pub fn process(piece: &Piece, input: &[f32], output: &mut [f32], channels: usize
             let t = transpose_3xsse(&piece.cmatrix);
             let m = [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]];
             let curves = branch == Branch::MatrixAndCurves;
+            // darktable writes this stage with non-temporal stores. They only pay off
+            // when the picture does not fit the processor's caches.
+            const STRIP: usize = 1024 * 4;
+            let stream = need_out * 4 > 64 << 20;
             lx_par::par_bands_mut(&mut output[..need_out], 4, 1024, |i0, band| {
-                render(piece, &m, curves, &input[i0 * 4..][..band.len()], band);
+                let src = &input[i0 * 4..][..band.len()];
+                if !stream {
+                    return render(piece, &m, curves, src, band);
+                }
+                let mut strip = [0.0; STRIP];
+                for (src, dst) in src.chunks(STRIP).zip(band.chunks_mut(STRIP)) {
+                    let strip = &mut strip[..src.len()];
+                    render(piece, &m, curves, src, strip);
+                    lx_vmath::stream_copy(strip, dst);
+                }
             });
         }
     }

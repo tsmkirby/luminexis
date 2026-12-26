@@ -99,3 +99,21 @@ fn a_full_resolution_shape_is_thread_invariant() {
     );
     std::env::set_var("LX_THREADS", "1");
 }
+
+/// A large picture takes the streamed route. Its pixels match the plain route's.
+#[test]
+fn a_large_picture_matches_its_strips() {
+    let n = 5 * 1024 * 1024 + 3;
+    let input: Vec<f32> = (0..n * 4).map(|i| ((i * 37) % 1009) as f32 / 10.0 - 20.0).collect();
+    for profile in [ProfileType::Srgb, ProfileType::LinRec2020] {
+        let piece = commit(profile, lx_op_colorout::Intent::Perceptual).unwrap();
+        let mut whole = vec![7.0f32; n * 4 + 1];
+        let mut parts = vec![7.0f32; n * 4 + 1];
+        // Offset by one float, so the destination is not aligned either.
+        process(&piece, &input, &mut whole[1..], 4, n).unwrap();
+        for (src, dst) in input.chunks(4096).zip(parts[1..].chunks_mut(4096)) {
+            process(&piece, src, dst, 4, src.len() / 4).unwrap();
+        }
+        assert!(whole.iter().zip(&parts).all(|(a, b)| a.to_bits() == b.to_bits()), "{profile:?}");
+    }
+}

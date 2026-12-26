@@ -6,6 +6,7 @@ use std::sync::Arc;
 use lx_core::ImageF32;
 use lx_history::History;
 use lx_op_demosaic_rcd::Roi;
+use lx_op_highlights::opposed::OpposedCache;
 
 use super::hash::{cache_hash, through_camera, through_crop};
 use super::{CameraRgb, FrameDimensions, RawPrefix};
@@ -30,6 +31,8 @@ pub struct StockCache {
     camera: Option<(u64, Arc<CameraRgb>)>,
     // One unscaled Bayer checkpoint, shared with the Fit resampler.
     pub(super) sensor: Option<(u64, CameraRgb)>,
+    // Whole-sensor highlight colour, which every detail window needs.
+    opposed: Option<(u64, usize, OpposedCache)>,
     pub(super) window: Option<[u32; 4]>,
     colorin: Option<StageFrame>,
     stages: HashMap<u64, StageFrame>,
@@ -57,6 +60,7 @@ impl StockCache {
         let mut local = Self {
             source_id: self.source_id,
             raw: self.raw.clone(), sensor: self.sensor.clone(), window: Some(rect),
+            opposed: self.opposed.clone(),
             ..Default::default()
         };
         super::render_stock_cached_shared(&mut local, source, history, None)
@@ -73,6 +77,19 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+    }
+
+    /// Highlight colour of this source under the RAW settings in `key`. The
+    /// reduction order, hence the last bits, also depends on `workers`.
+    pub(super) fn opposed(&self, key: u64, workers: usize) -> OpposedCache {
+        match &self.opposed {
+            Some((k, n, kept)) if (*k, *n) == (key, workers) => kept.clone(),
+            _ => OpposedCache::cold(),
+        }
+    }
+
+    pub(super) fn store_opposed(&mut self, key: u64, workers: usize, kept: OpposedCache) {
+        self.opposed = Some((key, workers, kept));
     }
 
     pub(super) fn sensor_window(&self, key: u64, roi: Roi, full: [u32; 2]) -> Option<CameraRgb> {

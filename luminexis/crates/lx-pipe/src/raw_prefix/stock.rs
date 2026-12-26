@@ -450,10 +450,15 @@ fn render(
                 sensor
             } else {
                 let mut sensor = None;
+                let mut opposed = cache.as_deref().map_or_else(
+                    lx_op_highlights::opposed::OpposedCache::cold,
+                    |cache| cache.opposed(key, reference_workers),
+                );
                 let camera = camera_rgb_roi(
                     source, history,
                     Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
-                    requested, window.is_some(), reference_workers, lx_op_finalscale::Interpolator::FRESH_CONFIG,
+                    requested, window.is_some(), reference_workers, &mut opposed,
+                    lx_op_finalscale::Interpolator::FRESH_CONFIG,
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
                         if cache.is_some() && fit.is_some() && roi.x == 0 && roi.y == 0
@@ -465,6 +470,7 @@ fn render(
                     },
                 )?;
                 if let Some(cache) = cache.as_deref_mut() {
+                    cache.store_opposed(key, reference_workers, opposed);
                     if let Some((roi, pixels)) = sensor {
                         cache.sensor = Some((key, CameraRgb {
                             roi, pixels, processed_maximum: camera.processed_maximum,

@@ -328,8 +328,28 @@ pub fn process_opposed_reference(
     workers: usize,
     cube_root: impl Fn(f32) -> f32 + Sync,
 ) -> Result<(), Error> {
+    process_opposed_reference_cached(
+        ctx, &mut OpposedCache::cold(), roi_in, input, roi_out, output, clipval, workers, cube_root,
+    )
+}
+
+/// As [`process_opposed_reference`], keeping the whole-sensor estimate in
+/// `cache` as opposed.c keeps `img_oppchroma`. The caller must pass a cold
+/// cache whenever the input samples, the context or `workers` differ.
+#[allow(clippy::too_many_arguments)]
+pub fn process_opposed_reference_cached(
+    ctx: &Ctx,
+    cache: &mut OpposedCache,
+    roi_in: &Roi,
+    input: &[f32],
+    roi_out: &Roi,
+    output: &mut [f32],
+    clipval: f32,
+    workers: usize,
+    cube_root: impl Fn(f32) -> f32 + Sync,
+) -> Result<(), Error> {
     process_mosaic::<true>(
-        ctx, &mut OpposedCache::cold(), roi_in, input, roi_out, output, false, true, clipval,
+        ctx, cache, roi_in, input, roi_out, output, false, true, clipval,
         workers.max(1), cube_root,
     ).map(|_| ())
 }
@@ -379,7 +399,7 @@ fn process_mosaic<const STRICT: bool>(
                 chrominance[c] = if acc.cnts[c] > 100.0 { acc.sums[c] / acc.cnts[c] } else { 0.0 };
             }
         }
-        if ctx.full_pipe {
+        if ctx.full_pipe || STRICT {
             cache.chroma = chrominance;
             cache.hash = plan.hash;
             cache.clipped = anyclipped;

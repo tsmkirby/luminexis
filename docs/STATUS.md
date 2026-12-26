@@ -73,27 +73,43 @@ CPU ports at parity preserve their output bits across worker counts.
   each worker reuses scratch memory across tile rows. As with highlight segmentation, the port will follow darktable's
   single-thread result.
 
-## Develop: speed and memory against darktable (25 December 2026)
+## Develop: speed and memory against darktable (26 December 2026)
 
-**Matched render times**, darktable 5.6.2 → LUMINEXIS, milliseconds, median of seven runs in turn, 32 threads, i9-13900K and RTX 4090,
-1080p window. Both programs do the same work on the same settings, and each row first proves that the pictures agree (P8-44). The time is the
-render, without painting the window or writing a file. darktable's GPU column is OpenCL, ours Vulkan.
+**Matched render times** (P8-59, 26 December), darktable 5.6.2 → LUMINEXIS, milliseconds, median of seven runs in turn, 32 threads, i9-13900K and
+RTX 4090. Both programs do the same work on the same settings, and each row first proves that the pictures agree. The time is the render,
+without painting the window or writing a file. darktable's GPU column is OpenCL, ours Vulkan. LUMINEXIS is faster in all 80 rows with a verdict.
+
+1080p window:
 
 | | D750 CPU | D750 GPU | D850 CPU | D850 GPU | X-T5 CPU | X-T5 GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| First Fit | 184 → 118 | 98 → 55 | 265 → 160 | 161 → 103 | 308 → 284 | 239 → 141 |
-| Exposure | 35 → 15 | 23 → 5 | 35 → 16 | 21 → 6 | 34 → 17 | 20 → 5 |
-| Contrast | 28 → 8 | 16 → 5 | 28 → 8 | 15 → 6 | 28 → 8 | 15 → 6 |
-| Saturation | 28 → 8 | 16 → 5 | 28 → 8 | 15 → 6 | 27 → 9 | 15 → 6 |
-| Highlights | 14 → 5 | 98 → 5 | 12 → 5 | 158 → 6 | 11 → 6 | 236 → 6 |
-| First 100 % view | 41 → 23 | 42 → 13 | 43 → 23 | 58 → 18 | **46 → 48** | no fair row |
-| Pan at 100 % | 42 → 22 | 43 → 8 | 43 → 22 | 57 → 9 | **45 → 47** | no fair row |
-| Loupe | 15 → 9 | 33 → 8 | 14 → 9 | 48 → 11 | **15 → 23** | no fair row |
-| Full-size export | 850 → 362 | 309 → 207 | 1565 → 634 | 529 → 391 | 1388 → 676 | 558 → 369 |
-| Peak private memory, export (GB) | 0.9 → 0.8 | **2.7 → 3.3** | 1.6 → 1.5 | **4.4 → 5.2** | 1.5 → 1.3 | 6.7 → 5.3 |
+| First Fit | 169 → 105 | 104 → 57 | 269 → 154 | 166 → 108 | 320 → 275 | 247 → 148 |
+| Exposure | 35 → 8.4 | 23 → 6.2 | 36 → 8.7 | 22 → 6.2 | 35 → 8.9 | 22 → 6.2 |
+| Contrast | 28 → 6.3 | 17 → 5.7 | 28 → 6.6 | 16 → 6.1 | 28 → 7.1 | 16 → 6.0 |
+| Saturation | 28 → 6.3 | 17 → 6.2 | 28 → 6.6 | 16 → 5.9 | 29 → 7.1 | 16 → 5.6 |
+| Highlights | 12 → 4.2 | 101 → 6.4 | 12 → 4.2 | 162 → 6.1 | 12 → 4.7 | 242 → 6.2 |
+| First 100 % view | 43 → 12 | 45 → 14 | 43 → 12 | 60 → 19 | 47 → 22 | no fair row |
+| Pan at 100 % | 43 → 12 | 45 → 9.3 | 42 → 12 | 60 → 8.8 | 49 → 21 | no fair row |
+| Loupe | 14 → 3.6 | 35 → 8.1 | 15 → 4.1 | 51 → 11 | 15 → 7.0 | no fair row |
+| Full-size export, no file | 837 → 287 | no fair row | 1565 → 515 | no fair row | 1445 → 548 | no fair row |
 
-Bold: LUMINEXIS is behind. "No fair row": darktable's OpenCL picture departs from its own CPU picture there. The game client of the
-owner was open (up to 10 % background load, logged per row). darktable does not reuse its cache for the Highlights edit on OpenCL.
+4K window:
+
+| | D750 CPU | D750 GPU | D850 CPU | D850 GPU | X-T5 CPU | X-T5 GPU |
+|---|---:|---:|---:|---:|---:|---:|
+| First Fit | 302 → 136 | no fair row | 381 → 185 | 207 → 142 | 444 → 305 | no fair row |
+| Exposure | 174 → 39 | no fair row | 176 → 41 | 82 → 25 | 176 → 41 | no fair row |
+| Contrast | 142 → 31 | no fair row | 142 → 33 | 65 → 24 | 142 → 34 | no fair row |
+| Saturation | 141 → 32 | no fair row | 143 → 34 | 64 → 24 | 143 → 33 | no fair row |
+| Highlights | 53 → 21 | no fair row | 52 → 21 | 213 → 27 | 52 → 21 | no fair row |
+| First 100 % view | 145 → 41 | no fair row | 146 → 42 | 90 → 41 | 155 → 66 | no fair row |
+| Pan at 100 % | 147 → 41 | no fair row | 142 → 44 | 91 → 27 | 152 → 67 | no fair row |
+| Loupe | 22 → 4.5 | no fair row | 22 → 4.4 | 51 → 13 | 23 → 7.4 | no fair row |
+
+"No fair row": darktable's OpenCL picture and ours differ by more than the limit there (for the D750 at 4K, in one pixel near the edge).
+CPU peak memory is below darktable's for first Fit and export on all three cameras. Modules measured alone on the CPU: rawprepare,
+white balance, sigmoid and Bayer demosaic are faster; exposure, colorout and X-Trans demosaic are level. The others are not measured
+alone yet ([P8-59](tasks/P8-59-result.md)).
 
 **In the app, from input to the painted frame**, offscreen, before → now, median of five fresh runs:
 
@@ -157,8 +173,9 @@ CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU r
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
 **Open gaps, being worked on before any new module:**
-- X-T5 on the CPU: the Loupe was 8 ms slower than darktable, 100 % view and pan about 2 ms (X-Trans demosaic alone 151 against 138 ms). P8-53 changed this code; it has not been measured against darktable again.
-- The matched table at 4K, and X-T5 in the app, are not measured yet.
+- Graphics memory for the first Fit is above darktable's on the D750 (1.8 against 1.2 GB) and D850 (2.9 against 2.4 GB); on the X-T5 it is below (2.8 against 5.0 GB).
+- 22 GPU rows have no fair comparison yet (full-size exports, X-T5 detail views, D750 and X-T5 at 4K). Most modules, and all GPU modules, are not measured alone. JPEG export with the file is not compared either.
+- X-T5 in the app is not measured yet.
 - A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).
 - A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.

@@ -14,7 +14,7 @@ use std::arch::x86_64::*;
 type V = [F; 3];
 
 #[inline(always)]
-fn clipneg(v: V) -> V { v.map(|v| max(v, f(0.0))) }
+fn clipneg(v: V) -> V { each3!(v in v => max(v, f(0.0))) }
 /// `scalar_product` with one constant side.
 #[inline(always)]
 fn dot(a: V, b: Pix) -> F { (a[0] * b[0] + a[2] * b[2]) + a[1] * b[1] }
@@ -25,7 +25,7 @@ fn lms_to_yrg(lms: V) -> V {
     let a = lms[0] + lms[1] + lms[2];
     let none = a.eq(f(0.0));
     let reciprocal = pick(none, f(0.0), 1.0 / a);
-    let rgb = apply(&LMS_TO_FILMLIGHT_RGB_TRANS, lms.map(|v| pick(none, f(0.0), v * reciprocal)));
+    let rgb = apply(&LMS_TO_FILMLIGHT_RGB_TRANS, each3!(v in lms => pick(none, f(0.0), v * reciprocal)));
     [y, rgb[0], rgb[1]]
 }
 
@@ -34,7 +34,7 @@ fn yrg_to_lms([y, r, g]: V) -> V {
     let lms = apply(&FILMLIGHT_RGB_TO_LMS_TRANS, [r, g, 1.0 - (r + g)]);
     let denom = 0.68990272 * lms[0] + 0.34832189 * lms[1];
     let a = pick(denom.eq(f(0.0)), f(0.0), y / denom);
-    lms.map(|v| v * a)
+    each3!(v in lms => v * a)
 }
 
 #[inline(always)]
@@ -190,13 +190,12 @@ fn jch_to_xyz(jch: V, l_white: f32) -> V {
     let star = [-5.037522385190711 * u - 2.504856328185843 * v, 4.760029407436461 * u + 2.874012963239247 * v];
     let uv = |c: usize| -UV_HALF[c] * star[c] / (star[c].abs() - UV_FACTORS[c]);
     let (u, v) = (uv(0), uv(1));
-    let row = |c: usize| XY_U[c] * u + XY_V[c] * v + XY_OFFSETS[c];
-    let xyd = [row(0), row(1), row(2)];
+    let xyd = each3!(c => XY_U[c] * u + XY_V[c] * v + XY_OFFSETS[c]);
     let div = away_from_zero(xyd[2]);
     let (x, y, xy_sum) = (xyd[0] / div, xyd[1] / div, (xyd[0] + xyd[1]) / div);
     let light = (1.12426773749357 * l_star / (UCS_L_STAR_RANGE - l_star)).powf(1.5831518565279648);
     let bad = y.eq(f(0.0));
-    [light * x / y, light, light * (1.0 - xy_sum) / y].map(|v| pick(bad, f(0.0), v))
+    each3!(v in [light * x / y, light, light * (1.0 - xy_sum) / y] => pick(bad, f(0.0), v))
 }
 
 /// The darktable UCS half of `pixel_perceptual`.
