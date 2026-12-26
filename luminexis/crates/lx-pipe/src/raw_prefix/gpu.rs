@@ -1469,7 +1469,10 @@ fn bayer_lab_band_reclaims_scratch_and_matches_the_copy_path_bit_for_bit() {
     };
     let (baseline, baseline_bytes) = render(false);
     let (actual, actual_bytes) = render(true);
-    assert!(actual_bytes < baseline_bytes, "{actual_bytes} >= {baseline_bytes}");
+    // P8-65: both routes hold less than the export route alone did before.
+    let plane = 512 * 1056 * 16;
+    assert!(actual_bytes <= baseline_bytes, "{actual_bytes} > {baseline_bytes}");
+    assert!(baseline_bytes + plane <= 151_351_296, "{baseline_bytes}");
     assert_eq!(actual.len(), baseline.len());
     assert!(actual.iter().zip(&baseline).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
@@ -1485,8 +1488,9 @@ fn one_shot_sharpened_bands_hold_less_and_keep_every_bit() {
         scale: NativeGpuDisplay::PHOTO_SCALE,
         ..Default::default()
     };
-    for name in ["corpus/d750.nef",
-        "fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF"]
+    // The last number is what the first export band held before P8-65.
+    for (name, before) in [("corpus/d750.nef", 676_356_096),
+        ("fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF", 901_146_624)]
     {
         let source = crate::raw_input::open(&corpus.join(name), lx_par::threads()).expect("open RAW");
         let history = source.history(Default::default()).expect("history");
@@ -1516,10 +1520,11 @@ fn one_shot_sharpened_bands_hold_less_and_keep_every_bit() {
         };
         let (develop, develop_held) = render(false);
         let (export, export_held) = render(true);
-        // Besides the sensor scratch: the Lab input, the scaled copy, the camera
-        // picture and the base curve output share planes with other stages.
+        // Develop bands hand their planes on as exports do.
         let plane = u64::from(w / 16 * 16) * u64::from(height) * 16;
-        assert!(export_held[0] + 3 * plane <= develop_held[0], "{name}: {export_held:?} against {develop_held:?}");
+        assert!(export_held.iter().zip(&develop_held).all(|(export, develop)| export <= develop),
+            "{name}: {export_held:?} against {develop_held:?}");
+        assert!(develop_held[0] + plane <= before, "{name}: {develop_held:?}");
         assert_eq!(export.len(), develop.len());
         assert!(export.iter().zip(&develop).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}");
 

@@ -431,6 +431,10 @@ fn upsert_photo(db: &Connection, root: i64, f: &FileRecord, read_sidecar: bool) 
     }
     Ok(id)
 }
+/// A photo is worth more than its ratings: it is added without them.
+fn xmp_issue(path: &Path, error: &impl std::fmt::Display) -> String {
+    format!("{}: added without its XMP, which cannot be read: {error}", path.display())
+}
 pub fn hash_file(path: &Path) -> Result<blake3::Hash> {
     // Large blocks let the hash use every vector lane.
     import::stream(path, io::sink(), || Ok(()))
@@ -451,7 +455,8 @@ pub struct ScanReport {
     pub moved: usize,
     pub unchanged: usize,
     pub cancelled: bool,
-    /// Photos left out because their metadata cannot be read, with the reason.
+    /// Photos left out because their metadata cannot be read, and photos added
+    /// without their damaged XMP, with the reason.
     pub issues: Vec<String>,
 }
 impl Catalogue {
@@ -542,10 +547,14 @@ impl Catalogue {
                 };
                 // Embedded XMP counts for new photos without a sidecar. Its
                 // error matters only if the photo turns out not to have moved.
-                let xmp = if item.modified || ImportedXmp::sidecar(&item.path)?.is_some() {
+                let xmp = if item.modified {
                     Ok(None)
                 } else {
-                    reader.xmp_in(&item.path, &content)
+                    match ImportedXmp::sidecar(&item.path) {
+                        Ok(None) => reader.xmp_in(&item.path, &content),
+                        Ok(Some(_)) => Ok(None),
+                        Err(error) => Err(error),
+                    }
                 };
                 let after = fs::metadata(&item.path)?;
                 if i64::try_from(after.len())? != item.size || stamp(&after)? != item.mtime_ns {
@@ -598,10 +607,12 @@ impl Catalogue {
             } else {
                 report.added += 1;
             }
-            let id = upsert(&tx, rid, &record)?;
+            let id = upsert_photo(&tx, rid, &record, xmp.is_ok())?;
             if matches.len() != 1 {
-                if let Some(xmp) = xmp? {
-                    xmp.apply(&tx, id)?;
+                match xmp {
+                    Ok(Some(xmp)) => xmp.apply(&tx, id)?,
+                    Ok(None) => {}
+                    Err(error) => report.issues.push(xmp_issue(&record.path, &error)),
                 }
             }
         }

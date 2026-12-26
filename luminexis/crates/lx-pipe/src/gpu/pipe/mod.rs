@@ -656,6 +656,10 @@ impl GpuPipe {
         if self.images.is_none() {
             return Err(GpuError::Message("upload a working image before running".into()));
         }
+        if self.native_running {
+            // Exposure has read the camera picture. Colorin takes its plane.
+            self.recycle_images_plane(|images| &mut images.source);
+        }
         self.prepare_raw_graph()?;
         let stages = self.plan.take();
         if stages.is_empty() {
@@ -714,15 +718,20 @@ impl GpuPipe {
             // five full planes and then poll the device.
             // A colour edit does not list sharpen. Replay it so colorequal still
             // reads the sharpened image, and keep it out of the reported timestamps.
+            // A native frame that resumes here has its sharpened image in the
+            // exposure buffer already, copied back from the pre-tail checkpoint.
             let mut head = work[..at].to_vec();
-            if !head.contains(&Stage::Sharpen) {
-                head.insert(0, Stage::Sharpen);
+            let resumed = self.native_running && head.is_empty();
+            if !resumed {
+                if !head.contains(&Stage::Sharpen) {
+                    head.insert(0, Stage::Sharpen);
+                }
+                self.prepare_history_sharpen()?;
+                crate::cancel::check_gpu()?;
+                let (part, gpu) = self.submit(&head, &stages)?;
+                wall += part;
+                stage_gpu.extend(gpu);
             }
-            self.prepare_history_sharpen()?;
-            crate::cancel::check_gpu()?;
-            let (part, gpu) = self.submit(&head, &stages)?;
-            wall += part;
-            stage_gpu.extend(gpu);
             self.finish_cmte();
             if let Some(working) = self.colorin_output() {
                 self.trace_native_stage("lab-to-working", &working, [self.width, self.height, self.stride, 4])?;
@@ -730,13 +739,17 @@ impl GpuPipe {
             if let Some(mixed) = &self.images.as_ref().expect("native frame").channelmix {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
-            self.fold_sharpen_into_exposure();
-            if self.one_shot_band {
-                // No later stage of this band, and no later edit, reads the
-                // camera picture. Its plane becomes one of the tail buffers.
-                self.recycle_images_plane(|images| &mut images.source);
+            if !resumed {
+                self.fold_sharpen_into_exposure();
             }
-            if self.native_running && !self.transient_frame {
+            if self.native_running {
+                // Edits resume from the colour-in prefix or the pre-tail
+                // checkpoint. Nothing reads these again, so the tail and the
+                // Lab stages take over their planes.
+                self.recycle_images_plane(|images| &mut images.channelmix);
+                self.recycle_colorin();
+            }
+            if self.native_running && !self.transient_frame && !resumed {
                 self.store_native_pre_tail();
             }
             if self.twins.live[stages::LIVE_SHARP] {
@@ -806,12 +819,15 @@ impl GpuPipe {
                 self.trace_native_stage("agx", frame, extent)?;
             }
         }
-        if clobber && !self.one_shot_band {
+        if self.native_running {
+            // The finished tail is in the ping. The next frame allocates these
+            // again, normally from the idle planes of this one.
+            self.recycle_images_plane(|images| &mut images.base);
+            self.recycle_images_plane(|images| &mut images.sigmoid);
+        } else if clobber {
             self.restore_source()?;
-            if self.native_running { self.restore_native_exposure_queued(); } else {
-                let (part, _) = self.submit(&[Stage::Exposure], &[])?;
-                wall += part;
-            }
+            let (part, _) = self.submit(&[Stage::Exposure], &[])?;
+            wall += part;
         }
         // Keep the tail allocation warm across active wheel edits.
         if self.grade.is_identity() && !self.native_running {
@@ -1249,10 +1265,16 @@ impl GpuPipe {
     /// The full-sensor RGB of a demosaic. A resize follows in most views, and
     /// then the larger highlights scratch, idle by now, serves as well.
     fn pooled_demosaic(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
-        if self.demosaic_is_scratch && let Some(buffer) = self.pool.take_at_least(bytes, IMAGE) {
-            return buffer;
+        if self.demosaic_is_scratch { self.pooled_at_least(label, bytes) } else { self.pooled(label, bytes) }
+    }
+
+    /// An idle plane that is large enough, or a new one. Recycle it by its own
+    /// size, and never take the extent of the picture from it.
+    fn pooled_at_least(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
+        match self.pool.take_at_least(bytes, IMAGE) {
+            Some(buffer) => buffer,
+            None => self.pooled(label, bytes),
         }
-        self.pooled(label, bytes)
     }
 
     fn pooled(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
@@ -1744,7 +1766,10 @@ impl GpuPipe {
     }
 
     fn destroy_images(&mut self, old: Images) {
-        if let Some(buf) = old.source { self.destroy_buf(buf, old.f32_bytes); }
+        if let Some(buf) = old.source {
+            let bytes = buf.size();
+            self.destroy_buf(buf, bytes);
+        }
         self.destroy_buf(old.exposure, old.f32_bytes);
         if let Some(buf) = old.sharpen { self.destroy_buf(buf, old.f32_bytes); }
         if let Some(buf) = old.tone { self.destroy_buf(buf, old.f32_bytes); }
@@ -1886,22 +1911,18 @@ impl GpuPipe {
     /// Return one plane of a one-shot band to the pool. Work already queued on
     /// it runs before anything that a later owner submits.
     fn recycle_images_plane(&mut self, plane: impl FnOnce(&mut Images) -> &mut Option<wgpu::Buffer>) {
-        let taken = self.images.as_mut().and_then(|images| {
-            let bytes = images.f32_bytes;
-            plane(images).take().map(|buf| (buf, bytes))
-        });
-        if let Some((buf, bytes)) = taken {
+        // The camera picture may be a larger plane than this frame needs.
+        if let Some(buf) = self.images.as_mut().and_then(|images| plane(images).take()) {
+            let bytes = buf.size();
             self.pool.recycle(buf, bytes, IMAGE);
         }
     }
 
     /// Drop the working image from the device. The CPU copy brings it back.
     fn park_source(&mut self) {
-        let (buf, bytes) = {
-            let images = self.images.as_mut().expect("frame");
-            (images.source.take(), images.f32_bytes)
-        };
+        let buf = self.images.as_mut().expect("frame").source.take();
         if let Some(buf) = buf {
+            let bytes = buf.size();
             self.destroy_buf(buf, bytes);
         }
         if self.pool.poll_if_dropped() {

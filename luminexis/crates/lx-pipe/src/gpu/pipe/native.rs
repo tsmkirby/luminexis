@@ -561,8 +561,13 @@ impl GpuPipe {
         let lab = if frame.lab {
             frame.buf.clone()
         } else {
-            let lab = self.pooled("native linear colorout Lab", bytes);
+            let lab = self.pooled_at_least("native linear colorout Lab", bytes);
             self.native_lab_convert(&frame.buf, &lab, [w, h, w], false, true);
+            if !snapshot {
+                // The Lab copy is ours. Its plane can be larger than the picture.
+                self.convert_export_lab_in_place(&lab, [w, h, w, 0], 1);
+                return Ok((lab, w, h));
+            }
             lab
         };
         // A snapshot can outlive this pipe, so it must not be charged to its
@@ -577,7 +582,8 @@ impl GpuPipe {
         };
         self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
         if !frame.lab {
-            self.pool.recycle(lab, bytes, IMAGE);
+            let size = lab.size();
+            self.pool.recycle(lab, size, IMAGE);
         }
         Ok((rgb, w, h))
     }
@@ -701,7 +707,10 @@ impl GpuPipe {
             let count = src.len() / pitch;
             copy_rows(&mut out[at * width..(at + count) * width], width, src, pitch, left as usize * 4);
         });
-        if owned { self.pool.recycle(buffer, stride * u64::from(h), IMAGE); }
+        if owned {
+            let size = buffer.size();
+            self.pool.recycle(buffer, size, IMAGE);
+        }
         self.memory_trace("interior", out.len() * 4);
         result
     }
@@ -756,7 +765,8 @@ impl GpuPipe {
         let (rgb, w, h) = self.native_linear_buffer(false)?;
         let bytes = u64::from(w) * u64::from(h) * 16;
         let output = self.read_packed(&rgb, w, h);
-        self.pool.recycle(rgb, bytes, IMAGE);
+        let size = rgb.size();
+        self.pool.recycle(rgb, size, IMAGE);
         self.memory_trace("linear", bytes as usize);
         ImageF32::new(w, h, 4, output?).map_err(|error| GpuError::Message(error.to_string()))
     }
@@ -1033,8 +1043,8 @@ impl GpuPipe {
         let images = self.images.as_mut().unwrap();
         let old = images.source.replace(source);
         images.source_cpu = Vec::new();
-        let bytes = images.f32_bytes;
         if let Some(old) = old {
+            let bytes = old.size();
             self.pool.recycle(old, bytes, IMAGE);
         }
         self.binds = None;
@@ -1258,6 +1268,15 @@ impl GpuPipe {
             self.last_twin_time = Duration::ZERO;
             self.binds = None;
             Ok(self.images.as_mut().unwrap().ping.take().expect("native tail ping"))
+        } else if ro == ri {
+            // Only the row padding goes.
+            let source = fit_lab.as_ref().unwrap_or(&mapped);
+            let packed = self.geometry_buffer_to(source, [cw, ch, cw, ch, 4, 0, 0, 0], cs, cw, true);
+            if let Some(buffer) = fit_lab {
+                let size = buffer.size();
+                self.pool.recycle(buffer, size, IMAGE);
+            }
+            packed
         } else {
             let scaled = self.finalscale_buffer(fit_lab.as_ref().unwrap_or(&mapped), ri, ro, k, 4, cs);
             if let Some(buffer) = fit_lab {
@@ -1357,7 +1376,8 @@ impl GpuPipe {
             rgba
         } else {
             let flipped = self.geometry_buffer(&rgba, [w, h, fw, fh, 4, o as u32, 0, 0], w, stride);
-            self.pool.recycle(rgba, u64::from(w) * u64::from(h) * 16, IMAGE);
+            let size = rgba.size();
+            self.pool.recycle(rgba, size, IMAGE);
             times.push((Stage::Flip, self.last_twin_time));
             flipped?
         };
@@ -1503,6 +1523,11 @@ impl GpuPipe {
         }
         self.native_camera_renders += 1;
         let (image, width, height, scale) = self.native_camera_input(native, roi, times)?;
+        if self.images.is_none() {
+            // First picture: neither the copy below nor any later stage uses
+            // the planes of the full-size demosaic.
+            self.pool.drop_idle();
+        }
         let pixels = self.copy_grouped_camera(&image);
         self.grouped_camera = Some(GroupedCamera {
             mosaic: native.mosaic.clone(),
@@ -1519,7 +1544,7 @@ impl GpuPipe {
 
     fn copy_grouped_camera(&mut self, source: &wgpu::Buffer) -> wgpu::Buffer {
         let size = source.size();
-        let dest = self.pooled("resident grouped Fit camera RGB", size);
+        let dest = self.pooled_at_least("resident grouped Fit camera RGB", size);
         let mut encoder = self.core.device.create_command_encoder(&Default::default());
         encoder.copy_buffer_to_buffer(source, 0, &dest, 0, size);
         self.core.queue.submit([encoder.finish()]);
@@ -1603,6 +1628,11 @@ impl GpuPipe {
                     let full = Roi::new(0, 0, iw as i32, ih as i32, 1.0);
                     let (buf, prefix) = self.native_raw_prefix(&native.mosaic, raw, native.filters, full)?;
                     times.extend(prefix);
+                    if self.images.is_none() {
+                        // First picture: the highlight scratch is larger than
+                        // everything the demosaic and the resampling create.
+                        self.pool.drop_idle();
+                    }
                     self.recovered_sensor = Some((key, buf.clone()));
                     Some(buf)
                 }
@@ -1743,6 +1773,10 @@ impl GpuPipe {
         if [w, h] == [ow, oh] && output_roi.scale == 1.0 {
             self.last_twin_time = elapsed;
             return Ok((demosaiced, ow, oh, output_roi.scale));
+        }
+        if self.images.is_none() {
+            // First picture: the resampling below makes its peak.
+            self.pool.drop_idle();
         }
         // Demosaic uses dt_iop_clip_and_zoom_roi in an export-type pipe.
         // The output retains its absolute coordinates for lens, while

@@ -856,9 +856,11 @@ impl Catalogue {
                 |r| r.get(0),
             )?;
             if !old {
-                let id = upsert_photo(&tx, rid, &record, copy.is_none())?;
-                if let Some(xmp) = xmp? {
-                    xmp.apply(&tx, id)?;
+                let id = upsert_photo(&tx, rid, &record, copy.is_none() && xmp.is_ok())?;
+                match xmp {
+                    Ok(Some(xmp)) => xmp.apply(&tx, id)?,
+                    Ok(None) => {}
+                    Err(error) => report.issues.push(crate::xmp_issue(&record.path, &error)),
                 }
             }
             if duplicate || old {

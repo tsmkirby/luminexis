@@ -527,6 +527,13 @@ impl super::GpuPipe {
         }
     }
 
+    /// Hand the finished colorin plane to the stages that follow.
+    pub(in crate::gpu::pipe) fn recycle_colorin(&mut self) {
+        if let Some(held) = self.raw.colorin.take() {
+            self.pool.recycle(held.buf, held.bytes, IMAGE);
+        }
+    }
+
     fn release_mask(&mut self) {
         if let Some(held) = self.raw.mask.take() {
             self.destroy_buf(held.buf, held.bytes);

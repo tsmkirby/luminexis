@@ -117,6 +117,18 @@ impl GpuPipe {
         in_stride: u32,
         out_stride: u32,
     ) -> Result<wgpu::Buffer, GpuError> {
+        self.geometry_buffer_to(src, params, in_stride, out_stride, false)
+    }
+
+    /// `any_plane` lets the result use a larger idle plane.
+    pub(super) fn geometry_buffer_to(
+        &mut self,
+        src: &wgpu::Buffer,
+        params: [u32; 8],
+        in_stride: u32,
+        out_stride: u32,
+        any_plane: bool,
+    ) -> Result<wgpu::Buffer, GpuError> {
         let [_, _, ow, oh, channels, ..] = params;
         let dst_bytes = u64::from(out_stride) * u64::from(oh) * u64::from(channels) * 4;
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
@@ -127,7 +139,11 @@ impl GpuPipe {
         }
         let pipe = self.geometry_pipeline().clone();
         let uniform = param_buffer(&self.core.device, "geometry-params", 40);
-        let dst = self.pooled("geometry-dst", dst_bytes);
+        let dst = if any_plane {
+            self.pooled_at_least("geometry-dst", dst_bytes)
+        } else {
+            self.pooled("geometry-dst", dst_bytes)
+        };
         let mut words = [0u32; 10];
         words[..8].copy_from_slice(&params);
         words[8] = in_stride;

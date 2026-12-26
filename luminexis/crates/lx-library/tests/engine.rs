@@ -803,6 +803,25 @@ fn facet_ranges_cover_high_cardinality_capture_settings() {
     );
 }
 
+/// A damaged sidecar costs the photo its ratings, never the folder its photos.
+#[test]
+fn a_damaged_sidecar_does_not_stop_its_folder() {
+    let temp = test_support::scratch("engine-");
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    for (name, bytes) in [("a.jpg", &b"a"[..]), ("b.jpg", b"b"), ("b.jpg.xmp", b"<x:xmpmeta <not xml")] {
+        test_support::io_retry(|| fs::write(root.join(name), bytes)).unwrap();
+    }
+    let mut c = Catalogue::open(temp.path().join("store")).unwrap();
+    let report = c.scan(&root, &FakeMetadata, |_, _| true).unwrap();
+    assert_eq!((report.added, report.issues.len()), (2, 1), "{:?}", report.issues);
+    assert!(report.issues[0].contains("b.jpg") && report.issues[0].contains("XMP"));
+    // The sidecar is read once, for a new photo. Nothing is reported again.
+    let again = c.scan(&root, &FakeMetadata, |_, _| true).unwrap();
+    assert_eq!((again.unchanged, again.issues.len()), (2, 0));
+    assert_eq!(fs::read(root.join("b.jpg.xmp")).unwrap(), b"<x:xmpmeta <not xml");
+}
+
 struct FailsOnBad;
 impl MetadataReader for FailsOnBad {
     fn read(&self, path: &Path) -> Result<PhotoMetadata> {

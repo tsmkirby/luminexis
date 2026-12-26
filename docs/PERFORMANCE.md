@@ -98,6 +98,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Return scratch to the pool as soon as its last use is submitted. Release idle sensor-sized scratch before the stage pictures are made. | First Fit on the X-T5 needs 2.4 GB, darktable 5.1. It costs up to 14 ms once. [P8-61 Int] |
 | But keep what the next frame needs. | The sharpening plane was destroyed after each frame and made again. [P8-45 Opus] |
 | Share planes between stages that are never alive together, and make none for stages that are off. | About 9 to 7 planes per export band. [P8-54 Sol, P8-57 Opus] |
+| Hand an intermediate picture back to the pool once its last reader is encoded, also in Develop. Keep only the checkpoints an edit resumes from. | D750 first Fit at 4K 1.8 → 1.0 GB, same time. [P8-65 Int] |
+| Let a request take an idle plane that is slightly larger, and give buffers back by their own size. | Row padding made planes 0.03 % too small to reuse: the first Exposure edits took 29.7 instead of 24.5 ms. [P8-65 Int] |
 | Render large photos in bands of one height, with halo. Reuse the same buffers for each band and make the last one the same height. | D750 export render 347 → 227 ms, together with small transfer buffers and no waits. X-Trans bands are identical to an unbanded render. [P8-39, P8-45 Opus] |
 | Use one encoder and few submissions. Do not wait inside a frame. No timestamps in normal use, only for profiling. | [P8-43, P8-45 Opus] |
 | Keep a single submission well below 100 ms on slow hardware. Split long filters. | Windows resets a device that does not answer. [P8-58 Opus] |
@@ -115,6 +117,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 - A second thread or queued copies to read one export band while the next renders (237 against 231 ms).
 - Streaming stores for exposure. Writing the 8-bit picture inside the sharpening tiles (43.8 against 41.6 ms).
 - A 64-bit bit buffer in the CR3 decoder. Panasonic V4 decoding in 16 KB blocks.
+- Workgroups along the rows for the Exposure shader (0.041 → 0.038 ms, darktable 0.031 ms).
 - Half-float working buffers (precision). `MAPPABLE_PRIMARY_BUFFERS` (slow on discrete cards).
 - Reduced or stretched previews. The owner does not want them.
 

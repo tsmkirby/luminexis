@@ -186,13 +186,11 @@ CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU r
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
 **Open gaps, being worked on before any new module:**
-- Graphics memory on the D750 is above darktable's for the first Fit in a 4K window (1.8 against 1.2 GB) and slightly for a full-size export (1.3 against 1.2 GB). It is below for the other first Fits and exports of the three cameras ([P8-61](tasks/P8-61-result.md)).
 - GPU modules are not measured alone, nor are the CPU modules outside the default pipeline. JPEG export with the file is not compared either.
 - X-T5 in the app is not measured yet.
 - A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
-- Masked exports on the GPU (P8-27) are next.
-- Unreadable XMP of a new photo ends a whole folder scan or import with a message. An unreadable photo no longer does ([P8-64](tasks/P8-64-result.md)).
+- Masked exports run on the GPU (P8-27, P8-37), but are not timed against darktable.
 
 **Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.
 They contain no lower-quality previews. The darktable application does use them:
