@@ -198,6 +198,8 @@ impl GpuPipe {
             times.push((Stage::LocalContrast, entry_time + self.last_twin_time));
             entry_time = Duration::ZERO;
         }
+        let extent = self.clarity_window.map_or(extent, |[_, _, w, h]| [w, h, w]);
+        let bytes = lab.size();
         if let Some(settings) = sharpening {
             let dst = self.pooled("native Lab sharpening result", bytes);
             let elapsed = self.submit_prefix(|this, encoder| {

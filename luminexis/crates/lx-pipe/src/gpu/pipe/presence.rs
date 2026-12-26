@@ -725,7 +725,7 @@ impl GpuPipe {
             inverse_light: model.light.map(|channel| 1.0 / channel),
             ..bytemuck::Zeroable::zeroed()
         };
-        let output = self.haze_buffer(&image, config, guide_radius, cpu, false);
+        let output = self.haze_buffer(&image, config, guide_radius, cpu, false, None);
         let pixels = self.read_presence(&output, bytes);
         self.pool.recycle(output, bytes, IMAGE);
         pixels
@@ -838,6 +838,12 @@ impl GpuPipe {
         model
     }
 
+    pub(super) fn release_ambient(&mut self) {
+        if let Some((_, model)) = self.grouped_camera.as_mut().and_then(|c| c.ambient.take()) {
+            self.recycle_presence_buffer(model);
+        }
+    }
+
     pub(super) fn native_haze(&mut self, image: wgpu::Buffer, extent: [u32; 2],
         params: lx_op_hazeremoval::Params, scale: f32) -> wgpu::Buffer {
         let (radius, guide) = params.radii(scale, 1.0);
@@ -845,13 +851,17 @@ impl GpuPipe {
             extent, radius: radius as u32, strength: params.strength, floor: params.distance,
             ..bytemuck::Zeroable::zeroed()
         };
-        let result = self.haze_buffer(&image, config, guide, true, true);
+        // Only an unpromoted slider frame can omit tiles. The next identical
+        // request may promote the result and must write every pixel.
+        let window = self.haze_window.filter(|_| self.grouped_camera.as_ref()
+            .is_some_and(|c| c.last_haze != Some(params)));
+        let result = self.haze_buffer(&image, config, guide, true, true, window);
         self.recycle_presence_buffer(image);
         result
     }
 
     fn haze_buffer(&mut self, image: &wgpu::Buffer, config: HazeParams, guide_radius: usize,
-        cpu: bool, estimate: bool) -> wgpu::Buffer {
+        cpu: bool, estimate: bool, window: Option<[u32; 4]>) -> wgpu::Buffer {
         let [width, height] = config.extent;
         let bytes = u64::from(width) * u64::from(height) * 16;
         let device = self.core.device.clone();
@@ -863,7 +873,31 @@ impl GpuPipe {
         let moment_bytes = if cpu { scratch_extent * 64 } else { bytes * 4 };
         let a = self.pooled("Dehaze transition A", bytes);
         let b = self.pooled("Dehaze transition B", bytes);
-        let model = estimate.then(|| self.ambient_buffer(image, &a, &b, config, &pipes[1]));
+        let retain = estimate && self.resident_display && self.native_camera_key != 0;
+        let model = estimate.then(|| {
+            if retain {
+                if let Some((_, model)) = self.grouped_camera.as_ref()
+                    .and_then(|c| c.ambient.as_ref()).filter(|(radius, _)| *radius == config.radius)
+                {
+                    // Only the transmission floor depends on distance. In this
+                    // mode sum_light returns before reading its flags binding.
+                    let model = model.clone();
+                    let p = param_buffer(&device, "Dehaze distance", size_of::<HazeParams>() as u64);
+                    self.core.queue.write_buffer(&p, 0, bytemuck::bytes_of(&HazeParams { mode: 1, ..config }));
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    encode(&mut encoder, &device, &self.ambient_pipelines()[4],
+                        &[(0, image), (3, &p), (4, &model), (5, &b)], [1, 1]);
+                    self.core.queue.submit([encoder.finish()]);
+                    return model;
+                }
+                self.release_ambient();
+            }
+            let model = self.ambient_buffer(image, &a, &b, config, &pipes[1]);
+            if retain {
+                self.grouped_camera.as_mut().unwrap().ambient = Some((config.radius, model.clone()));
+            }
+            model
+        });
         let moments_a = self.pooled("Dehaze moments A", moment_bytes);
         let moments_b = self.pooled("Dehaze moments B", moment_bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -891,10 +925,26 @@ impl GpuPipe {
             resources.extend(extra.map(|buffer| (2, buffer)));
             encode(encoder, &device, &pipes[stage], &resources, shape);
         };
-        run(&mut encoder, 0, &image, &a, None, config, groups);
-        for mode in [2, 3, 0, 1] {
+        // Work back from complete guided tiles, including their original
+        // scan prefixes. Each extremum consumes one more radius of support.
+        let region = |remaining: u32| {
+            let Some([x, y, w, h]) = window else { return (config, groups); };
+            let halo = overlap + remaining * config.radius;
+            let axis = |start: u32, len: u32, limit: u32| {
+                let lo = (start / TILE * TILE).saturating_sub(halo);
+                let hi = ((start + len).div_ceil(TILE) * TILE + halo).min(limit);
+                (lo, hi - lo)
+            };
+            let (x, gx) = axis(x, w, width);
+            let (y, gy) = axis(y, h, height);
+            (HazeParams { origin: [x, y], tile: [gx, gy], ..config }, [gx.div_ceil(8), gy.div_ceil(8)])
+        };
+        let (transition, shape) = region(4);
+        run(&mut encoder, 0, image, &a, None, transition, shape);
+        for (mode, remaining) in [(2, 3), (3, 2), (0, 1), (1, 0)] {
             let (src, dst) = if mode & 1 == 0 { (&a, &b) } else { (&b, &a) };
-            run(&mut encoder, 1, src, dst, None, HazeParams { mode, ..config }, groups);
+            let (area, shape) = region(remaining);
+            run(&mut encoder, 1, src, dst, None, HazeParams { mode, ..area }, shape);
             if estimate {
                 self.core.queue.submit([encoder.finish()]);
                 encoder = device.create_command_encoder(&Default::default());
@@ -905,8 +955,9 @@ impl GpuPipe {
             ..config
         };
         if cpu {
-            for y in (0..height).step_by(TILE as usize) {
-                for x in (0..width).step_by(TILE as usize) {
+            let [left, top, w, h] = window.unwrap_or([0, 0, width, height]);
+            for y in (top / TILE * TILE..top + h).step_by(TILE as usize) {
+                for x in (left / TILE * TILE..left + w).step_by(TILE as usize) {
                     if estimate && x != 0 && x % (4 * TILE) == 0 {
                         self.core.queue.submit([encoder.finish()]);
                         encoder = device.create_command_encoder(&Default::default());
@@ -1018,7 +1069,7 @@ impl GpuPipe {
             run(&mut encoder, 5, &image, &b, Some(&a), config, groups);
         }
         self.core.queue.submit([encoder.finish()]);
-        if let Some(model) = model { self.recycle_presence_buffer(model); }
+        if let Some(model) = model.filter(|_| !retain) { self.recycle_presence_buffer(model); }
         for (buffer, size) in [
             (a, bytes),
             (moments_a, moment_bytes),

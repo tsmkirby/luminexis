@@ -80,6 +80,48 @@ fn gpu_plan_name(op: &str) -> &'static str {
     gpu_plan_stage(op).map(Stage::name).unwrap_or("unknown")
 }
 
+/// Cut after the last global filter if the remaining graph is pointwise apart from
+/// capture sharpening. Unknown stages, masks and geometry keep the whole frame.
+fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
+    inner: [u32; 4]) -> Option<[u32; 4]> {
+    if !history.active_forms().is_empty() { return None; }
+    let mut haze = false;
+    let mut clarity = false;
+    let mut texture = false;
+    for id in history.order().entries() {
+        let state = history.effective(id).ok()?;
+        if !state.enabled { continue; }
+        match id.operation.as_str() {
+            "hazeremoval" => haze = true,
+            "atrous" => texture = true,
+            "bilat" => {
+                if edit_params::local_contrast(&state.params).ok()?.mode == lx_op_bilat::Mode::Bilateral
+                    || u64::from(full[2]) * u64::from(full[3]) <= 16_777_216 {
+                    return None;
+                }
+                clarity = true;
+            }
+            "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
+            "rawprepare" | "temperature" | "highlights" | "demosaic" | "denoiseprofile"
+            | "lens" | "exposure" | "colorin" | "channelmixerrgb" | "colorbalancergb"
+            | "sigmoid" | "rgbcurve" | "finalscale" => {}
+            "colorout" => break,
+            _ => return None,
+        }
+    }
+    if !clarity && (!haze || texture) { return None; }
+    let [x, y, w, h] = inner;
+    let [_, _, fw, fh] = full;
+    let right = x.checked_add(w)?;
+    let bottom = y.checked_add(h)?;
+    if right > fw || bottom > fh { return None; }
+    // Preserve the phase of the 32-pixel Richardson-Lucy early-stop blocks.
+    // The Bayer detail path allows 48 pixels including sharpening support.
+    let left = x.saturating_sub(48) / 32 * 32;
+    let top = y.saturating_sub(48) / 32 * 32;
+    Some([left, top, (right + 48).min(fw) - left, (bottom + 48).min(fh) - top])
+}
+
 /// Capture sharpening and live Grade applied after the history graph.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NativeGpuDisplay {
@@ -209,7 +251,7 @@ impl<'a> NativeGpuSession<'a> {
         fit: Option<[u32; 2]>,
         display: NativeGpuDisplay,
     ) -> Result<(u32, u32), String> {
-        self.cache.render_resident(self.pipe, self.source, history, fit, false, display)
+        self.cache.render_resident(self.pipe, self.source, history, fit, false, display, None)
     }
 
     pub fn camera_renders(&self) -> u64 {
@@ -320,14 +362,16 @@ impl NativeGpuSourceCache {
         window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>), String> {
         let [l, t, r, b] = source.input.crop;
-        if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
-            // A global filter needs the full pyramid and the same finalscale
-            // policy as export. Crop only the finished device picture.
-            self.render_resident(pipe, source, history, None, false, display)?;
+        let work = if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
+            let part = presence_tail_window(source, history, window, inner)
+                .filter(|_| display.grade.is_identity());
+            self.render_resident(pipe, source, history, None, false, display, part)?;
+            part.unwrap_or(window)
         } else {
             self.run_window(pipe, source, history, window, display)?;
-        }
-        let [left, top, width, height] = window;
+            window
+        };
+        let [left, top, width, height] = work;
         let [x, y, w, h] = inner;
         if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
             return Err("unexpected detail bounds".into());
@@ -517,7 +561,7 @@ impl NativeGpuSourceCache {
         gpu_masks: bool,
         display: NativeGpuDisplay,
     ) -> Result<(u32, u32), String> {
-        self.render_resident(pipe, source, history, fit, gpu_masks, display)
+        self.render_resident(pipe, source, history, fit, gpu_masks, display, None)
     }
 
     fn render_resident(
@@ -528,15 +572,16 @@ impl NativeGpuSourceCache {
         fit: Option<[u32; 2]>,
         gpu_masks: bool,
         display: NativeGpuDisplay,
+        haze_window: Option<[u32; 4]>,
     ) -> Result<(u32, u32), String> {
         self.bind_source(source);
         // The pipe has a single mutable display slot. A matching CPU cache
         // key says nothing about its contents after detail, export or abort.
         // Let the graph's dirty plan decide which stages are still resident.
         let uploaded = self.mosaic.is_none();
-        run_gpu_with_mosaic(
+        pipe.with_resident_display(haze_window, |pipe| run_gpu_with_mosaic(
             pipe, source, history, fit, Some(&mut self.mosaic), gpu_masks, display,
-        )?;
+        ))?;
         if uploaded && self.mosaic.is_some() {
             self.mosaic_uploads += 1;
         }

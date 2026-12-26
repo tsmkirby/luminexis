@@ -172,6 +172,18 @@ pub(super) fn camera_rgb_roi(
             (roi_in.y, roi_in.height) = align(requested.y, requested.height, input.height);
         }
     }
+    // A CPU Mixer window starts on the sharpening grid. Expand only the
+    // cold demosaic to RCD's tile phase, then trim with the X-Trans path.
+    if detail_window && input.filters != 9 && requested.scale == 1.0 && requested == roi_out
+        && params.demosaicing_method == demosaic::method::RCD
+    {
+        let dx = requested.x.rem_euclid(92);
+        let dy = requested.y.rem_euclid(92);
+        roi_in.x -= dx;
+        roi_in.y -= dy;
+        roi_in.width += dx;
+        roi_in.height += dy;
+    }
     let size_in = [roi_in.width as u32, roi_in.height as u32];
     if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers, opposed)? {
         observe_highlights(&input);

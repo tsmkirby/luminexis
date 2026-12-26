@@ -92,8 +92,14 @@ fn select_light(@builtin(global_invocation_id) p: vec3<u32>) {
 
 // Keep the reference f32 sum order. Each dispatch consumes at most 64K
 // pixels, even in the all-equal case. Skip empty runs 32 pixels at a time.
+fn set_minimum() {
+    let depth = select(44.36142, -1.125 * log(model.haze), model.haze > 0.0);
+    model.minimum = clamp(exp(-params.floor * depth), 1.0 / 1024.0, 1.0);
+}
+
 @compute @workgroup_size(1)
 fn sum_light() {
+    if params.mode == 1u { set_minimum(); return; }
     let end = (params.extent.x * params.extent.y + 31u) / 32u;
     let stop = min(end, params.origin.x + 2048u);
     var sum = model.light;
@@ -116,7 +122,6 @@ fn sum_light() {
         if all(abs(light) >= vec3<f32>(1.17549435e-38)) {
             model.inverse = vec3<f32>(div(1.0, light.x), div(1.0, light.y), div(1.0, light.z));
         }
-        let depth = select(44.36142, -1.125 * log(model.haze), model.haze > 0.0);
-        model.minimum = clamp(exp(-params.floor * depth), 1.0 / 1024.0, 1.0);
+        set_minimum();
     }
 }

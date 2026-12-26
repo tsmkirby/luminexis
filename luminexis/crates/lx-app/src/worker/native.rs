@@ -16,6 +16,7 @@ pub(super) struct Document {
     detail_cache: raw_prefix::StockCache,
     detail_recycler: recycle::Recycler,
     detail_sharp: Vec<f32>,
+    detail_input: Vec<f32>,
     detail_masks: crate::masks::WindowCoverage,
     presence_preview: raw_prefix::PresencePreview,
     detail_presence: raw_prefix::PresencePreview,
@@ -41,7 +42,7 @@ impl Document {
         Ok(Self {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
-            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(),
+            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_input: Vec::new(),
             detail_masks: Default::default(),
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
@@ -69,6 +70,7 @@ impl Document {
 
     pub(super) fn release_spare_frames(&mut self) {
         self.detail_sharp = Vec::new();
+        self.detail_input = Vec::new();
         self.detail_masks = Default::default();
         self.detail_recycler = Default::default();
         self.detail_cache.release_recycled();
@@ -585,6 +587,16 @@ impl Document {
         } else {
             detail_rects(visible, [fw, fh])
         };
+        let mut window = window;
+        if gpu.is_none() && extra == 64 && self.source.input.filters != 9 {
+            // Leave the published margin alone. Only the demosaic needs the
+            // 92-pixel RCD phase, while sharpening needs a multiple of 32.
+            for axis in 0..2 {
+                let origin = inner[axis].saturating_sub(48 + extra) / 32 * 32;
+                window[axis + 2] -= origin - window[axis];
+                window[axis] = origin;
+            }
+        }
         if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
@@ -610,7 +622,9 @@ impl Document {
             let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]) };
             return Ok((frame.photo, Some(region), texture));
         }
-        let whole_presence = !can_window && extent == [fw, fh] && gpu.is_some()
+        let cpu_clarity = gpu.is_none() && self.source.metadata.orientation <= 0
+            && state.get(lx_semantic::ControlId::Clarity) != 0. && state.live_grade().is_identity();
+        let whole_presence = !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity)
             && Self::resident_presence(state);
         if !can_window && !whole_presence {
             return Ok((self.develop_full(gpu, state)?, None, None));
@@ -648,7 +662,7 @@ impl Document {
             });
             return Ok((Arc::new(photo), region, Some(texture)));
         }
-        if whole_presence {
+        if whole_presence && !cpu_clarity {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
         self.detail_recycler.reclaim();
@@ -658,7 +672,7 @@ impl Document {
                 .map_err(|e| log_cpu_fallback("Masked detail", &e)).ok()
         });
         let mut image = if let Some(image) = readback { image } else {
-            self.detail_cache.prepare_detail(&self.stock_cache, Some(window));
+            self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity).then_some(window));
             let edit = sharpen::Edit::new(state);
             let grade = edit.grade(state);
             let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
@@ -675,8 +689,28 @@ impl Document {
             };
             self.detail_cache.finish_detail();
             let stock = result?;
+            // Global Clarity needs the full pyramid. Capture sharpening and
+            // publication need only the aligned window with its support.
+            let stock = if cpu_clarity {
+                if [stock.w, stock.h] != [fw, fh] || stock.channels != 4 {
+                    return Err("unexpected global Clarity extent".into());
+                }
+                let [left, top, width, height] = window;
+                let stride = width as usize * 4;
+                let mut data = std::mem::take(&mut self.detail_input);
+                data.resize(stride * height as usize, 0.);
+                lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
+                    for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                        let at = ((top as usize + first + dy) * fw as usize + left as usize) * 4;
+                        row.copy_from_slice(&stock.data[at..at + stride]);
+                    }
+                });
+                Arc::new(ImageF32 { w: width, h: height, channels: 4, data })
+            } else { stock };
             let image = if edit.active() {
-                Arc::new(edit.develop_into(&stock, 1.0, grade, std::mem::take(&mut self.detail_sharp)))
+                let result = edit.develop_into(&stock, 1.0, grade, std::mem::take(&mut self.detail_sharp));
+                if cpu_clarity && let Ok(input) = Arc::try_unwrap(stock) { self.detail_input = input.data; }
+                Arc::new(result)
             } else { stock };
             if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
                 return Ok((self.develop_full(gpu, state)?, None, None));
@@ -1698,6 +1732,118 @@ mod zoom_tests {
                 for (i, row) in detail.data.chunks_exact(640 * 4).enumerate() {
                     let start = ((213 + i) * actual.w as usize + 151) * 4;
                     assert!(row == &actual.data[start..start + row.len()], "published row {i}");
+                }
+                if controls == [Dehaze] || controls == [Clarity] {
+                    let (dx, dy) = (actual.w - 640, actual.h - 480);
+                    let runs = pipe.native_haze_runs();
+                    for (x, y) in [(0, 0), (dx, 0), (dx / 2, dy / 2), (0, dy), (dx, dy)] {
+                        let (_, read) = doc.gpu_cache.resident_detail(&mut pipe, &doc.source, &history,
+                            [0, 0, actual.w, actual.h], [x, y, 640, 480], display).unwrap();
+                        let part = read().unwrap();
+                        assert_eq!((part.w, part.h), (640, 480));
+                        for (i, row) in part.data.chunks_exact(640 * 4).enumerate() {
+                            let start = ((y as usize + i) * actual.w as usize + x as usize) * 4;
+                            assert!(row == &actual.data[start..start + row.len()], "window {x},{y} row {i}");
+                        }
+                        assert!(pipe.native_haze_runs() <= runs + 1);
+                        assert!(pipe.native_frame_size().unwrap().0 <= 768);
+                    }
+                    drop(pipe);
+                    // A first request at a nonzero tile origin must work even
+                    // before a complete Dehaze checkpoint exists.
+                    let mut cold = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+                    let (x, y) = (dx / 2, dy / 2);
+                    let (_, read) = raw_prefix::NativeGpuSourceCache::default().resident_detail(
+                        &mut cold, &doc.source, &history, [0, 0, actual.w, actual.h],
+                        [x, y, 640, 480], display).unwrap();
+                    let part = read().unwrap();
+                    for (i, row) in part.data.chunks_exact(640 * 4).enumerate() {
+                        let start = ((y as usize + i) * actual.w as usize + x as usize) * 4;
+                        assert!(row == &actual.data[start..start + row.len()], "cold window row {i}");
+                    }
+                }
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn cpu_clarity_publishes_exact_windows() {
+        let _quiet = crate::heavy_test();
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let mut state = doc.baseline.clone();
+            state.set(lx_semantic::ControlId::Clarity, 30.);
+            state.set(lx_semantic::ControlId::Exposure, 0.3);
+            let full = doc.full(&state).unwrap().linear();
+            doc = Document::from_source(doc.source.clone()).unwrap();
+            let mut hybrid = Hybrid::new();
+            hybrid.abandon_gpu("CPU Clarity test");
+            let lut = EncodeLut::new();
+            for center in [[0.,0.], [1.,0.], [0.5,0.5], [0.,1.], [1.,1.]] {
+                let view = DetailView { scale: 1., stage: [640., 480.], center, loupe: None, zooming: false };
+                let (photo, region, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
+                let norm = region.unwrap().norm;
+                let x = (norm[0] * full.w as f32).round() as usize;
+                let y = (norm[1] * full.h as f32).round() as usize;
+                let part = photo.linear();
+                assert!(part.w < full.w && part.h < full.h);
+                for (i, row) in part.data.chunks_exact(part.w as usize * 4).enumerate() {
+                    let start = ((y + i) * full.w as usize + x) * 4;
+                    assert!(row == &full.data[start..start + row.len()], "{center:?} row {i}");
+                }
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn dehaze_display_checkpoint_matches_cold() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::ControlId::{Dehaze, Exposure, Contrast, Tint};
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let core = lx_pipe::gpu::Core::headless_vulkan().unwrap();
+            let mut pipe = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+            let mut state = doc.baseline.clone();
+            for (i, (id, value)) in [(Dehaze, 20.), (Dehaze, 30.), (Exposure, 0.2),
+                (Exposure, 0.4), (Contrast, 12.), (Tint, 15.), (Dehaze, 45.), (Exposure, 0.5),
+                (Exposure, 0.6), (Dehaze, 0.)]
+                .into_iter().enumerate() {
+                state.set(id, value);
+                if i == 8 {
+                    let mut geometry = state.geometry();
+                    geometry.quarter_turns = 1;
+                    state.set_geometry(geometry);
+                }
+                let history = Document::render_history(&doc.source, &doc.history, &state, false).unwrap();
+                let display = Document::display_controls(&state);
+                let fit = Some([512, 384]);
+                doc.gpu_cache.render_resident_display(&mut pipe, &doc.source, &history, fit, false, display).unwrap();
+                let actual = pipe.read_native_linear_rec2020().unwrap();
+                let mut cold = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+                let expected = raw_prefix::NativeGpuSourceCache::default()
+                    .render_shared_display(&mut cold, &doc.source, &history, fit, display).unwrap();
+                compare_presence(&expected, &actual, &format!("checkpoint {id:?} {value}"));
+                if i <= 4 {
+                    assert_eq!(pipe.native_camera_renders(), 1);
+                    assert_eq!(pipe.native_haze_runs(), (i as u64 + 1).min(3));
+                }
+                if i == 7 {
+                    let mut cropped = state.clone();
+                    let mut geometry = state.geometry();
+                    geometry.crop = [0.1, 0.1, 0.8, 0.8];
+                    cropped.set_geometry(geometry);
+                    let crop = Document::render_history(&doc.source, &doc.history, &cropped, false).unwrap();
+                    // A planned crop cannot supply the global ambient model.
+                    // Both warm and cold paths must request ordered fallback.
+                    for graph in [&mut pipe, &mut cold] {
+                        let error = doc.gpu_cache.render_resident_display(graph, &doc.source, &crop,
+                            fit, false, display).unwrap_err();
+                        assert!(error.contains("Dehaze requires the full camera picture"), "{error}");
+                    }
                 }
             }
             assert_eq!(before, lx_library::hash_file(&path).unwrap());

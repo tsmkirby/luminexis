@@ -69,7 +69,9 @@ fn transition(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invo
 }
 
 @compute @workgroup_size(8, 8)
-fn extremum(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn extremum(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    if params.tile.x != 0u && any(id.xy >= params.tile) { return; }
+    let pos = id.xy + params.origin;
     lane = lid;
     if !inside(pos.xy) { return; }
     let vertical = (params.mode & 1u) != 0u;
@@ -189,7 +191,9 @@ fn recover(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invocat
 // CPU-reference Develop path. Each guided-filter tile starts its scans
 // independently, including the halo used by the shipped CPU implementation.
 @compute @workgroup_size(8, 8)
-fn transition_cpu(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+fn transition_cpu(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
+    if params.tile.x != 0u && any(id.xy >= params.tile) { return; }
+    let pos = id.xy + params.origin;
     lane = lid;
     if !inside(pos.xy) { return; }
     let idx = index(pos.xy);
@@ -268,10 +272,13 @@ fn box_mean_cpu(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_in
             sum = vec4<f32>(add(sum.x, sample.x), add(sum.y, sample.y), add(sum.z, sample.z), add(sum.w, sample.w));
         }
         let hits = f32(min(i + radius + 1u, length) - u32(max(0, i32(i) - i32(radius))));
-        let recip = vec4<f32>(mul(sum.x, div(1.0, hits)), mul(sum.y, div(1.0, hits)), mul(sum.z, div(1.0, hits)), mul(sum.w, div(1.0, hits)));
-        let quot = vec4<f32>(div(sum.x, hits), div(sum.y, hits), div(sum.z, hits), div(sum.w, hits));
-        destination[planes * cpu_scan_index(line, i, vertical) + plane] =
-            select(recip, quot, scalar & vec4<bool>(!left || !right));
+        let inv = div(1.0, hits);
+        var mean = vec4<f32>(mul(sum.x, inv), mul(sum.y, inv), mul(sum.z, inv), mul(sum.w, inv));
+        if any(scalar) && (!left || !right) {
+            let quot = vec4<f32>(div(sum.x, hits), div(sum.y, hits), div(sum.z, hits), div(sum.w, hits));
+            mean = select(mean, quot, scalar);
+        }
+        destination[planes * cpu_scan_index(line, i, vertical) + plane] = mean;
     }
 }
 

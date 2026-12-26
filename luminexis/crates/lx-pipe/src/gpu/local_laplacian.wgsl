@@ -4,6 +4,7 @@ struct Params {
     band: vec4<u32>,
     curve: vec4<f32>,
     gains: vec4<f32>,
+    rect: vec4<u32>,
 }
 
 @group(0) @binding(0) var<storage, read> source: array<vec4<f32>>;
@@ -230,22 +231,25 @@ fn collapse_lab(@builtin(global_invocation_id) id: vec3<u32>,
 fn remap_terms(@builtin(global_invocation_id) id: vec3<u32>,
                @builtin(local_invocation_index) lane: u32) {
     rounding_lane = lane;
-    let y = params.band.x + id.y;
+    let row = params.band.x + id.y;
+    if id.x >= params.rect.z || id.y >= params.band.y || row >= params.rect.w { return; }
+    let x = params.rect.x + id.x;
+    let y = params.rect.y + row;
     let fw = params.shape.x;
     let fh = params.shape.y;
-    if id.x >= fw || id.y >= params.band.y || y >= fh { return; }
-    let idx = y * fw + id.x;
+    let idx = y * fw + x;
+    let local = row * params.rect.z + id.x;
     let v = fine[idx];
     let hi = upper_gamma(v);
     let center = u32(params.gains.z) - 1u;
     if center != hi && center + 1u != hi { return; }
     let pad = params.band.w;
-    let wx = clamp(id.x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
+    let wx = clamp(x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
     let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
     let l = sub(coarse[idx], expand(wx, wy, 0u));
     let a = gamma_weight(v, hi);
-    if center == hi { plane[fw * fh + idx] = mul(l, a); }
-    else { plane[idx] = mul(l, sub(1.0, a)); }
+    if center == hi { plane[params.rect.z * params.rect.w + local] = mul(l, a); }
+    else { plane[local] = mul(l, sub(1.0, a)); }
 }
 
 // Here coarse holds the two products and reconstruction the level below.
@@ -255,25 +259,29 @@ fn sum_terms(x: u32, y: u32) -> f32 {
     let pad = params.band.w;
     let wx = clamp(x + pad, 1u, ((fw + 2u * pad - 1u) & ~1u) - 1u);
     let wy = clamp(y + pad, 1u, ((fh + 2u * pad - 1u) & ~1u) - 1u);
-    let idx = y * fw + x;
-    return add(add(expand(wx, wy, 0u), coarse[idx]), coarse[fw * fh + idx]);
+    let idx = (y - params.rect.y) * params.rect.z + x - params.rect.x;
+    return add(add(expand(wx, wy, 0u), coarse[idx]), coarse[params.rect.z * params.rect.w + idx]);
 }
 
 @compute @workgroup_size(16, 16)
 fn sum_plane(@builtin(global_invocation_id) id: vec3<u32>,
              @builtin(local_invocation_index) lane: u32) {
     rounding_lane = lane;
-    let y = params.band.x + id.y;
-    if id.x >= params.shape.x || id.y >= params.band.y || y >= params.shape.y { return; }
-    plane[y * params.shape.x + id.x] = sum_terms(id.x, y);
+    let row = params.band.x + id.y;
+    if id.x >= params.rect.z || id.y >= params.band.y || row >= params.rect.w { return; }
+    let x = params.rect.x + id.x;
+    let y = params.rect.y + row;
+    plane[y * params.shape.x + x] = sum_terms(x, y);
 }
 
 @compute @workgroup_size(16, 16)
 fn sum_lab(@builtin(global_invocation_id) id: vec3<u32>,
            @builtin(local_invocation_index) lane: u32) {
     rounding_lane = lane;
-    let y = params.band.x + id.y;
-    if id.x >= params.image.x || id.y >= params.band.y || y >= params.image.y { return; }
-    let i = y * params.image.z + id.x;
-    output[i] = vec4<f32>(mul(100.0, sum_terms(id.x, y)), source[i].yzw);
+    let row = params.band.x + id.y;
+    if id.x >= params.rect.z || id.y >= params.band.y || row >= params.rect.w { return; }
+    let x = params.rect.x + id.x;
+    let y = params.rect.y + row;
+    let i = y * params.image.z + x;
+    output[row * u32(params.gains.w) + id.x] = vec4<f32>(mul(100.0, sum_terms(x, y)), source[i].yzw);
 }

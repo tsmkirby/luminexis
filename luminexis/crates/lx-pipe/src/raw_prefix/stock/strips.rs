@@ -71,6 +71,7 @@ pub(super) fn run_points(
     camera: &mut Arc<Vec<f32>>,
     exposure: &lx_op_exposure::Data,
     own_size: bool,
+    spare: Option<&mut Vec<Vec<f32>>>,
 ) -> Result<Option<Points>, String> {
     use lx_op_colorbalancergb as balance;
     let (colorin, correction) = super::super::color::commit_colorin(source, history)?;
@@ -81,6 +82,7 @@ pub(super) fn run_points(
     let started = Instant::now();
     let profile = balance::WorkProfile::linear_rec2020();
     let mut points = Points { last: Instance::base("colorin"), in_lab: true };
+    let mut spatial = false;
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| **id != points.last).skip(1) {
         let state = history.effective(id).map_err(|e| e.to_string())?;
@@ -90,8 +92,13 @@ pub(super) fn run_points(
             || (own_size && id.operation == "finalscale");
         let output = id.operation == "colorout";
         enabled.push((id, state));
-        if !point { if !output { enabled.pop(); } break; }
+        if !point {
+            spatial = matches!(id.operation.as_str(), "bilat" | "colorequal");
+            if !output { enabled.pop(); }
+            break;
+        }
     }
+    if spare.is_some() && (!spatial || enabled.is_empty()) { return Ok(None); }
     let grades = enabled.iter().filter(|(id, _)| id.operation == "colorbalancergb")
         .map(|(_, state)| Ok(balance::commit_params(&edit_params::color_balance(&state.params)?, &profile)))
         .collect::<Result<Vec<_>, String>>()?;
@@ -154,17 +161,26 @@ pub(super) fn run_points(
 
     let error = std::sync::OnceLock::new();
     let cancelled = crate::cancel::strip_cancelled();
+    // A detail drag keeps its camera pixels. Read directly from that
+    // checkpoint instead of cloning the whole image before the first strip.
+    let input = spare.map(|spare| {
+        let output = super::super::overwrite_buffer(spare, camera.len());
+        std::mem::replace(camera, Arc::new(output))
+    });
     let pixels = Arc::make_mut(camera);
     let mut strips: Vec<_> = pixels.chunks_mut(LANES).collect();
-    lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
+    lx_par::par_bands_mut(&mut strips, 1, 1, |first, batch| {
         let mut scratch = [[0.0; LANES]; 2];
-        for strip in batch {
+        for (offset, strip) in batch.iter_mut().enumerate() {
             if cancelled() || error.get().is_some() { return; }
             let len = strip.len();
             for (i, stage) in stages.iter().enumerate() {
                 let [a, b] = &mut scratch;
                 let (src, dst): (&[f32], &mut [f32]) = if i % 2 == 0 { (&b[..len], &mut a[..len]) } else { (&a[..len], &mut b[..len]) };
-                let src = if i == 0 { &**strip } else { src };
+                let src = if i == 0 {
+                    let start = (first + offset) * LANES;
+                    input.as_ref().map_or(&**strip, |frame| &frame[start..start + len])
+                } else { src };
                 if let Err(e) = stage(src, dst) {
                     let _ = error.set(e);
                     return;

@@ -357,7 +357,7 @@ impl GpuHeadless {
     }
 }
 
-/// Exposure drags while zoomed: input to painted frame, plain and with a Mixer edit.
+/// Exposure, Dehaze or Clarity drags while zoomed: input to painted frame, plain and with a Mixer edit.
 pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     use crate::controller::control_index;
     use lx_semantic::ControlId;
@@ -366,7 +366,13 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     let timeout = Duration::from_secs(120);
     h.load_and_wait(raw, timeout)?;
     h.repaint()?;
-    let expo = control_index(ControlId::Exposure);
+    let drag = std::env::var("LX_ZOOM_DRAG").unwrap_or_else(|_| "exposure".into());
+    let control = control_index(match drag.as_str() {
+        "exposure" => ControlId::Exposure,
+        "dehaze" => ControlId::Dehaze,
+        "clarity" => ControlId::Clarity,
+        _ => return Err(format!("unknown LX_ZOOM_DRAG {drag}")),
+    });
     let centre = [h.ui.get_loupe_stage_w() * 0.5, h.ui.get_loupe_stage_h() * 0.5];
     let fit = h.ui.get_fit_scale();
     let mut out = String::new();
@@ -399,14 +405,16 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             let mut steps = Vec::new();
             for i in 0..9 {
                 let start = Instant::now();
-                h.ctrl.control_live(expo, 0.1 + 0.05 * f64::from(i));
+                let value = if drag == "exposure" { 0.1 + 0.05 * f64::from(i) } else { 31. + f64::from(i) };
+                h.ctrl.control_live(control, value);
                 h.wait(timeout, ready)?;
                 h.repaint()?;
                 if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
             }
-            h.ctrl.control_commit(expo, 0.0);
+            let restore = if drag != "exposure" && (edit == drag || edit == "presence") { 30. } else { 0. };
+            h.ctrl.control_commit(control, restore);
             h.wait(timeout, ready)?;
-            out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {}\n", h.ui.get_zoomed(), stats(&steps)));
+            out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {} drag={drag}\n", h.ui.get_zoomed(), stats(&steps)));
         }
     }
     Ok(out)

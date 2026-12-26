@@ -46,6 +46,7 @@ struct GpuParams {
     band: [u32; 4],
     curve: [f32; 4],
     gains: [f32; 4],
+    rect: [u32; 4],
 }
 
 impl GpuParams {
@@ -53,6 +54,7 @@ impl GpuParams {
         Self {
             image,
             shape: [0; 4],
+            rect: [0; 4],
             band: [0; 4],
             curve: [params.sigma_r, params.sigma_s, params.detail, params.midtone],
             gains: [
@@ -250,7 +252,7 @@ impl GpuPipe {
             "Local Laplacian original and remaps",
             plane_bytes(width, height, LAYERS),
         );
-        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
+        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", size_of::<GpuParams>() as u64);
         let mut encoder = batch.then(|| Batch {
             encoder: self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Develop Clarity"),
@@ -436,6 +438,16 @@ impl GpuPipe {
             .clone()
     }
 
+    // A small pyramid tail can share a submission without increasing
+    // the per-submit point limit. Keep the individual spans for profiling.
+    fn laplacian_batch(&self) -> Option<Batch> {
+        (!self.profile_native_submission()).then(|| Batch {
+            encoder: self.core.device.create_command_encoder(&Default::default()),
+            begin: None,
+            end: None,
+        })
+    }
+
     /// Fill one single-layer pyramid: the original for `layer` 0, otherwise the
     /// remap around centre `layer - 1`.
     fn laplacian_plane_pyramid(
@@ -455,19 +467,27 @@ impl GpuPipe {
             &kernels.prepare, &[(0, src), (4, &pyramid[0])], param_buf, gpu, None,
             [width, height, 1, 0],
         );
+        let mut remaining: u64 = dimensions.windows(2).map(|d|
+            u64::from(d[0].0 + 1 + d[1].0) * u64::from(d[1].1)).sum();
+        let mut batch = None;
         for (level, pair) in dimensions.windows(2).enumerate() {
+            if remaining <= u64::from(BAND_POINTS) && batch.is_none() {
+                batch = self.laplacian_batch();
+            }
             let ((fw, fh), (ow, oh)) = (pair[0], pair[1]);
             let halo = if level == 0 { pad } else { 0 };
             gpu.shape = [fw, fh, ow, oh];
             self.laplacian_dispatch(
-                &kernels.vertical, &[(1, &pyramid[level]), (4, scratch)], param_buf, gpu, None,
+                &kernels.vertical, &[(1, &pyramid[level]), (4, scratch)], param_buf, gpu, batch.as_mut(),
                 [fw + 1, oh, 1, halo],
             );
             self.laplacian_dispatch(
-                &kernels.horizontal, &[(1, scratch), (4, &pyramid[level + 1])], param_buf, gpu, None,
+                &kernels.horizontal, &[(1, scratch), (4, &pyramid[level + 1])], param_buf, gpu, batch.as_mut(),
                 [ow, oh, 1, halo],
             );
+            remaining -= u64::from(fw + 1 + ow) * u64::from(oh);
         }
+        if let Some(batch) = batch { self.core.queue.submit([batch.encoder.finish()]); }
     }
 
     /// The seven-layer route with one remapped pyramid in memory at a time. A
@@ -501,21 +521,46 @@ impl GpuPipe {
         };
         let mut original = planes("Local Laplacian original", 1, levels);
         let remapped = planes("Local Laplacian one remap", 1, levels);
-        // Every pixel is written once in each half, so nothing needs clearing.
-        let mut terms = planes("Local Laplacian remap terms", 2, levels - 1);
+        // expand() reads the parent and its immediate neighbours. Level
+        // zero alone has implicit padding. Carry global coordinates through
+        // the collapse so the parity of every expansion stays unchanged.
+        let mut rects = Vec::with_capacity(levels);
+        let mut rect = self.clarity_window.unwrap_or([0, 0, image[0], image[1]]);
+        for (level, &(w, h)) in dimensions.iter().enumerate() {
+            if level != 0 {
+                let offset = if level == 1 { pad } else { 0 };
+                let parent = |start: u32, size: u32, limit: u32| {
+                    let lo = ((start + offset) / 2).saturating_sub(2);
+                    let hi = ((start + size + offset).div_ceil(2) + 2).min(limit);
+                    (lo, hi - lo)
+                };
+                let (x, width) = parent(rect[0], rect[2], w);
+                let (y, height) = parent(rect[1], rect[3], h);
+                rect = [x, y, width, height];
+            }
+            rects.push(if self.clarity_window.is_some() { rect } else { [0, 0, w, h] });
+        }
+        let mut terms: Vec<_> = rects[..levels - 1].iter().map(|&[_, _, w, h]|
+            self.pooled("Local Laplacian remap terms", plane_bytes(w, h, 2))).collect();
         let scratch = self.pooled("Local Laplacian vertical scratch", scratch_bytes);
-        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
+        let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", size_of::<GpuParams>() as u64);
         let mut gpu = GpuParams::new(image, params);
         self.laplacian_plane_pyramid(
             &kernels, src, &original, dimensions, &scratch, &param_buf, &mut gpu, 0,
         );
+        let term_points: u64 = rects[..levels - 1].iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
         for layer in 1..LAYERS {
             self.laplacian_plane_pyramid(
                 &kernels, src, &remapped, dimensions, &scratch, &param_buf, &mut gpu, layer,
             );
+            let mut batch = if term_points <= u64::from(BAND_POINTS) {
+                self.laplacian_batch()
+            } else { None };
             for level in 0..levels - 1 {
                 let ((fw, fh), (cw, ch)) = (dimensions[level], dimensions[level + 1]);
                 gpu.shape = [fw, fh, cw, ch];
+                gpu.rect = rects[level];
                 self.laplacian_dispatch(
                     &planar.terms,
                     &[
@@ -526,23 +571,25 @@ impl GpuPipe {
                     ],
                     &param_buf,
                     &mut gpu,
-                    None,
-                    [fw, fh, 1, if level == 0 { pad } else { 0 }],
+                    batch.as_mut(),
+                    [rects[level][2], rects[level][3], 1, if level == 0 { pad } else { 0 }],
                 );
             }
+            if let Some(batch) = batch { self.core.queue.submit([batch.encoder.finish()]); }
         }
         // The finer original levels are finished and have the size the
         // reconstruction needs, so it is written over them.
         for level in (1..levels - 1).rev() {
             let ((fw, fh), (cw, ch)) = (dimensions[level], dimensions[level + 1]);
             gpu.shape = [fw, fh, cw, ch];
+            gpu.rect = rects[level];
             self.laplacian_dispatch(
                 &planar.sum,
                 &[(2, &terms[level]), (3, &original[level + 1]), (4, &original[level])],
                 &param_buf,
                 &mut gpu,
                 None,
-                [fw, fh, 1, 0],
+                [rects[level][2], rects[level][3], 1, 0],
             );
         }
         // Only the level-one reconstruction and the two level-zero terms
@@ -552,7 +599,10 @@ impl GpuPipe {
         for buffer in original.into_iter().chain(remapped).chain(terms).chain([scratch]) {
             self.retire_laplacian_plane(buffer);
         }
-        let out = self.pooled("Local Laplacian output Labx", bytes);
+        gpu.rect = rects[0];
+        gpu.gains[3] = self.clarity_window.map_or(image[2], |r| r[2]) as f32;
+        let output_bytes = self.clarity_window.map_or(bytes, |[_, _, w, h]| plane_bytes(w, h, 4));
+        let out = self.pooled("Local Laplacian output Labx", output_bytes);
         let ((fw, fh), (cw, ch)) = (dimensions[0], dimensions[1]);
         gpu.shape = [fw, fh, cw, ch];
         self.laplacian_dispatch(
@@ -561,7 +611,7 @@ impl GpuPipe {
             &param_buf,
             &mut gpu,
             None,
-            [fw, fh, 1, pad],
+            [rects[0][2], rects[0][3], 1, pad],
         );
         self.retire_laplacian_plane(reconstructed);
         self.retire_laplacian_plane(terms0);

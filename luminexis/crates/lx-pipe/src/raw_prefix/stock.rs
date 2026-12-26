@@ -611,7 +611,26 @@ fn render(
     {
         let own_size = export_destination
             == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
-        points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size)?;
+        points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size, None)?;
+    } else if export.is_none() && !raster && presence.is_none()
+        && later_hit.is_none() && color.is_none() && adjust_colorout.is_none()
+        && cache.as_deref().is_some_and(|c| c.retain_detail)
+        && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "colorequal"))
+        // Global Clarity has a uniform blend. It still runs in the ordinary
+        // loop below. No earlier strip may have a mask or supply a raster.
+        && (!needs_masks || (history.active_forms().is_empty() && history.active_rows().iter().all(|row| {
+            let mode = word(&row.blend, 0);
+            !row.enabled || mode == 0 || (row.instance.operation == "bilat" && mode == BlendParams::UNIFORM)
+        })))
+        && let Some(exposure) = strips::single_exposure(source, history, false)?
+    {
+        points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
+        if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {
+            let roi = camera.roi;
+            cache.retire_colorin(&mut spare);
+            cache.store_stage_shared(stage_key(&points.last)?, camera.pixels.clone(),
+                roi.width as u32, roi.height as u32, points.in_lab, roi);
+        }
     }
     let from_checkpoint = later_hit.is_some();
     let (roi, mut src, mut in_lab) = if let Some(points) = &points {
@@ -736,7 +755,7 @@ fn render(
         }
     }
     // Pixels resumed from a later stage are not the colorin result.
-    if !needs_masks && presence.is_none() && !color_cached && !from_checkpoint {
+    if !needs_masks && presence.is_none() && !color_cached && !from_checkpoint && points.is_none() {
         if let Some(cache) = cache.as_mut() {
             if cache.cached_colorin(history, fit_key)?.is_none() {
                 cache.store_colorin_shared(
@@ -778,7 +797,7 @@ fn render(
     }
     // Only a render that starts at the Mixer is a step of a Mixer drag. An
     // edit further up brings a new picture each time, with nothing to share.
-    let checkpoint = resume_last.is_some().then(|| Arc::as_ptr(&src));
+    let checkpoint = (from_checkpoint && resume_last.is_some()).then(|| Arc::as_ptr(&src));
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -897,6 +916,8 @@ fn render(
         // The export Lab return below needs no RGB destination.
         if operation != "colorout" || export.is_none() {
             output = match operation {
+                "colorequal" | "bilat" if cache.as_deref().is_some_and(|c| c.retain_detail) =>
+                    super::overwrite_buffer(&mut spare, src.len()),
                 "channelmixerrgb" | "sigmoid" | "colorbalancergb" | "colorout" =>
                     super::overwrite_buffer(&mut spare, src.len()),
                 _ => vec![0.0; src.len()],
@@ -1101,7 +1122,7 @@ fn render(
                 if let Some(gpu) = gpu {
                     output = gpu;
                 } else {
-                    output.fill(0.0);
+                    lx_par::par_bands_mut(&mut output, 4, 4096, |_, band| band.fill(0.0));
                     lx_op_bilat::process_single_thread_reference(
                         src.as_slice(), &mut output, width, height, &params, 1.0, roi.scale,
                     );

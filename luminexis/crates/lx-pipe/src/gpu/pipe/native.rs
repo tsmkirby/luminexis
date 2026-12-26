@@ -70,6 +70,10 @@ pub(super) struct NativeInput {
 }
 
 pub(super) struct GroupedCamera {
+    // The slot holds either demosaiced pixels or the packed post-lens Dehaze result.
+    pub(super) last_haze: Option<lx_op_hazeremoval::Params>,
+    pub(super) ambient: Option<(u32, wgpu::Buffer)>,
+    after_haze: bool,
     mosaic: wgpu::Buffer,
     key: u64,
     stages: Option<[lx_history::ModuleDefaults; 4]>,
@@ -423,6 +427,7 @@ impl GpuPipe {
         if on {
             self.set_native_cache_keys(0, 0);
             // A checkpoint from an earlier frame would only hold memory.
+            self.release_ambient();
             let held = [self.native_prefix.take().map(|prefix| prefix.buf), self.native_pre_tail.take(),
                 self.grouped_camera.take().map(|camera| camera.pixels)];
             for buffer in held.into_iter().flatten() {
@@ -471,6 +476,19 @@ impl GpuPipe {
     pub fn swap_detail_camera(&mut self) {
         std::mem::swap(&mut self.grouped_camera, &mut self.detail_camera);
     }
+
+    pub(crate) fn with_resident_display<T>(&mut self, window: Option<[u32; 4]>,
+        render: impl FnOnce(&mut Self) -> T) -> T {
+        self.resident_display = true;
+        self.haze_window = window;
+        let result = render(self);
+        self.haze_window = None;
+        self.clarity_window = None;
+        self.resident_display = false;
+        result
+    }
+
+    pub fn native_haze_runs(&self) -> u64 { self.haze_runs }
 
     pub fn native_camera_key(&self) -> u64 {
         self.native_camera_key
@@ -1154,6 +1172,9 @@ impl GpuPipe {
         }
         let native = self.native.take().expect("native source");
         self.native_running = true;
+        if native.local_contrast.is_some() {
+            self.clarity_window = self.haze_window.take();
+        }
         let result = self.run_native_inner(&native, checkpoint);
         self.native_lab.clarity_key = None;
         self.native_running = false;
@@ -1277,6 +1298,9 @@ impl GpuPipe {
                 times.extend(grade);
             }
         }
+        // Clarity wrote a packed window into the beginning of the tail ping.
+        // Keep the full graph dimensions for the next Lab checkpoint lookup.
+        let (cw, ch, cs) = self.clarity_window.map_or((cw, ch, cs), |[_, _, w, h]| (w, h, w));
         let (ro, k) = native.options.finalscale.map_or(
             (Roi::new(0, 0, cw as i32, ch as i32, 1.0), Interpolator::Bilinear),
             |(mut roi, kernel)| {
@@ -1355,13 +1379,10 @@ impl GpuPipe {
         Ok(self.native_report(stages, started, times))
     }
 
-    fn run_native_prefix(
-        &mut self,
-        native: &NativeInput,
-        demosaic_roi: Option<Roi>,
+    fn camera_before_exposure(
+        &mut self, native: &NativeInput, demosaic_roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
-    ) -> Result<(u32, u32, f32), GpuError> {
-        crate::cancel::check_gpu()?;
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
         let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
         crate::cancel::check_gpu()?;
         self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
@@ -1396,8 +1417,62 @@ impl GpuPipe {
         crate::cancel::check_gpu()?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
         let rgba = if let Some(params) = native.haze {
+            self.haze_runs += 1;
             self.native_haze(rgba, [w, h], params, scale)
         } else { rgba };
+        Ok((rgba, w, h, scale))
+    }
+
+    fn camera_for_exposure(
+        &mut self, native: &NativeInput, roi: Option<Roi>, times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        let Some(params) = native.haze.filter(|_| self.resident_display && self.native_camera_key != 0)
+        else { return self.camera_before_exposure(native, roi, times); };
+        let hit = self.grouped_camera.as_ref().filter(|c| c.after_haze && c.last_haze == Some(params)
+            && c.key == self.native_camera_key && c.roi == roi && c.mosaic == native.mosaic);
+        let (pixels, w, h, scale, retained) = if let Some(c) = hit {
+            (c.pixels.clone(), c.width, c.height, c.scale, true)
+        } else {
+            let (pixels, w, h, scale) = self.camera_before_exposure(native, roi, times)?;
+            // Keep the demosaic during a strength drag. On the first repeat,
+            // trade it for the filtered picture before allocating any tail work.
+            let slot = self.grouped_camera.as_mut().expect("keyed camera");
+            let promote = slot.last_haze.replace(params) == Some(params);
+            if promote {
+                let old = std::mem::replace(&mut slot.pixels, pixels.clone());
+                slot.after_haze = true;
+                slot.width = w;
+                slot.height = h;
+                let bytes = old.size();
+                self.pool.recycle(old, bytes, IMAGE);
+                self.release_ambient();
+            }
+            (pixels, w, h, scale, promote)
+        };
+        if let Some([x, y, width, height]) = self.haze_window {
+            if x.saturating_add(width) > w || y.saturating_add(height) > h
+                || native.options.orientation != 0 || native.options.crop.is_some() {
+                return Err(GpuError::Message("invalid Dehaze window".into()));
+            }
+            let part = self.geometry_buffer(&pixels, [w, h, width, height, 4, 0, x, y], w, width)?;
+            if !retained {
+                let bytes = pixels.size();
+                self.pool.recycle(pixels, bytes, IMAGE);
+            }
+            return Ok((part, width, height, scale));
+        }
+        let work = if retained { self.copy_grouped_camera(&pixels) } else { pixels };
+        Ok((work, w, h, scale))
+    }
+
+    fn run_native_prefix(
+        &mut self,
+        native: &NativeInput,
+        demosaic_roi: Option<Roi>,
+        times: &mut Vec<(Stage, Duration)>,
+    ) -> Result<(u32, u32, f32), GpuError> {
+        crate::cancel::check_gpu()?;
+        let (rgba, w, h, scale) = self.camera_for_exposure(native, demosaic_roi, times)?;
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         if let Some(layers) = &self.native_exposure_layers {
@@ -1543,12 +1618,13 @@ impl GpuPipe {
         if let Some(cache) = &self.grouped_camera {
             let key_hit = self.native_camera_key != 0 && cache.key == self.native_camera_key;
             let stage_hit = stages.as_ref().is_some_and(|stages| cache.stages.as_ref() == Some(stages));
-            if cache.mosaic == native.mosaic && cache.roi == roi && (key_hit || (self.native_camera_key == 0 && stage_hit)) {
+            if !cache.after_haze && cache.mosaic == native.mosaic && cache.roi == roi && (key_hit || (self.native_camera_key == 0 && stage_hit)) {
                 let (pixels, w, h, scale) = (cache.pixels.clone(), cache.width, cache.height, cache.scale);
                 let work = self.copy_grouped_camera(&pixels);
                 return Ok((work, w, h, scale));
             }
         }
+        self.release_ambient();
         if let Some(stale) = self.grouped_camera.take() {
             let bytes = stale.pixels.size();
             self.pool.recycle(stale.pixels, bytes, IMAGE);
@@ -1562,6 +1638,9 @@ impl GpuPipe {
         }
         let pixels = self.copy_grouped_camera(&image);
         self.grouped_camera = Some(GroupedCamera {
+            last_haze: None,
+            ambient: None,
+            after_haze: false,
             mosaic: native.mosaic.clone(),
             key: self.native_camera_key,
             stages,
