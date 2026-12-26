@@ -143,20 +143,20 @@ A folder scan or in-place import of 69 RAW files (2.6 GB) peaks at 0.8 GB of mem
 | Loupe | 41 | 8 | 181 | 14 | 159 | 15 |
 | JPEG export with file, default sharpening | 613 | 627 | 1,132 | 1,005 | 1,054 | 930 |
 
-**Slider drags while zoomed in** (P8-67). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its filter
-margin are. One Exposure step in the app at 1920x1080, median, ms, before → now:
+**Slider drags while zoomed in** (P8-67, P8-68). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its
+filter margin are. During a drag the zoomed picture comes first; Fit and the instruments follow about four times a second and on release.
+One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU:
 
-| D850 | CPU | GPU |
-|---|---:|---:|
-| 1.2x Fit | 526 → 33 | 228 → 8 |
-| 2x Fit | 282 → 46 | 121 → 10 |
-| 100 % | 87 → 49 | 58 → 10 |
-| 1.2x Fit, with a Mixer edit | 3,049 → 111 | 856 → 32 |
-| 2x Fit, with a Mixer edit | 3,015 → 214 | 1,185 → 57 |
-| 100 %, with a Mixer edit | 3,021 → 233 | 1,177 → 68 |
+| D850 | Fit | 1.2x Fit | 2x Fit | 100 % |
+|---|---:|---:|---:|---:|
+| No other edit | 18 / 5 | 23 / 5 | 37 / 8 | 43 / 8 |
+| Mixer edit | 56 / 19 | 72 / 19 | 228 / 41 | 260 / 53 |
+| Clarity | 34 / 34 | 43 / 44 | 100 / 104 | 1,385 / 1,268 |
+| Radial mask | 35 / 29 | 37 / 20 | 82 / 44 | 49 / 18 |
 
-X-T5, now: 31 / 47 / 37 ms on the CPU and 16 / 10 / 8 on the GPU for the first three rows, 115 / 214 / 166 and 38 / 54 / 46 with a Mixer edit.
-Not compared with darktable. Report: [P8-67](tasks/P8-67-result.md).
+Before the two rounds, 100 % took 87 / 58 ms without other edits, 3,021 / 1,177 with a Mixer edit, 1,293 / 2,031 with Clarity and 1,114 / 677 with a
+mask. X-T5 and D750 are at the same level on the GPU (Clarity at 100 %: 1,043 and 650 ms). Not compared with darktable. Reports:
+[P8-67](tasks/P8-67-result.md), [P8-68](tasks/P8-68-result.md).
 
 Also: 45 MP 16-bit Deflate TIFF 4.0 → 0.8 s, import of 69 cached RAWs 1.7 → 0.3 s, 56 thumbnails 3.9 → 1.3 s. 2,336 CPU pictures from eight
 cameras are bit-identical to the version before. Reports: [P8-44](tasks/P8-44-result.md), [P8-45](tasks/P8-45-result.md),
@@ -211,7 +211,7 @@ on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files ope
 **Open gaps, being worked on before any new module:**
 - GPU modules alone: nine rows measured, Exposure is 0.01 ms behind. Highlights, demosaic, output profile and most full-size rows have no equal-work comparison yet. The CPU modules outside the default pipeline are not measured alone.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
-- **Slider drags while zoomed in, with some edits active.** One Exposure step on the D850 at 100 %, CPU / GPU: with Clarity 1,293 / 2,031 ms, with a mask 1,114 / 677 ms, with a Mixer edit 233 / 68 ms. Clarity is slow on the GPU at Fit too (219 ms, CPU 30 ms). Next (P8-68).
+- **Slider drags at 100 % with Clarity or Dehaze.** They need the whole photo: with Clarity about 1.3 s per step on the D850, CPU and GPU. A Mixer edit on the CPU takes 228 ms at 2x Fit and 260 at 100 % (GPU 41 and 53). Masks with refinement, AI, paths or local sharpening still render the whole photo at 100 %.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
 - Masked exports run on the GPU (P8-27, P8-37), but are not timed against darktable.

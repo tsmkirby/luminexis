@@ -302,6 +302,126 @@ pub(crate) fn apply_cached(
     Ok(result)
 }
 
+/// Feather and range falloffs are evaluated at the pixel. No guided passes,
+/// native history instances or spatial local adjustments on this route.
+pub(crate) fn window_supported(layers: &[Layer]) -> bool {
+    !native::needed(layers) && layers.iter().all(|layer| {
+        layer.refine == 0. && layer.adjustments.sharpening == 0.
+            && layer.adjustments.local.is_empty()
+            && layer.components.iter().all(|c| matches!(c.source, Source::Geometry {
+                shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. }
+                    | Shape::Color { .. } | Shape::Luminance { .. }
+            }))
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct WindowCoverage {
+    region: [u32; 6],
+    cache: CoverageCache,
+}
+
+pub(crate) fn apply_window(
+    image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
+    saved: &mut WindowCoverage,
+) -> Result<(), String> {
+    debug_assert!(window_supported(layers));
+    let mut coverage = Coverage::new(image);
+    coverage.origin = origin.map(|n| n as usize);
+    coverage.extent = extent.map(|n| n as usize);
+    let region = [origin[0], origin[1], image.w, image.h, extent[0], extent[1]];
+    // Groups may depend on any child. Only retain coverage if the entire
+    // tree is independent of the changing guide.
+    let fixed = layers.iter().flat_map(|l| &l.components).all(|c| matches!(c.source,
+        Source::Geometry { shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. } }));
+    if !fixed || saved.region != region {
+        saved.cache = Default::default();
+        saved.region = region;
+    }
+    if fixed {
+        saved.cache.resize_to(layers);
+        coverage.combined = std::mem::take(&mut saved.cache.combined);
+    }
+    // All range masks sample the original guide, even above another edit.
+    let mut edits = Vec::new();
+    for (i, _, enabled) in tree_order(layers) {
+        let layer = &layers[i];
+        let ev = layer.adjustments.exposure;
+        if enabled && layer.has_coverage() && ev != 0. {
+            edits.push((lx_op_exposure::Data::from_committed(0., ev, 0., 0., false),
+                coverage.layer(layers, layer.id)?));
+        }
+    }
+    if fixed { saved.cache.combined = coverage.combined; }
+    let stride = image.w as usize * 4;
+    lx_par::par_bands_mut(&mut image.data, stride, 4, |y, rows| {
+        let mut scratch = [0.; 4096];
+        for (i, pixels) in rows.chunks_mut(scratch.len()).enumerate() {
+            let start = (y * stride + i * scratch.len()) / 4;
+            let width = pixels.len() / 4;
+            let roi = Roi { x: 0, y: 0, width, height: 1, scale: 1. };
+            let output = &mut scratch[..pixels.len()];
+            for (data, weights) in &edits {
+                let mask = MaskPlane::new(roi, &weights[start..start + width]).expect("mask strip");
+                lx_op_exposure::process(data, pixels, width, 4, output);
+                blend(pixels, output, mask).expect("matching mask and image strips");
+                pixels.copy_from_slice(output);
+            }
+        }
+    });
+    Ok(())
+}
+
+#[test]
+fn exposure_windows_match_full_masks() {
+    let (w, h) = (311, 207);
+    let source = ImageF32 { w, h, channels: 4,
+        data: (0..w*h*4).map(|i| ((i * 113) % 997) as f32 / 997.).collect() };
+    let mut group = Layer::group(1);
+    group.adjustments.exposure = -0.25;
+    let mut layers = vec![group];
+    let check = |layers: &[Layer]| {
+        assert!(window_supported(layers));
+        let full = apply_cached(&source, layers, 1., &mut Default::default()).unwrap();
+        assert!(full.data != source.data, "empty test mask {}", layers[0].id);
+        let mut saved = WindowCoverage::default();
+        for [x, y] in [[0, 0], [97, 69], [w-93, h-65]] {
+            let crop = |image: &ImageF32| (y..y+65).flat_map(|row| {
+                let offset = ((row*w+x)*4) as usize;
+                image.data[offset..offset+93*4].iter().copied()
+            }).collect::<Vec<_>>();
+            let mut window = ImageF32 { w: 93, h: 65, channels: 4, data: crop(&source) };
+            apply_window(&mut window, layers, [x, y], [w, h], &mut saved).unwrap();
+            let mut max = 0.0f32;
+            for (a, b) in window.data.iter().zip(crop(&full)) {
+                assert!((a-b).is_finite());
+                max = max.max((a-b).abs());
+            }
+            eprintln!("mask {} at {x},{y} max abs={max:e}", layers[0].id);
+            assert!(max <= 1e-5);
+        }
+    };
+    for shape in [
+        Shape::Radial { center: [0.5; 2], radius: [0.64, 0.39], angle: 0.3, feather: 0.6 },
+        Shape::Linear { from: [0., 0.], to: [1., 1.] },
+        Shape::Brush { strokes: vec![lx_mask::Stroke {
+            points: vec![[0., 0.], [0.5, 0.48], [1., 1.]], ..Default::default()
+        }] },
+        Shape::Color { hue: 210., width: 120., hue_feather: 30., chroma: 0.02, chroma_feather: 0.01 },
+        Shape::Luminance { low: 0.3, high: 0.8, low_feather: 0.1, high_feather: 0.1 },
+    ] {
+        let mut layer = Layer::new(layers.len() as u64 + 1);
+        layer.components.push(Component::new(Source::Geometry { shape }));
+        layer.adjustments.exposure = 0.75;
+        check(std::slice::from_ref(&layer));
+        layer.parent = Some(1);
+        layers.push(layer);
+    }
+    check(&layers);
+    layers[1].refine = 0.5;
+    assert!(!window_supported(&layers));
+}
+
 fn blend(input: &[f32], processed: &mut [f32], mask: MaskPlane<'_>) -> Result<(), String> {
     scene::blend(
         input,
@@ -320,6 +440,8 @@ fn blend(input: &[f32], processed: &mut [f32], mask: MaskPlane<'_>) -> Result<()
 
 pub(crate) struct Coverage<'a> {
     image: &'a ImageF32,
+    origin: [usize; 2],
+    extent: [usize; 2],
     roi: Roi,
     combined: HashMap<u64, Arc<[f32]>>,
 }
@@ -328,6 +450,8 @@ impl<'a> Coverage<'a> {
     pub(crate) fn new(image: &'a ImageF32) -> Self {
         Self {
             image,
+            origin: [0, 0],
+            extent: [image.w as usize, image.h as usize],
             roi: Roi {
                 x: 0,
                 y: 0,
@@ -425,6 +549,8 @@ impl<'a> Coverage<'a> {
         component: &Component,
     ) -> Result<Vec<f32>, String> {
         let size = [self.image.w, self.image.h];
+        let [left, top] = self.origin;
+        let [width, height] = self.extent;
         let roi = self.roi;
         let mut plane = vec![0.0; self.image.data.len() / 4];
         match &component.source {
@@ -444,10 +570,12 @@ impl<'a> Coverage<'a> {
                                     [max[0].max(p[0]), max[1].max(p[1])],
                                 )
                             });
-                    let bounds = |axis: usize, pixels: usize| {
+                    let bounds = |axis: usize, local: usize| {
+                        let pixels = self.extent[axis];
                         let lower = ((min[axis] - radius) * pixels as f32).floor() as usize;
                         let upper = ((max[axis] + radius) * pixels as f32).ceil() as usize;
-                        lower.min(pixels)..upper.min(pixels)
+                        let clip = |p: usize| p.saturating_sub(self.origin[axis]).min(local);
+                        clip(lower)..clip(upper)
                     };
                     let x = bounds(0, roi.width);
                     let y = bounds(1, roi.height);
@@ -463,9 +591,9 @@ impl<'a> Coverage<'a> {
                                 maps: &|_| None,
                             };
                             for (row, weights) in rows.chunks_exact_mut(roi.width).enumerate() {
-                                let v = ((y.start + start + row) as f32 + 0.5) / roi.height as f32;
+                                let v = ((top + y.start + start + row) as f32 + 0.5) / height as f32;
                                 for column in x.clone() {
-                                    let u = (column as f32 + 0.5) / roi.width as f32;
+                                    let u = ((left + column) as f32 + 0.5) / width as f32;
                                     weights[column] = shape.weight(u, v, &ctx);
                                 }
                             }
@@ -487,12 +615,12 @@ impl<'a> Coverage<'a> {
                                 Sample { lightness, a, b }
                             });
                             *weight = shape.weight(
-                                (x as f32 + 0.5) / roi.width as f32,
-                                (y as f32 + 0.5) / roi.height as f32,
+                                ((left + x) as f32 + 0.5) / width as f32,
+                                ((top + y) as f32 + 0.5) / height as f32,
                                 &WeightContext {
                                     sample,
                                     depth: None,
-                                    aspect: roi.height as f32 / roi.width as f32,
+                                    aspect: height as f32 / width as f32,
                                     maps: &|_| None,
                                 },
                             );

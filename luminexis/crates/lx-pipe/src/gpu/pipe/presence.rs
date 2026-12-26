@@ -31,7 +31,7 @@ struct Inputs {
 }
 
 struct ResidentInput {
-    pixels: Vec<f32>,
+    pixels: std::sync::Arc<Vec<f32>>,
     extent: [u32; 2],
     buffer: wgpu::Buffer,
 }
@@ -39,7 +39,8 @@ struct ResidentInput {
 impl ResidentInput {
     fn matches(&self, input: &[f32], extent: [u32; 2]) -> bool {
         self.extent == extent
-            && bytemuck::cast_slice::<_, u8>(&self.pixels) == bytemuck::cast_slice::<_, u8>(input)
+            && (std::ptr::eq(self.pixels.as_slice(), input)
+                || bytemuck::cast_slice::<_, u8>(&self.pixels) == bytemuck::cast_slice::<_, u8>(input))
     }
 }
 
@@ -258,16 +259,16 @@ impl GpuPipe {
 
     fn resident_presence_input(
         &mut self,
-        pixels: &[f32],
+        pixels: std::sync::Arc<Vec<f32>>,
         extent: [u32; 2],
         bytes: u64,
     ) -> ResidentInput {
         let buffer = self.pooled("Presence input", bytes);
         self.core
             .queue
-            .write_buffer(&buffer, 0, bytemuck::cast_slice(pixels));
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(&pixels));
         ResidentInput {
-            pixels: pixels.to_vec(),
+            pixels,
             extent,
             buffer,
         }
@@ -508,6 +509,20 @@ impl GpuPipe {
         params: &lx_op_bilat::Params,
         scale: f32,
     ) -> Result<Vec<f32>, GpuError> {
+        self.clarity_input(input, None, extent, params, scale)
+    }
+
+    pub(crate) fn develop_clarity_shared(
+        &mut self, input: &std::sync::Arc<Vec<f32>>, extent: [u32; 2],
+        params: &lx_op_bilat::Params, scale: f32,
+    ) -> Result<Vec<f32>, GpuError> {
+        self.clarity_input(input, Some(input.clone()), extent, params, scale)
+    }
+
+    fn clarity_input(
+        &mut self, input: &[f32], shared: Option<std::sync::Arc<Vec<f32>>>, extent: [u32; 2],
+        params: &lx_op_bilat::Params, scale: f32,
+    ) -> Result<Vec<f32>, GpuError> {
         let [width, height] = extent;
         let bytes = self.presence_extent(input, width, height, 1)?;
         if !self
@@ -521,7 +536,7 @@ impl GpuPipe {
                 self.recycle_presence_buffer(old.buffer);
             }
             self.presence.inputs.clarity_input =
-                Some(self.resident_presence_input(input, extent, bytes));
+                Some(self.resident_presence_input(shared.unwrap_or_else(|| input.to_vec().into()), extent, bytes));
         }
         let src = self
             .presence
@@ -598,7 +613,7 @@ impl GpuPipe {
                 self.recycle_presence_buffer(old.image.buffer);
             }
             self.presence.inputs.haze_input = Some(HazeInput {
-                image: self.resident_presence_input(input, extent, bytes),
+                image: self.resident_presence_input(input.to_vec().into(), extent, bytes),
                 radius,
                 compatibility: params.compatibility_mode,
                 model,

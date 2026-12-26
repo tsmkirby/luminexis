@@ -126,8 +126,11 @@ fn native_adjustments(state: &SemanticState) -> bool {
 
 /// Window replay supports capture sharpening with its full processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
-    !native_adjustments(state)
-        && !crate::masks::active(&state.mask_layers)
+    !state.geometry().changes_pixels()
+        && state.get(lx_semantic::ControlId::Clarity) == 0.
+        && state.get(lx_semantic::ControlId::Dehaze) == 0.
+        && !crate::masks::native::needed(&state.mask_layers)
+        && (!crate::masks::active(&state.mask_layers) || crate::masks::window_supported(&state.mask_layers))
         && !crate::masks::has_defringe(state)
 }
 

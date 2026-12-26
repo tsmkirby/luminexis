@@ -290,6 +290,14 @@ impl NativeGpuSourceCache {
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
         window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<ImageF32, String> {
+        self.render_detail_into(pipe, source, history, window, inner, display, Vec::new())
+    }
+
+    /// Only the published rectangle crosses to the host for overlay masks.
+    pub fn render_detail_into(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay, mut data: Vec<f32>,
+    ) -> Result<ImageF32, String> {
         self.run_window(pipe, source, history, window, display)?;
         let [x, y, w, h] = inner;
         let [left, top, width, height] = window;
@@ -298,7 +306,7 @@ impl NativeGpuSourceCache {
         {
             return Err("unexpected native detail extent".into());
         }
-        let mut data = vec![0.0; w as usize * h as usize * 4];
+        data.resize(w as usize * h as usize * 4, 0.0);
         pipe.read_native_rows([x - left, y - top, w, h], &mut data).map_err(|e| e.to_string())?;
         ImageF32::new(w, h, 4, data).map_err(|e| e.to_string())
     }

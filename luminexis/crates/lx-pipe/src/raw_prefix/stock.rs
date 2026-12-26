@@ -173,12 +173,13 @@ struct CameraCheckpoint {
 struct ColorCheckpoint {
     instance: Instance,
     roi: lx_op_demosaic_rcd::Roi,
-    pixels: Vec<f32>,
+    pixels: Arc<Vec<f32>>,
 }
 
 #[derive(PartialEq, Eq)]
 struct CheckpointKey {
     source_id: u64,
+    window: Option<[u32; 4]>,
     bounds: Option<[u32; 2]>,
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
@@ -209,7 +210,16 @@ impl PresencePreview {
         fit: Option<[u32; 2]>,
         adjust_colorout: impl FnOnce(&mut Vec<f32>),
     ) -> Result<(ImageF32, u64), String> {
-        self.render_twins(pipe, source, base, history, fit, false, adjust_colorout)
+        self.render_twins(pipe, source, base, history, fit, None, false, adjust_colorout)
+    }
+
+    /// A unity Texture preview. The caller supplies the complete wavelet
+    /// support and only publishes the interior after capture sharpening.
+    pub fn render_texture_window(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, base: &History,
+        history: &History, window: [u32; 4], adjust: impl FnOnce(&mut Vec<f32>),
+    ) -> Result<(ImageF32, u64), String> {
+        self.render_twins(pipe, source, base, history, None, Some(window), false, adjust)
     }
 
     /// Same history walk as [`Self::render`], with GPU twins on every supported stage.
@@ -222,7 +232,7 @@ impl PresencePreview {
         fit: Option<[u32; 2]>,
         adjust_colorout: impl FnOnce(&mut Vec<f32>),
     ) -> Result<(ImageF32, u64), String> {
-        self.render_twins(pipe, source, base, history, fit, true, adjust_colorout)
+        self.render_twins(pipe, source, base, history, fit, None, true, adjust_colorout)
     }
 
     fn render_twins(
@@ -232,12 +242,14 @@ impl PresencePreview {
         base: &History,
         history: &History,
         fit: Option<[u32; 2]>,
+        window: Option<[u32; 4]>,
         all_twins: bool,
         adjust_colorout: impl FnOnce(&mut Vec<f32>),
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
             source_id: source.cache_id,
+            window,
             bounds: fit,
             order: order.clone(),
             modules: order.entries().iter()
@@ -246,6 +258,20 @@ impl PresencePreview {
             forms: base.active_forms().to_vec(),
         };
         let checkpoint = if fit.is_some() { &mut self.fit } else { &mut self.full };
+        // Exposure follows the camera checkpoint but precedes the Lab
+        // checkpoint. Keep the former across a drag. Keep geometry, order,
+        // masks and every other base module in the comparison.
+        if let Some(entry) = checkpoint.as_mut() {
+            let old = &entry.key;
+            if old != &key && old.source_id == key.source_id && old.bounds == key.bounds
+                && old.window == key.window && old.order == key.order && old.forms == key.forms
+                && order.entries().iter().zip(old.modules.iter().zip(&key.modules))
+                    .all(|(id, (a, b))| id.operation == "exposure" || a == b)
+            {
+                entry.color = None;
+                entry.key.modules.clone_from(&key.modules);
+            }
+        }
         let instances = history.order().entries().iter()
             .filter(|id| order.position(id).is_none())
             .cloned().collect();
@@ -293,7 +319,7 @@ fn render(
         .cloned();
     let color = presence_cached.and_then(|entry| entry.color.as_ref())
         .filter(|color| Some(&color.instance) == color_target.as_ref())
-        .map(|color| (color.roi, Arc::new(color.pixels.clone())));
+        .map(|color| (color.roi, Arc::clone(&color.pixels)));
     let resume = color.is_some();
     let color_cached = resume;
     let needs_masks = history.active_rows().iter().any(|row| {
@@ -370,7 +396,8 @@ fn render(
         }
         _ => 1,
     };
-    let window = cache.as_deref().and_then(|cache| cache.window);
+    let window = cache.as_deref().and_then(|cache| cache.window)
+        .or_else(|| presence.as_ref()?.key.as_ref()?.window);
     let output = if let Some([x, y, w, h]) = window {
         if w == 0 || h == 0 || x.saturating_add(w) > extent[0] || y.saturating_add(h) > extent[1] {
             return Err("detail window outside the photo".into());
@@ -817,7 +844,7 @@ fn render(
             checkpoint.color = Some(ColorCheckpoint {
                 instance: instance.clone(),
                 roi,
-                pixels: src.as_ref().clone(),
+                pixels: Arc::clone(&src),
             });
         }
         if operation == "finalscale" {
@@ -1069,7 +1096,7 @@ fn render(
             "bilat" => {
                 let params = edit_params::local_contrast(&state.params)?;
                 let gpu = presence_output(presence.as_deref_mut(), instance, "Clarity", |pipe| {
-                    pipe.develop_clarity(src.as_slice(), [width as u32, height as u32], &params, roi.scale)
+                    pipe.develop_clarity_shared(&src, [width as u32, height as u32], &params, roi.scale)
                 });
                 if let Some(gpu) = gpu {
                     output = gpu;

@@ -695,6 +695,12 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
 pub fn zoom_halo(source: &RawSource, history: &History) -> Option<u32> {
     if !supports_window(source, history, true) { return None; }
     let mut halo = 0;
+    // Each of at most eight à trous levels reaches two samples at
+    // spacing 2^i. Reconstruction is pointwise. The caller checks that
+    // the shorter side can still fit all eight levels (at least 1024).
+    for id in history.order().entries().iter().filter(|id| id.operation == "atrous") {
+        if history.effective(id).ok()?.enabled { halo += 2 * ((1 << 8) - 1); }
+    }
     for id in history.order().entries().iter().filter(|id| id.operation == "colorequal") {
         let state = history.effective(id).ok()?;
         if !state.enabled { continue; }
@@ -734,7 +740,7 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
-            "colorequal" if mixer => {}
+            "colorequal" | "atrous" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}
@@ -768,7 +774,7 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
-            "colorequal" if mixer => {}
+            "colorequal" | "atrous" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}

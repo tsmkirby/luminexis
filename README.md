@@ -202,7 +202,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   110 tests: Fit, edits (the colour mixer included), 100% zoom, pan and Loupe at 1080p and 4K, on three cameras (Nikon and Fujifilm), on the
   graphics card and on the processor alone, and full-size export rendering. From RAW file to finished JPEG (sharpening off) takes less than half the time. First renders and full-size exports also need less graphics memory
   than in darktable.
-  Dragging a slider while zoomed in is 2 to 28 times faster than before on a 45 MP photo. With Clarity or a mask active it is still slow at 100%, which is next.
+  Dragging a slider while zoomed in is now smooth on the graphics card, also with a colour mixer edit or a simple mask. With Clarity or Dehaze it is still slow at 100%.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour

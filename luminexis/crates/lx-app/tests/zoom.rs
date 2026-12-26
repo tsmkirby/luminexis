@@ -53,6 +53,75 @@ fn close(a: f32, b: f32) {
 mod test_support;
 
 #[test]
+fn zoom_drag_refreshes_fit_and_instruments() {
+    if test_support::run_isolated() { return; }
+    let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let h = GpuHeadless::new().unwrap();
+    let timeout = test_support::COMPLETION;
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(raw.path(), timeout).unwrap();
+    h.ctrl.mixer_commit(0, -20.);
+    let current = |h: &GpuHeadless| h.ctrl.settled() && h.ctrl.live_instruments_current();
+    h.wait(timeout, current).unwrap();
+    let fit = h.ctrl.last_frame_px();
+    let before = h.ctrl.last_float().unwrap();
+    let center = [h.ui.get_loupe_stage_w() / 2., h.ui.get_loupe_stage_h() / 2.];
+    h.ui.invoke_zoom_to(h.ui.get_fit_scale() * 1.2, center[0], center[1]);
+    h.wait(timeout, |h| h.ui.get_zoom_ready()).unwrap();
+    for ev in [0.15, 0.35, 0.55] { h.ctrl.control_live(EXPO, ev); }
+    h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_zoom_ready()).unwrap();
+    assert!(!h.ctrl.live_instruments_current());
+    h.ctrl.control_commit(EXPO, 0.55);
+    h.wait(timeout, |h| current(h) && h.ui.get_zoom_ready()).unwrap();
+    let committed = h.ctrl.last_float().unwrap();
+    assert_eq!(fit, h.ctrl.last_frame_px());
+    assert!(committed.data != before.data);
+    h.ctrl.control_live(EXPO, 0.25);
+    h.ui.invoke_zoom_to(0., center[0], center[1]);
+    h.wait(timeout, current).unwrap();
+    assert_eq!(fit, h.ctrl.last_frame_px());
+    assert!(h.ctrl.last_float().unwrap().data != committed.data);
+    h.ctrl.control_commit(EXPO, 0.55);
+    h.wait(timeout, current).unwrap();
+    assert!(h.ctrl.last_float().unwrap().data == committed.data);
+}
+
+/// A long drag keeps the zoomed picture, Fit and the instruments moving, also
+/// when it starts while the Fit of the edit before is still rendering.
+#[test]
+fn long_zoom_drag_keeps_picture_and_instruments_live() {
+    if test_support::run_isolated() { return; }
+    let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let h = GpuHeadless::new().unwrap();
+    let timeout = test_support::COMPLETION;
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(raw.path(), timeout).unwrap();
+    h.ctrl.mixer_commit(0, -20.);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current()).unwrap();
+    let center = [h.ui.get_loupe_stage_w() / 2., h.ui.get_loupe_stage_h() / 2.];
+    h.ui.invoke_zoom_to(h.ui.get_fit_scale() * 1.2, center[0], center[1]);
+    h.wait(timeout, |h| h.ui.get_zoom_ready()).unwrap();
+    h.ctrl.control_commit(EXPO, 0.1);
+    let mut image = h.ui.get_zoom_image();
+    let mut fit = h.ctrl.last_float().unwrap();
+    let (mut images, mut fits, mut ev) = (0, 0, 0.1);
+    let start = std::time::Instant::now();
+    // Never pause: a new value every few milliseconds until both have moved.
+    while images < 6 || fits < 3 {
+        assert!(start.elapsed().as_secs() < 30, "stalled drag: {images} pictures, {fits} Fit renders");
+        ev = if ev > 1. { 0.1 } else { ev + 0.003 };
+        h.ctrl.control_live(EXPO, ev);
+        h.ctrl.pump();
+        if h.ui.get_zoom_image() != image { image = h.ui.get_zoom_image(); images += 1; }
+        let last = h.ctrl.last_float().unwrap();
+        if last.data != fit.data { fit = last; fits += 1; }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    h.ctrl.control_commit(EXPO, 0.55);
+    h.wait(timeout, |h| h.ctrl.settled() && h.ctrl.live_instruments_current() && h.ui.get_zoom_ready()).unwrap();
+}
+
+#[test]
 fn zoom_inputs_mapping_overlays_and_session_restore() {
     if test_support::run_isolated() {
         return;

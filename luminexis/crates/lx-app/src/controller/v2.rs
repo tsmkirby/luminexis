@@ -522,6 +522,7 @@ impl Controller {
         let mut i = self.inner.borrow_mut();
         let state = i.state.clone();
         let rev = i.gate.next();
+        i.deferred_fit = None;
         i.inputs.insert(rev, (Instant::now(), state.clone()));
         i.last_sent = Some(state.clone());
         i.shown_state = None;
@@ -584,7 +585,7 @@ impl Controller {
 
     pub fn live_instruments_current(&self) -> bool {
         let i = self.inner.borrow();
-        i.last_float.as_ref().is_some_and(|frame| Weak::ptr_eq(&i.shell.analysed, &Arc::downgrade(frame)))
+        i.deferred_fit.is_none() && i.last_float.as_ref().is_some_and(|frame| Weak::ptr_eq(&i.shell.analysed, &Arc::downgrade(frame)))
             && self.ui.upgrade().is_some_and(|ui| {
                 let sizes = Self::plot_sizes(&ui);
                 let tone = ui.get_tone_density().size();

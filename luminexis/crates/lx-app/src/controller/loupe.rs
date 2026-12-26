@@ -288,6 +288,10 @@ impl Controller {
             Err(error) => {
                 eprintln!("Loupe render: {error}");
                 l.failed = Some(state);
+                drop(l);
+                if self.inner.borrow().deferred_fit.is_some() {
+                    self.sync_render(true, std::time::Instant::now());
+                }
             }
         }
     }
@@ -339,6 +343,12 @@ impl Controller {
         if inner.history.is_none() || inner.shell.loading() {
             return;
         }
+        // Release can require a new Fit while the final detail is already
+        // on stage. Don't replace it with the previous Fit's edit.
+        if !inner.gate.settled() && ui.get_zoomed() && ui.get_zoom_shown()
+            && !ui.get_zoom_ready() && !ui.get_before_view() {
+            return;
+        }
         if !ui.get_loupe_active() && !ui.get_zoomed() {
             // Let the first pointer gesture request its actual window
             // before committing a speculative full-resolution graph.
@@ -360,9 +370,10 @@ impl Controller {
             // The baseline is captured in the loaded before snapshot.
             inner.history.as_ref().map(|h| h.initial())
         } else {
-            inner.shown_state.clone()
+            inner.deferred_fit.as_ref().map(|live| live.rendering.clone())
+                .or_else(|| inner.shown_state.clone())
         };
-        let editing = !inner.gate.settled() || !inner.last_full;
+        let editing = inner.deferred_fit.is_some() || !inner.gate.settled() || !inner.last_full;
         drop(inner);
         let Some(state) = state else { return };
         let Ok(mut l) = self.loupe.try_borrow_mut() else {

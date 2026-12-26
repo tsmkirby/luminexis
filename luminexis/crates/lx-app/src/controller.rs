@@ -45,12 +45,25 @@ use photo_controls::PhotoControls;
 use rendering::{Compare, RenderingTarget};
 use v2::Shell;
 
+struct DeferredFit {
+    rendering: SemanticState,
+    queued: Option<SemanticState>,
+    ready_since: Option<Instant>,
+    // Last Fit of this drag. The instruments follow a long drag at this pace.
+    fit_at: Instant,
+}
+
+const LIVE_FIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 struct Inner {
     /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
     state: SemanticState,
     history: Option<History<SemanticState>>,
     gate: RevisionGate,
     last_sent: Option<SemanticState>,
+    // A live zoom edit has its own detail request. Fit stays keyed to
+    // the last real Fit render until release, zoom-out or a pause.
+    deferred_fit: Option<DeferredFit>,
     last_hash: u64,
     loaded_hash: u64,
     last_float: Option<Arc<PhotoFrame>>,
@@ -335,6 +348,7 @@ impl Controller {
                 history: None,
                 gate: RevisionGate::new(),
                 last_sent: None,
+                deferred_fit: None,
                 last_hash: 0,
                 loaded_hash: 0,
                 last_float: None,
@@ -546,6 +560,7 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
+        self.inner.borrow_mut().deferred_fit = None;
         self.stale_mixer_auto("Loading photo…");
         self.reset_masks();
         self.geometry_drag.set(None);
@@ -632,7 +647,10 @@ impl Controller {
         self.inner.borrow().last_float.as_ref().map(|frame| frame.linear())
     }
     pub fn settled(&self) -> bool {
-        self.inner.borrow().gate.settled()
+        let i = self.inner.borrow();
+        i.gate.settled() && i.deferred_fit.as_ref().is_none_or(|live| {
+            live.queued.is_none() && self.ui.upgrade().is_some_and(|ui| ui.get_zoomed() && ui.get_zoom_ready())
+        })
     }
     pub fn settle_debug(&self) -> String {
         let i = self.inner.borrow();
@@ -705,7 +723,7 @@ impl Controller {
             return;
         }
         self.inner.borrow_mut().state.set_mixer(id, round3(v));
-        self.sync_render(false, Instant::now());
+        self.sync_slider(Instant::now());
         self.show_all();
     }
 
@@ -756,7 +774,7 @@ impl Controller {
             let mut i = self.inner.borrow_mut();
             i.state.set(ALL[idx], round3(v));
         }
-        self.sync_render(false, now);
+        self.sync_slider(now);
         self.show_all();
     }
 
@@ -1060,7 +1078,19 @@ impl Controller {
         self.show_river();
     }
 
+    fn sync_slider(&self, origin: Instant) {
+        let defer = self.ui.upgrade().is_some_and(|ui| ui.get_zoomed()
+            && !ui.get_loupe_active() && !ui.get_before_view() && !ui.get_split_active())
+            && crate::library_viewport::has_shared_device()
+            && crate::library_viewport::check_shared_device().is_ok();
+        self.sync_render_inner(false, origin, defer);
+    }
+
     fn sync_render(&self, full: bool, origin: Instant) {
+        self.sync_render_inner(full, origin, false);
+    }
+
+    fn sync_render_inner(&self, full: bool, origin: Instant, defer: bool) {
         let mut st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
         self.geometry_preview(&mut st);
         let (unchanged, edit_unchanged) = {
@@ -1090,6 +1120,26 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
+        // Let one detail render finish during continuous input. Coalesce
+        // subsequent pointer samples until that picture is on stage.
+        let settled = i.gate.settled();
+        if defer && let Some(live) = &mut i.deferred_fit {
+            live.queued = Some(st);
+            drop(i);
+            if self.next_zoom_edit() { self.update_loupe(); }
+            return;
+        }
+        if i.deferred_fit.take().is_some() || defer {
+            if let Some(ui) = self.ui.upgrade() { ui.set_zoom_ready(false); }
+        }
+        // An older Fit may still be in flight. The zoomed view then waits for it,
+        // and not for every later pointer sample.
+        if defer && (!unchanged || !settled) {
+            i.deferred_fit = Some(DeferredFit { rendering: st, queued: None, ready_since: None, fit_at: Instant::now() });
+            drop(i);
+            self.update_loupe();
+            return;
+        }
         if unchanged && i.gate.reuse_matching_frame(full) {
             let promote = full && !i.last_full;
             i.last_full |= full;
@@ -1118,6 +1168,35 @@ impl Controller {
                 return;
             }
         }
+        drop(i);
+        self.send_render(st, full, origin);
+        if full { self.recompute_mixer_auto(); }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_render_state("Rendering".into());
+        }
+    }
+
+    /// Move a zoomed drag to its newest value once the picture before it is on
+    /// stage. Now and then that picture's edit also goes to Fit and the instruments.
+    fn next_zoom_edit(&self) -> bool {
+        let Some(ui) = self.ui.upgrade() else { return false };
+        if !ui.get_zoom_ready() { return false; }
+        let mut i = self.inner.borrow_mut();
+        let Some(live) = &mut i.deferred_fit else { return false };
+        let Some(next) = live.queued.take() else { return false };
+        if same_frame(&next, &live.rendering) { return false; }
+        let shown = std::mem::replace(&mut live.rendering, next);
+        live.ready_since = None;
+        ui.set_zoom_ready(false);
+        let fit = live.fit_at.elapsed() >= LIVE_FIT;
+        if fit { live.fit_at = Instant::now(); }
+        drop(i);
+        if fit { self.send_render(shown, false, Instant::now()); }
+        true
+    }
+
+    fn send_render(&self, st: SemanticState, full: bool, origin: Instant) {
+        let mut i = self.inner.borrow_mut();
         let rev = i.gate.next();
         i.inputs.insert(rev, (origin, st.clone()));
         i.last_sent = Some(st.clone());
@@ -1126,10 +1205,6 @@ impl Controller {
         if full { self.worker.commits.bump(); }
         self.worker.detail.bump();
         let _ = self.worker.tx.send(Req::Render(RenderReq { rev, full }, Box::new(st)));
-        if full { self.recompute_mixer_auto(); }
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_render_state("Rendering".into());
-        }
     }
 
     /// Push the semantic state to the UI rows (registry ranges, steps, units, neutral values).
@@ -1276,6 +1351,15 @@ impl Controller {
         any |= self.pump_print();
         any |= self.pump_slideshow();
         if self.is_loaded() { self.update_fit(); }
+        let flush = self.inner.borrow_mut().deferred_fit.as_mut().is_some_and(|live| {
+            self.ui.upgrade().is_some_and(|ui| !ui.get_zoomed() || ui.get_before_view()
+                || ui.get_loupe_active() || ui.get_split_active()
+                || (ui.get_zoom_ready() && live.queued.is_none()
+                    && live.ready_since.get_or_insert_with(Instant::now).elapsed() >= std::time::Duration::from_millis(300)))
+                || crate::library_viewport::check_shared_device().is_err()
+        });
+        if flush { self.sync_render(true, Instant::now()); }
+        self.next_zoom_edit();
         if self.ui.upgrade().is_some_and(|ui| ui.get_split_active() || ui.get_before_view()) {
             self.request_before();
         }
