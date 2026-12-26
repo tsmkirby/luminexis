@@ -3267,6 +3267,7 @@ name = "lx-op-atrous"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
@@ -3398,6 +3399,7 @@ name = "lx-op-hazeremoval"
 version = "0.1.0"
 dependencies = [
  "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]

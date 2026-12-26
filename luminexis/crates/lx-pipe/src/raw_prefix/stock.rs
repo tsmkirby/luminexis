@@ -290,6 +290,26 @@ impl PresencePreview {
     }
 }
 
+fn crop_camera(camera: &mut CameraRgb, [x, y, w, h]: [u32; 4], spare: &mut Vec<Vec<f32>>) -> Result<(), String> {
+    let roi = camera.roi;
+    let left = i64::from(x) - roi.x;
+    let top = i64::from(y) - roi.y;
+    if left < 0 || top < 0 || roi.scale != 1. || w == 0 || h == 0
+        || left + i64::from(w) > roi.width || top + i64::from(h) > roi.height
+    { return Err("invalid Dehaze window".into()); }
+    let stride = w as usize * 4;
+    let mut data = super::overwrite_buffer(spare, stride * h as usize);
+    lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
+        for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+            let at = ((top as usize + first + dy) * roi.width as usize + left as usize) * 4;
+            row.copy_from_slice(&camera.pixels[at..at + stride]);
+        }
+    });
+    camera.roi = lx_op_demosaic_rcd::Roi::new(x.into(), y.into(), w.into(), h.into());
+    camera.replace_pixels(data);
+    Ok(())
+}
+
 fn render(
     source: &RawSource,
     history: &History,
@@ -303,6 +323,34 @@ fn render(
     if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
     let fit_key = fit;
     let stage_key = super::cache::render_keys(history, fit_key);
+    // Global uniform blends cannot depend on a raster from a skipped stage.
+    let global = cache.is_some() && presence.is_none() && export.is_none()
+        && !source.metadata.ldr && history.active_forms().is_empty()
+        && history.active_rows().iter().all(|row| {
+            let mode = word(&row.blend, 0);
+            !row.enabled || mode == 0 || (mode == BlendParams::UNIFORM
+                && matches!(row.instance.operation.as_str(), "bilat" | "atrous" | "hazeremoval"))
+        });
+    let mut haze = None;
+    if global && history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "hazeremoval")
+        && let Some(exposure) = strips::leading_exposure(source, history, false, true)?
+    {
+        for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic")
+            .take_while(|id| id.operation != "colorin").filter(|id| id.operation == "hazeremoval")
+        {
+            let state = history.effective(id).map_err(|e| e.to_string())?;
+            if !state.enabled || word(&state.blend, 0) != BlendParams::UNIFORM { continue; }
+            let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
+                .ok_or("invalid hazeremoval parameters")?;
+            let key = super::cache_hash(history, fit, |op| super::through_camera(op)
+                || matches!(op, "crop" | "hazeremoval"))?;
+            haze = Some((id, params, key, exposure));
+            break;
+        }
+    }
+    let kept = haze.as_ref().and_then(|(_, _, key, _)| {
+        cache.as_deref()?.haze.as_ref().filter(|(k, _)| k == key).map(|(_, frame)| frame.clone())
+    });
     if presence.is_none() {
         if let Some(cache) = cache.as_deref() {
             if let Some(image) = cache.cached_stock_shared(history, fit_key)? {
@@ -348,7 +396,7 @@ fn render(
         });
     let (input, mut dimensions) = match presence_cached {
         Some(entry) => (None, entry.dimensions),
-        None if later_hit_ready || camera_hit_ready => {
+        None if kept.is_some() || later_hit_ready || camera_hit_ready => {
             let dimensions = cache
                 .as_deref()
                 .and_then(|cache| cache.cached_dimensions())
@@ -457,6 +505,8 @@ fn render(
             pixels: std::sync::Arc::new(Vec::new()),
             processed_maximum: dimensions.processed_maximum,
         }
+    } else if let Some(frame) = &kept {
+        frame.clone()
     } else if let Some(entry) = presence_cached {
         CameraRgb {
             roi: entry.camera.roi,
@@ -549,6 +599,31 @@ fn render(
     if later_hit.is_none() {
         observe("demosaic", &camera.pixels);
     }
+    // Ambient light belongs to the entire camera, even during a windowed
+    // drag. A promotion must also produce the entire filtered picture.
+    let mut haze_light = None;
+    if let Some((_, params, key, _)) = &haze
+        && let Some(cache) = cache.as_deref_mut()
+        && kept.is_none()
+    {
+        let roi = camera.roi;
+        let radius = params.radii(roi.scale, 1.).0;
+        let compat = params.compatibility_mode;
+        let light = match cache.ambient {
+            Some((r, c, light)) if (r, c) == (radius, compat) => light,
+            _ => lx_op_hazeremoval::ambient_light(&camera.pixels, roi.width as usize,
+                roi.height as usize, radius, compat),
+        };
+        cache.ambient = Some((radius, compat, light));
+        haze_light = Some(light);
+        if cache.haze_candidate != Some(*key) && let Some(rect) = cache.after_haze {
+            if rect[0].saturating_add(rect[2]) > roi.width as u32
+                || rect[1].saturating_add(rect[3]) > roi.height as u32
+            { return Err("Dehaze window outside the photo".into()); }
+            let work = lx_op_hazeremoval::tile_window(rect, [roi.width as u32, roi.height as u32]);
+            crop_camera(&mut camera, work, &mut Vec::new())?;
+        }
+    }
     // Lens processing mutates its vignette scratch. The transport needs only the
     // committed geometry, which stays available across that processing call.
     let mask_lens = if needs_masks && lens.is_some() {
@@ -602,6 +677,26 @@ fn render(
             spare = cache.retain_stages(&keys);
         }
     }
+    if let Some((id, params, key, _)) = &haze
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        if kept.is_none() {
+            let roi = camera.roi;
+            let (w, h) = (roi.width as usize, roi.height as usize);
+            let ambient = haze_light.expect("computed on camera miss");
+            let mut output = super::overwrite_buffer(&mut spare, camera.pixels.len());
+            lx_op_hazeremoval::process_with_ambient(&camera.pixels, &mut output, w, h,
+                *params, roi.scale, 1., ambient);
+            super::blend_camera_stage(&mut masks.as_mut(), id, &camera.pixels, &mut output, camera_profile.as_ref())?;
+            camera.replace_pixels(output);
+            if cache.haze_candidate.replace(*key) == Some(*key) {
+                cache.promote_haze(*key, camera.clone());
+            }
+        }
+        if let Some(rect) = cache.after_haze {
+            crop_camera(&mut camera, rect, &mut spare)?;
+        }
+    }
     // Nobody sees the pictures between the stages of an unobserved export, so
     // its leading point stages run together in the camera buffer.
     let mut points = None;
@@ -614,15 +709,10 @@ fn render(
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size, None)?;
     } else if export.is_none() && !raster && presence.is_none()
         && later_hit.is_none() && color.is_none() && adjust_colorout.is_none()
-        && cache.as_deref().is_some_and(|c| c.retain_detail)
-        && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "colorequal"))
-        // Global Clarity has a uniform blend. It still runs in the ordinary
-        // loop below. No earlier strip may have a mask or supply a raster.
-        && (!needs_masks || (history.active_forms().is_empty() && history.active_rows().iter().all(|row| {
-            let mode = word(&row.blend, 0);
-            !row.enabled || mode == 0 || (row.instance.operation == "bilat" && mode == BlendParams::UNIFORM)
-        })))
-        && let Some(exposure) = strips::single_exposure(source, history, false)?
+        && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
+            && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal"))))
+        && (!needs_masks || global)
+        && let Some(exposure) = strips::leading_exposure(source, history, false, haze.is_some())?
     {
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
         if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {
@@ -677,25 +767,31 @@ fn render(
         {
             return Ok(image);
         }
-        let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
-        pre_color_suffix(
-            source,
-            history,
-            &mut camera,
-            prelude,
-            Some(dimensions),
-            lens.as_mut(),
-            Some(&geometry),
-            export.is_some(),
-            masks.as_mut(),
-            if raster { Some(&working_profile) } else { camera_profile.as_ref() },
-            presence.as_deref_mut(),
-            &mut spare,
-            |_, _, _| {},
-            |name, frame| {
-                observe(name, &frame.pixels);
-            },
-        )?;
+        if let Some((_, _, _, exposure)) = &haze {
+            let mut out = super::overwrite_buffer(&mut spare, camera.pixels.len());
+            lx_op_exposure::process(exposure, &camera.pixels, camera.roi.samples(), 4, &mut out);
+            camera.replace_pixels(out);
+        } else {
+            let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
+            pre_color_suffix(
+                source,
+                history,
+                &mut camera,
+                prelude,
+                Some(dimensions),
+                lens.as_mut(),
+                Some(&geometry),
+                export.is_some(),
+                masks.as_mut(),
+                if raster { Some(&working_profile) } else { camera_profile.as_ref() },
+                presence.as_deref_mut(),
+                &mut spare,
+                |_, _, _| {},
+                |name, frame| {
+                    observe(name, &frame.pixels);
+                },
+            )?;
+        }
         let roi = camera.roi;
         let cached_colorin = if !needs_masks && presence.is_none() && !color_cached {
             cache.as_deref().and_then(|cache| cache.cached_colorin(history, fit_key).ok().flatten())
@@ -916,7 +1012,7 @@ fn render(
         // The export Lab return below needs no RGB destination.
         if operation != "colorout" || export.is_none() {
             output = match operation {
-                "colorequal" | "bilat" if cache.as_deref().is_some_and(|c| c.retain_detail) =>
+                "colorequal" | "bilat" | "atrous" if cache.as_deref().is_some_and(|c| c.retain_detail) =>
                     super::overwrite_buffer(&mut spare, src.len()),
                 "channelmixerrgb" | "sigmoid" | "colorbalancergb" | "colorout" =>
                     super::overwrite_buffer(&mut spare, src.len()),
@@ -1099,7 +1195,14 @@ fn render(
                 if let Some(gpu) = gpu {
                     output = gpu;
                 } else {
-                    lx_op_atrous::process(src.as_slice(), &mut output, &params, frame);
+                    if global && let Some(cache) = cache.as_deref_mut()
+                        && BlendParams::from_bytes(&state.blend).is_ok_and(|p|
+                            p.mask_mode == BlendParams::UNIFORM && p.mode == 0x1a)
+                    {
+                        lx_op_atrous::process_lightness(&src, &mut output, &params, frame, &mut cache.texture);
+                    } else {
+                        lx_op_atrous::process(src.as_slice(), &mut output, &params, frame);
+                    }
                 }
             }
             "hazeremoval" => {

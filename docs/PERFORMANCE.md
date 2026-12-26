@@ -108,6 +108,9 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Key the camera checkpoint on what comes before it, not on the whole edit. | Clarity kept its demosaic only while Exposure stood still: 219 ms per step at Fit, now 34. Compare the sum of the stage lines with the whole render to find such a miss. [P8-68] |
 | Keep a spatial module inside the resident GPU graph. One stage on the host costs two transfers and the CPU stages around it. | Clarity at 100 % on 45 MP: 1,268 → 314 ms, at 2x Fit 104 → 8. Measure the memory of each control alone: Dehaze grew while the combination halved. [P8-69] |
 | Keep the result of a slow module that runs before the dragged one, and let it take the place of the input it no longer needs. | Dehaze runs before Exposure: 645 → 6 ms per step at 100 %, no extra plane. [P8-70] |
+| In a recursive blur along rows, read the same pixel of several rows directly instead of packing the rows into strips first. | One-channel blur of 2348x1563: 6.58 → 2.34 ms, same bits. Reusing the strip buffers alone did not help. [P8-71] |
+| For a sliding box mean, keep the horizontal means in a ring of rows and add whole rows for the vertical pass. No transposes. Run tiles in parallel, not the passes inside a tile. | Dehaze kernel at 2349x1563: 566 → 146 ms, same bits. [P8-71] |
+| If a blend keeps only lightness, compute only lightness. | Texture on the CPU, D850 at 100 %: 2,096 → 264 ms per step. [P8-70, P8-71] |
 | When you crop after a whole-picture stage, keep the block phase of the next stage (32 pixels for sharpening). | A larger halo alone did not give the same pixels. [P8-70] |
 | Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |
 | Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |

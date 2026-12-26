@@ -588,7 +588,9 @@ impl Document {
             detail_rects(visible, [fw, fh])
         };
         let mut window = window;
-        if gpu.is_none() && extra == 64 && self.source.input.filters != 9 {
+        if gpu.is_none() && (extra >= 64 || state.get(lx_semantic::ControlId::Dehaze) != 0.)
+            && self.source.input.filters != 9
+        {
             // Leave the published margin alone. Only the demosaic needs the
             // 92-pixel RCD phase, while sharpening needs a multiple of 32.
             for axis in 0..2 {
@@ -609,6 +611,7 @@ impl Document {
             && (!can_window || 5 * u64::from(window[2]) * u64::from(window[3]) >= 4 * u64::from(w) * u64::from(h))
         {
             self.detail_cache.prepare_detail(&self.stock_cache, None);
+            self.detail_cache.set_haze_window(None);
             std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
             std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
             std::mem::swap(&mut self.presence_preview, &mut self.detail_presence);
@@ -624,7 +627,11 @@ impl Document {
         }
         let cpu_clarity = gpu.is_none() && self.source.metadata.orientation <= 0
             && state.get(lx_semantic::ControlId::Clarity) != 0. && state.live_grade().is_identity();
-        let whole_presence = !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity)
+        let cpu_haze = gpu.is_none() && !cpu_clarity && !texture
+            && state.get(lx_semantic::ControlId::Dehaze) != 0. && state.live_grade().is_identity()
+            && self.source.metadata.orientation <= 0 && Self::resident_presence(state)
+            && raw_prefix::zoom_halo(&self.source, &self.history) == Some(0);
+        let whole_presence = !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity || cpu_haze)
             && Self::resident_presence(state);
         if !can_window && !whole_presence {
             return Ok((self.develop_full(gpu, state)?, None, None));
@@ -662,7 +669,7 @@ impl Document {
             });
             return Ok((Arc::new(photo), region, Some(texture)));
         }
-        if whole_presence && !cpu_clarity {
+        if whole_presence && !cpu_clarity && !cpu_haze {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
         self.detail_recycler.reclaim();
@@ -672,7 +679,8 @@ impl Document {
                 .map_err(|e| log_cpu_fallback("Masked detail", &e)).ok()
         });
         let mut image = if let Some(image) = readback { image } else {
-            self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity).then_some(window));
+            self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity && !cpu_haze).then_some(window));
+            self.detail_cache.set_haze_window(cpu_haze.then_some(window));
             let edit = sharpen::Edit::new(state);
             let grade = edit.grade(state);
             let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
@@ -1768,18 +1776,49 @@ mod zoom_tests {
     }
 
     #[test]
+    fn cpu_haze_checkpoint_matches_cold() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::ControlId::{Dehaze, Exposure, Contrast, Tint};
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let mut state = doc.baseline.clone();
+            for (id, value) in [(Dehaze, 20.), (Dehaze, 30.), (Exposure, 0.2),
+                (Exposure, 0.4), (Contrast, 12.), (Tint, 15.), (Dehaze, 45.), (Exposure, 0.5),
+                (Exposure, 0.6), (Dehaze, 0.)] {
+                state.set(id, value);
+                let warm = doc.ungraded_shared(&state, Some((640, 480))).unwrap();
+                let mut cold = Document::from_source(doc.source.clone()).unwrap();
+                let fresh = cold.ungraded_shared(&state, Some((640, 480))).unwrap();
+                assert!(warm.data == fresh.data, "{id:?} {value}");
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn cpu_haze_and_texture_windows() {
+        cpu_presence_windows(lx_semantic::ControlId::Dehaze);
+        cpu_presence_windows(lx_semantic::ControlId::Texture);
+    }
+
+    #[test]
     fn cpu_clarity_publishes_exact_windows() {
+        cpu_presence_windows(lx_semantic::ControlId::Clarity);
+    }
+
+    fn cpu_presence_windows(control: lx_semantic::ControlId) {
         let _quiet = crate::heavy_test();
         for path in presence_fixtures() {
             let before = lx_library::hash_file(&path).unwrap();
             let mut doc = Document::open(&path).unwrap();
             let mut state = doc.baseline.clone();
-            state.set(lx_semantic::ControlId::Clarity, 30.);
+            state.set(control, 30.);
             state.set(lx_semantic::ControlId::Exposure, 0.3);
             let full = doc.full(&state).unwrap().linear();
             doc = Document::from_source(doc.source.clone()).unwrap();
             let mut hybrid = Hybrid::new();
-            hybrid.abandon_gpu("CPU Clarity test");
+            hybrid.abandon_gpu("CPU Presence test");
             let lut = EncodeLut::new();
             for center in [[0.,0.], [1.,0.], [0.5,0.5], [0.,1.], [1.,1.]] {
                 let view = DetailView { scale: 1., stage: [640., 480.], center, loupe: None, zooming: false };
@@ -1791,7 +1830,7 @@ mod zoom_tests {
                 assert!(part.w < full.w && part.h < full.h);
                 for (i, row) in part.data.chunks_exact(part.w as usize * 4).enumerate() {
                     let start = ((y + i) * full.w as usize + x) * 4;
-                    assert!(row == &full.data[start..start + row.len()], "{center:?} row {i}");
+                    assert!(row == &full.data[start..start + row.len()], "{control:?} {center:?} row {i}");
                 }
             }
             assert_eq!(before, lx_library::hash_file(&path).unwrap());

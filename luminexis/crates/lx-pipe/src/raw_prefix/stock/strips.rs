@@ -34,6 +34,13 @@ fn mark(start: &mut Option<Instant>, totals: &Option<StripTimes>, index: usize) 
 pub(super) fn single_exposure(source: &RawSource, history: &History, export: bool)
     -> Result<Option<lx_op_exposure::Data>, String>
 {
+    leading_exposure(source, history, export, false)
+}
+
+pub(super) fn leading_exposure(source: &RawSource, history: &History, export: bool, after_haze: bool)
+    -> Result<Option<lx_op_exposure::Data>, String>
+{
+    let mut haze = false;
     let mut exposure = None;
     for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic")
         .skip(1).take_while(|id| id.operation != "colorin")
@@ -42,6 +49,7 @@ pub(super) fn single_exposure(source: &RawSource, history: &History, export: boo
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "flip" if super::super::geometry::flip_orientation(source, &state)?.is_none() => {}
+            "hazeremoval" if after_haze && !haze && exposure.is_none() => haze = true,
             "exposure" if exposure.is_none() && (state.blend.is_empty()
                 || state.blend.get(..4) == Some(&[0; 4])) => {
                 exposure = Some(super::super::commit_pipe_exposure(source, &state, export)?);
@@ -93,7 +101,7 @@ pub(super) fn run_points(
         let output = id.operation == "colorout";
         enabled.push((id, state));
         if !point {
-            spatial = matches!(id.operation.as_str(), "bilat" | "colorequal");
+            spatial = matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal" | "colorout" | "finalscale");
             if !output { enabled.pop(); }
             break;
         }

@@ -29,6 +29,13 @@ pub struct StockCache {
     source_id: u64,
     raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
+    // A repeated setting replaces camera RGB. A changing strength keeps RGB
+    // and only the small ambient estimate computed from it.
+    pub(super) haze_candidate: Option<u64>,
+    pub(super) haze: Option<(u64, CameraRgb)>,
+    pub(super) ambient: Option<(usize, bool, lx_op_hazeremoval::Ambient)>,
+    pub(super) texture: lx_op_atrous::LightnessScratch,
+    pub(super) after_haze: Option<[u32; 4]>,
     // One unscaled Bayer checkpoint, shared with the Fit resampler.
     pub(super) sensor: Option<(u64, CameraRgb)>,
     // Whole-sensor highlight colour, which every detail window needs.
@@ -55,20 +62,35 @@ pub struct StockCache {
 impl StockCache {
     pub(super) fn bind_source(&mut self, source_id: u64) {
         if self.source_id != source_id {
-            *self = Self { source_id, window: self.window, retain_detail: self.retain_detail, ..Default::default() };
+            *self = Self { source_id, window: self.window, after_haze: self.after_haze, retain_detail: self.retain_detail, ..Default::default() };
         }
     }
 
     /// Detail and Fit share the immutable sensor prefix. Stage hashes for
     /// unscaled frames omit the origin, so changing windows resets all stages.
     pub fn prepare_detail(&mut self, fit: &Self, rect: Option<[u32; 4]>) {
-        if self.window != rect || self.source_id != fit.source_id {
+        if self.window != rect || (fit.source_id != 0 && self.source_id != fit.source_id) {
             *self = Self { source_id: fit.source_id, window: rect, ..Default::default() };
         }
         self.retain_detail = true;
+        if rect.is_some() { self.set_haze_window(None); }
         self.raw = fit.raw.clone();
         self.opposed = fit.opposed.clone();
         self.sensor = fit.sensor.clone();
+    }
+
+    /// Crop only after the whole-image ambient estimate and guided filter.
+    pub fn set_haze_window(&mut self, rect: Option<[u32; 4]>) {
+        if self.after_haze != rect {
+            self.clear_stock();
+            self.after_haze = rect;
+        }
+    }
+
+    pub(super) fn promote_haze(&mut self, key: u64, camera: CameraRgb) {
+        self.camera = None;
+        self.ambient = None;
+        self.haze = Some((key, camera));
     }
 
     /// Do not pin a second full sensor after a scaled render.
@@ -102,6 +124,7 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+        self.texture = Default::default();
         self.mixer_work = Default::default();
         self.drop_mixer();
     }
@@ -222,6 +245,9 @@ impl StockCache {
     pub fn store_raw_shared(&mut self, history: &History, frame: Arc<RawPrefix>) -> Result<(), String> {
         self.raw = Some((raw_key(history)?, frame));
         self.raw_renders += 1;
+        self.haze = None;
+        self.ambient = None;
+        self.haze_candidate = None;
         self.camera = None;
         self.sensor = None;
         self.dimensions = None;
@@ -238,6 +264,9 @@ impl StockCache {
         fit: Option<[u32; 2]>,
         frame: CameraRgb,
     ) -> Result<(), String> {
+        self.haze = None;
+        self.ambient = None;
+        self.haze_candidate = None;
         self.camera = Some((camera_key(history, fit)?, Arc::new(frame)));
         self.demosaic_renders += 1;
         self.colorin = None;

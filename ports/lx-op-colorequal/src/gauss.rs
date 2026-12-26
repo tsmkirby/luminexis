@@ -43,14 +43,22 @@ const ROW_LANES: usize = 16;
 /// and feedback sums separately (gaussian.gimple:2?2339, 2909?3680). `TWO` is
 /// the two-channel case, where that alternates.
 ///
-/// SAFETY: `src` must be readable and `dst` writable for `L` elements at each
-/// of `n` steps, `n` is not zero, and nothing else may use those of `dst`.
+/// SAFETY: for C == L each of n nonempty steps owns L consecutive lanes.
+/// For C < L the strides separate L/C independent rows of n pixels with
+/// C channels. The destination must be exclusive and disjoint from src.
 #[inline(always)]
-unsafe fn recurse<const L: usize, const TWO: bool>(
+unsafe fn recurse<const L: usize, const TWO: bool, const C: usize>(
     src: *const f32, src_step: usize, dst: *mut f32, dst_step: usize, n: usize, c: &[f32; 8],
 ) {
     let [a0, a1, a2, a3, b1, b2, coefp, coefn] = *c;
-    let read = |i: usize| -> [f32; L] { unsafe { src.add(i * src_step).cast::<[f32; L]>().read() } };
+    let read = |i: usize| -> [f32; L] {
+        if C == L { return unsafe { src.add(i * src_step).cast::<[f32; L]>().read() }; }
+        let mut pixel = [0.; L];
+        for r in 0..L / C {
+            unsafe { std::ptr::copy_nonoverlapping(src.add(r * src_step + i * C), pixel.as_mut_ptr().add(r * C), C) };
+        }
+        pixel
+    };
     let mut xp = read(0);
     let mut yb = [0.0f32; L];
     for k in 0..L {
@@ -67,7 +75,13 @@ unsafe fn recurse<const L: usize, const TWO: bool>(
             let grouped = (a0 * xc[k] + a1 * xp[k]) - (b1 * yp[k] + b2 * yb[k]);
             yc[k] = if TWO && k % 2 == 1 { grouped } else { paired };
         }
-        unsafe { dst.add(i * dst_step).cast::<[f32; L]>().write(yc) };
+        if C == L {
+            unsafe { dst.add(i * dst_step).cast::<[f32; L]>().write(yc) };
+        } else {
+            for r in 0..L / C {
+                unsafe { std::ptr::copy_nonoverlapping(yc.as_ptr().add(r * C), dst.add(r * dst_step + i * C), C) };
+            }
+        }
         xp = xc;
         yb = yp;
         yp = yc;
@@ -83,16 +97,18 @@ unsafe fn recurse<const L: usize, const TWO: bool>(
     for i in (0..n).rev() {
         let mut xc = read(i);
         let mut yc = [0.0f32; L];
-        let out = unsafe { dst.add(i * dst_step).cast::<[f32; L]>() };
-        let mut sum = unsafe { out.read() };
         for k in 0..L {
             xc[k] = clampf(xc[k], -RANGE, RANGE);
             let paired = (a2 * xn[k] - b1 * yn[k]) + (a3 * xa[k] - b2 * ya[k]);
             let grouped = (a2 * xn[k] + a3 * xa[k]) - (b1 * yn[k] + b2 * ya[k]);
             yc[k] = if TWO && k % 2 == 1 { grouped } else { paired };
-            sum[k] += yc[k];
         }
-        unsafe { out.write(sum) };
+        for r in 0..L / C {
+            let offset = if C == L { i * dst_step } else { r * dst_step + i * C };
+            for k in 0..C {
+                unsafe { *dst.add(offset + k) += yc[r * C + k] };
+            }
+        }
         xa = xn;
         xn = xc;
         ya = yn;
@@ -107,7 +123,7 @@ unsafe fn recurse<const L: usize, const TWO: bool>(
 unsafe fn recurse_avx2<const L: usize, const TWO: bool>(
     src: *const f32, src_step: usize, dst: *mut f32, dst_step: usize, n: usize, c: &[f32; 8],
 ) {
-    unsafe { recurse::<L, TWO>(src, src_step, dst, dst_step, n, c) }
+    unsafe { recurse::<L, TWO, L>(src, src_step, dst, dst_step, n, c) }
 }
 
 /// SAFETY: as [`recurse`].
@@ -124,9 +140,9 @@ unsafe fn run<const L: usize>(
             };
         }
         if two {
-            recurse::<L, true>(src, src_step, dst, dst_step, n, c)
+            recurse::<L, true, L>(src, src_step, dst, dst_step, n, c)
         } else {
-            recurse::<L, false>(src, src_step, dst, dst_step, n, c)
+            recurse::<L, false, L>(src, src_step, dst, dst_step, n, c)
         }
     }
 }
@@ -206,37 +222,52 @@ pub fn mean_blur(buf: &mut [f32], scratch: &mut Scratch, width: i32, height: i32
         });
     }
 
-    // Rows are gathered so that a step holds the same pixel of several rows.
-    let rows = ROW_LANES / cu;
-    let steps = width as usize;
-    let groups = hu.div_ceil(rows);
-    let bands = groups.min(4 * lx_par::threads());
-    let src = &temp;
-    let out = SyncBuf::from_mut(&mut buf[..n]);
-    lx_par::par_index(bands, min, |band| {
-        let mut from = vec![0.0f32; steps * ROW_LANES];
-        let mut to = vec![0.0f32; steps * ROW_LANES];
-        for group in band * groups / bands..(band + 1) * groups / bands {
-            let first = group * rows;
-            let count = rows.min(hu - first);
-            for r in 0..count {
-                let line = &src[(first + r) * row..][..row];
-                for (step, pixel) in from.chunks_exact_mut(ROW_LANES).zip(line.chunks_exact(cu)) {
-                    for k in 0..cu { step[r * cu + k] = pixel[k]; }
+    // Walk the same pixel in independent rows directly. Packing and
+    // unpacking a full pair of transposed strips dominated narrow blurs.
+    match cu {
+        1 => horizontal::<1, false>(&temp, &mut buf[..n], width as usize, hu, min, c),
+        2 => horizontal::<2, true>(&temp, &mut buf[..n], width as usize, hu, min, c),
+        4 => horizontal::<4, false>(&temp, &mut buf[..n], width as usize, hu, min, c),
+        _ => unreachable!(),
+    }
+    scratch.give(temp);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rows_avx2<const C: usize, const TWO: bool>(
+    src: *const f32, dst: *mut f32, stride: usize, n: usize, c: &[f32; 8],
+) {
+    unsafe { recurse::<ROW_LANES, TWO, C>(src, stride, dst, stride, n, c) }
+}
+
+fn horizontal<const C: usize, const TWO: bool>(
+    src: &[f32], output: &mut [f32], steps: usize, height: usize, min: usize, c: &[f32; 8],
+) {
+    let rows = ROW_LANES / C;
+    let row = steps * C;
+    let out = SyncBuf::from_mut(output);
+    lx_par::par_index(height.div_ceil(rows), min, |group| {
+        let first = group * rows;
+        let count = rows.min(height - first);
+        // SAFETY: this group owns count complete rows. A partial group
+        // uses one pixel at a time and never touches a missing row.
+        unsafe {
+            let from = src.as_ptr().add(first * row);
+            let to = out.ptr().add(first * row);
+            if count == rows {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    return rows_avx2::<C, TWO>(from, to, row, steps, c);
                 }
-            }
-            // SAFETY: both blocks hold `steps` full steps.
-            unsafe { run::<ROW_LANES>(two, from.as_ptr(), ROW_LANES, to.as_mut_ptr(), ROW_LANES, steps, c) };
-            for r in 0..count {
-                // SAFETY: these rows belong to this worker.
-                let line = unsafe { std::slice::from_raw_parts_mut(out.ptr().add((first + r) * row), row) };
-                for (step, pixel) in to.chunks_exact(ROW_LANES).zip(line.chunks_exact_mut(cu)) {
-                    for k in 0..cu { pixel[k] = step[r * cu + k]; }
+                recurse::<ROW_LANES, TWO, C>(from, row, to, row, steps, c);
+            } else {
+                for r in 0..count {
+                    recurse::<C, TWO, C>(from.add(r * row), C, to.add(r * row), C, steps, c);
                 }
             }
         }
     });
-    scratch.give(temp);
 }
 
 #[cfg(test)]

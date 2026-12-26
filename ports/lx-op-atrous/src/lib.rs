@@ -2,6 +2,9 @@
 //! and common/curve_tools.c). Copyright darktable developers.
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
+mod lightness;
+pub use lightness::{process_lightness, LightnessScratch};
+
 pub const BANDS: usize = 6;
 const CURVES: usize = 5;
 const MAX_SCALES: usize = 8;

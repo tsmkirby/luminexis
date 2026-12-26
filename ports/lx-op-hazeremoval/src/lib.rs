@@ -266,6 +266,22 @@ pub fn process(
     );
 }
 
+/// Keep the original guided tile phase and enough source for every retained
+/// tile. At unity, the guide overlap is 32 and both extrema add 12 pixels.
+/// One previous tile keeps the original scan origin. The right edge needs
+/// only the actual overlap plus extrema support.
+pub fn tile_window([x, y, w, h]: [u32; 4], extent: [u32; 2]) -> [u32; 4] {
+    const TILE: u32 = guided::TILE as u32;
+    let axis = |start: u32, length: u32, bound: u32| {
+        let first = (start / TILE * TILE).saturating_sub(TILE);
+        let end = ((start + length).div_ceil(TILE) * TILE + 44).min(bound);
+        (first, end - first)
+    };
+    let (left, width) = axis(x, w, extent[0]);
+    let (top, height) = axis(y, h, extent[1]);
+    [left, top, width, height]
+}
+
 pub fn process_with_ambient(
     input: &[f32],
     output: &mut [f32],
