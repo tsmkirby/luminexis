@@ -13,6 +13,9 @@ const LARGE_SIDE: u32 = 8192;
 
 #[derive(Default)]
 pub(super) struct Kernels {
+    ambient: Option<[StagePipe; 5]>,
+    texture: Option<[StagePipe; 3]>,
+    texture_bands: Vec<lx_op_atrous::Band>,
     atrous: Option<[StagePipe; 2]>,
     haze: Option<[StagePipe; 6]>,
     haze_cpu: Option<[StagePipe; 6]>,
@@ -106,6 +109,83 @@ fn encode(
 }
 
 impl GpuPipe {
+    pub(crate) fn presence_fits(&self, w: u32, h: u32, haze: bool) -> bool {
+        let limits = self.core.device.limits();
+        let limit = limits.max_buffer_size.min(u64::from(limits.max_storage_buffer_binding_size));
+        let groups = limits.max_compute_workgroups_per_dimension;
+        if w == 0 || h == 0 || w.max(h).div_ceil(8) > groups { return false; }
+        let pixels = u64::from(w) * u64::from(h);
+        let bytes = u64::from(super::super::layout::row_stride(w)) * u64::from(h) * 16;
+        bytes <= limit && (!haze || (pixels.div_ceil(4096) <= u64::from(groups)
+            && u64::from(w.min(576)) * u64::from(h.min(576)) * 64 <= limit))
+    }
+
+    pub(super) fn texture_pipelines(&mut self) -> [StagePipe; 3] {
+        let device = &self.core.device;
+        self.presence.texture.get_or_insert_with(|| {
+            const SOURCE: &str = concat!(include_str!("../atrous.wgsl"), include_str!("../texture.wgsl"));
+            [
+                kernel(device, SOURCE, "extract_l", &[(0, true), (4, true), (6, false)]),
+                kernel(device, SOURCE, "texture_band", &[(4, true), (5, true), (6, false), (7, false)]),
+                kernel(device, SOURCE, "restore_l", &[(1, false), (4, true), (5, true), (7, false)]),
+            ]
+        }).clone()
+    }
+
+    pub(crate) fn set_texture_bands(&mut self, bands: Vec<lx_op_atrous::Band>) {
+        if !bands.is_empty() || !self.presence.texture_bands.is_empty() {
+            self.plan.touch(super::Stage::ColorEqual);
+        }
+        self.presence.texture_bands = bands;
+    }
+
+    // The uniform Lab L blend discards chroma details. Keep a pair of L
+    // planes and accumulate each band's detail in decomposition order.
+    pub(super) fn run_texture(&mut self) -> Result<(), GpuError> {
+        if self.presence.texture_bands.is_empty() { return Ok(()); }
+        let (w, h, stride) = (self.width, self.height, self.stride);
+        let image = self.images.as_ref().unwrap().exposure.clone();
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        let device = self.core.device.clone();
+        let [extract, band, restore] = self.texture_pipelines();
+        let mut src = self.pooled("Texture L", bytes);
+        let mut dst = self.pooled("Texture coarse L", bytes);
+        let detail = self.pooled("Texture accumulated L", bytes);
+        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 2);
+        let rows = (2_000_000 / w / 8).max(1) * 8;
+        let result: Result<(), GpuError> = (|| {
+            for (level, b) in self.presence.texture_bands.iter().enumerate() {
+                for y in (0..h).step_by(rows as usize) {
+                    crate::cancel::check_gpu()?;
+                    let words = [w, h, stride, y, 1 << level, b.sharpness.to_bits(),
+                        b.threshold[0].to_bits(), b.boost[0].to_bits()];
+                    let params = param_buffer(&device, "Texture L band", 32);
+                    self.core.queue.write_buffer(&params, 0, bytemuck::cast_slice(&words));
+                    let groups = [w.div_ceil(8), (h - y).min(rows).div_ceil(8)];
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    // Extract the whole first level before any halo can read it.
+                    if level == 0 && y == 0 {
+                        encode(&mut encoder, &device, &extract, &[(0, &image), (4, &params), (6, &src)],
+                            [groups[0], h.div_ceil(8)]);
+                    }
+                    encode(&mut encoder, &device, &band,
+                        &[(4, &params), (5, &src), (6, &dst), (7, &detail)], groups);
+                    if level + 1 == self.presence.texture_bands.len() {
+                        encode(&mut encoder, &device, &restore,
+                            &[(1, &image), (4, &params), (5, &dst), (7, &detail)], groups);
+                    }
+                    self.core.queue.submit([encoder.finish()]);
+                }
+                std::mem::swap(&mut src, &mut dst);
+            }
+            Ok(())
+        })();
+        for buf in [src, dst, detail] { self.pool.recycle(buf, bytes, IMAGE); }
+        result?;
+        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 1);
+        Ok(())
+    }
+
     /// Contrast equalizer with the shipped OpenCL decomposition and synthesis order.
     pub fn eval_atrous(
         &mut self,
@@ -645,6 +725,13 @@ impl GpuPipe {
             inverse_light: model.light.map(|channel| 1.0 / channel),
             ..bytemuck::Zeroable::zeroed()
         };
+        let output = self.haze_buffer(&image, config, guide_radius, cpu, false);
+        let pixels = self.read_presence(&output, bytes);
+        self.pool.recycle(output, bytes, IMAGE);
+        pixels
+    }
+
+    pub(super) fn haze_pipelines(&mut self, cpu: bool) -> [StagePipe; 6] {
         let device = self.core.device.clone();
         let simple = [(0, true), (1, false), (3, true)];
         let auxiliary = [(0, true), (1, false), (2, true), (3, true)];
@@ -653,7 +740,7 @@ impl GpuPipe {
         } else {
             &mut self.presence.haze
         };
-        let pipes = kernels
+        kernels
             .get_or_insert_with(|| {
                 let stages = if cpu {
                     [
@@ -687,7 +774,88 @@ impl GpuPipe {
                     )
                 })
             })
-            .clone();
+            .clone()
+    }
+
+    pub(super) fn ambient_pipelines(&mut self) -> [StagePipe; 5] {
+        let device = &self.core.device;
+        self.presence.ambient.get_or_insert_with(|| {
+            const SRC: &str = concat!(include_str!("../hazeremoval.wgsl"), include_str!("../ambient.wgsl"));
+            [
+                kernel(device, SRC, "dark_horizontal", &[(0,true), (1,false), (3,true)]),
+                // Radix counting has no multiply-add. Use wgpu's regular
+                // bounds handling for dynamically indexed atomic bins.
+                super::build_stage(device, "Dehaze histogram", SRC, "histogram",
+                    &[(0,true), (2,true), (3,true), (4,false)]),
+                super::build_stage(device, "Dehaze percentile", SRC, "percentile", &[(3,true), (4,false)]),
+                kernel(device, SRC, "select_light", &[(0,true), (2,true), (3,true), (4,false), (5,false)]),
+                kernel(device, SRC, "sum_light", &[(0,true), (3,true), (4,false), (5,false)]),
+            ]
+        }).clone()
+    }
+
+    fn ambient_buffer(&mut self, image: &wgpu::Buffer, a: &wgpu::Buffer, b: &wgpu::Buffer,
+        config: HazeParams, vertical: &StagePipe) -> wgpu::Buffer {
+        let device = self.core.device.clone();
+        let [horizontal, histogram, percentile, select, sum] = self.ambient_pipelines();
+        let [w, h] = config.extent;
+        let groups = [w.div_ceil(8), h.div_ceil(8)];
+        let chunks = (w * h).div_ceil(4096);
+        let model = self.pooled("Dehaze ambient model", 48 + 256 * 4);
+        let flags = self.pooled("Dehaze light selection", u64::from((w * h).div_ceil(32)) * 4);
+        let params = |mode, first| {
+            let buf = param_buffer(&device, "Ambient parameters", size_of::<HazeParams>() as u64);
+            self.core.queue.write_buffer(&buf, 0, bytemuck::bytes_of(&HazeParams {
+                mode, origin: [first, 0], ..config
+            }));
+            buf
+        };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&model, 0, None);
+        encode(&mut encoder, &device, &horizontal, &[(0,image), (1,a), (3,&params(0,0))], groups);
+        encode(&mut encoder, &device, vertical, &[(0,a), (1,b), (3,&params(1,0))], groups);
+        self.core.queue.submit([encoder.finish()]);
+        for mode in 0..8 {
+            let p = params(mode, 0);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encode(&mut encoder, &device, &histogram, &[(0,image), (2,b), (3,&p), (4,&model)], [chunks,1]);
+            encode(&mut encoder, &device, &percentile, &[(3,&p), (4,&model)], [1,1]);
+            self.core.queue.submit([encoder.finish()]);
+        }
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encode(&mut encoder, &device, &select,
+            &[(0,image), (2,b), (3,&params(0,0)), (4,&model), (5,&flags)], [chunks,1]);
+        for (step, first) in (0..(w * h).div_ceil(32)).step_by(2048).enumerate() {
+            if step % 16 == 0 {
+                self.core.queue.submit([encoder.finish()]);
+                encoder = device.create_command_encoder(&Default::default());
+            }
+            encode(&mut encoder, &device, &sum,
+                &[(0,image), (3,&params(0,first)), (4,&model), (5,&flags)], [1,1]);
+        }
+        self.core.queue.submit([encoder.finish()]);
+        self.recycle_presence_buffer(flags);
+        model
+    }
+
+    pub(super) fn native_haze(&mut self, image: wgpu::Buffer, extent: [u32; 2],
+        params: lx_op_hazeremoval::Params, scale: f32) -> wgpu::Buffer {
+        let (radius, guide) = params.radii(scale, 1.0);
+        let config = HazeParams {
+            extent, radius: radius as u32, strength: params.strength, floor: params.distance,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let result = self.haze_buffer(&image, config, guide, true, true);
+        self.recycle_presence_buffer(image);
+        result
+    }
+
+    fn haze_buffer(&mut self, image: &wgpu::Buffer, config: HazeParams, guide_radius: usize,
+        cpu: bool, estimate: bool) -> wgpu::Buffer {
+        let [width, height] = config.extent;
+        let bytes = u64::from(width) * u64::from(height) * 16;
+        let device = self.core.device.clone();
+        let pipes = self.haze_pipelines(cpu);
         const TILE: u32 = 512;
         let overlap = (3 * guide_radius as u32).div_ceil(16) * 16;
         let scratch_extent =
@@ -695,6 +863,7 @@ impl GpuPipe {
         let moment_bytes = if cpu { scratch_extent * 64 } else { bytes * 4 };
         let a = self.pooled("Dehaze transition A", bytes);
         let b = self.pooled("Dehaze transition B", bytes);
+        let model = estimate.then(|| self.ambient_buffer(image, &a, &b, config, &pipes[1]));
         let moments_a = self.pooled("Dehaze moments A", moment_bytes);
         let moments_b = self.pooled("Dehaze moments B", moment_bytes);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -711,6 +880,14 @@ impl GpuPipe {
                 .queue
                 .write_buffer(&buf, 0, bytemuck::bytes_of(&cfg));
             let mut resources = vec![(0, src), (1, dst), (3, &buf)];
+            if let Some(model) = &model {
+                // The queue patches just the fields read by each kernel.
+                if stage == 0 { encoder.copy_buffer_to_buffer(model, 16, &buf, 64, 12); }
+                if stage == 5 {
+                    encoder.copy_buffer_to_buffer(model, 0, &buf, 16, 12);
+                    encoder.copy_buffer_to_buffer(model, 12, &buf, 32, 4);
+                }
+            }
             resources.extend(extra.map(|buffer| (2, buffer)));
             encode(encoder, &device, &pipes[stage], &resources, shape);
         };
@@ -718,6 +895,10 @@ impl GpuPipe {
         for mode in [2, 3, 0, 1] {
             let (src, dst) = if mode & 1 == 0 { (&a, &b) } else { (&b, &a) };
             run(&mut encoder, 1, src, dst, None, HazeParams { mode, ..config }, groups);
+            if estimate {
+                self.core.queue.submit([encoder.finish()]);
+                encoder = device.create_command_encoder(&Default::default());
+            }
         }
         let guide = HazeParams {
             radius: guide_radius as u32,
@@ -726,6 +907,10 @@ impl GpuPipe {
         if cpu {
             for y in (0..height).step_by(TILE as usize) {
                 for x in (0..width).step_by(TILE as usize) {
+                    if estimate && x != 0 && x % (4 * TILE) == 0 {
+                        self.core.queue.submit([encoder.finish()]);
+                        encoder = device.create_command_encoder(&Default::default());
+                    }
                     let origin = [x.saturating_sub(overlap), y.saturating_sub(overlap)];
                     let tile = [
                         (x + TILE + overlap).min(width) - origin[0],
@@ -791,7 +976,7 @@ impl GpuPipe {
                 }
                 // Hundreds of tiles in one submission could trip the driver's
                 // time limit. The next row of tiles waits in the same queue.
-                if width.max(height) > LARGE_SIDE {
+                if estimate || width.max(height) > LARGE_SIDE {
                     let done = std::mem::replace(
                         &mut encoder,
                         device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default()),
@@ -833,16 +1018,15 @@ impl GpuPipe {
             run(&mut encoder, 5, &image, &b, Some(&a), config, groups);
         }
         self.core.queue.submit([encoder.finish()]);
-        let output = self.read_presence(&b, bytes);
+        if let Some(model) = model { self.recycle_presence_buffer(model); }
         for (buffer, size) in [
             (a, bytes),
-            (b, bytes),
             (moments_a, moment_bytes),
             (moments_b, moment_bytes),
         ] {
             self.pool.recycle(buffer, size, IMAGE);
         }
-        output
+        b
     }
 
     fn presence_extent(

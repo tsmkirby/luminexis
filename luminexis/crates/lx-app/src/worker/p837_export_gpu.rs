@@ -378,7 +378,7 @@ fn lab_of(px: &[u8]) -> [f32; 3] {
     xyz_to_cielab(linear_srgb_to_xyz(rgb), D65)
 }
 
-fn delta_e_2000(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
+pub(super) fn delta_e_2000(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
     let [l1, a1, b1] = lab1.map(f64::from);
     let [l2, a2, b2] = lab2.map(f64::from);
     let c1 = (a1 * a1 + b1 * b1).sqrt();

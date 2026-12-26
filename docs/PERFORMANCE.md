@@ -106,6 +106,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Keep a single submission well below 100 ms on slow hardware. Split long filters. | Windows resets a device that does not answer. [P8-58 Opus] |
 | Do not count the wait of a shader's first submission as GPU time. | The driver may finish compiling there: 107 ms of waiting for 0.04 ms of work. [P8-67] |
 | Key the camera checkpoint on what comes before it, not on the whole edit. | Clarity kept its demosaic only while Exposure stood still: 219 ms per step at Fit, now 34. Compare the sum of the stage lines with the whole render to find such a miss. [P8-68] |
+| Keep a spatial module inside the resident GPU graph. One stage on the host costs two transfers and the CPU stages around it. | Clarity at 100 % on 45 MP: 1,268 → 314 ms, at 2x Fit 104 → 8. Measure the memory of each control alone: Dehaze grew while the combination halved. [P8-69] |
 | Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |
 | Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |
 | If you must read back, do the last resize and conversion first, use a few small staging buffers, and write into memory that is already in use. | At 50% the export moves 97 instead of 389 MB: 917 → 846 ms (D750), 1,334 → 1,140 ms (D850). [P8-55 Sol, P8-56 Opus] |

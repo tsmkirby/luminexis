@@ -69,6 +69,13 @@ fn plane_bytes(w: u32, h: u32, layers: u32) -> u64 {
     u64::from(w) * u64::from(h) * u64::from(layers) * 4
 }
 
+/// One submission for a whole preview, timed from its first to its last dispatch.
+struct Batch {
+    encoder: wgpu::CommandEncoder,
+    begin: Option<u32>,
+    end: Option<u32>,
+}
+
 impl GpuPipe {
     /// Evaluate Local contrast on Labx, initializing its preserved
     /// fourth channel from the source.
@@ -222,7 +229,7 @@ impl GpuPipe {
             (w, h) = (w.div_ceil(2), h.div_ceil(2));
             dimensions.push((w, h));
         }
-        if width.max(height) > LARGE_SIDE {
+        if width.max(height) > LARGE_SIDE || (self.native_running && bytes > 256 * 1024 * 1024) {
             return self.local_laplacian_planar(
                 src, [width, height, stride, pad], &dimensions, params, bytes, limit,
             );
@@ -244,12 +251,12 @@ impl GpuPipe {
             plane_bytes(width, height, LAYERS),
         );
         let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
-        let mut encoder = batch.then(|| {
-            self.core
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Develop Clarity"),
-                })
+        let mut encoder = batch.then(|| Batch {
+            encoder: self.core.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Develop Clarity"),
+            }),
+            begin: Some(0),
+            end: None,
         });
         let mut gpu = GpuParams::new([width, height, stride, pad], params);
         self.laplacian_dispatch(
@@ -321,6 +328,7 @@ impl GpuPipe {
                 self.pool.recycle(previous, size, IMAGE);
             }
         }
+        if let Some(batch) = &mut encoder { batch.end = Some(1); }
         let out = self.pooled("Local Laplacian output Labx", bytes);
         let (cw, ch) = dimensions[1];
         gpu.shape = [width, height, cw, ch];
@@ -338,14 +346,26 @@ impl GpuPipe {
             encoder.as_mut(),
             [width, height, 1, pad],
         );
-        if let Some(encoder) = encoder {
+        if let Some(Batch { mut encoder, .. }) = encoder {
+            if let Some(ts) = self.timestamps.as_ref() {
+                encoder.resolve_query_set(&ts.set, 0..2, &ts.resolve, 0);
+                encoder.copy_buffer_to_buffer(&ts.resolve, 0, &ts.staging, 0, 16);
+            }
             self.core.queue.submit([encoder.finish()]);
+            self.last_twin_time = self.read_span().unwrap_or_default();
         }
         for buffer in pyramid.into_iter().chain(reconstruction) {
             let size = buffer.size();
             self.pool.recycle(buffer, size, IMAGE);
         }
         Ok(out)
+    }
+
+    pub(super) fn clarity_pipelines(&mut self) -> [super::LazyPipeline; 8] {
+        let k = self.laplacian_kernels();
+        let p = self.laplacian_planar_kernels();
+        [k.prepare, k.vertical, k.horizontal, k.collapse, k.output, p.terms, p.sum, p.output]
+            .map(|stage| stage.pipeline)
     }
 
     fn laplacian_kernels(&mut self) -> Kernels {
@@ -479,10 +499,10 @@ impl GpuPipe {
                 .map(|&(w, h)| self.pooled(label, plane_bytes(w, h, layers)))
                 .collect()
         };
-        let original = planes("Local Laplacian original", 1, levels);
+        let mut original = planes("Local Laplacian original", 1, levels);
         let remapped = planes("Local Laplacian one remap", 1, levels);
         // Every pixel is written once in each half, so nothing needs clearing.
-        let terms = planes("Local Laplacian remap terms", 2, levels - 1);
+        let mut terms = planes("Local Laplacian remap terms", 2, levels - 1);
         let scratch = self.pooled("Local Laplacian vertical scratch", scratch_bytes);
         let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", 80);
         let mut gpu = GpuParams::new(image, params);
@@ -525,24 +545,37 @@ impl GpuPipe {
                 [fw, fh, 1, 0],
             );
         }
+        // Only the level-one reconstruction and the two level-zero terms
+        // are still read. Retire everything else before allocating output.
+        let reconstructed = original.swap_remove(1);
+        let terms0 = terms.swap_remove(0);
+        for buffer in original.into_iter().chain(remapped).chain(terms).chain([scratch]) {
+            self.retire_laplacian_plane(buffer);
+        }
         let out = self.pooled("Local Laplacian output Labx", bytes);
         let ((fw, fh), (cw, ch)) = (dimensions[0], dimensions[1]);
         gpu.shape = [fw, fh, cw, ch];
         self.laplacian_dispatch(
             &planar.output,
-            &[(0, src), (2, &terms[0]), (3, &original[1]), (5, &out)],
+            &[(0, src), (2, &terms0), (3, &reconstructed), (5, &out)],
             &param_buf,
             &mut gpu,
             None,
             [fw, fh, 1, pad],
         );
-        // Gigabytes that no other stage can use: give them back at once.
-        for buffer in original.into_iter().chain(remapped).chain(terms).chain([scratch]) {
-            let size = buffer.size();
+        self.retire_laplacian_plane(reconstructed);
+        self.retire_laplacian_plane(terms0);
+        Ok(out)
+    }
+
+    fn retire_laplacian_plane(&mut self, buffer: wgpu::Buffer) {
+        let size = buffer.size();
+        if self.native_running && !self.transient_frame {
+            self.pool.recycle(buffer, size, IMAGE);
+        } else {
             drop(buffer);
             self.pool.destroy(size);
         }
-        Ok(out)
     }
 
     fn laplacian_dispatch(
@@ -551,7 +584,7 @@ impl GpuPipe {
         buffers: &[(u32, &wgpu::Buffer)],
         param_buf: &wgpu::Buffer,
         params: &mut GpuParams,
-        mut encoder: Option<&mut wgpu::CommandEncoder>,
+        mut encoder: Option<&mut Batch>,
         [w, h, layers, pad]: [u32; 4],
     ) {
         let mut bindings = buffers.to_vec();
@@ -563,7 +596,8 @@ impl GpuPipe {
             let count = row_step.min(h - start);
             let groups = [columns * layers, count.div_ceil(16)];
             params.band = [start, count, columns * 16, pad];
-            if let Some(encoder) = encoder.as_deref_mut() {
+            if let Some(batch) = encoder.as_deref_mut() {
+                let end = batch.end.filter(|_| start + count == h);
                 // Each pending dispatch needs its own parameters until submit.
                 let uniform = param_buffer(
                     &self.core.device,
@@ -577,19 +611,19 @@ impl GpuPipe {
                 bindings.push((6, &uniform));
                 let band = bind_at(&self.core.device, &stage.layout, &bindings);
                 self.record(
-                    encoder,
+                    &mut batch.encoder,
                     &stage.pipeline,
                     &band,
                     groups[0],
                     groups[1],
-                    None,
-                    None,
+                    batch.begin.take(),
+                    end,
                 );
             } else {
                 self.core
                     .queue
                     .write_buffer(param_buf, 0, bytemuck::bytes_of(params));
-                let elapsed = self.time_encoder(|this, encoder| {
+                let elapsed = self.submit_prefix(|this, encoder| {
                     this.record(
                         encoder,
                         &stage.pipeline,

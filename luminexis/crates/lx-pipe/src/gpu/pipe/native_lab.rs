@@ -9,6 +9,8 @@ use std::time::Duration;
 
 #[derive(Default)]
 pub(super) struct Pipelines {
+    pub(super) clarity_key: Option<u64>,
+    pub(super) clarity_lab: Option<(u64, [u32; 3], wgpu::Buffer)>,
     convert: Option<StagePipe>,
     reference: Option<StagePipe>,
     export_in_place: Option<StagePipe>,
@@ -41,6 +43,27 @@ struct LabParams {
 }
 
 impl GpuPipe {
+    pub(crate) fn prepare_presence_checkpoints(&mut self, key: Option<u64>, haze: bool) {
+        self.native_lab.clarity_key = key;
+        if self.native_lab.clarity_lab.as_ref().is_some_and(|(old, _, _)| Some(*old) != key) {
+            let (_, _, buf) = self.native_lab.clarity_lab.take().unwrap();
+            let bytes = buf.size();
+            self.pool.recycle(buf, bytes, IMAGE);
+        }
+        if key.is_some() || haze {
+            // Dehaze starts at the camera. Clarity additionally keeps its Lab
+            // input. Neither needs the prefix and pre-tail copies.
+            self.native_prefix_key = 0;
+            for buf in [self.native_prefix.take().map(|p| p.buf), self.native_pre_tail.take(),
+                self.native_scaled.take().map(|frame| frame.buf), self.native_display.take().map(|frame| frame.buf)]
+                .into_iter().flatten()
+            {
+                let bytes = buf.size();
+                self.pool.recycle(buf, bytes, IMAGE);
+            }
+        }
+    }
+
     /// Enable, edit or disable the v5 Lab module on the current native mosaic.
     pub fn set_native_shadhi(
         &mut self,
@@ -113,7 +136,13 @@ impl GpuPipe {
         // that only sharpens can hold its Lab input there.
         let in_place = self.one_shot_band && reference && !retain_lab
             && shadhi.is_none() && contrast.is_none() && sharpening.is_some();
-        let (mut lab, mut entry_time) = if in_place {
+        let cached = self.native_lab.clarity_lab.as_ref()
+            .filter(|(key, size, _)| Some(*key) == self.native_lab.clarity_key
+                && *size == extent && contrast.is_some());
+        let resumed = cached.is_some();
+        let (mut lab, mut entry_time) = if let Some((_, _, input)) = cached {
+            (input.clone(), Duration::ZERO)
+        } else if in_place {
             let [width, height, stride] = extent;
             self.convert_export_lab_in_place(working, [width, height, stride, 0], 2);
             // The tail is finished, so sharpening can write into its first plane.
@@ -125,7 +154,7 @@ impl GpuPipe {
             let time = self.native_lab_convert(working, &lab, extent, false, reference);
             (lab, time)
         };
-        if let Some(state) = shadhi {
+        if let Some(state) = shadhi.filter(|_| !resumed) {
             self.trace_native_stage("shadhi-input", &lab, [extent[0], extent[1], extent[2], 4])?;
             let processed = self.shadhi_buffer(
                 &lab,
@@ -141,22 +170,28 @@ impl GpuPipe {
             entry_time = Duration::ZERO;
         }
         if let Some(state) = contrast {
-            let processed = self.local_contrast_buffer(
-                &lab,
-                extent,
-                &state.params,
-                state.input_scale,
-                state.roi_scale,
-            );
+            let keep = self.native_lab.clarity_key.filter(|_| !self.transient_frame);
+            if let Some(key) = keep {
+                self.native_lab.clarity_lab = Some((key, extent, lab.clone()));
+            }
+            // Batch preview levels. Full frames keep the four-million-point
+            // submission limit, without a host wait between bands.
+            let processed = if state.input_scale == 1.0 && u64::from(extent[0]) * u64::from(extent[1]) <= 4_000_000 {
+                self.local_contrast_preview(&lab, extent, &state.params, state.roi_scale)
+            } else {
+                self.local_contrast_buffer(&lab, extent, &state.params, state.input_scale, state.roi_scale)
+            };
             match processed {
                 Ok(processed) => {
-                    if processed != lab {
+                    if keep.is_none() && !resumed && processed != lab {
                         self.pool.recycle(lab, bytes, IMAGE);
                     }
                     lab = processed;
                 }
                 Err(error) => {
-                    self.pool.recycle(lab, bytes, IMAGE);
+                    if keep.is_none() && !resumed {
+                        self.pool.recycle(lab, bytes, IMAGE);
+                    }
                     return Err(error);
                 }
             }
@@ -229,17 +264,21 @@ impl GpuPipe {
             })
     }
 
-    pub(super) fn convert_export_lab_in_place(
-        &mut self, pixels: &wgpu::Buffer, extent: [u32; 4], mode: u32,
-    ) {
-        let stage = self.native_lab.export_in_place.get_or_insert_with(|| build_stage_cached(
+    pub(super) fn export_lab_pipeline(&mut self) -> StagePipe {
+        self.native_lab.export_in_place.get_or_insert_with(|| build_stage_cached(
             &self.core.device, "export Lab conversion", concat!(
                 include_str!("../ucrt_math.wgsl"),
                 include_str!("../native_lab_reference.wgsl"),
                 include_str!("../export_lab_convert.wgsl"),
             ), "convert_export_lab", &[(0, false), (1, true)], true,
             self.core.pipeline_cache.clone(),
-        )).clone();
+        )).clone()
+    }
+
+    pub(super) fn convert_export_lab_in_place(
+        &mut self, pixels: &wgpu::Buffer, extent: [u32; 4], mode: u32,
+    ) {
+        let stage = self.export_lab_pipeline();
         let mut words = [0; 32];
         words[..4].copy_from_slice(&extent);
         words[4] = mode;

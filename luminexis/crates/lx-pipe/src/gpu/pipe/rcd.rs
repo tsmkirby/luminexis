@@ -67,6 +67,11 @@ impl GpuPipe {
             .chain(self.cmte.bayer_pipelines().into_iter().cloned())
             .chain(self.twins.colorequal_pipelines()).collect();
         if drawn_masks {
+            stages.extend(self.clarity_pipelines());
+            stages.extend(self.texture_pipelines().map(|stage| stage.pipeline));
+            stages.push(self.export_lab_pipeline().pipeline);
+            stages.extend(self.ambient_pipelines().map(|stage| stage.pipeline));
+            stages.extend(self.haze_pipelines(true).map(|stage| stage.pipeline));
             stages.extend(self.stock_sharpen_pipelines());
             stages.push(self.native_colorout_pipeline().pipeline.clone());
             stages.push(self.gamma_pipeline().pipeline.clone());

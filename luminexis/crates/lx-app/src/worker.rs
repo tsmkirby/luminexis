@@ -124,11 +124,13 @@ fn native_adjustments(state: &SemanticState) -> bool {
         || crate::masks::native::needed(&state.mask_layers)
 }
 
-/// Window replay supports capture sharpening with its full processing halo.
+/// A view can be published as a rectangle even when a global filter needs
+/// the whole image. The RAW planner separately checks the processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
     !state.geometry().changes_pixels()
-        && state.get(lx_semantic::ControlId::Clarity) == 0.
-        && state.get(lx_semantic::ControlId::Dehaze) == 0.
+        && ((state.get(lx_semantic::ControlId::Clarity) == 0.
+            && state.get(lx_semantic::ControlId::Dehaze) == 0.)
+            || native::Document::resident_presence(state))
         && !crate::masks::native::needed(&state.mask_layers)
         && (!crate::masks::active(&state.mask_layers) || crate::masks::window_supported(&state.mask_layers))
         && !crate::masks::has_defringe(state)

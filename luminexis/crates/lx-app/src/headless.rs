@@ -377,7 +377,10 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
         h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });
         h.wait(timeout, |h| h.ctrl.settled())?;
-        h.ctrl.control_commit(control_index(ControlId::Clarity), if edit == "clarity" { 30.0 } else { 0.0 });
+        // "presence" sets all three.
+        for (id, name) in [(ControlId::Texture, "texture"), (ControlId::Clarity, "clarity"), (ControlId::Dehaze, "dehaze")] {
+            h.ctrl.control_commit(control_index(id), if edit == name || edit == "presence" { 30.0 } else { 0.0 });
+        }
         h.wait(timeout, |h| h.ctrl.settled())?;
         if edit == "mask" {
             h.ui.invoke_zoom_to(0.0, centre[0], centre[1]);

@@ -60,6 +60,7 @@ pub(super) struct NativeInput {
     pub(super) shadhi: Option<super::native_lab::Shadhi>,
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
     pub(super) lens: Option<super::native_lens::NativeLens>,
+    haze: Option<lx_op_hazeremoval::Params>,
     denoiseprofile: Option<NativeDenoiseProfile>,
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
@@ -352,6 +353,7 @@ impl GpuPipe {
             shadhi: None,
             local_contrast: None,
             lens: None,
+            haze: None,
             denoiseprofile: None,
             ai_denoised: None,
             rotatepixels: None,
@@ -394,6 +396,9 @@ impl GpuPipe {
 
     /// Drop later-stage overlays without dirtying RAW or demosaic.
     pub fn reset_native_optional_controls(&mut self) {
+        if let Some(input) = self.native.as_mut() { input.haze = None; }
+        self.set_texture_bands(Vec::new());
+        self.native_lab.clarity_key = None;
         // Live flags decide whether a stage runs or copies. A reused mosaic must
         // still drop them so a reset control returns to the load kernel.
         self.twins.live.fill(false);
@@ -405,6 +410,11 @@ impl GpuPipe {
 
     pub fn native_source_ready(&self) -> bool {
         self.native.as_ref().is_some_and(|native| native.raw.is_some())
+    }
+
+    pub(crate) fn set_native_haze(&mut self, params: lx_op_hazeremoval::Params) {
+        self.native.as_mut().expect("native mosaic installed").haze = Some(params);
+        self.plan.touch(Stage::Lens);
     }
 
     /// Disable resume checkpoints for a one-shot render.
@@ -1012,6 +1022,8 @@ impl GpuPipe {
     }
 
     pub(super) fn clear_native(&mut self) {
+        self.set_texture_bands(Vec::new());
+        self.prepare_presence_checkpoints(None, false);
         self.native_history_uses_sigmoid = true;
         self.native_exposure_layers = None;
         if let Some(input) = self.native.take() {
@@ -1143,6 +1155,7 @@ impl GpuPipe {
         let native = self.native.take().expect("native source");
         self.native_running = true;
         let result = self.run_native_inner(&native, checkpoint);
+        self.native_lab.clarity_key = None;
         self.native_running = false;
         self.native = Some(native);
         if result.is_err() {
@@ -1196,7 +1209,13 @@ impl GpuPipe {
             && size_ready
             && pre_tail_ready
             && dirty_later;
-        let (cw, ch, scale) = if later_hit {
+        let lab_hit = checkpoint.is_none() && self.native_trace.is_none() && self.grade.is_identity()
+            && ping_ready && self.native_lab.clarity_lab.as_ref().is_some_and(|(key, extent, _)|
+                Some(*key) == self.native_lab.clarity_key && *extent == [self.width, self.height, self.stride]);
+        let (cw, ch, scale) = if lab_hit {
+            self.plan.take();
+            (self.width, self.height, 1.0)
+        } else if later_hit {
             let (cw, ch, scale) = {
                 let prefix = self.native_prefix.as_ref().expect("native prefix cache");
                 (prefix.width, prefix.height, prefix.scale)
@@ -1214,7 +1233,7 @@ impl GpuPipe {
             self.run_native_prefix(native, demosaic_roi, &mut times)?
         };
         crate::cancel::check_gpu()?;
-        if !later_hit {
+        if !later_hit && !lab_hit {
             self.plan.take();
             self.plan.touch(Stage::ColorIn);
         }
@@ -1225,16 +1244,14 @@ impl GpuPipe {
             || sharpening.is_some()
             || !self.grade.is_identity();
         let mut pre_mixer = None;
-        let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
-        if let Some(checkpoint) = checkpoint {
-            *checkpoint = pre_mixer.map(|frame| (frame, scale));
+        if !lab_hit {
+            let report = self.run_graph(use_lab, native.linear_output, checkpoint.is_some().then_some(&mut pre_mixer))?;
+            if let Some(checkpoint) = checkpoint {
+                *checkpoint = pre_mixer.map(|frame| (frame, scale));
+            }
+            times.extend(report.stage_gpu.into_iter()
+                .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())));
         }
-        times.extend(
-            report
-                .stage_gpu
-                .into_iter()
-                .filter(|(s, _)| *s != Stage::Display && (*s != Stage::Sharpen || sharpening.is_none())),
-        );
         if self.images.as_ref().is_none_or(|images| images.ping.is_none()) {
             self.native_suffix_ready = false;
             self.restore_native_prefix()?;
@@ -1378,6 +1395,9 @@ impl GpuPipe {
         let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
         crate::cancel::check_gpu()?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
+        let rgba = if let Some(params) = native.haze {
+            self.native_haze(rgba, [w, h], params, scale)
+        } else { rgba };
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         if let Some(layers) = &self.native_exposure_layers {
@@ -1570,6 +1590,7 @@ impl GpuPipe {
     }
 
     pub(super) fn store_native_pre_tail(&mut self) {
+        if self.native_prefix_key == 0 && self.native_camera_key != 0 { return; }
         let Some(source) = self.images.as_ref().map(|images| images.exposure.clone()) else {
             return;
         };

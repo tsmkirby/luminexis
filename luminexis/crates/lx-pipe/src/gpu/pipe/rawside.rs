@@ -2066,7 +2066,7 @@ impl super::GpuPipe {
         wall.elapsed()
     }
 
-    fn read_span(&self) -> Option<Duration> {
+    pub(super) fn read_span(&self) -> Option<Duration> {
         if self.core.timestamp_period <= 0.0 {
             return None;
         }

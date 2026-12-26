@@ -757,6 +757,9 @@ impl GpuPipe {
             if self.native_running && !self.transient_frame && !resumed {
                 self.store_native_pre_tail();
             }
+            if self.native_running {
+                self.run_texture()?;
+            }
             if self.twins.live[stages::LIVE_SHARP] {
                 self.free_sharpen_temp();
             }
@@ -780,6 +783,18 @@ impl GpuPipe {
                 stage_gpu.extend(gpu);
                 let output = &self.images.as_ref().expect("native frame").exposure;
                 self.trace_native_stage("colorequal", output, [self.width, self.height, self.stride, 4])?;
+                if self.native_running && self.native_prefix_key == 0 && self.native_camera_key != 0 {
+                    // The pyramid and tail can borrow the Mixer planes.
+                    if let Some(ce) = self.images.as_mut().and_then(|images| images.ce.take()) {
+                        for buf in [Some(ce.uv), Some(ce.corr), Some(ce.pack), Some(ce.cov),
+                            Some(ce.coeff), Some(ce.temp), Some(ce.hold), ce.ds_uv, ce.ds_corr]
+                            .into_iter().flatten()
+                        {
+                            let bytes = buf.size();
+                            self.pool.recycle(buf, bytes, IMAGE);
+                        }
+                    }
+                }
             }
             self.alloc_tail()?;
             self.ensure_bound()?;

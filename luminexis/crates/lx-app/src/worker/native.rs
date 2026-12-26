@@ -370,6 +370,18 @@ impl Document {
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
         if lx_semantic::presence::active(state) {
+            if !q.full && Self::resident_presence(state) && crate::library_viewport::has_shared_device()
+                && let Some(gpu) = gpu.as_deref_mut()
+            {
+                let start = Instant::now();
+                if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
+                    match Self::present_native_resident(gpu, photo, q, start) {
+                        Ok(frame) => return Ok(self.stamp_cache(frame)),
+                        Err(error) => log_cpu_fallback("Fit Presence presentation", &error),
+                    }
+                }
+                crate::library_viewport::check_shared_device()?;
+            }
             if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
                 return Ok(self.stamp_cache(frame));
             }
@@ -598,13 +610,16 @@ impl Document {
             let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]) };
             return Ok((frame.photo, Some(region), texture));
         }
-        if !can_window {
+        let whole_presence = !can_window && extent == [fw, fh] && gpu.is_some()
+            && Self::resident_presence(state);
+        if !can_window && !whole_presence {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
         lx_pipe::cancel::check()?;
         let masked = crate::masks::active(&state.mask_layers);
-        let device = gpu.as_mut().filter(|_| !masked && !texture).and_then(|gpu| {
-            self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, window, inner,
+        let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::resident_presence(state))).and_then(|gpu| {
+            let work = if whole_presence { [0, 0, fw, fh] } else { window };
+            self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, work, inner,
                 Self::display_controls(state)).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
         });
         lx_pipe::cancel::check()?;
@@ -632,6 +647,9 @@ impl Document {
                 Arc::new(ImageF32 { w, h, channels: 4, data })
             });
             return Ok((Arc::new(photo), region, Some(texture)));
+        }
+        if whole_presence {
+            return Ok((self.develop_full(gpu, state)?, None, None));
         }
         self.detail_recycler.reclaim();
         let readback = gpu.as_mut().filter(|_| masked && !texture).and_then(|gpu| {
@@ -847,7 +865,42 @@ impl Document {
         }
     }
 
+    pub(super) fn resident_presence(state: &SemanticState) -> bool {
+        lx_semantic::presence::active(state)
+            && !crate::masks::active(&state.mask_layers) && !crate::masks::has_defringe(state)
+            && !state.geometry().changes_pixels()
+    }
+
     fn presence_photo(
+        &mut self, mut pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
+        fit: Option<FitBounds>,
+    ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        if lx_semantic::presence::active(state) && !state.geometry().changes_pixels()
+            && !crate::masks::native::needed(&state.mask_layers)
+            && let Some(pipe) = pipe.as_deref_mut()
+        {
+            self.applier.apply_history(&mut self.history, state)?;
+            let history = Self::render_history(&self.source, &self.history, state, false)?;
+            match self.gpu_cache.render_shared_display(pipe, &self.source, &history,
+                fit.map(|(w, h)| [w, h]), Self::display_controls(state))
+            {
+                Ok(image) => {
+                    let bytes = image.data.len() as u64 * 4;
+                    let photo = if Self::resident_presence(state) {
+                        PhotoFrame::native_shared(image, None)
+                    } else {
+                        self.finish_photo_on(Arc::unwrap_or_clone(image), state, Some(pipe.core()))?
+                    };
+                    return Ok(Some((Arc::new(photo), bytes)));
+                }
+                Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
+                Err(error) => log_cpu_fallback("Resident Presence", &error),
+            }
+        }
+        self.replay_presence_photo(pipe, state, fit)
+    }
+
+    fn replay_presence_photo(
         &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
         fit: Option<FitBounds>,
     ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
@@ -1005,7 +1058,7 @@ impl Document {
     fn vulkan_resident(
         &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, fit: Option<FitBounds>,
     ) -> Result<Option<Arc<PhotoFrame>>, String> {
-        if lx_semantic::presence::active(state) {
+        if lx_semantic::presence::active(state) && !Self::resident_presence(state) {
             return Ok(None);
         }
         let masked = self.uses_mask_history(state)?;
@@ -1577,6 +1630,136 @@ mod zoom_tests {
             }
         }
         assert_eq!(before, lx_library::hash_file(&path).unwrap());
+    }
+
+    fn presence_fixtures() -> [std::path::PathBuf; 2] {
+        [fixture(), Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../bench/work/fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF")]
+    }
+
+    fn compare_presence(expected: &ImageF32, actual: &ImageF32, label: &str) {
+        assert_eq!((expected.w, expected.h, expected.channels), (actual.w, actual.h, actual.channels));
+        assert_eq!(expected.data.len(), actual.data.len());
+        let mut max = 0f32;
+        for (a, b) in expected.data.iter().zip(&actual.data) {
+            assert!(a.is_finite() && b.is_finite());
+            max = max.max((a - b).abs());
+        }
+        eprintln!("{label} {}x{} max {max:e}", actual.w, actual.h);
+        if max > 1e-5 {
+            // The real-photo gate also accepts Delta E 2000 below 0.5.
+            // Measure in continuous colour, before display quantization.
+            use lx_chroma::colour::{linear_rec2020_to_xyz, xyz_to_cielab, D65};
+            let lab = |p: &[f32]| xyz_to_cielab(linear_rec2020_to_xyz([p[0], p[1], p[2]]), D65);
+            let mut de = 0f32;
+            for (p, q) in expected.data.chunks_exact(4).zip(actual.data.chunks_exact(4)) {
+                assert!((p[3] - q[3]).abs() <= 1e-5);
+                if p[..3] != q[..3] {
+                    let d = super::super::p837_export_gpu::delta_e_2000(lab(p), lab(q));
+                    assert!(d.is_finite());
+                    de = de.max(d);
+                }
+            }
+            eprintln!("{label} max dE2000 {de:e}");
+            assert!(de < 0.5, "{label} max {max:e}, dE2000 {de:e}");
+        }
+    }
+
+    #[test]
+    fn resident_presence_full_and_window() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::ControlId::{Clarity, Dehaze, Texture};
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let core = lx_pipe::gpu::Core::headless_vulkan().unwrap();
+            for controls in [&[Clarity][..], &[Texture], &[Dehaze], &[Texture, Clarity, Dehaze]] {
+                let mut state = doc.baseline.clone();
+                for &control in controls { state.set(control, 30.); }
+                let expected = {
+                    let mut replay = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+                    let photo = doc.replay_presence_photo(Some(&mut replay), &state, None).unwrap().unwrap().0;
+                    eprintln!("replay {controls:?} peak pool {}", replay.memory().peak_pool_bytes);
+                    photo.linear()
+                };
+                doc.presence_preview = Default::default();
+                let mut pipe = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+                pipe.set_memory_budget(3 << 30);
+                doc.gpu_cache = Default::default();
+                let history = Document::render_history(&doc.source, &doc.history, &state, false).unwrap();
+                let display = Document::display_controls(&state);
+                let actual = doc.gpu_cache.render_shared_display(&mut pipe, &doc.source, &history, None, display).unwrap();
+                eprintln!("resident {controls:?} peak pool {}", pipe.memory().peak_pool_bytes);
+                compare_presence(&expected, &actual, &format!("Full {controls:?}"));
+                let (_, read) = doc.gpu_cache.resident_detail(&mut pipe, &doc.source, &history,
+                    [0, 0, actual.w, actual.h], [151, 213, 640, 480], display).unwrap();
+                let detail = read().unwrap();
+                assert_eq!((detail.w, detail.h), (640, 480));
+                for (i, row) in detail.data.chunks_exact(640 * 4).enumerate() {
+                    let start = ((213 + i) * actual.w as usize + 151) * 4;
+                    assert!(row == &actual.data[start..start + row.len()], "published row {i}");
+                }
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn resident_presence_fit() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::ControlId::{Clarity, Dehaze, Exposure, Texture};
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let core = lx_pipe::gpu::Core::headless_vulkan().unwrap();
+            let mut oracle = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+            for controls in [&[Clarity][..], &[Texture], &[Dehaze], &[Texture, Clarity, Dehaze]] {
+                let mut state = doc.baseline.clone();
+                let mut pipe = lx_pipe::gpu::GpuPipe::with_core(core.clone()).unwrap();
+                doc.gpu_cache = Default::default();
+                for (ev, value) in [(0.1, 30.), (0.4, 30.), (0.4, 45.)] {
+                    for &control in controls { state.set(control, value); }
+                    state.set(Exposure, ev);
+                    let expected = doc.replay_presence_photo(Some(&mut oracle), &state, Some((512, 384)))
+                        .unwrap().unwrap().0.linear();
+                    let history = Document::render_history(&doc.source, &doc.history, &state, false).unwrap();
+                    let actual = doc.gpu_cache.render_shared_display(&mut pipe, &doc.source, &history,
+                        Some([512, 384]), Document::display_controls(&state)).unwrap();
+                    compare_presence(&expected, &actual, &format!("{controls:?} {value} EV {ev}"));
+                    assert_eq!(doc.gpu_cache.camera_renders(), 1);
+                }
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn resident_presence_with_mask_and_mixer() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::masks::{Component, Layer, Source};
+        use lx_semantic::mixer::{Band, MixerChannel, MixerId};
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let mut state = doc.baseline.clone();
+            for id in lx_semantic::presence::IDS { state.set(id, 30.); }
+            state.set_mixer(MixerId::new(Band::Green, MixerChannel::Sat), 30.);
+            let mut layer = Layer::new(1);
+            layer.adjustments.exposure = 0.5;
+            layer.components.push(Component::new(Source::Geometry {
+                shape: lx_mask::Shape::Radial {
+                    center: [0.5; 2], radius: [0.75, 0.6], angle: 0.2, feather: 0.7,
+                },
+            }));
+            state.mask_layers.push(layer);
+            let mut pipe = lx_pipe::gpu::GpuPipe::with_core(lx_pipe::gpu::Core::headless_vulkan().unwrap()).unwrap();
+            let fit = Some((803, 601));
+            let expected = doc.replay_presence_photo(Some(&mut pipe), &state, fit).unwrap().unwrap().0.linear();
+            let actual = doc.presence_photo(Some(&mut pipe), &state, fit).unwrap().unwrap().0.linear();
+            assert_eq!(doc.gpu_cache.camera_renders(), 1);
+            compare_presence(&expected, &actual, "Radial Exposure, Mixer and Presence");
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
     }
 
     #[test]

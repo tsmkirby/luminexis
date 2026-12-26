@@ -66,6 +66,8 @@ pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
 
 fn gpu_plan_stage(op: &str) -> Option<Stage> {
     match op {
+        "atrous" => Some(Stage::Sharpen),
+        "hazeremoval" => Some(Stage::Lens),
         "denoiseprofile" => Some(Stage::DenoiseProfile),
         "rotatepixels" => Some(Stage::RotatePixels),
         _ => Stage::NATIVE_ALL.into_iter().find(|stage| stage.name() == op),
@@ -73,6 +75,8 @@ fn gpu_plan_stage(op: &str) -> Option<Stage> {
 }
 
 fn gpu_plan_name(op: &str) -> &'static str {
+    if op == "atrous" { return "atrous"; }
+    if op == "hazeremoval" { return "hazeremoval"; }
     gpu_plan_stage(op).map(Stage::name).unwrap_or("unknown")
 }
 
@@ -315,7 +319,14 @@ impl NativeGpuSourceCache {
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
         window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>), String> {
-        self.run_window(pipe, source, history, window, display)?;
+        let [l, t, r, b] = source.input.crop;
+        if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
+            // A global filter needs the full pyramid and the same finalscale
+            // policy as export. Crop only the finished device picture.
+            self.render_resident(pipe, source, history, None, false, display)?;
+        } else {
+            self.run_window(pipe, source, history, window, display)?;
+        }
         let [left, top, width, height] = window;
         let [x, y, w, h] = inner;
         if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
@@ -1026,6 +1037,12 @@ fn prepare_gpu_with_mosaic(
         (0, 0, output.width as i32, output.height as i32, output.scale)
     };
 
+    if eligibility.stages.iter().any(|op| matches!(*op, "bilat" | "atrous" | "hazeremoval")) {
+        if !pipe.presence_fits(width as u32, height as u32, eligibility.stages.contains(&"hazeremoval")) {
+            return Err("Presence picture exceeds device limits".into());
+        }
+    }
+
     let crop = if planned_crop {
         None
     } else {
@@ -1128,6 +1145,10 @@ fn prepare_gpu_with_mosaic(
     let mut exposure_history = false;
     let mut previous = Stage::RawPrepare;
     let mut has_colorout = false;
+    let mut clarity = false;
+    let mut clarity_key = None;
+    let mut texture = false;
+    let mut haze = false;
     for instance in history.order().entries() {
         let op = instance.operation.as_str();
         let state = history.effective(instance).map_err(|e| e.to_string())?;
@@ -1149,6 +1170,51 @@ fn prepare_gpu_with_mosaic(
             exposure_layers += 1;
             exposure_history |= instance.priority != 0 || word(&state.blend, 0) != 0;
             continue;
+        }
+        // Develop writes global Presence as an extra, uniform instance.
+        // Only the exact full-strength default blend is a replacement.
+        if ((op == "bilat" && !clarity) || (op == "atrous" && !texture)
+            || (op == "hazeremoval" && !haze)) && instance.priority != 0 {
+            let defaults = history.defaults(instance).map_err(|e| e.to_string())?;
+            let mut blend = lx_history::BlendParams::from_bytes(&defaults.blend).map_err(|e| e.to_string())?;
+            blend.mask_mode = lx_history::BlendParams::UNIFORM;
+            blend.opacity = 100.0;
+            if op == "atrous" { blend.mode = 0x1a; }
+            if state.blend == blend.to_bytes().map_err(|e| e.to_string())? {
+                if op == "hazeremoval" {
+                    let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
+                        .ok_or("invalid Dehaze parameters")?;
+                    if params.compatibility_mode || window.is_some() || planned_crop {
+                        return Err("Dehaze requires the full camera picture".into());
+                    }
+                    pipe.set_native_haze(params);
+                    haze = true;
+                    continue;
+                }
+                if op == "atrous" {
+                    if effective("sharpen")?.enabled {
+                        return Err("Texture before history sharpening requires ordered replay".into());
+                    }
+                    let params = lx_op_atrous::Params::from_history(2, &state.params)
+                        .ok_or("invalid Texture parameters")?;
+                    pipe.set_texture_bands(lx_op_atrous::bands(&params, lx_op_atrous::Frame {
+                        width: output.width as usize, height: output.height as usize,
+                        full_width: call.width as usize, full_height: call.height as usize,
+                        scale, input_scale: 1.0,
+                    }));
+                    texture = true;
+                    continue;
+                }
+                let params = edit_params::local_contrast(&state.params)?;
+                pipe.set_native_local_contrast(Some(&params), scale, 1.0).map_err(map_error)?;
+                if width.min(height) >= 4 && !pipe.exports_once() {
+                    clarity_key = Some(super::hash::mix_u64(
+                        roi_key(cache_hash(history, fit, |op| op != "bilat")?), u64::from(gpu_masks),
+                    ));
+                }
+                clarity = true;
+                continue;
+            }
         }
         if instance.priority != 0 {
             return Err(format!(
@@ -1187,6 +1253,7 @@ fn prepare_gpu_with_mosaic(
                 pipe.set_sharpen(&params, scale, 1.0);
             }
             "bilat" => {
+                clarity = true;
                 pipe.set_native_local_contrast(Some(&edit_params::local_contrast(&state.params)?), scale, 1.0)
                     .map_err(map_error)?;
             }
@@ -1298,6 +1365,7 @@ fn prepare_gpu_with_mosaic(
         pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
     pipe.set_native_linear_output(fitting);
+    pipe.prepare_presence_checkpoints(clarity_key, haze);
     Ok((output.width as u32, output.height as u32))
 }
 
