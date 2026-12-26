@@ -109,9 +109,10 @@ without painting the window or writing a file. darktable's GPU column is OpenCL,
 In 22 GPU rows (all full-size exports, the X-T5 100 % views, pan and Loupe, and the D750 and X-T5 at 4K) darktable's OpenCL picture differs
 from darktable's own CPU picture in up to 0.9 of 10,000 pixels. There both are judged against that CPU picture: ours stays within a colour
 difference of 0.006 ([P8-61](tasks/P8-61-result.md)).
-CPU peak memory is below darktable's for first Fit and export on all three cameras. Modules measured alone on the CPU: rawprepare,
-white balance, sigmoid and Bayer demosaic are faster; exposure, colorout and X-Trans demosaic are level. The others are not measured
-alone yet ([P8-59](tasks/P8-59-result.md)).
+CPU peak memory is below darktable's for first Fit and export on all three cameras. Default modules measured alone on the CPU
+([P8-59](tasks/P8-59-result.md), [P8-62](tasks/P8-62-result.md)): rawprepare, highlight reconstruction (export 17 → 15 ms on the D750, 18 → 10 ms
+on the X-T5), colorin, channel mixer, colour balance, sigmoid, finalscale and Bayer demosaic are faster. White balance is faster on the D750 and
+level on the X-T5. Colorout, X-Trans demosaic and full-size exposure (15.0 → 15.6 ms) are about level. GPU modules are not measured alone yet.
 
 **In the app, from input to the painted frame**, offscreen, before → now, median of five fresh runs:
 
@@ -176,7 +177,7 @@ on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files ope
 
 **Open gaps, being worked on before any new module:**
 - Graphics memory on the D750 is above darktable's for the first Fit in a 4K window (1.8 against 1.2 GB) and slightly for a full-size export (1.3 against 1.2 GB). It is below for the other first Fits and exports of the three cameras ([P8-61](tasks/P8-61-result.md)).
-- Most modules, and all GPU modules, are not measured alone. JPEG export with the file is not compared either.
+- GPU modules are not measured alone, nor are the CPU modules outside the default pipeline. JPEG export with the file is not compared either.
 - X-T5 in the app is not measured yet.
 - A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).
 - A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.

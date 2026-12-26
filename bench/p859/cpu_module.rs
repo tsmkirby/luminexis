@@ -5,6 +5,69 @@ use lx_op_sigmoid::{Params as Sigmoid, commit_params, strip_processor};
 use lx_op_temperature::{Data as Temperature, process, process_bayer_in_place};
 use std::{env, fs, time::Instant};
 
+#[cfg(windows)]
+#[link(name = "ucrt")]
+unsafe extern "C" {
+    fn cbrtf(x: f32) -> f32;
+}
+
+fn highlight_cube_root(x: f32) -> f32 {
+    #[cfg(windows)]
+    unsafe { cbrtf(x) }
+    #[cfg(not(windows))]
+    lx_op_highlights::cbrtf(x)
+}
+
+fn color_balance(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> {
+    let bytes: &[u8; 132] = bytes
+        .try_into()
+        .map_err(|_| "invalid colorbalancergb v5 parameters")?;
+    let float = |index: usize| f32::from_bits(word(bytes, index * 4));
+    Ok(lx_op_colorbalancergb::Params {
+        shadows_Y: float(0),
+        shadows_C: float(1),
+        shadows_H: float(2),
+        midtones_Y: float(3),
+        midtones_C: float(4),
+        midtones_H: float(5),
+        highlights_Y: float(6),
+        highlights_C: float(7),
+        highlights_H: float(8),
+        global_Y: float(9),
+        global_C: float(10),
+        global_H: float(11),
+        shadows_weight: float(12),
+        white_fulcrum: float(13),
+        highlights_weight: float(14),
+        chroma_shadows: float(15),
+        chroma_highlights: float(16),
+        chroma_global: float(17),
+        chroma_midtones: float(18),
+        saturation_global: float(19),
+        saturation_highlights: float(20),
+        saturation_midtones: float(21),
+        saturation_shadows: float(22),
+        hue_angle: float(23),
+        brilliance_global: float(24),
+        brilliance_highlights: float(25),
+        brilliance_midtones: float(26),
+        brilliance_shadows: float(27),
+        mask_grey_fulcrum: float(28),
+        vibrance: float(29),
+        grey_fulcrum: float(30),
+        contrast: float(31),
+        saturation_formula: match word(bytes, 128) {
+            0 => lx_op_colorbalancergb::SaturationFormula::JzAzBz,
+            1 => lx_op_colorbalancergb::SaturationFormula::DtUcs,
+            _ => return Err("invalid colorbalancergb saturation formula".into()),
+        },
+    })
+}
+
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
 fn time_twice(output: &mut [f32], run: impl Fn(&mut [f32])) -> u128 {
     run(output);
     let start = Instant::now();
@@ -56,17 +119,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if capture.len() < 24 || lx_par::threads() != 32 {
         return Err("expected a captured header and 32 native workers".into());
     }
-    let word = |offset| u32::from_le_bytes(capture[offset..offset + 4].try_into().unwrap());
+    let word = |offset| word(&capture, offset);
     let width = word(0) as usize;
     let height = word(4) as usize;
     let filters = word(8);
     let scale = word(12);
     let in_width = word(16) as usize;
     let in_height = word(20) as usize;
-    let lanes = if operation == "sigmoid" || operation == "exposure" || operation == "colorout" {
-        4
-    } else {
+    let lanes = if operation == "rawprepare" || operation == "temperature" || operation == "highlights" {
         1
+    } else {
+        4
     };
     let output_samples = width
         .checked_mul(height)
@@ -82,6 +145,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("exposure") => (56, 4),
         Some("colorout") => (24, 4),
         Some("temperature") => (76, 4),
+        Some("colorin") => (108, 4),
+        Some("channelmixerrgb") => (372, 4),
+        Some("colorbalancergb") => (156, 4),
+        Some("highlights") => (232, 4),
+        Some("finalscale") => (44, 4),
         _ => return Err("unknown CPU benchmark module".into()),
     };
     let payload = header_size + input_samples * bytes_per_input;
@@ -150,24 +218,127 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ns = start.elapsed().as_nanos();
     } else {
         let f = |offset: usize| f32::from_bits(word(24 + offset));
-        if [in_width, in_height] != [width, height] {
+        let d = |offset: usize| {
+            f64::from_le_bytes(capture[24 + offset..32 + offset].try_into().unwrap())
+        };
+        if operation != "highlights" && operation != "finalscale"
+            && [in_width, in_height] != [width, height]
+        {
             return Err("point module input and output ROI differ".into());
         }
         let input = source
             .chunks_exact(4)
             .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
             .collect::<Vec<_>>();
-        if operation == "exposure" {
+        if operation == "highlights" {
+            use lx_op_highlights::{CLIP_MAGICS, Ctx, Params, Roi, mode, opposed};
+            let params = Params::from_bytes(&capture[24..72]).ok_or("invalid highlights parameters")?;
+            if params.mode != mode::OPPOSED {
+                return Err("expected opposed highlight recovery".into());
+            }
+            let mut ctx = Ctx::mosaic(filters);
+            ctx.full_pipe = false;
+            ctx.xtrans = std::array::from_fn(|i| capture[192 + i * 6..198 + i * 6].try_into().unwrap());
+            ctx.temperature_coeffs = std::array::from_fn(|i| f(64 + i * 4));
+            ctx.processed_maximum = std::array::from_fn(|i| f(80 + i * 4));
+            ctx.temperature_enabled = word(120) != 0;
+            ctx.late_correction = word(124) != 0;
+            ctx.d65 = std::array::from_fn(|i| d(104 + i * 8));
+            ctx.as_shot = std::array::from_fn(|i| d(136 + i * 8));
+            let coord = |offset| i64::from(word(offset) as i32);
+            let src = Roi::new(coord(72), coord(76), in_width as i64, in_height as i64);
+            let dst = Roi::new(coord(80), coord(84), width as i64, height as i64);
+            let clip = params.clip * CLIP_MAGICS[mode::OPPOSED as usize];
+            let workers = if route == "fit" { 1 } else { 8 };
+            let run = |cache: &mut opposed::OpposedCache, output: &mut [f32]| {
+                opposed::process_opposed_reference_cached(
+                    &ctx, cache, &src, &input, &dst, output, clip, workers, highlight_cube_root,
+                ).map_err(|error| error.to_string())
+            };
+            let key = opposed::opposed_hash(ctx.piece_hash, clip, ctx.late_correction);
+            let reuse = word(228) != 0;
+            let mut cache = opposed::OpposedCache::cold();
+            run(&mut cache, &mut output)?;
+            if !reuse {
+                cache = opposed::OpposedCache::cold();
+            }
+            if (cache.hash == key) != reuse {
+                return Err("native opposed cache has the wrong timed-call state".into());
+            }
+            let start = Instant::now();
+            run(&mut cache, &mut output)?;
+            ns = start.elapsed().as_nanos();
+            if cache.hash != key {
+                return Err("native opposed chrominance was not populated".into());
+            }
+            println!("P859_OPPOSED_NATIVE\t{}\t{workers}\t{}", if reuse { "reuse" } else { "compute" }, cache.clipped);
+        } else if operation == "finalscale" {
+            use lx_op_finalscale::{Interpolator, Roi, Sampling, process};
+            if route != "export-half" || scale != 0.5f32.to_bits() {
+                return Err("native finalscale only runs on resized export".into());
+            }
+            let src = Roi::new(word(24) as i32, word(28) as i32, in_width as i32, in_height as i32, f(16));
+            let dst = Roi::new(word(32) as i32, word(36) as i32, width as i32, height as i32, f32::from_bits(scale));
+            ns = time_twice(&mut output, |output| {
+                process(Interpolator::FRESH_CONFIG, Sampling::Export, output, &dst, &input, &src)
+                    .expect("valid captured finalscale regions");
+            });
+        } else if operation == "colorin" {
+            use lx_op_colorin::{CommitRequest, MatrixSource, Normalize, ProfileKind, commit};
+            let mut piece = commit(&CommitRequest {
+                source: MatrixSource::Builtin(ProfileKind::LinRec2020),
+                work: ProfileKind::LinRec2020,
+                normalize: Normalize::Off,
+                blue_mapping: f(80) != 0.0,
+                matrix_correction_supported: f(80) != 0.0,
+            });
+            piece.cmatrix = std::array::from_fn(|i| f(i * 4));
+            let correction = std::array::from_fn(|i| f(64 + i * 4));
+            ns = time_twice(&mut output, |output| {
+                run_strips(&input, output, &|src, dst| assert!(piece.process(src, dst, correction)));
+            });
+        } else if operation == "channelmixerrgb" {
+            use lx_op_channelmixerrgb as mixer;
+            let params = mixer::Params::from_bytes(&capture[24..184])?;
+            let context = mixer::CommitContext {
+                chroma: mixer::Chroma {
+                    wb_coeffs: std::array::from_fn(|i| f(160 + i * 4)),
+                    d65_coeffs: std::array::from_fn(|i| d(176 + i * 8)),
+                    as_shot: std::array::from_fn(|i| d(208 + i * 8)),
+                    late_correction: word(264) != 0,
+                },
+                image: Some(mixer::CameraImage {
+                    wb_coeffs: std::array::from_fn(|i| f(244 + i * 4)),
+                    adobe_xyz_to_cam: std::array::from_fn(|r| std::array::from_fn(|c| f(260 + (r * 3 + c) * 4))),
+                    d65_color_matrix: std::array::from_fn(|i| f(308 + i * 4)),
+                    four_bayer: false,
+                    matrix_correction_supported: word(368) != 0,
+                }),
+            };
+            let work = &lx_op_filmicrgb::color::LIN_REC2020;
+            let profiles = mixer::Profiles { rgb_to_xyz: work.matrix_in, xyz_to_rgb: work.matrix_out };
+            let piece = mixer::commit_params(&params, &context);
+            if piece.adaptation == mixer::Adaptation::FullBradford {
+                return Err("native mixer has no full Bradford path".into());
+            }
+            ns = time_twice(&mut output, |output| {
+                run_strips(&input, output, &|src, dst| mixer::process(&piece, &context, &profiles, src, dst)
+                           .expect("supported camera adaptation"));
+            });
+        } else if operation == "colorbalancergb" {
+            use lx_op_colorbalancergb as balance;
+            let params = color_balance(&capture[24..156])?;
+            let profile = balance::WorkProfile::linear_rec2020();
+            let committed = balance::commit_params(&params, &profile);
+            let stage = balance::strip_processor(&committed, &profile);
+            ns = time_twice(&mut output, |output| run_strips(&input, output, &stage));
+        } else if operation == "exposure" {
             let data = Exposure::from_committed(f(4), f(8), f(12), f(16), false);
             ns = time_twice(&mut output, |output| {
                 let stage = |src: &[f32], dst: &mut [f32]| {
                     lx_op_exposure::process(&data, src, src.len() / 4, 4, dst);
                 };
-                if route == "fit" {
-                    run_strips(&input, output, &stage);
-                } else {
-                    stage(&input, output);
-                }
+                run_strips(&input, output, &stage);
             });
         } else if operation == "colorout" {
             let piece =
@@ -201,16 +372,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 purity: f(48),
                 base_primaries: word(76) as i32,
             });
-            ns = time_twice(&mut output, |output| {
-                if route == "fit" {
-                    run_strips(&input, output, &strip_processor(data));
-                } else {
-                    lx_op_sigmoid::process(&data, &input, width * height, output);
-                }
-            });
+            let stage = strip_processor(data);
+            ns = time_twice(&mut output, |output| run_strips(&input, output, &stage));
         }
     }
-    let (unequal, max_error) = compare(&output, &capture[payload..], lanes)?;
+    let (unequal, max_error) = if operation == "colorin" {
+        // Color Input emits Lab. Compare in the pipe's linear working RGB.
+        let work = &lx_op_filmicrgb::color::LIN_REC2020;
+        let columns = std::array::from_fn(|c| std::array::from_fn(|r| work.matrix_out[r][c]));
+        let mut native_rgb = vec![0.0; output.len()];
+        let reference = capture[payload..].chunks_exact(4)
+            .map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+        let mut reference_rgb = vec![0.0; reference.len()];
+        lx_op_colorout::lab_to_linear(&columns, &output, &mut native_rgb);
+        lx_op_colorout::lab_to_linear(&columns, &reference, &mut reference_rgb);
+        let reference_bytes: Vec<_> = reference_rgb.into_iter().flat_map(f32::to_le_bytes).collect();
+        compare(&native_rgb, &reference_bytes, lanes)?
+    } else {
+        compare(&output, &capture[payload..], lanes)?
+    };
     println!(
         "P859_CPU_MODULE_NATIVE\t{width}\t{height}\t{scale:08x}\t{ns}\t{unequal}\t{max_error:.9e}"
     );

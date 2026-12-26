@@ -27,6 +27,8 @@ wins.
 
 ## Decision rules
 
+Every module follows [`PERFORMANCE.md`](PERFORMANCE.md) from the start; its filled-in checklist is part of the result.
+
 1. **Visible over invisible.**
    - Perceptual parity counts as a pass: max abs difference at or below 1e-5 in linear float, or within 1 code value
      at 16-bit, or Î”E2000 below 0.5 on real photos.

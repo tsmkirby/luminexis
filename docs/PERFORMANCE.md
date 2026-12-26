@@ -1,0 +1,158 @@
+# Performance guide
+
+Read this before you write or optimise any module. It collects what the speed work on the pipeline taught us, so that
+the next module starts with it. Correctness comes first ([`PORTING.md`](PORTING.md), gates 1 and 2); this guide is gate 3.
+
+**How to use it.** Follow the rules while you write. Go through the checklist (section 9) before you hand in, and put the
+filled-in checklist in your result file. If a rule does not fit your module, say why and show the measurement.
+
+**How to change it.** When you find a new gain, or a rule that is wrong, propose the text in your result file. The
+integrator adds it here. Only measured findings become rules.
+
+Sources are in brackets: the report in `docs/tasks/` and who found it (Opus, Sol, Astra, or the integrator, "Int").
+Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expect other ratios on other machines.
+
+## 1. The ten rules that matter most
+
+1. **Measure first, and find the real cause.** The slow "demosaic" was 23 ms of demosaic inside a 183 ms stage. The rest was fresh memory and a downscale.
+2. **Never allocate a large buffer per frame, tile or band.** Reuse it. This holds on the CPU and on the GPU.
+3. **Leave nothing serial** before, between or after the parallel loops: no gather, reduction, last row, or encoder.
+4. **Do not do work that changes nothing:** untouched rows, neutral stages, blurs too narrow to matter, tables that only depend on the profile.
+5. **Fuse stages.** Run point operations together in strips and neighbourhood operations in cache-sized tiles, instead of one full picture per stage.
+6. **Vectorise by hand with `lx-vmath`,** eight pixels at a time, and check that the compiled kernel contains no calls to intrinsics.
+7. **Do not use f64 in a shader just to round correctly.** Use f32 with `precise_shader`.
+8. **Keep pictures on the GPU.** Resize and convert there, and read back only the finished, smallest result.
+9. **Restart from the last stage that is still valid,** and render only the region that is visible.
+10. **Prove that both sides did the same work** before you compare a time with darktable's.
+
+## 2. CPU kernels
+
+| Rule | Why, with evidence |
+|---|---|
+| Use `lx_vmath::lanes` (`F`, `load`, `store`, `groups`, `apply`) next to the unchanged scalar code. The scalar code stays: it is the reference in the tests and handles row ends and processors without AVX2. | Colour balance, mixer, sigmoid and the colour conversions with the same bits. D750 CPU export render 728 → 412 ms. [P8-45 Opus] |
+| Take `powf`, `expf`, `cbrtf` and `hypotf` from `lx-vmath`. They return exactly what the Windows runtime returns. Never use approximations. | `cbrt` 5.03 → 0.35 ns and `powf` 5.55 → 2.39 ns per value. Checked over all 2^32 inputs for `cbrt`, `exp` and the fixed exponents. [P8-43, P8-45 Opus] |
+| In an AVX2 kernel, do not use `array::map`, `array::from_fn`, function pointers, or a closure in more than one place. Write it out with `each3!`, or use an `#[inline(always)]` function. | These can compile as separate functions **without** AVX2, and then every operator is a call. Color Output at 24 MP on one thread: 535 → 38 ms. [P8-59 Int] |
+| Check the assembly of every new kernel (command in section 8). The number of calls to `__mm256_` must be 0. | The trap above is invisible in the source and in the tests. [P8-59 Int, P8-62 Sol] |
+| Compiler flags are no substitute. | AVX2 and FMA flags alone gained nothing: the loops were scalar and called the C library. Thin LTO with one codegen unit gained nothing either. [P8-43, P8-45 Opus] |
+| Copy the minimum and maximum that the **compiled** reference uses. `if a > b`, `fmaxf` and `maxps` differ for NaN and for −0. | `lanes` offers both `max` and `fmax`. [P8-45 Opus] |
+| Move everything constant out of the loop: matrices, primaries, table setup, coordinate reductions, per-pixel copies of small arrays. | Sigmoid built three matrices per 1,024-pixel strip, 11,396 times a frame. X-Trans copied a 32-byte hexagon per pixel. [P8-53 Astra, P8-56 Opus] |
+| Keep the inputs of an inner loop contiguous: separate planes and rolling rows instead of picking one value out of each RGBA pixel. | X-Trans derivative rows, sharpening mask. [P8-53 Astra, P8-56 Opus] |
+| Never walk a picture down one column at a time. Process a block of 16 to 64 columns per step. | Mixer blur rewritten; Mixer stage 119 → 63 ms together with buffer reuse and the vector kernels. [P8-45 Opus] |
+| Test a block against the threshold before you do per-pixel work in it. | Highlights checks 16 values at once and skips the rest of the pixel work: D750 export 24.0 → 14.8 ms together with the parallel mask. [P8-62 Int] |
+| Watch for subnormal numbers. They are many times slower. | Mixer blur with a radius of 0.02 px: 65 → 53 ms when skipped. The skip (up to 0.05 px) changes values below 1e-13 and was approved by the owner. [P8-45 Opus, P8-48 Int] |
+
+## 3. Memory and caches on the CPU
+
+| Rule | Why, with evidence |
+|---|---|
+| Reuse large planes. A fresh `vec!` costs a page fault for every 4 KB, often more than the arithmetic. | RCD demosaic into fresh memory 60 ms, into a reused plane 23 ms (24 MP); 109 and 41 ms (45 MP). [P8-43 Opus] |
+| Lend scratch to tiles from a free list per render, one set per worker. Do not allocate or zero it per tile. | X-Trans tiles, sharpening tiles. [P8-53 Astra, P8-57 Opus] |
+| Let frames take turns. The window still shows the old one, so two are enough. Give the memory back when the user stops. | `lx-app/src/worker/recycle.rs`. With the reused sharpening planes and fewer checkpoints: exposure drag at 5760×3240 298 → 245 ms. [P8-57 Opus] |
+| Run point stages together in strips of 1,024 pixels, in place where possible. | Each stage used to write its own full picture (389 MB at 24 MP). Export render 412 → 370 ms and one plane less memory. [P8-45 Opus] |
+| Run neighbourhood stages in tiles of about 256×128 with a halo, all steps of the module inside the tile. | Sharpening at 11.7 MP, together with the vector `cbrt`: 75.8 → 41.6 ms, same hash. Larger tiles leave the L2 cache. [P8-43 Opus] |
+| In a separable filter, keep the horizontal sums of the rows still in use (a small ring per worker). | A Lanczos3 downscale computed each sum about six times. [P8-43 Opus] |
+| Pass pictures as `Arc` and do not clone on a cache hit. | [P5-34, P8-31] |
+| Use `lx_vmath::stream_copy` only for results above 64 MB that nobody reads right away, and only if it measures faster. | It brought Color Output level with darktable. It did nothing for exposure and was taken out again. [P8-59, P8-62 Int] |
+| Do not build a format you do not need. | A JPEG export built a float picture of 389 MB for a file that needs 73 MB of RGB8. [P8-57 Opus] |
+
+## 4. Threads
+
+| Rule | Why, with evidence |
+|---|---|
+| Use `lx-par` for everything, with all threads. No own thread teams, no limits. | A second team competes with the first. Inside a tile loop, wrap nested kernels in `lx_par::within_tile`. [P8-32] |
+| Give the last, incomplete row of tiles to the same parallel call. | X-Trans Markesteijn: 196 → 159 ms (1-pass), 532 → 430 ms (3-pass). [P8-43 Opus] |
+| Let the workers write into their own part of the result. No list that one thread collects afterwards. | Highlights gathered 8 million flags on one thread. [P8-62 Int] |
+| Choose the number of jobs for small pictures too. A 100% view has few tiles. | A Loupe made 8 jobs for 32 threads. [P8-53 Astra] |
+| Keep the order of floating-point sums fixed, so the result does not depend on the number of threads. Test with 1 and 8 workers. | |
+| Compression and encoding are part of the action. Work in independent strips, or count first and then write each part at its known position. | TIFF Deflate 3,967 → 761 ms (45 MP, 16 bit) with identical files. JPEG rows and Huffman coding in parallel. [P8-45, P8-56, P8-57 Opus] |
+| In a decoder, find the largest independent unit. | CR3 bodies with one tile only scaled once each wavelet subband was its own job. [P7-16] |
+| Read a file once and take everything from those bytes. | Folder scan 1.42 → 0.23 s, import 1.71 → 0.26 s (69 RAWs). The price is memory: one whole file per thread. Set a budget. [P8-45 Opus] |
+
+## 5. Caches, regions and scheduling
+
+- **Give each stage a hash** of everything that affects its result: parameters, blend, profile, size, region, and earlier
+  stages. An edit then restarts at the first stage that changed. When you add a control, add it to the hash and write a test
+  that changes it. A missing entry shows an old picture. [P8-21]
+- **Store a checkpoint only where a later edit restarts,** and not where storing costs as much as computing again. The Lab
+  plane before the Mixer was dropped for exposure drags. [P8-57 Opus]
+- **Cache what depends only on the photo or the profile:** gamut tables, highlight chrominance, colour tables.
+  X-T5 100% view on the CPU 48 → 25 ms and Loupe 23 → 8 ms, together with reused scratch and the tighter window. [P8-45, P8-56, P8-59]
+- **Render the visible region plus the reach of the filters** for 100% view and Loupe, never the whole photo. Compute the halo from
+  the filters and test the seams. Bayer regions start on an even phase; X-Trans full renders use origins on multiples of 96
+  and a halo of 54. [P8-32, P8-39]
+- **Follow darktable's rounding of regions exactly.** One pixel more or less is a different picture and an unfair comparison. [P8-51]
+- **Never start a full-frame prefetch that cannot be cancelled.** It blocks the render the user is waiting for. [P8-43 Opus]
+- **Keep only the newest request** while the user drags. Do statistics, scopes and thumbnails when idle, and quick jobs before slow ones. [P8-31, P8-45]
+- **An idle window must be idle:** no fast timers. Ours fired 250 times a second at rest, now 30. [P8-45 Opus]
+
+## 6. GPU
+
+| Rule | Why, with evidence |
+|---|---|
+| For exact rounding use f32 with `filmic::precise_shader` (NoContraction), and correct the division and square root with one `fma` step. | Channel mixer at 45 MP: 51.1 → 1.55 ms, bit-identical on 181 million values. [P8-43 Opus] |
+| Keep f64 for what f32 cannot do, such as general powers that need the bits. Do not emulate it with pairs of f32. | Emulation in Color Balance took 1,215 ms, f64 took 19 ms. [P7-17] |
+| Take every buffer from the pool. Nothing is created or destroyed per frame. | A new buffer costs about 27 ms per GB. [P8-43 Opus] |
+| Borrow an idle larger buffer (`Pool::take_at_least`) for scratch whose old contents do not matter. Never read what you did not write. | First Fit of the D850 uses 0.7 GB less (2.9 → 2.2 GB) and is 15 ms faster. [P8-60 Int] |
+| Return scratch to the pool as soon as its last use is submitted. Release idle sensor-sized scratch before the stage pictures are made. | First Fit on the X-T5 needs 2.4 GB, darktable 5.1. It costs up to 14 ms once. [P8-61 Int] |
+| But keep what the next frame needs. | The sharpening plane was destroyed after each frame and made again. [P8-45 Opus] |
+| Share planes between stages that are never alive together, and make none for stages that are off. | About 9 to 7 planes per export band. [P8-54 Sol, P8-57 Opus] |
+| Render large photos in bands of one height, with halo. Reuse the same buffers for each band and make the last one the same height. | D750 export render 347 → 227 ms, together with small transfer buffers and no waits. X-Trans bands are identical to an unbanded render. [P8-39, P8-45 Opus] |
+| Use one encoder and few submissions. Do not wait inside a frame. No timestamps in normal use, only for profiling. | [P8-43, P8-45 Opus] |
+| Keep a single submission well below 100 ms on slow hardware. Split long filters. | Windows resets a device that does not answer. [P8-58 Opus] |
+| Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |
+| If you must read back, do the last resize and conversion first, use a few small staging buffers, and write into memory that is already in use. | At 50% the export moves 97 instead of 389 MB: 917 → 846 ms (D750), 1,334 → 1,140 ms (D850). [P8-55 Sol, P8-56 Opus] |
+| Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
+| Avoid passes that only copy. | |
+| Add each new pipeline to the prewarm list in `gpu/pipe/rcd.rs`. | Otherwise the first use of the control waits for the shader compiler. |
+| Take size limits from the device, not from a constant. Return an error and let the CPU take over when a picture does not fit. | A fixed 8,192 px sent large photos to the CPU without need. The real limit is one plane per binding, about 134 MP. [P8-58 Opus] |
+
+## 7. Tried, and not worth trying again without a new reason
+
+- Compiler AVX2 flags alone, thin LTO, smaller RCD batches for the fast and slow cores.
+- Dropping the Mixer and sigmoid checkpoints during drags (103.6 against 104.4 ms, measured before the vector kernels).
+- A second thread or queued copies to read one export band while the next renders (237 against 231 ms).
+- Streaming stores for exposure. Writing the 8-bit picture inside the sharpening tiles (43.8 against 41.6 ms).
+- A 64-bit bit buffer in the CR3 decoder. Panasonic V4 decoding in 16 KB blocks.
+- Half-float working buffers (precision). `MAPPABLE_PRIMARY_BUFFERS` (slow on discrete cards).
+- Reduced or stretched previews. The owner does not want them.
+
+## 8. Measuring
+
+1. **Same work.** Compare the regions, parameters, input and output of both programs, and only then the time. Use `bench/p859/run.py`:
+   `whole` for user actions, `cpu-modules` for modules alone. Without that proof, publish no comparison.
+2. **Same picture.** At most 1e-5 linear, one 16-bit code, or a colour difference below 0.5. Where darktable's OpenCL picture differs from
+   its own CPU picture, judge ours by the CPU picture (`--cpu-reference`). [P8-61]
+3. **Same program name.** NVIDIA keeps compiled shaders per program file. A renamed copy compiles them again and looks 1.5 to 3 times slower.
+   Put the two builds in folders `a/` and `b/` under one file name. We fell for this twice. [P8-45, P8-61]
+4. **Alternate** the two builds, at least seven pairs, and report median and range. If the ranges overlap, the result is "level".
+5. **No GPU timing inside an agent sandbox.** It showed 152 ms for a render that takes 57. The integrator runs GPU rows outside. [P8-59]
+6. **One heavy job at a time,** and not while the owner uses the PC.
+7. **Measure the app's own path:** the default engine, the real window size, default sharpening on. A module can be fast alone and
+   slow in its place. An export with sharpening takes another route than one without. [P8-56]
+8. **Take the stage apart** before you name a cause: allocation, page faults, waiting, arithmetic, copying. `LX_PIPE_STAGE_MS=1` prints the CPU stage times,
+   `LX_PIPE_MEMORY=1` every GPU pool allocation.
+9. **Memory counts.** Report peak process memory and peak graphics memory next to the time.
+10. **Write down what did not help,** with its numbers, and take the code out again.
+
+Assembly check for a kernel crate:
+
+```sh
+cargo rustc --offline --release --lib -p <crate> -- --emit=asm=<D:/…/kernel.s> -C codegen-units=1
+grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
+```
+
+## 9. Checklist for each new module
+
+Copy this into the result file and answer each line with a number, "yes", or a reason.
+
+- [ ] Parity suite green before and after the optimisation, same tolerances, 1 and 8 workers.
+- [ ] CPU kernel on `lx-vmath` lanes, with a test that eight pixels match one by one, NaN and −0 included.
+- [ ] Assembly check: 0 calls to `__mm256_`.
+- [ ] No large allocation per frame, tile or band, CPU and GPU.
+- [ ] No serial part over the whole picture. Time with 1 and with 32 threads.
+- [ ] Neutral settings skip the module completely.
+- [ ] Point operation: joins the strip walk. Neighbourhood operation: tiled, halo computed and seams tested.
+- [ ] Parameters are part of the stage hash, with a test that a change shows.
+- [ ] Works for Fit, 100% region, Loupe, export in bands, resized export, crop and rotation, on Bayer and X-Trans.
+- [ ] GPU twin wired into the app, f32 unless proven necessary, buffers from the pool, pipeline prewarmed, no readback.
+- [ ] CPU, GPU and memory compared with darktable on the same work (the integrator runs the GPU rows). Every gap listed, with its cause if known.

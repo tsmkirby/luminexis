@@ -22,6 +22,9 @@ editing suite. The governing spec is `LUMINEXIS_README.md` (rev 0.1). Owner deci
 ## Porting method
 Source-first, in three gates: **read** (a source dossier with file:line references) → **port faithfully** (oracle parity) → **optimise for Rust** (parity stays green). See `docs/PORTING.md`. The C source is the specification, not docs or READMEs.
 
+Before writing or optimising any module, read `docs/PERFORMANCE.md`, follow its rules, and put its checklist, filled in, in
+the result file.
+
 ## Working docs
 - `docs/phase0/PLAN.md`: options, spikes and the decision gate.
 - `docs/phase0/*.md`: research and spike reports.

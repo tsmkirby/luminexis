@@ -242,6 +242,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Engineering:**
   - [`docs/STATUS.md`](docs/STATUS.md): detailed module status and speed.
   - [`docs/PORTING.md`](docs/PORTING.md): how modules are ported and verified.
+  - [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md): how modules are made fast, with the measurements behind each rule.
   - [`docs/adr/`](docs/adr/): architecture decisions.
 - **Credits:** [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md) covers third-party code, fonts and licences.
 - **Sample images:** the photos shown here come from the public-domain (CC0) collection at

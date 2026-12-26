@@ -22,8 +22,9 @@ import develop_matrix as matrix
 import run as legacy
 import processor
 
-TASK = "P8-59"
-HOME_DIR = Path("D:/Dev-temp/luminexis") / TASK
+MODULE_MODE = bool({"cpu-modules", "build-cpu-modules"}.intersection(sys.argv[1:]))
+TASK = "P8-62" if MODULE_MODE else "P8-59"
+HOME_DIR = Path(os.environ.get("P859_HOME_DIR", f"D:/Dev-temp/luminexis/{TASK}"))
 WORK = HOME_DIR / "target"
 REPORT = legacy.ROOT / "docs/tasks/P8-59-result.md"
 CASES = ("fit", *matrix.EDITS, "zoom", "pan", "loupe", "export-render")
@@ -36,6 +37,7 @@ GPU_DEMOSAIC_RECORD = HOME_DIR / "stage2-gpu-demosaic-proof.json"
 PROFILE_RECORD = HOME_DIR / "profile.json"
 PARITY_RECORD = HOME_DIR / "stage2-cpu-parity.json"
 CPU_MODULE_RECORD = HOME_DIR / "stage2-cpu-modules.json"
+MODULE_REPORT = legacy.ROOT / "docs/tasks/P8-62-result.md"
 SHARPEN_RECORD = HOME_DIR / "stage2-native-sharpen.json"
 
 
@@ -66,10 +68,10 @@ def gate(kind):
                 yield
                 return
             if status not in (0, 1):
-                raise RuntimeError(f"P8-59 gate exited {status}")
+                raise RuntimeError(f"{TASK} gate exited {status}")
             legacy.run([*command, "done", TASK])
             time.sleep(5)
-        raise matrix.MachineBusy("P8-59 machine gate stayed busy for 20 minutes")
+        raise matrix.MachineBusy(f"{TASK} machine gate stayed busy for 20 minutes")
     finally:
         if acquired:
             legacy.run([*command, "done", TASK])
@@ -567,7 +569,14 @@ def build_cpu_modules(points_only=False):
     name = "cpu-points" if points_only else "cpu-modules"
     legacy.DEVELOP_DT = WORK / f"p859-dt-{name}.exe"
     legacy.build(develop_only=True, cpu_module_probe=True)
-    ports = ("lx-op-rawprepare", "lx-op-temperature", "lx-op-sigmoid", "lx-op-exposure", "lx-op-colorout")
+    if not points_only:
+        with gate("heavy"):
+            legacy.run(["cargo", "build", "--offline", "--locked", "--release", "-p", "lx-pipe",
+                        "--example", "p844_develop"], env=legacy.environment(), cwd=legacy.ROOT / "luminexis")
+    ports = tuple(f"lx-op-{op}" for op in (
+        "rawprepare", "temperature", "sigmoid", "exposure", "colorout", "colorin",
+        "channelmixerrgb", "colorbalancergb", "highlights", "finalscale", "filmicrgb",
+    ))
     build_native_driver(f"p859-{name}", "cpu_module.rs", {port: f"ports/{port}" for port in ports})
 
 
@@ -631,10 +640,15 @@ def cpu_module_row(operation, camera, case, executable, scratch, log, faults):
             raise RuntimeError("RAW snapshot hash differs")
         log.write(f"RAW SHA-256 before {original}\n")
         bounds = matrix.WINDOWS["1080p"]
+        plan_case = "export-render" if case == "export-half" else case
         retry_faults(lambda: matrix.execute(
-            legacy, [legacy.DEVELOP_LX, "plan", photo, scratch, "cpu", case, *map(str, bounds)],
+            legacy, [legacy.DEVELOP_LX, "plan", photo, scratch, "cpu", plan_case, *map(str, bounds)],
             "plan", log, "proof"), log, faults)
-        module = operation.removesuffix("-active")
+        module = operation.split("-")[0]
+        if case == "export-half":
+            path = scratch / "steps.txt"
+            x, y, width, height, _, op, params = path.read_text().split()
+            path.write_text(f"{x} {y} {int(width) // 2} {int(height) // 2} 3f000000 {op} {params}\n")
         if operation == "exposure-active":
             edits = scratch / "edits"
             edits.mkdir(exist_ok=True)
@@ -656,17 +670,26 @@ def cpu_module_row(operation, camera, case, executable, scratch, log, faults):
             output.unlink(missing_ok=True)
             os.environ["P859_CPU_FIXTURE"] = str(output)
             os.environ["P859_CPU_MODULE"] = module
+            os.environ["P859_OPPOSED_CACHE"] = "reuse" if operation == "highlights-reuse" else "compute"
             try:
                 result = retry_faults(lambda: matrix.execute(
                     legacy, commands["dt"], f"{operation} darktable", log, "proof"), log, faults)
             finally:
                 os.environ.pop("P859_CPU_FIXTURE")
                 os.environ.pop("P859_CPU_MODULE")
+                os.environ.pop("P859_OPPOSED_CACHE")
             matches = matrix.records("P859_CPU_MODULE", result[0])
             if len(matches) != 1 or matches[0][0] != module or not output.exists():
                 raise RuntimeError(f"darktable did not capture one untiled {operation} call")
-            (_, width, height, scale, elapsed), = matches
-            return (int(width), int(height), struct.unpack(">f", bytes.fromhex(scale))[0]), int(elapsed)
+            (_, width, height, scale, elapsed, region_in, region_out), = matches
+            if module == "highlights":
+                evidence = re.search(r"P859_OPPOSED_WARMUP\n(.*?)P859_OPPOSED_CHECK\n(.*?)P859_OPPOSED_END",
+                                     result[0], re.S)
+                if (not evidence or "opposed chroma" not in evidence[1]
+                        or ("opposed chroma" in evidence[2]) != (case != "fit")):
+                    raise RuntimeError("shipped opposed miss-only log did not verify the cache transition")
+            return ((int(width), int(height), struct.unpack(">f", bytes.fromhex(scale))[0]),
+                    int(elapsed), (region_in, region_out))
 
         def native():
             sample_guard()
@@ -675,9 +698,13 @@ def cpu_module_row(operation, camera, case, executable, scratch, log, faults):
                 f"{operation} LUMINEXIS", log, "proof"), log, faults)
             width, height, scale, elapsed, unequal, error = legacy.record(
                 "P859_CPU_MODULE_NATIVE", result[0])
+            if module == "highlights":
+                condition, _, _ = legacy.record("P859_OPPOSED_NATIVE", result[0])
+                if condition != ("reuse" if operation == "highlights-reuse" else "compute"):
+                    raise RuntimeError("native opposed cache condition differs")
             return (int(width), int(height), struct.unpack(">f", bytes.fromhex(scale))[0]), int(elapsed), int(unequal), float(error)
 
-        roi, _ = darktable(anchor)
+        roi, _, regions = darktable(anchor)
         digest = legacy.hash_file(anchor)
         samples = {engine: [] for engine in ("dt", "lx")}
         differences = []
@@ -693,12 +720,12 @@ def cpu_module_row(operation, camera, case, executable, scratch, log, faults):
 
             dt, lx = processor.paired(log, f"{operation} pair {index + 1}", pair)
             sample_guard()
-            if dt[0] != roi or lx[0] != roi or legacy.hash_file(fixture) != digest:
+            if dt[0] != roi or lx[0] != roi or dt[2] != regions or legacy.hash_file(fixture) != digest:
                 raise RuntimeError(f"{operation} capture ROI, parameters, input or reference output changed")
             samples["dt"].append(dt[1])
             samples["lx"].append(lx[1])
             differences.append(lx[2:])
-        return dict(status="verified", roi=roi, capture_sha256=digest, samples_ns=samples,
+        return dict(status="verified", roi=roi, regions=regions, capture_sha256=digest, samples_ns=samples,
                     ns={key: matrix.stats(values) for key, values in samples.items()},
                     unequal=max(result[0] for result in differences),
                     max_abs=max(result[1] for result in differences))
@@ -709,6 +736,80 @@ def cpu_module_row(operation, camera, case, executable, scratch, log, faults):
             raise RuntimeError("RAW SHA-256 changed")
 
 
+def cpu_module_cases():
+    for op in ("rawprepare", "temperature", "highlights", "highlights-reuse", "exposure",
+               "exposure-active", "colorin", "channelmixerrgb", "colorbalancergb", "sigmoid", "colorout", "finalscale"):
+        cameras = ("d750", "xt5") if op in ("rawprepare", "temperature", "highlights", "highlights-reuse", "finalscale") else ("d750",)
+        routes = {"highlights-reuse": ("fit",), "finalscale": ("fit", "export-half")}.get(op, ("fit", "export-render"))
+        for camera in cameras:
+            for route in routes:
+                yield op, camera, route
+
+
+def write_cpu_module_report(rows):
+    verified = sum(row["status"] == "verified" for row in rows.values())
+    case_count = sum(1 for _ in cpu_module_cases())
+    lines = [
+        "# P8-62 — default-pipe CPU modules against darktable 5.6.2",
+        "",
+        "Seven alternating pairs per verified row, with 32 workers configured and gate, processor and fault evidence in the row logs.",
+        "Times are min / median / max in ms. Verdicts use the paired median interval. The proof ceiling is 1e-5.",
+        "Each verified pair matched the anchor hash over the captured regions, parameters, input and reference output.",
+        "Color Input is compared after both Lab outputs are converted to linear Rec.2020. Four-lane proofs compare RGB.",
+        "",
+        "| Module | Camera | Route | Input → output region (x,y,w,h@scale) | darktable | LUMINEXIS | Verdict | Max linear error |",
+        "| --- | --- | --- | --- | ---: | ---: | --- | ---: |",
+    ]
+    blockers = {}
+    for op, camera, route in cpu_module_cases():
+        key = f"{op}/{camera}/{route}"
+        row = rows.get(key, {"status": "blocked", "reason": "Run did not reach this row"})
+        label = {"fit": "1080p Fit", "export-render": "Full export", "export-half": "50% export"}[route]
+        captured = row.get("regions", ())
+        if not captured and "log" in row:
+            log = (HOME_DIR / row["log"]).read_text(encoding="utf-8")
+            records = matrix.records("P859_CPU_MODULE", log)
+            if records:
+                captured = records[0][-2:]
+        regions = " → ".join(f"{rect}@{float.fromhex(scale):.5g}"
+                             for rect, scale in (roi.split("@") for roi in captured)) or "—"
+        if row["status"] == "verified":
+            left, right = (" / ".join(f"{value / 1e6:.3f}" for value in row["ns"][engine])
+                           for engine in ("dt", "lx"))
+            verdict = demosaic_verdict(row).replace(" (7 pairs)", "")
+            lines.append(f"| {op} | {camera} | {label} | {regions} | {left} | {right} | {verdict} | {row['max_abs']:.3g} |")
+        else:
+            reason = row["reason"].splitlines()[0].strip()
+            error = re.search(r"max linear error ([\deE.+-]+)", reason)
+            blocker = blockers.setdefault(reason, len(blockers) + 1)
+            lines.append(f"| {op} | {camera} | {label} | {regions} | — | — | Blocked ({blocker}) | {error[1] if error else '—'} |")
+    lines += ["", "## Blockers", ""]
+    lines += [f"{index}. {reason}" for reason, index in blockers.items()] or ["None."]
+    lines += [
+        "",
+        "## Opposed highlights",
+        "",
+        "Fit has compute and reuse rows. The FULL oracle primes a different clip key for compute and the same key for reuse.",
+        "Both engines compute on export. The shipped module only saves chrominance on FULL pipes. The driver checks its native cache key before and after timing.",
+        "The shipped miss-only diagnostic checks the oracle warmup and a separate post-timing call. The oracle restores its descriptor and chroma before timing.",
+        "",
+        "## Verification and speed gaps",
+        "",
+        f"{verified} verified rows out of {case_count}. Original and snapshot SHA-256 checks are logged per attempted row.",
+        "`python bench/p859/run.py build-cpu-modules` builds the offline release drivers. `python bench/p859/run.py cpu-modules` runs or replays the table.",
+    ]
+    notes = HOME_DIR / "report-notes.txt"
+    if notes.exists():
+        lines.extend(notes.read_text(encoding="utf-8").strip().splitlines())
+    lines += [
+        "", "## Proposed STATUS row", "",
+        f"P8-62 | {verified}/{case_count} isolated CPU rows verified against darktable 5.6.2. Fit resizes during demosaic.",
+        "", "## Proposed README text", "",
+        "The CPU benchmark compares isolated default-pipe operations with darktable 5.6.2 on Nikon D750 and Fujifilm X-T5 RAWs, including opposed reconstruction and 50% export scaling.",
+    ]
+    MODULE_REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def cpu_module_suite(retry_blocked, points_only=False):
     name = "cpu-points" if points_only else "cpu-modules"
     legacy.DEVELOP_DT = WORK / f"p859-dt-{name}.exe"
@@ -716,39 +817,53 @@ def cpu_module_suite(retry_blocked, points_only=False):
     binaries = {path.name: legacy.hash_file(path) for path in
                 (legacy.DEVELOP_DT, legacy.DEVELOP_LX, executable)}
     rows = json.loads(CPU_MODULE_RECORD.read_text(encoding="utf-8")) if CPU_MODULE_RECORD.exists() else {}
-    operations = ("exposure", "exposure-active", "colorout") if points_only else ("temperature", "rawprepare", "sigmoid")
+    cases = list(cpu_module_cases())
+    if points_only:
+        cases = [case for case in cases if case[0] in ("exposure", "exposure-active", "colorout")]
+    operations = {case[0] for case in cases}
     if any(row["binaries"] != binaries for key, row in rows.items() if key.split("/")[0] in operations):
         raise RuntimeError("CPU module benchmark binaries changed since the checkpoint")
-    logs = Path(tempfile.mkdtemp(prefix="cpu-modules-", dir=HOME_DIR))
-    for operation in operations:
-        cameras = ("d750", "xt5") if operation in ("temperature", "rawprepare") else ("d750",)
-        for camera, case in ((camera, case) for camera in cameras
-                             for case in ("fit", "export-render")):
-            key = f"{operation}/{camera}/{case}"
-            if key in rows and (rows[key]["status"] != "blocked" or not retry_blocked):
-                continue
-            faults = [0]
-            path = logs / f"{operation}-{camera}-{case}.log"
-            try:
-                with path.open("w", encoding="utf-8") as log, gate("bench"), (
-                    tempfile.TemporaryDirectory(prefix="cpu-modules-", dir=WORK)
-                ) as directory:
-                    try:
-                        result = at_normal_speed(
-                            lambda: cpu_module_row(operation, camera, case, executable, Path(directory), log, faults),
-                            log)
-                    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-                        if isinstance(error, matrix.MachineBusy):
-                            raise
-                        result = dict(status="blocked", reason=str(error))
-                rows[key] = dict(binaries=binaries, faults=faults[0],
-                                 log=path.relative_to(HOME_DIR).as_posix(), **result)
-                save_json(CPU_MODULE_RECORD, rows)
-                update_report(json.loads(RECORD.read_text(encoding="utf-8")) if RECORD.exists() else {})
-                print(f"{key} {result['status']} ({faults[0]} faults)", flush=True)
-            except matrix.MachineBusy as error:
-                print(f"{key} paused: {error}", flush=True)
-                return 3
+    logs = None
+    for operation, camera, case in cases:
+        key = f"{operation}/{camera}/{case}"
+        if key in rows and (rows[key]["status"] != "blocked" or not retry_blocked):
+            continue
+        if logs is None:
+            logs = Path(tempfile.mkdtemp(prefix="cpu-modules-", dir=HOME_DIR))
+        faults = [0]
+        path = logs / f"{operation}-{camera}-{case}.log"
+        try:
+            with path.open("w", encoding="utf-8") as log, gate("bench"), (
+                tempfile.TemporaryDirectory(prefix="cpu-modules-", dir=WORK)
+            ) as directory:
+                try:
+                    if operation == "finalscale" and case == "fit":
+                        raise RuntimeError("native Fit scales at demosaic and skips finalscale")
+                    result = at_normal_speed(
+                        lambda: cpu_module_row(operation, camera, case, executable, Path(directory), log, faults),
+                        log)
+                except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    if isinstance(error, matrix.MachineBusy):
+                        raise
+                    reason = str(error)
+                    evidence = re.findall(r'RAW module output differs, max linear error [\deE.+-]+',
+                                          path.read_text(encoding="utf-8"))
+                    if evidence:
+                        reason = evidence[-1]
+                    result = dict(status="blocked", reason=reason)
+            rows[key] = dict(binaries=binaries, faults=faults[0],
+                             log=path.relative_to(HOME_DIR).as_posix(), **result)
+            save_json(CPU_MODULE_RECORD, rows)
+            if not points_only:
+                write_cpu_module_report(rows)
+            print(f"{key} {result['status']} ({faults[0]} faults) {result.get('reason', '')}", flush=True)
+        except matrix.MachineBusy as error:
+            print(f"{key} paused: {error}", flush=True)
+            if not points_only:
+                write_cpu_module_report(rows)
+            return 3
+    if not points_only:
+        write_cpu_module_report(rows)
     return 0
 
 

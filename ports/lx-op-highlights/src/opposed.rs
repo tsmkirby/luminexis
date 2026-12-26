@@ -221,6 +221,15 @@ impl Acc {
     }
 }
 
+/// Samples, or mask cells, that are tested together before each is looked at.
+const BLOCK: usize = 16;
+
+/// Whether any value is at or above `limit`. The whole slice is read, so that it vectorises.
+#[inline]
+fn reaches(values: &[f32], limit: f32) -> bool {
+    values.iter().fold(false, |any, &v| any | (v >= limit))
+}
+
 /// Geometry and thresholds shared by the opposed kernels.
 struct Plan<'a> {
     ctx: &'a Ctx,
@@ -264,6 +273,13 @@ impl<'a> Plan<'a> {
 
     fn roi(&self) -> Roi {
         Roi { x: 0, y: 0, width: self.w as i64, height: self.h as i64, scale: 1.0 }
+    }
+
+    /// No sample below this is clipped in any colour of the mosaic.
+    fn min_clip(&self) -> f32 {
+        let four = self.ctx.filters != 9 && (0..8).any(|r| (0..2).any(|c| fcol(self.ctx.filters, &self.ctx.xtrans, r, c) == 3));
+        let min = self.clips[0].min(self.clips[1]).min(self.clips[2]);
+        if four { min.min(self.clips[3]) } else { min }
     }
 
     fn refavg(
@@ -408,10 +424,30 @@ fn process_mosaic<const STRICT: bool>(
 
     let tmpout = keep.then(|| reconstruct(&plan, &chrominance, input, &cube_root));
 
+    let min_clip = plan.min_clip();
     // (opposed.c:381-408) one lane per `roi_out` sample, zero outside `roi_in`.
     par_bands_mut(output, wo.max(1), 4, |j0, band| {
         for (r, row) in band.chunks_mut(wo).enumerate() {
             let irow = j0 + r + roi_out.y as usize;
+            // Copy the row, then look at the blocks that can hold a clipped sample.
+            if tmpout.is_none() && roi_out.x == 0 && irow < plan.h && wo <= plan.w {
+                let source = &input[irow * plan.w..][..wo];
+                row.copy_from_slice(source);
+                for (b, values) in source.chunks(BLOCK).enumerate() {
+                    if !reaches(values, min_clip) {
+                        continue;
+                    }
+                    for (x, &v) in values.iter().enumerate() {
+                        let icol = b * BLOCK + x;
+                        let color = fcol(ctx.filters, &ctx.xtrans, irow as i64, icol as i64);
+                        if v >= plan.clips[color] {
+                            let r = plan.refavg(input, roi_in, irow, icol, &cube_root);
+                            row[icol] = v.max(r + chrominance[color]);
+                        }
+                    }
+                }
+                continue;
+            }
             for (col, o) in row.iter_mut().enumerate() {
                 let icol = col + roi_out.x as usize;
                 *o = if irow < plan.h && icol < plan.w {
@@ -478,55 +514,41 @@ fn build_clipped_mask<const STRICT: bool>(plan: &Plan<'_>, input: &[f32], mask: 
     if active_cols == 0 || active_rows == 0 {
         return false;
     }
-    // Per-cell hit flags, interleaved by colour so a band owns a contiguous run for a whole
-    // coarse row. Gathering here first keeps the parallel half `Fn`: a band only writes its
-    // own slice.
-    let mut hits = vec![0u8; mw * active_rows * 3];
-    par_bands_mut(&mut hits, mw * 3, 4, |m0, band| {
-        for (r, row) in band.chunks_mut(mw * 3).enumerate() {
+    // One entry per coarse row: that row of every plane, and whether it has a hit.
+    let min_clip = plan.min_clip();
+    let (first, rest) = mask.split_at_mut(plan.msize);
+    let (second, third) = rest.split_at_mut(plan.msize);
+    let mut rows: Vec<_> = first.chunks_mut(mw).zip(second.chunks_mut(mw)).zip(third.chunks_mut(mw))
+        .take(active_rows).map(|((a, b), c)| ([a, b, c], false)).collect();
+    par_bands_mut(&mut rows, 1, 4, |m0, band| {
+        for (r, (planes, hit)) in band.iter_mut().enumerate() {
             let mrow = m0 + r;
-            for mcol in 0..active_cols {
-                let mut mbuff = [0u16; 4];
-                for y in 0..3 {
-                    for x in 0..3 {
-                        let idx = (3 * mrow + y) * plan.w + 3 * mcol + x;
-                        let color = fcol(
-                            plan.ctx.filters,
-                            &plan.ctx.xtrans,
-                            (3 * mrow + y) as i64,
-                            (3 * mcol + x) as i64,
-                        );
-                        // `clips` is a four-lane vector whose lane 3 is the aggregate
-                        // initialiser's 0.0, so a fourth-colour site always compares as
-                        // clipped; the source then writes `mbuff[3]` into a three-element
-                        // array, which is out of bounds. `commit_params` forces CLIP on a
-                        // four-Bayer image (HL:1027-1029), so a four-colour word never reaches
-                        // opposed in the pipeline; the port keeps the count in a four-lane
-                        // buffer and drops the fourth plane, which is what the three plane
-                        // mask can represent.
-                        if input[idx] >= plan.clips[color] {
-                            mbuff[color] += 1;
+            let lines: [&[f32]; 3] = std::array::from_fn(|y| &input[(3 * mrow + y) * plan.w..][..3 * active_cols]);
+            for start in (0..active_cols).step_by(BLOCK) {
+                let end = (start + BLOCK).min(active_cols);
+                if !lines.iter().any(|line| reaches(&line[3 * start..3 * end], min_clip)) {
+                    continue;
+                }
+                for mcol in start..end {
+                    for (y, line) in lines.iter().enumerate() {
+                        for x in 3 * mcol..3 * mcol + 3 {
+                            let color = fcol(plan.ctx.filters, &plan.ctx.xtrans, (3 * mrow + y) as i64, x as i64);
+                            // `clips` is a four-lane vector whose lane 3 is 0.0, so a fourth-colour
+                            // site always compares as clipped; the source then writes `mbuff[3]`
+                            // into a three-element array. `commit_params` forces CLIP on a
+                            // four-Bayer image (HL:1027-1029), so such a word never reaches
+                            // opposed in the pipeline; the port drops the fourth plane.
+                            if line[x] >= plan.clips[color] && color < 3 {
+                                planes[color][mcol] = 1;
+                                *hit = true;
+                            }
                         }
                     }
-                }
-                for c in 0..3 {
-                    row[mcol * 3 + c] = if mbuff[c] != 0 { 1 } else { 0 };
                 }
             }
         }
     });
-    let mut anyclipped = false;
-    for mrow in 0..active_rows {
-        for mcol in 0..active_cols {
-            for c in 0..3 {
-                if hits[(mrow * mw + mcol) * 3 + c] != 0 {
-                    mask[c * plan.msize + mrow * mw + mcol] = 1;
-                    anyclipped = true;
-                }
-            }
-        }
-    }
-    anyclipped
+    rows.iter().any(|(_, hit)| *hit)
 }
 
 /// (opposed.c:302-313) dilate planes 0..3 into planes 3..6, with `safe` cells outside the
@@ -542,9 +564,19 @@ fn dilate_mask(plan: &Plan<'_>, mask: &mut [u8]) {
         let (src, dst) = mask.split_at_mut((c + 3) * msize);
         let src = &src[c * msize..];
         let dst = &mut dst[..msize];
-        par_bands_mut(dst, mw, 4, |r0, band| {
+        let mut set = vec![false; mh];
+        par_bands_mut(&mut set, 1, 64, |r0, band| {
+            for (r, any) in band.iter_mut().enumerate() {
+                *any = src[(r0 + r) * mw..][..mw].iter().fold(0, |a, &v| a | v) != 0;
+            }
+        });
+        par_bands_mut(&mut dst[..mw * mh], mw, 4, |r0, band| {
             for (r, row) in band.chunks_mut(mw).enumerate() {
                 let row_i = r0 + r;
+                // The planes start as zeros and the dilation reaches three rows.
+                if !set[row_i.saturating_sub(3)..(row_i + 4).min(mh)].contains(&true) {
+                    continue;
+                }
                 for (col, o) in row.iter_mut().enumerate() {
                     let safe =
                         col >= 3 && row_i >= 3 && col + 4 < mw && row_i + 4 < mh;
@@ -575,6 +607,17 @@ fn reduce_chrominance<const STRICT: bool>(
         return Acc::default();
     }
     let samples = rows * plan.w;
+    // Coarse rows without a dilated cell in any plane add nothing to the sums.
+    let mut near = vec![false; rows.div_ceil(3)];
+    par_bands_mut(&mut near, 1, 64, |first, band| {
+        for (r, any) in band.iter_mut().enumerate() {
+            let start = raw_to_cmap(plan.mwidth, 3 * (first + r), 0);
+            *any = (3..6).any(|c| {
+                let cells = &mask[c * plan.msize + start..];
+                cells[..cells.len().min(plan.w.div_ceil(3))].iter().fold(0, |a, &v| a | v) != 0
+            });
+        }
+    });
     let bands = if STRICT { reference_workers.min(samples) } else { REDUCTION_BANDS.min(rows) };
     // The one-reference-worker Fit sum has to stay in raster order,
     // but candidate selection and opposing means are independent. Bound
@@ -587,6 +630,9 @@ fn reduce_chrominance<const STRICT: bool>(
             par_bands_mut(&mut terms, 1, 1, |first, chunk| {
                 for (dy, row_terms) in chunk.iter_mut().enumerate() {
                     let row = y0 + first + dy;
+                    if !near[row / 3] {
+                        continue;
+                    }
                     for (col, &value) in input[row * plan.w..][..plan.w].iter().enumerate() {
                         let c = fcol(plan.ctx.filters, &plan.ctx.xtrans, row as i64, col as i64);
                         if value < plan.clips[c] && value > lo_clips[c]
@@ -623,6 +669,9 @@ fn reduce_chrominance<const STRICT: bool>(
             };
             let mut local = Acc::default();
             for row in first / plan.w..end.div_ceil(plan.w) {
+                if !near[row / 3] {
+                    continue;
+                }
                 let base = row * plan.w;
                 for idx in first.max(base)..end.min(base + plan.w) {
                     let col = idx - base;

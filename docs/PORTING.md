@@ -38,7 +38,8 @@ The dossier is reviewed (by Opus) before porting starts.
 - Done = every case passes. Residuals that can't be removed are explained with evidence and accepted by Opus.
 
 ## 3. Optimise for Rust (only after parity)
-- Idiomatic structure (no globals, explicit data), `rayon` over rows, SIMD (`wide` or `std::simd`), precomputed LUTs.
+- Follow [`PERFORMANCE.md`](PERFORMANCE.md) and put its checklist, filled in, in the module's result file.
+- Idiomatic structure (no globals, explicit data), `lx-par` over rows, SIMD with `lx-vmath`, precomputed LUTs.
 - A WGSL twin for interactive stages, tested against the CPU reference (the S1 pattern).
 - The parity tests must stay green after every change. Benchmark before and after (`criterion`), and record the gains
   in the module's result file.

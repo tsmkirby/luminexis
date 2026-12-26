@@ -441,7 +441,8 @@ int main(int argc, char **argv)
     g_free(name);
     if(export_file) ok = publish_tiff(destination, pixels, w, h);
     const gint64 done = sample ? g_get_monotonic_time() : 0;
-    if(!export_file) ok = g_file_set_contents(destination, (const char *)pixels, bytes, NULL);
+    if(!export_file && !g_getenv("P859_CPU_FIXTURE"))
+      ok = g_file_set_contents(destination, (const char *)pixels, bytes, NULL);
     g_free(destination);
     g_free(crop);
     if(!ok) break;
