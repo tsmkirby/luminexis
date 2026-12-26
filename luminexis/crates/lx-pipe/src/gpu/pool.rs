@@ -80,6 +80,15 @@ impl Pool {
         })
     }
 
+    /// The smallest idle buffer that holds `bytes`. The caller only reads and
+    /// writes the leading `bytes`, and recycles the buffer at its own size.
+    pub fn take_at_least(&mut self, bytes: u64, usage: wgpu::BufferUsages) -> Option<wgpu::Buffer> {
+        let i = self.idle.iter().enumerate()
+            .filter(|(_, slot)| slot.key.usage == usage.bits() && slot.key.bytes >= bytes)
+            .min_by_key(|(_, slot)| slot.key.bytes)?.0;
+        Some(self.idle.swap_remove(i).buffer)
+    }
+
     pub fn recycle(&mut self, buffer: wgpu::Buffer, bytes: u64, usage: wgpu::BufferUsages) {
         self.idle.push(Idle {
             key: Key { bytes, usage: usage.bits() },

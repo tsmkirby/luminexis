@@ -252,3 +252,29 @@ fn a_released_frame_renders_again_with_the_same_pixels() {
     let after = cache.render_lab(&mut pipe, &source, &cropped).unwrap();
     assert!(before.data.iter().zip(&after.data).all(|(a, b)| a.to_bits() == b.to_bits()));
 }
+
+/// The demosaic of a Fit view works in the highlights scratch. It used to hold
+/// a second full-sensor RGB next to it: 58 bytes a pixel on Bayer, 67 on X-Trans.
+#[test]
+fn a_fit_view_shares_its_full_sensor_scratch() {
+    for name in ["d750.nef", "../fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus").join(name);
+        let source = raw_input::open(&path, lx_par::threads()).expect("open");
+        let history = source.history(Default::default()).unwrap();
+        let mut edited = history.clone();
+        edited.set_param("highlights", "clip", 0.5).unwrap();
+        let fit = Some([1169, 782]);
+        let mut pipe = GpuPipe::with_core(Core::headless().expect("headless GPU")).unwrap();
+        let mut cache = NativeGpuSourceCache::default();
+        let first = cache.render_shared(&mut pipe, &source, &history, fit, None).unwrap();
+        let pixels = source.input.width as u64 * source.input.height as u64;
+        let peak = pipe.memory().peak_pool_bytes;
+        eprintln!("{name}: {} bytes a pixel", peak / pixels);
+        assert!(peak < pixels * 54, "{name}: peak {peak} for {pixels} pixels");
+        // The next renders start in scratch that still holds other pixels.
+        let other = cache.render_shared(&mut pipe, &source, &edited, fit, None).unwrap();
+        assert!(first.data != other.data);
+        let again = cache.render_shared(&mut pipe, &source, &history, fit, None).unwrap();
+        assert!(first.data.iter().zip(&again.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{name}");
+    }
+}

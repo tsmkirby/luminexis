@@ -214,7 +214,7 @@ impl GpuPipe {
         }
         let bindings = RCD_BINDINGS;
         let (tiles, border) = self.rcd_pipelines().clone();
-        let dst = self.pooled("rcd rgba", dst_bytes);
+        let dst = self.pooled_demosaic("rcd rgba", dst_bytes);
         let ppg_only = ppg.is_some();
         let border = if ppg_only {
             self.ppg_render.get_or_insert_with(|| {
@@ -350,7 +350,8 @@ impl GpuPipe {
                 completed = std::time::Instant::now();
                 if waited.is_err() || late {
                     self.pool.recycle(work, work_bytes, IMAGE);
-                    self.pool.recycle(dst, dst_bytes, IMAGE);
+                    let size = dst.size();
+                    self.pool.recycle(dst, size, IMAGE);
                     waited?;
                     return Err(GpuError::Message("RCD tile batch exceeded 100 ms".into()));
                 }
@@ -379,7 +380,8 @@ impl GpuPipe {
                 }
                 other => {
                     self.pool.recycle(work, work_bytes, IMAGE);
-                    self.pool.recycle(dst, dst_bytes, IMAGE);
+                    let size = dst.size();
+                    self.pool.recycle(dst, size, IMAGE);
                     return Err(other.err().unwrap_or_else(|| GpuError::Message("RCD tile batch exceeded 100 ms".into())));
                 }
             }

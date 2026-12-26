@@ -83,7 +83,7 @@ without painting the window or writing a file. darktable's GPU column is OpenCL,
 
 | | D750 CPU | D750 GPU | D850 CPU | D850 GPU | X-T5 CPU | X-T5 GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| First Fit | 169 → 105 | 104 → 57 | 269 → 154 | 166 → 108 | 320 → 275 | 247 → 148 |
+| First Fit | 169 → 105 | 104 → 49 | 269 → 154 | 169 → 97 | 320 → 275 | 249 → 139 |
 | Exposure | 35 → 8.4 | 23 → 6.2 | 36 → 8.7 | 22 → 6.2 | 35 → 8.9 | 22 → 6.2 |
 | Contrast | 28 → 6.3 | 17 → 5.7 | 28 → 6.6 | 16 → 6.1 | 28 → 7.1 | 16 → 6.0 |
 | Saturation | 28 → 6.3 | 17 → 6.2 | 28 → 6.6 | 16 → 5.9 | 29 → 7.1 | 16 → 5.6 |
@@ -97,7 +97,7 @@ without painting the window or writing a file. darktable's GPU column is OpenCL,
 
 | | D750 CPU | D750 GPU | D850 CPU | D850 GPU | X-T5 CPU | X-T5 GPU |
 |---|---:|---:|---:|---:|---:|---:|
-| First Fit | 302 → 136 | no fair row | 381 → 185 | 207 → 142 | 444 → 305 | no fair row |
+| First Fit | 302 → 136 | no fair row | 381 → 185 | 208 → 130 | 444 → 305 | no fair row |
 | Exposure | 174 → 39 | no fair row | 176 → 41 | 82 → 25 | 176 → 41 | no fair row |
 | Contrast | 142 → 31 | no fair row | 142 → 33 | 65 → 24 | 142 → 34 | no fair row |
 | Saturation | 141 → 32 | no fair row | 143 → 34 | 64 → 24 | 143 → 33 | no fair row |
@@ -173,7 +173,7 @@ CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU r
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
 **Open gaps, being worked on before any new module:**
-- Graphics memory for the first Fit is above darktable's on the D750 (1.8 against 1.2 GB) and D850 (2.9 against 2.4 GB); on the X-T5 it is below (2.8 against 5.0 GB).
+- Graphics memory for the first Fit of the 45 MP file in a 4K window is above darktable's (3.1 against 2.5 GB). At 1080p it is level on the D850 (2.2 GB each) and below on the D750 (1.0 against 1.2 to 1.6 GB) and X-T5 (2.2 against 5.0 GB) since the demosaic works in the highlights scratch (P8-60).
 - 22 GPU rows have no fair comparison yet (full-size exports, X-T5 detail views, D750 and X-T5 at 4K). Most modules, and all GPU modules, are not measured alone. JPEG export with the file is not compared either.
 - X-T5 in the app is not measured yet.
 - A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).

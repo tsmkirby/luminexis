@@ -533,7 +533,7 @@ impl GpuPipe {
                 )
                 .map(|(buffer, _)| buffer);
         }
-        let dst = self.pooled("X-Trans RGBA", bytes);
+        let dst = self.pooled_demosaic("X-Trans RGBA", bytes);
         let result = self.dispatch_xtrans(src, &dst, width, height, cfa, mode, dual);
         match result {
             Ok(elapsed) => {
@@ -541,6 +541,7 @@ impl GpuPipe {
                 Ok(dst)
             }
             Err(err) => {
+                let bytes = dst.size();
                 self.pool.recycle(dst, bytes, IMAGE);
                 Err(err)
             }

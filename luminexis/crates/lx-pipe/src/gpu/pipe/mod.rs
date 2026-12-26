@@ -322,6 +322,8 @@ pub struct GpuPipe {
     /// The band is read once, for an export. It can retire full-sensor scratch,
     /// convert in place and hand off the tail.
     one_shot_band: bool,
+    /// The demosaic in progress is resized right after and never leaves the graph.
+    demosaic_is_scratch: bool,
     /// Every whole picture on this pipe is rendered once and read back.
     export_only: bool,
     /// True after a native colour graph has left later-stage images resident.
@@ -500,6 +502,7 @@ impl GpuPipe {
             native_camera_renders: 0,
             transient_frame: false,
             one_shot_band: false,
+            demosaic_is_scratch: false,
             export_only: false,
             native_suffix_ready: false,
             native_pre_tail: None,
@@ -1243,11 +1246,26 @@ impl GpuPipe {
         self.pool.reset_peak();
     }
 
+    /// The full-sensor RGB of a demosaic. A resize follows in most views, and
+    /// then the larger highlights scratch, idle by now, serves as well.
+    fn pooled_demosaic(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
+        if self.demosaic_is_scratch && let Some(buffer) = self.pool.take_at_least(bytes, IMAGE) {
+            return buffer;
+        }
+        self.pooled(label, bytes)
+    }
+
     fn pooled(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
         if self.pool.prepare(bytes, IMAGE) {
             self.core.wait();
         }
-        self.pool.alloc(&self.core.device, label, bytes, IMAGE)
+        let before = self.pool.allocated();
+        let buffer = self.pool.alloc(&self.core.device, label, bytes, IMAGE);
+        if std::env::var_os("LX_PIPE_MEMORY").is_some() {
+            let made = if self.pool.allocated() > before { "new" } else { "reused" };
+            eprintln!("lx-memory pool {made} {label} {bytes} allocated={} idle={}", self.pool.allocated(), self.pool.idle_bytes());
+        }
+        buffer
     }
 
     /// One exposure dispatch on `rgba`, read back. Does not replace the cached

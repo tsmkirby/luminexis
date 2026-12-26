@@ -1679,7 +1679,9 @@ impl GpuPipe {
             input_roi.y.max(0) as usize,
         );
         phased.as_flattened_mut().copy_from_slice(&flat);
+        self.demosaic_is_scratch = [w, h] != [ow, oh] || output_roi.scale != 1.0;
         let demosaiced = self.xtrans_buffer(crop.as_ref().unwrap_or(input), w, h, &phased, mode);
+        self.demosaic_is_scratch = false;
         if let Some(crop) = crop {
             let bytes = crop.size();
             self.pool.recycle(crop, bytes, IMAGE);
@@ -1729,7 +1731,9 @@ impl GpuPipe {
         } else {
             native.filters
         };
+        self.demosaic_is_scratch = [w, h] != [ow, oh] || output_roi.scale != 1.0;
         let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, filters, native.scaler);
+        self.demosaic_is_scratch = false;
         if let Some(crop) = crop {
             let bytes = crop.size();
             self.pool.recycle(crop, bytes, IMAGE);
