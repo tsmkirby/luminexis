@@ -22,7 +22,7 @@ WINDOWS = {
     "4k": (2785, 1862),
     "4k-150": (4178, 2793),
 }
-EDITS = ("exposure", "contrast", "saturation", "highlights")
+EDITS = ("exposure", "contrast", "saturation", "highlights", "mixer", "exposure-with-mixer")
 CASES = ("zoom", "pan", "loupe", *EDITS, "fit", "export-render", "export-file", "memory", "memory-fit")
 
 

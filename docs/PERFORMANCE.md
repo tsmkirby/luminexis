@@ -47,6 +47,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 |---|---|
 | Reuse large planes. A fresh `vec!` costs a page fault for every 4 KB, often more than the arithmetic. | RCD demosaic into fresh memory 60 ms, into a reused plane 23 ms (24 MP); 109 and 41 ms (45 MP). [P8-43 Opus] |
 | Lend scratch to tiles from a free list per render, one set per worker. Do not allocate or zero it per tile. | X-Trans tiles, sharpening tiles. [P8-53 Astra, P8-57 Opus] |
+| Keep a module's working memory for the length of a drag, not only within one call. Check that a reused buffer is not zero-filled when it grows back. | The Mixer alone, drag step: 22 → 10.4 ms with the same arithmetic. With 8 threads it was as fast as with 32, the sign of a memory limit. [P8-64 Int] |
+| Split a module into the part the dragged control changes and the part it does not, and keep the second. | Mixer drag step 43 → 22 ms. [P8-64 Opus] |
 | Let frames take turns. The window still shows the old one, so two are enough. Give the memory back when the user stops. | `lx-app/src/worker/recycle.rs`. With the reused sharpening planes and fewer checkpoints: exposure drag at 5760×3240 298 → 245 ms. [P8-57 Opus] |
 | Run point stages together in strips of 1,024 pixels, in place where possible. | Each stage used to write its own full picture (389 MB at 24 MP). Export render 412 → 370 ms and one plane less memory. [P8-45 Opus] |
 | Run neighbourhood stages in tiles of about 256×128 with a halo, all steps of the module inside the tile. | Sharpening at 11.7 MP, together with the vector `cbrt`: 75.8 → 41.6 ms, same hash. Larger tiles leave the L2 cache. [P8-43 Opus] |
@@ -66,7 +68,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Keep the order of floating-point sums fixed, so the result does not depend on the number of threads. Test with 1 and 8 workers. | |
 | Compression and encoding are part of the action. Work in independent strips, or count first and then write each part at its known position. | TIFF Deflate 3,967 → 761 ms (45 MP, 16 bit) with identical files. JPEG rows and Huffman coding in parallel. [P8-45, P8-56, P8-57 Opus] |
 | In a decoder, find the largest independent unit. | CR3 bodies with one tile only scaled once each wavelet subband was its own job. [P7-16] |
-| Read a file once and take everything from those bytes. | Folder scan 1.42 → 0.23 s, import 1.71 → 0.26 s (69 RAWs). The price is memory: one whole file per thread. Set a budget. [P8-45 Opus] |
+| Read a file once and take everything from those bytes. | Folder scan 1.42 → 0.23 s, import 1.71 → 0.26 s (69 RAWs). The price is memory: one whole file per thread. A shared budget of 768 MB (`ReadBudget`) costs no time, 256 MB costs 44 %. [P8-45 Opus, P8-64 Int] |
 
 ## 5. Caches, regions and scheduling
 

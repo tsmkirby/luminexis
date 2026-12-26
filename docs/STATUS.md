@@ -114,6 +114,16 @@ CPU peak memory is below darktable's for first Fit and export on all three camer
 on the X-T5), colorin, channel mixer, colour balance, sigmoid, finalscale and Bayer demosaic are faster. White balance is faster on the D750 and
 level on the X-T5. Colorout, X-Trans demosaic and full-size exposure (15.0 → 15.6 ms) are about level. GPU modules are not measured alone yet.
 
+**With the Mixer on** ([P8-64](tasks/P8-64-result.md)), D750, same method, darktable → LUMINEXIS in ms. The two GPU rows at 4K are judged against
+darktable's CPU picture. In the app a CPU Mixer step takes 32 ms to the painted frame (64 before).
+
+| | 1080p CPU | 1080p GPU | 4K CPU | 4K GPU |
+|---|---:|---:|---:|---:|
+| Mixer drag | 125 → 25 | 116 → 20 | 579 → 121 | 207 → 65 |
+| Exposure drag | 132 → 50 | 116 → 20 | 599 → 244 | 209 → 66 |
+
+A folder scan or in-place import of 69 RAW files (2.6 GB) peaks at 0.8 GB of memory instead of 1.4, in the same time (0.23 s).
+
 **In the app, from input to the painted frame**, offscreen, before → now, median of five fresh runs:
 
 | | D750 CPU | D750 GPU | D850 CPU | D850 GPU |
@@ -179,10 +189,10 @@ on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files ope
 - Graphics memory on the D750 is above darktable's for the first Fit in a 4K window (1.8 against 1.2 GB) and slightly for a full-size export (1.3 against 1.2 GB). It is below for the other first Fits and exports of the three cameras ([P8-61](tasks/P8-61-result.md)).
 - GPU modules are not measured alone, nor are the CPU modules outside the default pipeline. JPEG export with the file is not compared either.
 - X-T5 in the app is not measured yet.
-- A folder scan holds more memory while it runs (about 1.2 GB instead of 0.7 GB).
 - A continuous CPU drag in a 5760x3240 window shows 4.5 updates a second. One Exposure step takes 245 ms: about 110 ms colour and 85 ms sharpening, spread over all cores. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
-- Colour strip drags (P8-24) and masked exports on the GPU (P8-27) are next.
+- Masked exports on the GPU (P8-27) are next.
+- Unreadable XMP of a new photo ends a whole folder scan or import with a message. An unreadable photo no longer does ([P8-64](tasks/P8-64-result.md)).
 
 **Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.
 They contain no lower-quality previews. The darktable application does use them:

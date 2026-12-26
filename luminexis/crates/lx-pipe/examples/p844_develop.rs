@@ -18,6 +18,7 @@ const MODULES: &[&str] = &[
     "colorin",
     "channelmixerrgb",
     "colorbalancergb",
+    "colorequal",
     "shadhi",
     "sigmoid",
     "colorout",
@@ -58,7 +59,7 @@ fn baseline(
     let mut history = source.history(Default::default())?;
     let entries = history.order().entries().to_vec();
     for id in entries {
-        let wanted = (MODULES.contains(&id.operation.as_str()) && id.operation != "shadhi")
+        let wanted = (MODULES.contains(&id.operation.as_str()) && !matches!(id.operation.as_str(), "shadhi" | "colorequal"))
             || (metric.starts_with("export") && id.operation == "finalscale");
         let required_geometry =
             id.operation == "rotatepixels" && source.input.fuji_rotation_pos != 0;
@@ -76,6 +77,11 @@ fn baseline(
         history.set_param("shadhi", "shadows", 0.0)?;
         history.set_param("shadhi", "highlights", 0.0)?;
         history.set_enabled("shadhi", false)?;
+    }
+    if metric.contains("mixer") {
+        history.add_module("colorequal")?;
+        history.set_param("colorequal", "sat_green", 1.2)?;
+        history.set_enabled("colorequal", true)?;
     }
     history.set_param("demosaic", "cs_enabled", 0.0)?;
     history.set_param("colorout", "type", 4.0)?;
@@ -252,7 +258,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pan = [1280, 128, 1024 * factor, 768 * factor];
     let loupe = [512, 512, 384, 384];
     let edit = match metric.as_str() {
-        "exposure" => Some(("exposure", "exposure", 0.15)),
+        "exposure" | "exposure-with-mixer" => Some(("exposure", "exposure", 0.15)),
+        "mixer" => Some(("colorequal", "hue_blue", 3.0)),
         "contrast" => Some(("colorbalancergb", "contrast", 0.01)),
         "saturation" => Some(("colorbalancergb", "saturation_global", 0.02)),
         "highlights" => Some(("shadhi", "highlights", -2.0)),

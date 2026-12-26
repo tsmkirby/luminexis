@@ -451,6 +451,8 @@ pub struct ScanReport {
     pub moved: usize,
     pub unchanged: usize,
     pub cancelled: bool,
+    /// Photos left out because their metadata cannot be read, with the reason.
+    pub issues: Vec<String>,
 }
 impl Catalogue {
     /// Progress callback returns false to cancel; cancelled scans roll back entirely.
@@ -527,11 +529,17 @@ impl Catalogue {
                 modified: prior.is_some(),
             });
         }
+        let budget = parallel::ReadBudget::new();
         let mapped = parallel::map(&work, None, |item| {
             (|| -> Result<_> {
+                // Declared before the bytes, so released after them.
+                let _claim = budget.claim(u64::try_from(item.size)?);
                 let content = fs::read(&item.path)?;
                 let hash = blake3::hash(&content);
-                let metadata = reader.read_in(&item.path, &content)?;
+                let metadata = match reader.read_in(&item.path, &content) {
+                    Ok(metadata) => metadata,
+                    Err(error) => return Ok(Err(format!("{}: {error}", item.path.display()))),
+                };
                 // Embedded XMP counts for new photos without a sidecar. Its
                 // error matters only if the photo turns out not to have moved.
                 let xmp = if item.modified || ImportedXmp::sidecar(&item.path)?.is_some() {
@@ -550,12 +558,23 @@ impl Catalogue {
                     mtime_ns: item.mtime_ns,
                     metadata,
                 };
-                Ok((record, xmp))
+                Ok(Ok((record, xmp)))
             })()
         });
         for (item, result) in work.iter().zip(mapped) {
-            let (record, xmp) = result.ok_or("Scan worker stopped")??;
-            old.remove(path_text(&item.path)?);
+            let known = old.remove(path_text(&item.path)?);
+            let (record, xmp) = match result.ok_or("Scan worker stopped")?? {
+                Ok(read) => read,
+                Err(issue) => {
+                    // One unreadable photo must not hold back its folder. A
+                    // known one keeps its record.
+                    if let Some((id, ..)) = known {
+                        tx.execute("UPDATE photos SET present=1 WHERE id=?", [id])?;
+                    }
+                    report.issues.push(issue);
+                    continue;
+                }
+            };
             if item.modified {
                 upsert(&tx, rid, &record)?;
                 report.modified += 1;

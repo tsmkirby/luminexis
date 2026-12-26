@@ -190,6 +190,26 @@ pub fn process(
     roi_scale: f32,
     run_fast: bool,
 ) -> bool {
+    process_in(data, profile, input, output, width, height, roi_scale, run_fast, &mut Work::default())
+}
+
+/// Working memory that several calls can share. It never carries results.
+#[derive(Default)]
+pub struct Work(parbuf::Scratch);
+
+/// [`process`] with working memory that the caller keeps for the next call.
+#[allow(clippy::too_many_arguments)]
+pub fn process_in(
+    data: &Data,
+    profile: Option<&Profile>,
+    input: &[f32],
+    output: &mut [f32],
+    width: i32,
+    height: i32,
+    roi_scale: f32,
+    run_fast: bool,
+    Work(scratch): &mut Work,
+) -> bool {
     let Some(profile) = profile else { return false };
     if width <= 0 || height <= 0 {
         return false;
@@ -214,19 +234,19 @@ pub fn process(
     let scharr_sigma = crt::gmax(0.5, roi_scale);
     let weights = lut::satweights(data.contrast);
 
-    let mut uv = vec![0.0f32; npixels * 2];
-    let mut corrections = vec![0.0f32; npixels * 2];
-    let mut b_corrections = vec![0.0f32; npixels];
-    let mut lscharr = vec![0.0f32; npixels];
-    let mut saturation = vec![0.0f32; npixels];
+    scratch.resize(npixels);
+    let mut uv = scratch.take(npixels * 2);
+    let mut corrections = scratch.take(npixels * 2);
+    let mut b_corrections = scratch.take(npixels);
+    let mut lscharr = scratch.take(npixels);
+    let mut saturation = scratch.take(npixels);
     let filtering = data.use_filter && !run_fast;
-    let mut scratch = parbuf::Scratch::new(if filtering { npixels * 4 } else { npixels });
 
     enter(input, &input_m, &mut saturation, &mut uv, &mut lscharr);
-    gauss::mean_blur(&mut saturation, &mut scratch, width, height, 1, sat_sigma);
+    gauss::mean_blur(&mut saturation, scratch, width, height, 1, sat_sigma);
 
     if filtering {
-        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, &weights, &mut scratch);
+        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, &weights, scratch);
     }
 
     let scharr_ok = width >= 3 && height >= 3;
@@ -270,7 +290,7 @@ pub fn process(
     }
 
     if filtering {
-        gauss::mean_blur(&mut lscharr, &mut scratch, width, height, 1, scharr_sigma);
+        gauss::mean_blur(&mut lscharr, scratch, width, height, 1, scharr_sigma);
         filter::guide(
             &mut uv,
             &mut corrections,
@@ -284,11 +304,11 @@ pub fn process(
             bright_shift,
             sat_shift,
             &weights,
-            &mut scratch,
+            scratch,
         );
     }
 
-    drop(scratch);
+    for done in [uv, lscharr, saturation] { scratch.give(done); }
 
     // The finish stage is pixel independent. Keep its band coordinates global
     // so each output lane indexes the matching full-frame scratch pixel. The
@@ -300,7 +320,186 @@ pub fn process(
         let corrections = &corrections[2 * start..][..2 * pixels];
         leave(band, corrections, &b_corrections[start..][..pixels], &data.gamut_lut, white, &output_m, lx_vmath::available());
     });
+    for done in [corrections, b_corrections] { scratch.give(done); }
+    if npixels > KEPT_PIXELS {
+        // A full-size render is no drag. Its buffers would hold gigabytes.
+        *scratch = Default::default();
+    }
     true
+}
+
+/// What [`process`] computes the same way whatever the band sliders say: the
+/// picture in HSB, its saturation, and the smoothed colours that guide the
+/// corrections. Up to 14 values per pixel, so a caller keeps one at most and
+/// only while the user edits.
+pub struct Kept {
+    key: KeptKey,
+    /// Hue, saturation, brightness, and 1 where the pixel has a colour.
+    hsb: Vec<f32>,
+    saturation: Vec<f32>,
+    /// Smoothed saturation edges. Their strength follows the largest brightness slider.
+    gradient: Option<(u32, Vec<f32>)>,
+    guide: Option<filter::GuideFront>,
+}
+
+/// Every setting that [`Kept`] was made with, besides the input picture.
+#[derive(PartialEq)]
+struct KeptKey {
+    extent: [i32; 2],
+    switches: [bool; 2],
+    settings: [u32; 7],
+    matrix: [[u32; 4]; 4],
+}
+
+impl KeptKey {
+    fn new(data: &Data, profile: &Profile, width: i32, height: i32, roi_scale: f32, run_fast: bool) -> Self {
+        Self {
+            extent: [width, height],
+            switches: [data.use_filter, run_fast],
+            settings: [roi_scale, data.white_level, data.chroma_size, data.chroma_feathering, data.param_size,
+                data.threshold, data.contrast].map(f32::to_bits),
+            matrix: profile.matrix_in.map(|row| row.map(f32::to_bits)),
+        }
+    }
+}
+
+/// Above this many pixels nothing is kept: the planes alone would take over 450 MB.
+const KEPT_PIXELS: usize = 8_000_000;
+
+/// [`process`], bit for bit, for several settings of one picture. `kept` carries
+/// the work that did not change from call to call.
+///
+/// The caller must empty `kept` when `input` changes. Changed settings and sizes
+/// are noticed here.
+pub fn process_kept(
+    data: &Data,
+    profile: Option<&Profile>,
+    input: &[f32],
+    output: &mut [f32],
+    width: i32,
+    height: i32,
+    roi_scale: f32,
+    run_fast: bool,
+    kept: &mut Option<Kept>,
+    work: &mut Work,
+) -> bool {
+    let npixels = width.max(0) as usize * height.max(0) as usize;
+    let fits = width >= 3 && height >= 3 && npixels <= KEPT_PIXELS
+        && input.len() >= npixels * 4 && output.len() >= npixels * 4;
+    let Some(used) = profile.filter(|_| fits) else {
+        *kept = None;
+        return process_in(data, profile, input, output, width, height, roi_scale, run_fast, work);
+    };
+    let scratch = &mut work.0;
+    scratch.resize(npixels);
+    let key = KeptKey::new(data, used, width, height, roi_scale, run_fast);
+    if kept.as_ref().is_none_or(|kept| kept.key != key) {
+        // Release the old planes before making the new ones.
+        *kept = None;
+        *kept = Some(keep(data, used, input, width, height, roi_scale, run_fast, key, scratch));
+    }
+    let kept = kept.as_mut().expect("kept above");
+    finish_kept(data, used, input, output, width, height, roi_scale, kept, scratch);
+    true
+}
+
+fn keep(
+    data: &Data, profile: &Profile, input: &[f32], width: i32, height: i32, roi_scale: f32, run_fast: bool, key: KeptKey,
+    scratch: &mut parbuf::Scratch,
+) -> Kept {
+    let npixels = (width as usize) * (height as usize);
+    let input_m = ucs::mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
+    let white = ucs::y_to_l(data.white_level);
+    let filtering = data.use_filter && !run_fast;
+    let mut uv = vec![0.0f32; npixels * 2];
+    let mut l = scratch.take(npixels);
+    let mut saturation = vec![0.0f32; npixels];
+    enter(&input[..4 * npixels], &input_m, &mut saturation, &mut uv, &mut l);
+    gauss::mean_blur(&mut saturation, scratch, width, height, 1, crt::gmax(0.5, roi_scale));
+    if filtering {
+        let sigma = data.chroma_size * (0.5 * roi_scale);
+        filter::prefilter(&mut uv, &saturation, width, height, sigma, data.chroma_feathering, data.threshold,
+            &lut::satweights(data.contrast), scratch);
+    }
+    let mut hsb = vec![0.0f32; npixels * 4];
+    lx_par::par_bands_mut(&mut hsb, 4, 1_024, |start, band| {
+        for (k, pixel) in band.chunks_exact_mut(4).enumerate() {
+            let k = start + k;
+            let (value, chroma) = ucs::luv_to_hsb(l[k], white, [uv[2 * k], uv[2 * k + 1]], data.use_filter);
+            pixel[..3].copy_from_slice(&value[..3]);
+            pixel[3] = if chroma > crt::NORM_MIN { 1.0 } else { 0.0 };
+        }
+    });
+    scratch.give(l);
+    let guide = if filtering {
+        filter::guide_front(uv, width, height, data.param_size * (0.5 * roi_scale), scratch)
+    } else {
+        None
+    };
+    Kept { key, hsb, saturation, gradient: None, guide }
+}
+
+fn finish_kept(
+    data: &Data, profile: &Profile, input: &[f32], output: &mut [f32], width: i32, height: i32, roi_scale: f32,
+    kept: &mut Kept, scratch: &mut parbuf::Scratch,
+) {
+    let npixels = (width as usize) * (height as usize);
+    let wu = width as usize;
+    let Kept { hsb, saturation, gradient, guide, .. } = kept;
+    let mut corrections = scratch.take(npixels * 2);
+    let mut b_corrections = scratch.take(npixels);
+    {
+        let corr_sync = parbuf::SyncBuf::from_mut(&mut corrections);
+        let b_sync = parbuf::SyncBuf::from_mut(&mut b_corrections);
+        lx_par::par_index(npixels, 1_024, |k| {
+            let pixel = &hsb[4 * k..][..4];
+            let (hue, saturation, brightness) = if pixel[3] != 0.0 {
+                (ucs::lookup(&data.lut_hue, pixel[0]), ucs::lookup(&data.lut_saturation, pixel[0]),
+                 pixel[1] * (ucs::lookup(&data.lut_brightness, pixel[0]) - 1.0))
+            } else {
+                (0.0, 1.0, 0.0)
+            };
+            // SAFETY: each pixel writes its own corrections.
+            unsafe {
+                *corr_sync.at(2 * k) = hue;
+                *corr_sync.at(2 * k + 1) = saturation;
+                *b_sync.at(k) = brightness;
+            }
+        });
+    }
+    if let Some(guide) = guide {
+        let amplitude = (4.0 * data.max_brightness.sqrt()) * crt::sqrf(roi_scale);
+        if gradient.as_ref().is_none_or(|(kept, _)| *kept != amplitude.to_bits()) {
+            let mut plane = gradient.take().map_or_else(|| vec![0.0; npixels], |(_, plane)| plane);
+            let plane_sync = parbuf::SyncBuf::from_mut(&mut plane);
+            lx_par::par_index(npixels, 1_024, |k| {
+                let row = crt::gmin_i(height - 2, crt::gmax_i(1, (k / wu) as i32));
+                let col = crt::gmin_i(width - 2, crt::gmax_i(1, (k % wu) as i32));
+                let g = ucs::scharr(saturation, (row as usize) * wu + col as usize, width);
+                // SAFETY: each pixel writes its own gradient.
+                unsafe { *plane_sync.at(k) = amplitude * crt::sqrf(crt::gmax(0.0, g - 0.02)) };
+            });
+            gauss::mean_blur(&mut plane, scratch, width, height, 1, crt::gmax(0.5, roi_scale));
+            *gradient = Some((amplitude.to_bits(), plane));
+        }
+        let (_, gradient) = gradient.as_ref().expect("made above");
+        let corr_shift = 0.01 * data.max_brightness * crt::gmin(5.0, data.param_size.sqrt());
+        filter::guide_finish(guide, &mut corrections, saturation, &mut b_corrections, gradient, width, height,
+            data.param_feathering, data.threshold + corr_shift, data.threshold, &lut::satweights(data.contrast), scratch);
+    }
+    let white = ucs::y_to_l(data.white_level);
+    let output_m = ucs::mat_mul(&profile.matrix_out, &CAT_D65_TO_D50);
+    lx_par::par_bands_mut(&mut output[..4 * npixels], 4, 1_024, |start, band| {
+        let pixels = band.len() / 4;
+        band.copy_from_slice(&hsb[4 * start..][..4 * pixels]);
+        for (pixel, source) in band.chunks_exact_mut(4).zip(input[4 * start..].chunks_exact(4)) {
+            pixel[3] = source[3];
+        }
+        leave(band, &corrections[2 * start..][..2 * pixels], &b_corrections[start..][..pixels], &data.gamut_lut, white,
+            &output_m, lx_vmath::available());
+    });
+    scratch.give(corrections);
+    scratch.give(b_corrections);
 }
 
 /// Saturation, UV and L* of each pixel.
@@ -420,4 +619,5 @@ mod tests {
         assert_same(&hsb, &eight, &one, "leave");
     }
 }
+
 

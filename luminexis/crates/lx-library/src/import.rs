@@ -289,6 +289,7 @@ impl Catalogue {
                 Err(_) => break,
             }
         }
+        let budget = crate::parallel::ReadBudget::new();
         let mapped = crate::parallel::map(&candidates, Some(cancel), |candidate| {
             (|| -> Result<ImportFile> {
                 let (metadata, imported) = match &candidate.old {
@@ -298,7 +299,11 @@ impl Catalogue {
                     {
                         (metadata.clone(), true)
                     }
-                    _ => (reader.read(&candidate.path)?, false),
+                    _ => {
+                        // The reader loads the whole file.
+                        let _claim = budget.claim(u64::try_from(candidate.size)?);
+                        (reader.read(&candidate.path)?, false)
+                    }
                 };
                 Ok(ImportFile {
                     path: candidate.path.clone(),
@@ -706,6 +711,7 @@ impl Catalogue {
         if copy.is_none() {
             // Nothing is written here, so the files can be read side by side.
             let block = 2 * crate::parallel::workers();
+            let budget = crate::parallel::ReadBudget::new();
             'blocks: for (number, files) in records.chunks(block).enumerate() {
                 if cancelled(cancel) {
                     break;
@@ -713,6 +719,8 @@ impl Catalogue {
                 progress(number * block, total);
                 let read = crate::parallel::map(files, Some(cancel), |(file, _)| -> Result<_> {
                     let stat = validate_stamp(file)?;
+                    // Declared before the bytes, so released after them.
+                    let _claim = budget.claim(stat.len());
                     let mut content = Vec::with_capacity(stat.len() as usize);
                     let hash = stream(&file.path, &mut content, || check_cancel(cancel))?;
                     validate_stamp(file)?;

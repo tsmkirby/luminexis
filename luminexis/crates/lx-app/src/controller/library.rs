@@ -348,7 +348,11 @@ impl LibraryController {
                 Ok(if report.cancelled {
                     "Import cancelled".into()
                 } else {
-                    format!("Imported {} · {} unchanged", report.added, report.unchanged)
+                    let mut text = format!("Imported {} · {} unchanged", report.added, report.unchanged);
+                    if let Some(issue) = report.issues.first() {
+                        text.push_str(&format!(" · {} issues · {issue}", report.issues.len()));
+                    }
+                    text
                 })
             })();
             let _ = tx.send(Event::Imported(result.map_err(|e| e.to_string())));

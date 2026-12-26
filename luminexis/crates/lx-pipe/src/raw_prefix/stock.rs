@@ -736,6 +736,9 @@ fn render(
         height = frame.h as usize;
         samples = width * height;
     }
+    // Only a render that starts at the Mixer is a step of a Mixer drag. An
+    // edit further up brings a new picture each time, with nothing to share.
+    let checkpoint = resume_last.is_some().then(|| Arc::as_ptr(&src));
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -951,16 +954,19 @@ fn render(
                     output = gpu;
                 } else {
                     let data = lx_op_colorequal::commit_single_thread_reference(&params, profile);
-                    if !lx_op_colorequal::process(
-                        &data,
-                        profile,
-                        src.as_slice(),
-                        &mut output,
-                        width as i32,
-                        height as i32,
-                        roi.scale,
-                        false,
-                    ) {
+                    let (w, h) = (width as i32, height as i32);
+                    let done = if let Some(cache) = cache.as_deref_mut()
+                        .filter(|_| checkpoint == Some(Arc::as_ptr(&src)))
+                    {
+                        let (kept, work) = cache.mixer_kept(&src);
+                        lx_op_colorequal::process_kept(&data, profile, &src, &mut output, w, h, roi.scale, false, kept, work)
+                    } else if let Some(cache) = cache.as_deref_mut() {
+                        let work = cache.mixer_work();
+                        lx_op_colorequal::process_in(&data, profile, &src, &mut output, w, h, roi.scale, false, work)
+                    } else {
+                        lx_op_colorequal::process(&data, profile, &src, &mut output, w, h, roi.scale, false)
+                    };
+                    if !done {
                         return Err("colorequal could not process the frame".into());
                     }
                 }

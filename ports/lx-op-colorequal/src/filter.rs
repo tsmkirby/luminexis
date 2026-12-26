@@ -248,7 +248,17 @@ pub fn guide(
     } else {
         guide_ab(uv, corrections, b_corrections, width, height, gsigma, eps, scratch)
     };
+    apply_guide(uv, corrections, saturation, b_corrections, gradients, &a, &b, bright_shift, sat_shift, weights);
+    scratch.give(a);
+    scratch.give(b);
+}
 
+/// Replace the saturation and brightness corrections by the regression of them on UV.
+fn apply_guide(
+    uv: &[f32], corrections: &mut [f32], saturation: &[f32], b_corrections: &mut [f32], gradients: &[f32],
+    a: &[f32], b: &[f32], bright_shift: f32, sat_shift: f32, weights: &[f32],
+) {
+    let pixels = b_corrections.len();
     let corr_sync = crate::parbuf::SyncBuf::from_mut(corrections);
     let b_sync = crate::parbuf::SyncBuf::from_mut(b_corrections);
     lx_par::par_index(pixels, 1_024, |k| {
@@ -266,8 +276,19 @@ pub fn guide(
 }
 
 fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h: i32, gsigma: f32, eps: f32, scratch: &mut Scratch) -> (Vec<f32>, Vec<f32>) {
-    let pixels = ds_b.len();
     let mut cov = init_covariance(ds_uv, scratch);
+    let corr = products(ds_uv, ds_corr, ds_b, scratch);
+    mean_blur(ds_uv, scratch, w, h, 2, gsigma);
+    mean_blur(&mut cov, scratch, w, h, 4, gsigma);
+    finish_covariance(ds_uv, &mut cov);
+    let ab = regress(ds_uv, &cov, corr, ds_corr, ds_b, w, h, gsigma, eps, scratch);
+    scratch.give(cov);
+    ab
+}
+
+/// Products of UV with the saturation and brightness corrections.
+fn products(ds_uv: &[f32], ds_corr: &[f32], ds_b: &[f32], scratch: &mut Scratch) -> Vec<f32> {
+    let pixels = ds_b.len();
     let mut corr = scratch.take(pixels * 4);
     {
         let corr_sync = crate::parbuf::SyncBuf::from_mut(&mut corr);
@@ -284,12 +305,19 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             }
         });
     }
-    mean_blur(ds_uv, scratch, w, h, 2, gsigma);
-    mean_blur(&mut cov, scratch, w, h, 4, gsigma);
+    corr
+}
+
+/// Smooth the corrections and their products with UV, then solve for the
+/// coefficients. `ds_uv` is the blurred UV and `cov` its finished covariance.
+fn regress(
+    ds_uv: &[f32], cov: &[f32], mut corr: Vec<f32>, ds_corr: &mut [f32], ds_b: &mut [f32],
+    w: i32, h: i32, gsigma: f32, eps: f32, scratch: &mut Scratch,
+) -> (Vec<f32>, Vec<f32>) {
+    let pixels = ds_b.len();
     mean_blur(ds_corr, scratch, w, h, 2, gsigma);
     narrow_blur(ds_b, scratch, w, h, 0.1 * gsigma);
     mean_blur(&mut corr, scratch, w, h, 4, gsigma);
-    finish_covariance(ds_uv, &mut cov);
     let corr_sync = crate::parbuf::SyncBuf::from_mut(&mut corr);
     lx_par::par_index(pixels, 1_024, |k| {
         let u = ds_uv[2 * k];
@@ -311,9 +339,78 @@ fn guide_ab(ds_uv: &mut [f32], ds_corr: &mut [f32], ds_b: &mut [f32], w: i32, h:
             *t_sync.at(k) = ds_corr[2 * k + 1];
         }
     });
-    let (mut a, mut b) = solve_ab(&cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps, scratch);
-    for done in [cov, corr, t_sat] { scratch.give(done); }
+    let (mut a, mut b) = solve_ab(cov, &corr, ds_uv, Some(&t_sat), Some(ds_b), eps, scratch);
+    for done in [corr, t_sat] { scratch.give(done); }
     mean_blur(&mut a, scratch, w, h, 4, gsigma);
     mean_blur(&mut b, scratch, w, h, 2, gsigma);
     (a, b)
+}
+
+/// The part of [`guide`] that the corrections do not change.
+pub(crate) struct GuideFront {
+    w: i32,
+    h: i32,
+    gsigma: f32,
+    /// UV at filter size, its blur, and its finished covariance.
+    uv: Vec<f32>,
+    mean: Vec<f32>,
+    cov: Vec<f32>,
+    /// Full-size UV, when the filter runs on a smaller picture.
+    full_uv: Option<Vec<f32>>,
+}
+
+/// `None` where [`guide`] would leave the corrections alone.
+pub(crate) fn guide_front(uv: Vec<f32>, width: i32, height: i32, sigma: f32, scratch: &mut Scratch) -> Option<GuideFront> {
+    let scaling = get_scaling(sigma);
+    let gsigma = gmax(0.2, sigma / scaling);
+    let (w, h) = (ds_dim(width, scaling), ds_dim(height, scaling));
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (uv, full_uv) = if width != w || height != h {
+        let mut small = vec![0.0; (w as usize) * (h as usize) * 2];
+        bilinear(&uv, width as usize, height as usize, &mut small, w as usize, h as usize, 2);
+        (small, Some(uv))
+    } else {
+        (uv, None)
+    };
+    let mut cov = init_covariance(&uv, scratch);
+    let mut mean = uv.clone();
+    mean_blur(&mut mean, scratch, w, h, 2, gsigma);
+    mean_blur(&mut cov, scratch, w, h, 4, gsigma);
+    finish_covariance(&mean, &mut cov);
+    cov.shrink_to_fit();
+    Some(GuideFront { w, h, gsigma, uv, mean, cov, full_uv })
+}
+
+/// The rest of [`guide`], for one set of corrections.
+pub(crate) fn guide_finish(
+    front: &GuideFront, corrections: &mut [f32], saturation: &[f32], b_corrections: &mut [f32], gradients: &[f32],
+    width: i32, height: i32, eps: f32, bright_shift: f32, sat_shift: f32, weights: &[f32], scratch: &mut Scratch,
+) {
+    let GuideFront { w, h, gsigma, uv, mean, cov, full_uv } = front;
+    let (w, h, gsigma) = (*w, *h, *gsigma);
+    let (a, b) = if full_uv.is_some() {
+        let (wf, hf, ws, hs) = (width as usize, height as usize, w as usize, h as usize);
+        let mut ds_corr = scratch.take(ws * hs * 2);
+        let mut ds_b = scratch.take(ws * hs);
+        bilinear(corrections, wf, hf, &mut ds_corr, ws, hs, 2);
+        bilinear(b_corrections, wf, hf, &mut ds_b, ws, hs, 1);
+        let corr = products(uv, &ds_corr, &ds_b, scratch);
+        let (a, b) = regress(mean, cov, corr, &mut ds_corr, &mut ds_b, w, h, gsigma, eps, scratch);
+        let mut af = scratch.take(wf * hf * 4);
+        let mut bf = scratch.take(wf * hf * 2);
+        bilinear(&a, ws, hs, &mut af, wf, hf, 4);
+        bilinear(&b, ws, hs, &mut bf, wf, hf, 2);
+        for done in [ds_corr, ds_b, a, b] { scratch.give(done); }
+        (af, bf)
+    } else {
+        let corr = products(uv, corrections, b_corrections, scratch);
+        regress(mean, cov, corr, corrections, b_corrections, w, h, gsigma, eps, scratch)
+    };
+    // Without resizing, `guide` applies the coefficients to the blurred UV.
+    let uv = full_uv.as_ref().unwrap_or(mean);
+    apply_guide(uv, corrections, saturation, b_corrections, gradients, &a, &b, bright_shift, sat_shift, weights);
+    scratch.give(a);
+    scratch.give(b);
 }

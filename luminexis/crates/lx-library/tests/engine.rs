@@ -802,3 +802,34 @@ fn facet_ranges_cover_high_cardinality_capture_settings() {
         200
     );
 }
+
+struct FailsOnBad;
+impl MetadataReader for FailsOnBad {
+    fn read(&self, path: &Path) -> Result<PhotoMetadata> {
+        if path.file_name().is_some_and(|name| name == "bad.jpg") {
+            return Err("unknown image type".into());
+        }
+        FakeMetadata.read(path)
+    }
+}
+#[test]
+fn an_unreadable_photo_does_not_stop_its_folder() {
+    let temp = test_support::scratch("engine-");
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    for name in ["a.jpg", "bad.jpg", "c.jpg"] {
+        test_support::io_retry(|| fs::write(root.join(name), name.as_bytes())).unwrap();
+    }
+    let mut c = Catalogue::open(temp.path().join("store")).unwrap();
+    let report = c.scan(&root, &FailsOnBad, |_, _| true).unwrap();
+    assert_eq!((report.added, report.issues.len()), (2, 1));
+    assert!(report.issues[0].contains("bad.jpg") && report.issues[0].contains("unknown image type"));
+    // Once read, a photo keeps its record when a later version cannot be read.
+    assert_eq!(c.scan(&root, &FakeMetadata, |_, _| true).unwrap().added, 1);
+    test_support::io_retry(|| fs::write(root.join("bad.jpg"), b"damaged now")).unwrap();
+    let report = c.scan(&root, &FailsOnBad, |_, _| true).unwrap();
+    assert_eq!((report.removed, report.modified, report.unchanged, report.issues.len()), (0, 0, 2, 1));
+    let present = c.query(&Filter::default()).unwrap().into_iter()
+        .filter(|&id| c.photo(id).unwrap().unwrap().present).count();
+    assert_eq!(present, 3);
+}

@@ -1,7 +1,7 @@
 //! Pixelpipe cache keyed like darktable: a stage survives edits that act later.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use lx_core::ImageF32;
 use lx_history::History;
@@ -37,6 +37,11 @@ pub struct StockCache {
     colorin: Option<StageFrame>,
     stages: HashMap<u64, StageFrame>,
     stock: Option<(u64, Arc<ImageF32>)>,
+    /// Mixer work shared by the steps of one Mixer drag, and the picture it
+    /// belongs to. A weak reference keeps that picture's address from being
+    /// given to another one, without keeping its pixels.
+    mixer: (Weak<Vec<f32>>, Option<lx_op_colorequal::Kept>),
+    mixer_work: lx_op_colorequal::Work,
     dimensions: Option<FrameDimensions>,
     // A picture the window has finished with, for the next one to overwrite.
     recycled: Vec<f32>,
@@ -77,6 +82,8 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+        self.mixer_work = Default::default();
+        self.drop_mixer();
     }
 
     /// Highlight colour of this source under the RAW settings in `key`. The
@@ -197,6 +204,7 @@ impl StockCache {
         self.colorin = None;
         self.stages.clear();
         self.stock = None;
+        self.drop_mixer();
         Ok(())
     }
 
@@ -211,6 +219,7 @@ impl StockCache {
         self.colorin = None;
         self.stages.clear();
         self.stock = None;
+        self.drop_mixer();
         Ok(())
     }
 
@@ -249,6 +258,7 @@ impl StockCache {
         });
         self.stages.clear();
         self.stock = None;
+        self.drop_mixer();
         Ok(())
     }
 
@@ -257,6 +267,28 @@ impl StockCache {
         self.colorin = None;
         self.stages.clear();
         self.stock = None;
+        self.drop_mixer();
+    }
+
+    /// The kept Mixer work for `input`, empty if it was made from another picture.
+    pub(super) fn mixer_kept(&mut self, input: &Arc<Vec<f32>>)
+        -> (&mut Option<lx_op_colorequal::Kept>, &mut lx_op_colorequal::Work)
+    {
+        let input = Arc::downgrade(input);
+        if !self.mixer.0.ptr_eq(&input) {
+            self.mixer = (input, None);
+        }
+        (&mut self.mixer.1, &mut self.mixer_work)
+    }
+
+    /// Working memory for a Mixer step that shares nothing with the next one.
+    pub(super) fn mixer_work(&mut self) -> &mut lx_op_colorequal::Work {
+        self.drop_mixer();
+        &mut self.mixer_work
+    }
+
+    pub(super) fn drop_mixer(&mut self) {
+        self.mixer = Default::default();
     }
 
     pub(super) fn retire_colorin(&mut self, spare: &mut Vec<Vec<f32>>) {

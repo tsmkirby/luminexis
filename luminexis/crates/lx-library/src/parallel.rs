@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 pub fn workers() -> usize {
     worker_count(std::env::var("LX_THREADS").ok().as_deref(),
@@ -19,6 +20,72 @@ fn library_defaults_to_all_logical_cpus() {
     }
     assert_eq!(worker_count(Some(" 8 "), 32), 8);
     assert_eq!(worker_count(Some("1"), 32), 1);
+}
+
+/// Limits how many bytes of photos the workers hold in memory together. With
+/// one whole RAW file per worker, a scan would hold more than a gigabyte.
+pub struct ReadBudget {
+    limit: u64,
+    used: Mutex<u64>,
+    freed: Condvar,
+}
+
+/// Bytes counted against a [`ReadBudget`] until this is dropped.
+pub struct Claim<'a> {
+    budget: &'a ReadBudget,
+    bytes: u64,
+}
+
+impl ReadBudget {
+    /// 69 RAW files of 38 MB scan as fast as without a limit, with 32 workers.
+    /// 512 MB takes 14 % longer and 256 MB 44 % (P8-64).
+    pub fn new() -> Self {
+        Self::with_limit(768 << 20)
+    }
+
+    fn with_limit(limit: u64) -> Self {
+        Self { limit, used: Mutex::new(0), freed: Condvar::new() }
+    }
+
+    fn used(&self) -> MutexGuard<'_, u64> {
+        self.used.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wait until `bytes` fit. A file above the limit waits until it is alone.
+    pub fn claim(&self, bytes: u64) -> Claim<'_> {
+        let mut used = self.used();
+        while *used != 0 && used.saturating_add(bytes) > self.limit {
+            used = self.freed.wait(used).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        *used += bytes;
+        Claim { budget: self, bytes }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        *self.budget.used() -= self.bytes;
+        self.budget.freed.notify_all();
+    }
+}
+
+#[test]
+fn read_budget_is_kept_and_large_files_still_pass() {
+    let budget = ReadBudget::with_limit(100);
+    let held = std::sync::atomic::AtomicU64::new(0);
+    // 250 is above the limit on its own; zero-byte files need no room.
+    let sizes: Vec<u64> = (0..200).map(|i| [30, 60, 0, 250, 45][i % 5]).collect();
+    let done = map(&sizes, None, |&bytes| {
+        let claim = budget.claim(bytes);
+        let total = held.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        assert!(total <= 100 || total == bytes, "{total} bytes held together");
+        std::thread::yield_now();
+        held.fetch_sub(bytes, Ordering::SeqCst);
+        drop(claim);
+        bytes
+    });
+    assert_eq!(done, sizes.iter().map(|&bytes| Some(bytes)).collect::<Vec<_>>());
+    assert_eq!(*budget.used(), 0);
 }
 
 /// Map `items` in parallel, preserving order. A cancelled flag stops remaining work.
