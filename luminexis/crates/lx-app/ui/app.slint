@@ -241,6 +241,10 @@ export component MainWindow inherits Window {
     in property <image> zoom-image;
     in property <image> zoom-before-image;
     in property <bool> zoom-ready;
+    // The stage already holds a picture of this zoomed photo. It stays, never
+    // stretched, until the next render replaces it.
+    in-out property <bool> zoom-shown;
+    changed zoomed => { if (!root.zoomed) { root.zoom-shown = false; } }
     in property <bool> zoom-before-ready;
     property <bool> zoom-menu;
     property <float> pending-relative;
@@ -1224,9 +1228,18 @@ export component MainWindow inherits Window {
                             image-fit: fill;
                         }
                         if root.zoomed && !root.compare-open: Image {
-                            width: canvas.width; height: canvas.height; source: root.zoom-image; image-fit: fill; visible: root.zoom-ready;
+                            width: canvas.width; height: canvas.height; source: root.zoom-image; image-fit: fill; visible: root.zoom-ready || (root.zoom-shown && !root.before-view);
                         }
-                        if root.zoomed && !root.zoom-ready && !root.compare-open: Text {
+                        // Entering Zoom: keep the Fit picture at its own size and place.
+                        if root.zoomed && !root.zoom-ready && !root.zoom-shown && !root.before-view && !root.compare-open && root.has-image: Image {
+                            property <float> aspect: root.photo-width / max(1, root.photo-height);
+                            width: max(1px, min(root.fit-width, root.fit-height * self.aspect, root.photo-width * 1px / root.device-scale));
+                            height: self.width / self.aspect;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2 + (root.wide ? 0px : 18px);
+                            source: root.canvas-image; image-fit: fill;
+                        }
+                        if root.zoomed && !root.zoom-ready && (root.before-view || root.loupe-status == "Detail unavailable") && !root.compare-open: Text {
                             text: root.loupe-status; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center;
                         }
                         if root.zoomed && root.split && !root.before-view: Rectangle {

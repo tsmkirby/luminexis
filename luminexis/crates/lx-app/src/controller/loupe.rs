@@ -46,20 +46,72 @@ fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
             loupe: Some([ui.get_loupe_photo_x().clamp(0.0, 1.0), ui.get_loupe_photo_y().clamp(0.0, 1.0)]),
             center: [0.5, 0.5],
             scale: 1.0,
-            stage: [ui.get_loupe_size().max(1) as f32; 2],
+            stage: [ui.get_loupe_size().max(1) as f32; 2], zooming: false,
         });
     }
     let scale = ui.get_device_scale().max(0.1);
     Some(crate::worker::DetailView {
         loupe: None,
         center: [ui.get_zoom_center_x().clamp(0.0, 1.0), ui.get_zoom_center_y().clamp(0.0, 1.0)],
-        scale: ui.get_actual_zoom() * scale,
-        stage: [ui.get_loupe_stage_w() * scale, ui.get_loupe_stage_h() * scale],
+        scale: ui.get_actual_zoom(),
+        stage: [ui.get_loupe_stage_w() * scale, ui.get_loupe_stage_h() * scale], zooming: false,
     })
+}
+
+// The pixel picker requires the entire native-resolution image.
+fn full_resolution(region: Option<crate::worker::DetailRegion>) -> bool {
+    region.is_none()
+}
+
+fn serves_view(region: Option<crate::worker::DetailRegion>, view: Option<crate::worker::DetailView>,
+    visible: Option<[f32; 4]>, simultaneous: bool) -> bool
+{
+    let Some(region) = region else { return true };
+    if simultaneous { return false; }
+    if let Some(bounds) = region.scaled {
+        // A larger picture of the same edit shrinks; a smaller one never stretches.
+        return view.and_then(|v| v.bounds(region.extent))
+            .is_some_and(|[w, h]| bounds[0] >= w && bounds[1] >= h);
+    }
+    visible.is_some_and(|v| region.contains(v))
 }
 
 fn region_rect([x, y, w, h]: [f32; 4], [u, v, du, dv]: [f32; 4]) -> [f32; 4] {
     [x + u * w, y + v * h, du * w, dv * h]
+}
+
+#[test]
+fn resident_detail_serves_wheel_steps_and_scaled_frames_shrink_but_never_stretch() {
+    let extent = [6000, 4000];
+    let visible = Some([0.4, 0.4, 0.2, 0.2]);
+    let scaled = crate::worker::DetailRegion {
+        norm: [0., 0., 1., 1.], visible: visible.unwrap(), extent, scaled: Some([3000, 2000]),
+    };
+    for scale in [0.4, 0.5, 0.6, 1., 1.2] {
+        let view = Some(crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming: false });
+        assert!(serves_view(None, view, visible, false));
+        assert!(serves_view(Some(crate::worker::DetailRegion { scaled: None, ..scaled }), view, visible, false));
+        assert_eq!(serves_view(Some(scaled), view, visible, false), scale <= 0.5);
+    }
+    // Zooming renders with headroom, slider drags at the exact size.
+    let view = |scale, zooming| crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming };
+    assert_eq!(view(0.4, false).render_bounds(extent), Some([2400, 1600]));
+    assert_eq!(view(0.4, true).render_bounds(extent), Some([3600, 2400]));
+    assert_eq!(view(0.6, true).render_bounds(extent), Some([3600, 2400]));
+    assert_eq!(view(1.0, true).render_bounds(extent), None);
+    assert!(!serves_view(Some(scaled), None, None, false));
+}
+
+#[test]
+fn before_and_picker_reject_both_kinds_of_preview() {
+    let mut region = crate::worker::DetailRegion {
+        norm: [0., 0., 1., 1.], visible: [0., 0., 1., 1.],
+        extent: [6000, 4000], scaled: Some([3000, 2000]),
+    };
+    assert!(!full_resolution(Some(region)));
+    region.scaled = None;
+    assert!(!full_resolution(Some(region)));
+    assert!(full_resolution(None));
 }
 
 #[test]
@@ -82,6 +134,14 @@ impl Controller {
         let mut l = self.loupe.borrow_mut();
         l.skip_prefetch = !enabled;
         l.initial_extent = extent;
+        drop(l);
+        // The first wheel step needs the true Fit scale before zoom-step
+        // computes its anchor. Slint otherwise starts with a provisional 20%.
+        if let Some((w, h)) = extent && let Some(ui) = self.ui.upgrade()
+            && ui.get_detail_width() == 0
+        {
+            ui.invoke_detail_arrived(w as i32, h as i32);
+        }
     }
 
     pub(super) fn wire_loupe(self: &Rc<Self>, ui: &MainWindow) {
@@ -143,6 +203,7 @@ impl Controller {
             l.path = Some(raw.to_owned());
             ui.invoke_restore_view(view.0, view.1, view.2, view.3, view.4);
             ui.set_zoom_ready(false);
+            ui.set_zoom_shown(false);
             ui.set_zoom_before_ready(false);
             ui.set_zoom_image(slint::Image::default());
             ui.set_zoom_before_image(slint::Image::default());
@@ -231,6 +292,14 @@ impl Controller {
         }
     }
 
+    /// A full-size picture of the opened or edited photo is ready. The photo's
+    /// size is known earlier, so it does not say this.
+    #[doc(hidden)]
+    pub fn full_size_ready(&self) -> bool {
+        let l = self.loupe.borrow();
+        [&l.source, &l.baseline].into_iter().flatten().any(|f| full_resolution(f.region))
+    }
+
     pub(super) fn full_photo(&self) -> Option<Arc<PhotoFrame>> {
         let ui = self.ui.upgrade()?;
         if !ui.get_zoomed() || !ui.get_zoom_ready() {
@@ -245,8 +314,8 @@ impl Controller {
         let l = self.loupe.try_borrow().ok()?;
         l.source
             .as_ref()
-            .filter(|f| f.region.is_none() && same_frame(&f.state, &state))
-            .or_else(|| l.baseline.as_ref().filter(|f| f.region.is_none() && same_frame(&f.state, &state)))
+            .filter(|f| full_resolution(f.region) && same_frame(&f.state, &state))
+            .or_else(|| l.baseline.as_ref().filter(|f| full_resolution(f.region) && same_frame(&f.state, &state)))
             .map(|f| f.photo.clone())
     }
 
@@ -293,6 +362,7 @@ impl Controller {
         } else {
             inner.shown_state.clone()
         };
+        let editing = !inner.gate.settled() || !inner.last_full;
         drop(inner);
         let Some(state) = state else { return };
         let Ok(mut l) = self.loupe.try_borrow_mut() else {
@@ -330,7 +400,7 @@ impl Controller {
         {
             ui.invoke_detail_arrived(w as i32, h as i32);
         }
-        let wanted_view = detail_view(&ui);
+        let wanted_view = detail_view(&ui).map(|view| crate::worker::DetailView { zooming: !editing, ..view });
         // The full photo extent in pixels, once any full-resolution frame has
         // reported it. Until then only a full frame can serve a view.
         let known_extent = (ui.get_detail_width() > 0 && ui.get_detail_height() > 0)
@@ -340,11 +410,7 @@ impl Controller {
         // serves its own region and any view it already contains.
         let serves = |frame: &FullFrame| {
             same_frame(&frame.state, &state)
-                && match (&frame.region, wanted_visible) {
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                    (Some(region), Some(visible)) => !(ui.get_zoomed() && ui.get_loupe_active()) && region.contains(visible),
-                }
+                && serves_view(frame.region, wanted_view, wanted_visible, ui.get_zoomed() && ui.get_loupe_active())
         };
         // A prefetched full-resolution frame already contains every visible
         // Zoom/Loupe pixel. Crop it in the existing lens renderer.
@@ -367,7 +433,7 @@ impl Controller {
                 ui.set_loupe_status("Detail unavailable".into());
             } else {
                 ui.set_loupe_status("Loading detail…".into());
-                let region = wanted_view.filter(|_| crate::worker::detail_region_eligible(&state)
+                let region = wanted_view.filter(|v| (v.scale < 1. || crate::worker::detail_region_eligible(&state))
                     && !(ui.get_zoomed() && ui.get_loupe_active()));
                 if region.is_some()
                     && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())
@@ -411,11 +477,20 @@ impl Controller {
                 ui.get_photo_w() * scale,
                 ui.get_photo_h() * scale,
             ];
-            let rect = if let (true, Some(region)) = (view_frame, source_region) {
-                region_rect(photo_rect, region.norm)
-            } else {
-                photo_rect
+            let actual_zoom = ui.get_actual_zoom();
+            let place = |region: Option<crate::worker::DetailRegion>, texture: &Texture| {
+                let rect = match region {
+                    Some(region) if region.scaled.is_some()
+                        && (texture.width() as f32 - photo_rect[2]).abs() <= 1.5
+                        && (texture.height() as f32 - photo_rect[3]).abs() <= 1.5 =>
+                        [photo_rect[0].round(), photo_rect[1].round(), texture.width() as f32, texture.height() as f32],
+                    // A whole photo has norm 0, 0, 1, 1.
+                    Some(region) => region_rect(photo_rect, region.norm),
+                    None => photo_rect,
+                };
+                if actual_zoom == 1.0 { rect.map(f32::round) } else { rect }
             };
+            let rect = place(source_region.filter(|_| view_frame), &source);
             if l.zoom_renderer.is_none() {
                 if lens::prepared_zoom().is_none() {
                     if let Some(core) = crate::library_viewport::engine_core() {
@@ -444,6 +519,7 @@ impl Controller {
                         // region render is already full resolution for the
                         // pixels it covers, so it is ready on its own.
                         ui.set_zoom_ready(true);
+                        ui.set_zoom_shown(true);
                         l.zoom_draw = Some(key);
                     }
                     Err(e) => {
@@ -457,13 +533,11 @@ impl Controller {
             // A window already contains the exact view. Do not displace it
             // or block an edit with an unsolicited full graph while zoomed.
             if ui.get_split_active() && !ui.get_before_view() {
-                if let Some(frame) = l.baseline.as_ref().filter(|f| f.region.is_none()
-                    || f.region.zip(wanted_visible).is_some_and(|(region, view)| region.contains(view))) {
-                    let before_rect = if let Some(region) = frame.region {
-                        region_rect(photo_rect, region.norm)
-                    } else {
-                        photo_rect
-                    };
+                let simultaneous = ui.get_loupe_active();
+                if let Some(frame) = l.baseline.as_ref()
+                    .filter(|f| serves_view(f.region, wanted_view, wanted_visible, simultaneous))
+                {
+                    let before_rect = place(frame.region, &frame.texture);
                     let key = (frame.token, before_rect, size);
                     if l.before_draw != Some(key) {
                         if let Ok(image) = crate::library_viewport::catch_shared_gpu(|| {
@@ -482,16 +556,15 @@ impl Controller {
                         }
                     }
                 } else if let Some(state) = baseline {
+                    ui.set_zoom_before_ready(false);
+                    l.before_draw = None;
                     if l.pending.is_none()
                         && !l.failed.as_ref().is_some_and(|s| same_frame(s, &state))
                     {
                         l.serial += 1;
                         let token = l.serial;
-                        let request_view = if source_full || ui.get_loupe_active() {
-                            None
-                        } else {
-                            wanted_view
-                        };
+                        let request_view = wanted_view.filter(|v| !simultaneous
+                            && (v.scale < 1. || crate::worker::detail_region_eligible(&state)));
                         l.pending = Some((token, state.clone(), request_view));
                         let _ = self.worker.tx.send(Req::Loupe {
                             token,

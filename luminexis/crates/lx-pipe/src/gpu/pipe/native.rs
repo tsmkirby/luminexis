@@ -324,6 +324,12 @@ impl GpuPipe {
         options: NativeOptions,
     ) {
         self.clear_native();
+        if self.detail_camera.as_ref().is_some_and(|c| c.mosaic != mosaic)
+            && let Some(old) = self.detail_camera.take()
+        {
+            let bytes = old.pixels.size();
+            self.pool.recycle(old.pixels, bytes, IMAGE);
+        }
         self.native = Some(NativeInput {
             mosaic,
             resident_mosaic: false,
@@ -448,6 +454,12 @@ impl GpuPipe {
     pub fn set_native_cache_keys(&mut self, camera: u64, prefix: u64) {
         self.native_camera_key = camera;
         self.native_prefix_key = prefix;
+    }
+
+    /// Only the post-demosaic camera plane survives an Exposure change.
+    /// Keep one for each view and share all scratch and the uploaded mosaic.
+    pub fn swap_detail_camera(&mut self) {
+        std::mem::swap(&mut self.grouped_camera, &mut self.detail_camera);
     }
 
     pub fn native_camera_key(&self) -> u64 {

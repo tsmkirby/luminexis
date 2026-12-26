@@ -21,7 +21,7 @@ pub use gpu::{
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_with_resize_policy, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
     render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
-    render_with_colorout_input,
+    render_with_colorout_input, render_window_adjusted,
     stock_output,
 };
 
@@ -678,13 +678,45 @@ fn require_unblended(state: &ModuleDefaults, instance: &Instance) -> Result<(), 
     Ok(())
 }
 
+/// Full processed extent for a display-sized preview, before Fit rounding.
+pub fn detail_extent(source: &RawSource, history: &History, prepared: [u32; 2]) -> Result<[u32; 2], String> {
+    let roi = geometry::Geometry::commit(source, history, prepared, false)?.after_crop;
+    Ok([roi.width as u32, roi.height as u32])
+}
+
 /// Only point operations may follow a windowed RCD replay. The app supplies
 /// the halo for its separate capture sharpener and aligns its block grid.
 pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
+    supports_window(source, history, false)
+}
+
+/// Interactive windows supply additional Mixer overlap. Export bands and
+/// whole-photo rendering keep their original, point-only eligibility.
+pub fn zoom_halo(source: &RawSource, history: &History) -> Option<u32> {
+    if !supports_window(source, history, true) { return None; }
+    let mut halo = 0;
+    for id in history.order().entries().iter().filter(|id| id.operation == "colorequal") {
+        let state = history.effective(id).ok()?;
+        if !state.enabled { continue; }
+        let p = edit_params::color_equalizer(&state.params).ok()?;
+        // At unity the two guided passes each blur twice, at sigma
+        // 0.75 and 0.5. Saturation and Scharr use sigma 1. The recursive
+        // Gaussian has infinite support. Allow 16 pixels per guided blur,
+        // covering the parallel saturation and gradient branches too.
+        // Larger settings can change the downsampling phase of a crop.
+        if !(0.0..=1.5).contains(&p.chroma_size) || !(0.0..=1.0).contains(&p.param_size) {
+            return None;
+        }
+        halo += 64;
+    }
+    Some(halo)
+}
+
+fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
     use lx_op_demosaic_rcd as rcd;
     if source.input.filters == 9 {
         // Only modes with matching CPU and GPU window implementations.
-        return supports_xtrans_sensor_bands(source, history)
+        return supports_xtrans_window(source, history, mixer)
             && history.effective(&Instance::base("demosaic")).ok()
                 .filter(|state| state.enabled)
                 .and_then(|state| rcd::Params::from_bytes(&state.params))
@@ -702,6 +734,7 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
+            "colorequal" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}
@@ -721,6 +754,10 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
 /// opposed highlights, an identity flip, and a GPU X-Trans demosaic are in
 /// force. Rotated Fuji sensors stay on the unbanded path.
 pub fn supports_xtrans_sensor_bands(source: &RawSource, history: &History) -> bool {
+    supports_xtrans_window(source, history, false)
+}
+
+fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) -> bool {
     use lx_op_demosaic_rcd as rcd;
     if source.input.filters != 9 || source.metadata.four_bayer { return false; }
     let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };
@@ -731,6 +768,7 @@ pub fn supports_xtrans_sensor_bands(source: &RawSource, history: &History) -> bo
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
+            "colorequal" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}

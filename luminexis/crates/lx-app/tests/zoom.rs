@@ -63,7 +63,7 @@ fn zoom_inputs_mapping_overlays_and_session_restore() {
     let timeout = test_support::COMPLETION;
     h.ui.set_reduce_motion(true);
     h.load_and_wait(raw.path(), timeout).unwrap();
-    h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
+    h.wait(timeout, |h| h.ctrl.full_size_ready()).unwrap();
     h.repaint().unwrap();
     assert!(!h.ui.get_zoomed());
     assert!(!h.ui.get_navigator_active());

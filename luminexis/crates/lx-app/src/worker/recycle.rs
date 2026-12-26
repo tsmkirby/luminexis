@@ -27,6 +27,12 @@ impl Recycler {
         if self.shown.len() > 2 { self.shown.remove(0); }
     }
 
+    /// Window pixels go straight to the texture uploader.
+    pub fn keep_window(&mut self, photo: Arc<PhotoFrame>) {
+        self.shown.push((photo, Pixels::new(0, 0)));
+        if self.shown.len() > 2 { self.shown.remove(0); }
+    }
+
     /// Take back every frame that only this worker still holds.
     pub fn reclaim(&mut self) {
         for (photo, pixels) in std::mem::take(&mut self.shown) {

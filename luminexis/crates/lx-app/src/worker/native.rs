@@ -13,6 +13,9 @@ pub(super) struct Document {
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
+    detail_cache: raw_prefix::StockCache,
+    detail_recycler: recycle::Recycler,
+    detail_sharp: Vec<f32>,
     presence_preview: raw_prefix::PresencePreview,
     recycler: recycle::Recycler,
 }
@@ -36,6 +39,7 @@ impl Document {
         Ok(Self {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
+            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(),
             presence_preview: Default::default(), recycler: Default::default(),
         })
     }
@@ -57,10 +61,13 @@ impl Document {
     }
 
     pub(super) fn holds_spare_frames(&self) -> bool {
-        !self.recycler.is_empty()
+        !self.recycler.is_empty() || !self.detail_recycler.is_empty()
     }
 
     pub(super) fn release_spare_frames(&mut self) {
+        self.detail_sharp = Vec::new();
+        self.detail_recycler = Default::default();
+        self.detail_cache.release_recycled();
         self.recycler = Default::default();
         self.stock_cache.release_recycled();
     }
@@ -109,7 +116,7 @@ impl Document {
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
-        let image = if fit.is_none() && detail_region_eligible(state)
+        let image = if fit.is_none() && detail_region_eligible(state) && state.live_grade().is_identity()
             && raw_prefix::supports_detail_window(&self.source, &self.history)
         {
             let (w, h) = self.extent();
@@ -541,29 +548,48 @@ impl Document {
         }
     }
 
-    /// Render an integer 1:1 window. Trim the halo before publishing so
-    /// a subsequent pan cannot expose the temporary processing boundary.
+    /// Use the same graph as Fit below unity. A cheaper sensor window may
+    /// still win near unity. Trim processing margins before publishing.
     pub fn develop_view(
-        &mut self, mut gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
-        view: crate::worker::DetailView,
+        &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState,
+        view: crate::worker::DetailView, lut: &EncodeLut,
     ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>, Option<slint::wgpu_30::wgpu::Texture>), String> {
         let (fw, fh) = self.extent();
-        let visible = view.visible([fw as f32, fh as f32]);
+        self.applier.apply_history(&mut self.history, state)?;
+        let history = Self::render_history(&self.source, &self.history, state, false)?;
+        let extent = raw_prefix::detail_extent(&self.source, &history, [fw, fh])?;
+        let visible = view.visible(extent.map(|n| n as f32));
+        let overlap = raw_prefix::zoom_halo(&self.source, &history);
+        let extra = overlap.unwrap_or(0);
         let (window, inner) = if self.source.input.filters == 9 {
-            aligned_detail(visible, [fw, fh], 96, 64, view.loupe.is_some())
-        } else if gpu.is_some() {
-            aligned_detail(visible, [fw, fh], 736, 48, view.loupe.is_some())
+            aligned_detail(visible, [fw, fh], 96, 64 + extra, view.loupe.is_some())
+        } else if gpu.is_some() || view.loupe.is_none() || extra > 0 {
+            aligned_detail(visible, [fw, fh], 736, 48 + extra, view.loupe.is_some())
         } else {
             detail_rects(visible, [fw, fh])
         };
         if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
-        self.applier.apply_history(&mut self.history, state)?;
-        let history = Self::render_history(&self.source, &self.history, state, false)?;
-        if !raw_prefix::supports_detail_window(&self.source, &history)
-            || window == [0, 0, fw, fh]
+        let can_window = extent == [fw, fh] && self.source.metadata.orientation <= 0
+            && detail_region_eligible(state) && overlap.is_some()
+            && window != [0, 0, fw, fh];
+        if let Some([w, h]) = view.render_bounds(extent)
+            && (!can_window || 5 * u64::from(window[2]) * u64::from(window[3]) >= 4 * u64::from(w) * u64::from(h))
         {
+            self.detail_cache.prepare_detail(&self.stock_cache, None);
+            std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
+            std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
+            let result = self.canvas(hybrid, gpu, state, RenderReq { rev: 0, full: false }, lut, (w, h));
+            std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
+            std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
+            self.detail_cache.finish_detail();
+            let frame = result?;
+            let texture = frame.texture.or_else(|| upload_display_pixels(&frame.pixels));
+            let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]) };
+            return Ok((frame.photo, Some(region), texture));
+        }
+        if !can_window {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
         lx_pipe::cancel::check()?;
@@ -576,7 +602,7 @@ impl Document {
         let [x, y, w, h] = inner;
         let norm = [x as f32 / fw as f32, y as f32 / fh as f32,
                     w as f32 / fw as f32, h as f32 / fh as f32];
-        let region = Some(DetailRegion { norm, visible, extent: [fw, fh] });
+        let region = Some(DetailRegion { norm, visible, extent: [fw, fh], scaled: None });
         if let Some((texture, read)) = device {
             let source = self.source.clone();
             let state = state.clone();
@@ -598,14 +624,27 @@ impl Document {
             return Ok((Arc::new(photo), region, Some(texture)));
         }
         let data = {
-            let stock = self.stock_cache.render_window(&self.source, &history, window)?;
+            self.detail_cache.prepare_detail(&self.stock_cache, Some(window));
             let edit = sharpen::Edit::new(state);
-            let image = if edit.active() { Arc::new(edit.develop(&stock, 1.0, edit.grade(state))) } else { stock };
+            let grade = edit.grade(state);
+            let result = if !edit.active() && !grade.is_identity() {
+                raw_prefix::render_window_adjusted(&mut self.detail_cache, &self.source, &history,
+                    |lab| Self::grade_lab(lab, &grade))
+            } else {
+                raw_prefix::render_stock_cached_shared(&mut self.detail_cache, &self.source, &history, None)
+            };
+            self.detail_cache.finish_detail();
+            let stock = result?;
+            let image = if edit.active() {
+                Arc::new(edit.develop_into(&stock, 1.0, grade, std::mem::take(&mut self.detail_sharp)))
+            } else { stock };
             if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
                 return Ok((self.develop_full(gpu, state)?, None, None));
             }
             let stride = w as usize * 4;
-            let mut data = vec![0.0; stride * h as usize];
+            self.detail_recycler.reclaim();
+            let mut data = self.detail_recycler.plane();
+            data.resize(stride * h as usize, 0.0);
             lx_par::par_bands_mut(&mut data, stride, 4, |y0, rows| {
                 for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
                     let offset = ((y0 + dy + (y - window[1]) as usize) * image.w as usize
@@ -613,10 +652,14 @@ impl Document {
                     row.copy_from_slice(&image.data[offset..offset + stride]);
                 }
             });
+            if let Ok(image) = Arc::try_unwrap(image) {
+                self.detail_sharp = image.data;
+            }
             data
         };
-        let photo = PhotoFrame::native(ImageF32 { w, h, channels: 4, data }, None);
-        Ok((Arc::new(photo), region, None))
+        let photo = Arc::new(PhotoFrame::native(ImageF32 { w, h, channels: 4, data }, None));
+        self.detail_recycler.keep_window(photo.clone());
+        Ok((photo, region, None))
     }
 
     fn try_gpu_export_presence(
@@ -1388,6 +1431,136 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
 }
 
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    fn fixture() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef")
+    }
+
+    fn mixer_windows(gpu: bool) {
+        use lx_semantic::mixer::{Band, MixerChannel, MixerId};
+        let path = fixture();
+        let before = lx_library::hash_file(&path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let mut state = doc.baseline.clone();
+        state.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), -20.);
+        state.set_mixer(MixerId::new(Band::Green, MixerChannel::Sat), 30.);
+        let mut grade = lx_grade::GradeV1::default();
+        grade.handles[1].radius = 0.2;
+        state.set_live_grade(grade);
+        doc.applier.apply_history(&mut doc.history, &state).unwrap();
+        assert_eq!(raw_prefix::zoom_halo(&doc.source, &doc.history), Some(64));
+        let mut pipe = gpu.then(|| lx_pipe::gpu::GpuPipe::with_core(
+            lx_pipe::gpu::Core::headless_vulkan().unwrap()).unwrap());
+        let display = Document::display_controls(&state);
+        let full = if let Some(pipe) = &mut pipe {
+            doc.gpu_cache.render_shared_display(pipe, &doc.source, &doc.history, None, display).unwrap()
+        } else {
+            doc.full(&state).unwrap().linear()
+        };
+        let mut hybrid = Hybrid::new();
+        let lut = EncodeLut::new();
+        for pos in [0., 0.5, 1.] {
+            let view = DetailView { scale: 1., stage: [640., 480.], center: [pos; 2], loupe: None, zooming: false };
+            let extent = [full.w, full.h];
+            let (window, inner) = aligned_detail(view.visible(extent.map(|n| n as f32)), extent, 736, 112, false);
+            let [x, y, w, h] = inner;
+            let actual = if let Some(pipe) = &mut pipe {
+                Arc::new(doc.gpu_cache.render_detail(pipe, &doc.source, &doc.history, window, inner, display).unwrap())
+            } else {
+                let (photo, region, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
+                assert_eq!(region.unwrap().scaled, None);
+                photo.linear()
+            };
+            assert_eq!((actual.w, actual.h), (w, h));
+            let mut max = 0.0f32;
+            for row in 0..h {
+                let offset = ((y + row) * full.w + x) as usize * 4;
+                let local = (row * w) as usize * 4;
+                for i in 0..w as usize * 4 {
+                    let d = (full.data[offset + i] - actual.data[local + i]).abs();
+                    assert!(d.is_finite());
+                    max = max.max(d);
+                }
+            }
+            eprintln!("Mixer GPU={gpu} inner={inner:?} max abs={max:e}");
+            assert!(max <= 1e-5);
+        }
+        assert_eq!(before, lx_library::hash_file(&path).unwrap());
+    }
+
+    #[test]
+    fn mixer_window_cpu() {
+        let _quiet = crate::heavy_test(); mixer_windows(false); }
+
+    #[test]
+    fn mixer_window_gpu() {
+        let _quiet = crate::heavy_test(); mixer_windows(true); }
+
+    #[test]
+    fn zoom_mixer_exposure_reuses_fit_and_window_cameras() {
+        let _quiet = crate::heavy_test();
+        use lx_semantic::mixer::{Band, MixerChannel, MixerId};
+        let path = fixture();
+        let before = lx_library::hash_file(&path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let mut state = doc.baseline.clone();
+        state.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), -20.);
+        let mut pipe = lx_pipe::gpu::GpuPipe::with_core(lx_pipe::gpu::Core::headless_vulkan().unwrap()).unwrap();
+        let view = DetailView { scale: 1., stage: [640., 480.], center: [0.5; 2], loupe: None, zooming: false };
+        let mut hybrid = Hybrid::new();
+        let lut = EncodeLut::new();
+        let mut previous = None;
+        for ev in [0.1, 0.4] {
+            state.set(lx_semantic::ControlId::Exposure, ev);
+            doc.render(&state, Some((960, 640)), false).unwrap();
+            let (photo, _, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
+            let hash = super::super::fnv(&photo.linear().data);
+            assert_ne!(previous, Some(hash));
+            previous = Some(hash);
+            assert_eq!((doc.stock_cache.demosaic_renders, doc.detail_cache.demosaic_renders), (1, 1));
+            let display = Document::display_controls(&state);
+            doc.gpu_cache.render_resident_display(&mut pipe, &doc.source, &doc.history,
+                Some([960, 640]), false, display).unwrap();
+            pipe.swap_detail_camera();
+            doc.gpu_cache.render_window(&mut pipe, &doc.source, &doc.history,
+                [1472, 736, 1024, 768], display).unwrap();
+            pipe.swap_detail_camera();
+            assert_eq!(pipe.native_camera_renders(), 2);
+        }
+        assert_eq!(before, lx_library::hash_file(&path).unwrap());
+    }
+
+    #[test]
+    fn scaled_zoom_matches_fit_and_keeps_both_camera_planes() {
+        let _quiet = crate::heavy_test();
+        let path = fixture();
+        let before = lx_library::hash_file(&path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let mut state = doc.baseline.clone();
+        let mut hybrid = Hybrid::new();
+        hybrid.abandon_gpu("CPU parity test");
+        let lut = EncodeLut::new();
+        let view = DetailView { scale: 0.25, stage: [1280., 800.], center: [0.5; 2], loupe: None, zooming: false };
+        let mut reference = Document::from_source(doc.source.clone()).unwrap();
+        for ev in [0.1, 0.4] {
+            state.set(lx_semantic::ControlId::Exposure, ev);
+            doc.render(&state, Some((1024, 768)), false).unwrap();
+            let (photo, region, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
+            let region = region.unwrap();
+            let [w, h] = region.scaled.unwrap();
+            assert_eq!(Some([w, h]), view.bounds(region.extent));
+            let expected = reference.render(&state, Some((w, h)), false).unwrap().linear();
+            assert_eq!((photo.w, photo.h), (expected.w, expected.h));
+            assert!(photo.linear().data.iter().zip(&expected.data).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!((doc.stock_cache.demosaic_renders, doc.detail_cache.demosaic_renders), (1, 1));
+        }
+        assert_eq!(before, lx_library::hash_file(&path).unwrap());
+    }
+}
+
 #[test]
 fn wide_pane_sharpens_at_the_photo_scale() {
     let pane = (2400, 1000);
@@ -1421,7 +1594,7 @@ fn aligned_detail(visible: [f32; 4], full: [u32; 2], grid: u32, halo: u32, loupe
         let mut limit = (end + halo).min(n);
         if grid == 736 {
             // Finish the last RCD tile used by a published capture block.
-            limit = ((end + 36).saturating_sub(10).div_ceil(92) * 92 + 20).min(n);
+            limit = ((end + 36 + halo.saturating_sub(48)).saturating_sub(10).div_ceil(92) * 92 + 20).min(n);
         }
         work[axis] = origin;
         work[axis + 2] = limit - origin;

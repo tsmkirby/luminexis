@@ -129,7 +129,6 @@ pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
     !native_adjustments(state)
         && !crate::masks::active(&state.mask_layers)
         && !crate::masks::has_defringe(state)
-        && state.live_grade().is_identity()
 }
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
@@ -199,6 +198,9 @@ pub struct DetailView {
     pub scale: f32,
     /// Stage size in physical pixels.
     pub stage: [f32; 2],
+    /// Zooming, not editing: render below 100 % larger than shown, so the next
+    /// wheel steps shrink real pixels instead of rendering again.
+    pub zooming: bool,
 }
 
 /// The region a [`DetailView`] render covered, in normalized oriented
@@ -208,6 +210,8 @@ pub struct DetailRegion {
     pub norm: [f32; 4],
     pub visible: [f32; 4],
     pub extent: [u32; 2],
+    /// Whole photo rendered with these physical Fit bounds. None for a 1:1 crop.
+    pub scaled: Option<[u32; 2]>,
 }
 
 impl DetailRegion {
@@ -230,6 +234,18 @@ pub const LOUPE_RADIUS: f32 = 0.08;
 pub const LOUPE_PIXELS: u32 = 256;
 
 impl DetailView {
+    pub fn bounds(self, extent: [u32; 2]) -> Option<[u32; 2]> {
+        (self.loupe.is_none() && self.scale > 0.0 && self.scale < 1.0)
+            .then(|| extent.map(|n| (n as f32 * self.scale).round().max(1.) as u32))
+    }
+
+    /// The bounds to render for this view: `bounds`, or larger while zooming.
+    pub fn render_bounds(self, extent: [u32; 2]) -> Option<[u32; 2]> {
+        const HEADROOM: f32 = 1.5;
+        let scale = if self.zooming && self.scale * HEADROOM < 0.8 { self.scale * HEADROOM } else { self.scale };
+        Self { scale, ..self }.bounds(extent)
+    }
+
     /// The photo region this view shows, in normalized oriented coordinates.
     /// `full` is the processed photo extent in pixels, which only the worker
     /// knows before the first full-resolution frame exists.
@@ -834,15 +850,19 @@ fn fnv_bytes(data: &[u8]) -> u64 {
 /// keeping the UI handoff as cheap as the photo itself. Fit keeps its existing
 /// small bitmap path, including software rendering.
 fn full_range_texture(pixels: &SharedPixelBuffer<Rgba8Pixel>, fit: FitBounds) -> Option<slint::wgpu_30::wgpu::Texture> {
-    use slint::wgpu_30::wgpu;
     if pixels.width() <= fit.0 && pixels.height() <= fit.1 { return None; }
+    upload_display_pixels(pixels)
+}
+
+fn upload_display_pixels(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Option<slint::wgpu_30::wgpu::Texture> {
+    use slint::wgpu_30::wgpu;
     let core = crate::library_viewport::engine_core()?;
     let w = pixels.width();
     let h = pixels.height();
     let max = core.device.limits().max_texture_dimension_2d;
     if w > max || h > max || crate::library_viewport::check_shared_device().is_err() { return None; }
     let texture = core.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Full-resolution Range mask"),
+        label: Some("Encoded display pixels"),
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
@@ -1435,11 +1455,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         }
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
-                        let view = view.filter(|_| {
-                            doc.source.metadata.orientation <= 0 && detail_region_eligible(&state)
+                        let view = view.filter(|v| {
+                            v.scale < 1. || (doc.source.metadata.orientation <= 0 && detail_region_eligible(&state))
                         });
                         let (photo, region, resident) = if let Some(view) = view {
-                            doc.develop_view(gpu.as_mut(), &state, view)?
+                            if let Some(gpu) = &mut gpu { gpu.pipe.swap_detail_camera(); }
+                            let result = doc.develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut);
+                            if let Some(gpu) = &mut gpu { gpu.pipe.swap_detail_camera(); }
+                            result?
                         } else {
                             (doc.develop_full(gpu.as_mut(), &state)?, None, None)
                         };

@@ -357,6 +357,58 @@ impl GpuHeadless {
     }
 }
 
+/// Exposure drags while zoomed: input to painted frame, plain and with a Mixer edit.
+pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
+    use crate::controller::control_index;
+    use lx_semantic::ControlId;
+    let h = GpuHeadless::new()?;
+    h.ui.set_reduce_motion(true);
+    let timeout = Duration::from_secs(120);
+    h.load_and_wait(raw, timeout)?;
+    h.repaint()?;
+    let expo = control_index(ControlId::Exposure);
+    let centre = [h.ui.get_loupe_stage_w() * 0.5, h.ui.get_loupe_stage_h() * 0.5];
+    let fit = h.ui.get_fit_scale();
+    let mut out = String::new();
+    // One edit at a time. `LX_ZOOM_EDITS` picks a subset.
+    let chosen = std::env::var("LX_ZOOM_EDITS").unwrap_or_else(|_| "plain mixer clarity mask".into());
+    for edit in chosen.split_whitespace() {
+        let blue = lx_semantic::mixer::index(lx_semantic::mixer::MixerId::new(
+            lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
+        h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });
+        h.wait(timeout, |h| h.ctrl.settled())?;
+        h.ctrl.control_commit(control_index(ControlId::Clarity), if edit == "clarity" { 30.0 } else { 0.0 });
+        h.wait(timeout, |h| h.ctrl.settled())?;
+        if edit == "mask" {
+            h.ui.invoke_zoom_to(0.0, centre[0], centre[1]);
+            h.ui.invoke_mask_action("new".into(), 0);
+            h.ui.invoke_mask_action("add".into(), 1);
+            for (phase, at) in [(0, 0.44), (1, 0.67), (2, 0.67)] { h.ui.invoke_mask_pointer(phase, at, at); }
+            h.ui.invoke_mask_value("exposure".into(), 0.5, true);
+            h.wait(timeout, |h| h.ctrl.settled())?;
+            if !crate::masks::active(&h.ctrl.state().mask_layers) { return Err("no active mask in the zoomed drag".into()); }
+        }
+        for (label, zoom) in [("fit", fit), ("1.2x-fit", fit * 1.2), ("2x-fit", fit * 2.0), ("100%", 1.0)] {
+            h.ui.invoke_zoom_to(if label == "fit" { 0.0 } else { zoom }, centre[0], centre[1]);
+            let ready = |h: &GpuHeadless| h.ctrl.settled() && (!h.ui.get_zoomed() || h.ui.get_zoom_ready());
+            h.repaint()?;
+            h.wait(timeout, ready)?;
+            let mut steps = Vec::new();
+            for i in 0..9 {
+                let start = Instant::now();
+                h.ctrl.control_live(expo, 0.1 + 0.05 * f64::from(i));
+                h.wait(timeout, ready)?;
+                h.repaint()?;
+                if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
+            }
+            h.ctrl.control_commit(expo, 0.0);
+            h.wait(timeout, ready)?;
+            out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {}\n", h.ui.get_zoomed(), stats(&steps)));
+        }
+    }
+    Ok(out)
+}
+
 /// Measure complete offscreen UI presentation with a resident full-size photo.
 pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String> {
     use slint::platform::PointerEventButton;
@@ -377,6 +429,7 @@ pub fn run_zoom_bench(raw: &Path, shots: Option<&Path>) -> Result<String, String
     if let Some(dir) = shots {
         for (name, zoom) in [("100", 1.), ("400", 4.), ("mid", (1. + h.ui.get_fit_scale()) / 2.)] {
             h.ui.invoke_zoom_to(zoom, stage[0], stage[1]);
+            h.wait(timeout, |h| h.ui.get_zoom_ready())?;
             h.screenshot(&dir.join(format!("zoom-{name}.png")))?;
         }
     }
@@ -641,6 +694,17 @@ fn band_point(h: &Headless, tone: bool, index: usize, count: usize) -> (f32, f32
     (x + (index as f32 + 0.5) / count as f32 * w, y + height * 0.5)
 }
 
+/// A press reads a 3x3 patch. A lone coloured pixel gives "No colour here".
+fn press_finds_colour(frame: &lx_core::ImageF32, at: (u32, u32)) -> bool {
+    crate::photo::TouchSample::Three
+        .read(at, (frame.w, frame.h), 0.0, |p| {
+            let rgb = crate::photo::pixel(frame, p);
+            [rgb[0], rgb[1], rgb[2]]
+        })
+        .colour
+        .is_some()
+}
+
 fn colour_touch_point(h: &Headless) -> Result<(f32, f32), String> {
     use crate::photo::pixel;
     use lx_semantic::mixer::has_colour;
@@ -649,7 +713,7 @@ fn colour_touch_point(h: &Headless) -> Result<(f32, f32), String> {
     for y in (16..frame.h.saturating_sub(16)).step_by(8) {
         for x in (16..frame.w.saturating_sub(16)).step_by(8) {
             let rgb = pixel(&frame, (x, y));
-            if !has_colour(rgb) {
+            if !has_colour(rgb) || !press_finds_colour(&frame, (x, y)) {
                 continue;
             }
             let chroma = lx_semantic::mixer::oklab_chroma(rgb);
@@ -995,7 +1059,7 @@ fn colour_touch_line(h: &mut Headless) -> Result<String, String> {
     for y in (16..frame.h.saturating_sub(16)).step_by(8) {
         for x in (16..frame.w.saturating_sub(400)).step_by(8) {
             let rgb = pixel(&frame, (x, y));
-            if !has_colour(rgb) {
+            if !has_colour(rgb) || !press_finds_colour(&frame, (x, y)) {
                 continue;
             }
             let chroma = lx_semantic::mixer::oklab_chroma(rgb);

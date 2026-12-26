@@ -77,6 +77,19 @@ pub fn render_with_colorout_input(
     Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None)?))
 }
 
+/// Grade without capture sharpening acts on the Lab input of colorout.
+/// The supplied adjustment is outside the history hash, so only reuse
+/// upstream stages, never a final image from another Grade setting.
+pub fn render_window_adjusted(
+    cache: &mut super::StockCache, source: &RawSource, history: &History,
+    adjust: impl FnOnce(&mut Vec<f32>),
+) -> Result<Arc<ImageF32>, String> {
+    cache.clear_stock();
+    let result = render(source, history, None, None, |_, _| {}, Some(adjust), Some(cache), None);
+    cache.clear_stock();
+    result
+}
+
 /// Evaluate the high-quality export graph through the Lab input to colorout.
 /// The caller supplies the export dimensions and scale from the processed extent.
 pub fn render_export_lab(
@@ -461,7 +474,7 @@ fn render(
                     lx_op_finalscale::Interpolator::FRESH_CONFIG,
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
-                        if cache.is_some() && fit.is_some() && roi.x == 0 && roi.y == 0
+                        if cache.as_deref().is_some_and(|c| !c.retain_detail) && fit.is_some() && roi.x == 0 && roi.y == 0
                             && geometry.crop.is_none() && lens.is_none() && !source.metadata.four_bayer
                             && source.input.filters != 9 && source.input.filters != 0
                         {
@@ -479,7 +492,7 @@ fn render(
                 }
                 camera
             };
-            if window.is_none() && let Some(cache) = cache.as_mut() {
+            if let Some(cache) = cache.as_mut() && (window.is_none() || cache.retain_detail) {
                 cache.store_camera(history, fit_key, camera.clone())?;
                 cache.store_dimensions(dimensions);
             }

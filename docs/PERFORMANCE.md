@@ -104,6 +104,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Render large photos in bands of one height, with halo. Reuse the same buffers for each band and make the last one the same height. | D750 export render 347 → 227 ms, together with small transfer buffers and no waits. X-Trans bands are identical to an unbanded render. [P8-39, P8-45 Opus] |
 | Use one encoder and few submissions. Do not wait inside a frame. No timestamps in normal use, only for profiling. | [P8-43, P8-45 Opus] |
 | Keep a single submission well below 100 ms on slow hardware. Split long filters. | Windows resets a device that does not answer. [P8-58 Opus] |
+| Do not count the wait of a shader's first submission as GPU time. | The driver may finish compiling there: 107 ms of waiting for 0.04 ms of work. [P8-67] |
+| Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |
 | Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |
 | If you must read back, do the last resize and conversion first, use a few small staging buffers, and write into memory that is already in use. | At 50% the export moves 97 instead of 389 MB: 917 → 846 ms (D750), 1,334 → 1,140 ms (D850). [P8-55 Sol, P8-56 Opus] |
 | Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
@@ -139,7 +141,10 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 8. **Take the stage apart** before you name a cause: allocation, page faults, waiting, arithmetic, copying. `LX_PIPE_STAGE_MS=1` prints the CPU stage times,
    `LX_PIPE_MEMORY=1` every GPU pool allocation.
 9. **Memory counts.** Report peak process memory and peak graphics memory next to the time.
-10. **Write down what did not help,** with its numbers, and take the code out again.
+10. **Drag at every zoom, with other edits active.** Fit, 1.2x, 2x and 100 %, each plain, with a Mixer edit, a mask and Clarity
+    (`bench/p844/zoom_drag.sh`). Fit took 5 ms while 100 % with a Mixer edit took 1,177. Record the rendered size at each stop. [P8-67]
+11. **A fresh settings folder for every run.** A saved edit from the run before changed the "plain" rows. [P8-67]
+12. **Write down what did not help,** with its numbers, and take the code out again.
 
 Assembly check for a kernel crate:
 

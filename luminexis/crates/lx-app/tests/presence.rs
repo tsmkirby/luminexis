@@ -366,7 +366,7 @@ fn presence_gpu_fit_and_loupe() {
     h.ui.set_reduce_motion(true);
     h.repaint().unwrap();
     // Finish the baseline Loupe prefetch before measuring Fit changes.
-    h.wait(timeout, |h| h.ui.get_detail_width() > 0).unwrap();
+    h.wait(timeout, |h| h.ctrl.full_size_ready()).unwrap();
     let neutral = h.ctrl.last_hash();
     for id in presence::IDS {
         let row = control_index(id) as i32;

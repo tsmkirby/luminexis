@@ -258,6 +258,8 @@ pub struct GpuPipe {
     sigmoid_pipe: StagePipe,
     display_pipe: StagePipe,
     grade_pipe: StagePipe,
+    /// A driver may finish compiling the grade shader at its first submission.
+    grade_submitted: std::cell::Cell<bool>,
     grade_buf: wgpu::Buffer,
     grade: lx_grade::GradeV1,
     copy_pipe: StagePipe,
@@ -310,6 +312,7 @@ pub struct GpuPipe {
     grouped_mask_kernels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::ColorMaskKernels>>>,
     grouped_coverage: Option<native_masks::GroupedCoverage>,
     grouped_camera: Option<native::GroupedCamera>,
+    detail_camera: Option<native::GroupedCamera>,
     native_prefix: Option<native::NativePrefix>,
     native_camera_key: u64,
     sensor_key: Option<u64>,
@@ -444,6 +447,7 @@ impl GpuPipe {
             sigmoid_pipe,
             display_pipe,
             grade_pipe,
+            grade_submitted: std::cell::Cell::new(false),
             grade_buf,
             grade: Default::default(),
             copy_pipe,
@@ -494,6 +498,7 @@ impl GpuPipe {
             grouped_mask_kernels: Default::default(),
             grouped_coverage: None,
             grouped_camera: None,
+            detail_camera: None,
             native_prefix: None,
             native_camera_key: 0,
             sensor_key: None,
@@ -888,7 +893,12 @@ impl GpuPipe {
                     };
                     let waited = tile_started.elapsed();
                     let elapsed = tile_times.first().map(|(_, duration)| *duration);
-                    if elapsed.unwrap_or(waited) >= Duration::from_millis(100) || waited >= Duration::from_millis(100) {
+                    // The first wait can include that compile, which is not GPU
+                    // time. Its measured GPU time still counts, and so does every
+                    // later wait.
+                    let compiled = self.grade_submitted.replace(true);
+                    let limit = Duration::from_millis(100);
+                    if elapsed.is_some_and(|gpu| gpu >= limit) || (compiled && waited >= limit) {
                         return Err(GpuError::Message("Live grading tile exceeded 100 ms".into()));
                     }
                     gpu_time = gpu_time.zip(elapsed).map(|(total, duration)| total + duration);

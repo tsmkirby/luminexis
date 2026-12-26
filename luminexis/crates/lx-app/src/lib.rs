@@ -97,3 +97,11 @@ pub mod loupe;
 #[cfg(test)]
 #[path = "../../../test-support/mod.rs"]
 mod test_support;
+
+/// Full-size render tests and timed tests take turns, so that a speed gate does
+/// not measure another test's load.
+#[cfg(test)]
+pub(crate) fn heavy_test() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}

@@ -400,6 +400,7 @@ mod tests {
 
     #[test]
     fn edit_storage_timings_and_full_state() {
+        let _quiet = crate::heavy_test();
         if crate::test_support::run_isolated() {
             return;
         }

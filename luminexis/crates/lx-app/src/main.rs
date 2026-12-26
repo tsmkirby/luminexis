@@ -55,6 +55,10 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{}", headless::run_zoom_bench(&raw_of(1), shots.as_deref())?);
             Ok(())
         }
+        Some("--bench-zoom-drag") => {
+            print!("{}", headless::run_zoom_drag_bench(&raw_of(1))?);
+            Ok(())
+        }
         Some("--bench-loupe") => {
             let shots = args.get(2).map(PathBuf::from);
             print!("{}", headless::run_loupe_bench(&raw_of(1), shots.as_deref())?);

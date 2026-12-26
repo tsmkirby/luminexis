@@ -34,6 +34,7 @@ pub struct StockCache {
     // Whole-sensor highlight colour, which every detail window needs.
     opposed: Option<(u64, usize, OpposedCache)>,
     pub(super) window: Option<[u32; 4]>,
+    pub(super) retain_detail: bool,
     colorin: Option<StageFrame>,
     stages: HashMap<u64, StageFrame>,
     stock: Option<(u64, Arc<ImageF32>)>,
@@ -54,8 +55,27 @@ pub struct StockCache {
 impl StockCache {
     pub(super) fn bind_source(&mut self, source_id: u64) {
         if self.source_id != source_id {
-            *self = Self { source_id, window: self.window, ..Default::default() };
+            *self = Self { source_id, window: self.window, retain_detail: self.retain_detail, ..Default::default() };
         }
+    }
+
+    /// Detail and Fit share the immutable sensor prefix. Stage hashes for
+    /// unscaled frames omit the origin, so changing windows resets all stages.
+    pub fn prepare_detail(&mut self, fit: &Self, rect: Option<[u32; 4]>) {
+        if self.window != rect || self.source_id != fit.source_id {
+            *self = Self { source_id: fit.source_id, window: rect, ..Default::default() };
+        }
+        self.retain_detail = true;
+        self.raw = fit.raw.clone();
+        self.opposed = fit.opposed.clone();
+        self.sensor = fit.sensor.clone();
+    }
+
+    /// Do not pin a second full sensor after a scaled render.
+    pub fn finish_detail(&mut self) {
+        self.sensor = None;
+        self.raw = None;
+        self.opposed = None;
     }
 
     /// Isolate window-specific checkpoints from the interactive Fit cache.
@@ -125,6 +145,10 @@ impl StockCache {
             }
         });
         Some(CameraRgb { roi, pixels: Arc::new(pixels), processed_maximum: sensor.processed_maximum })
+    }
+
+    pub(super) fn clear_stock(&mut self) {
+        self.stock = None;
     }
 
     pub fn cached_stock(
