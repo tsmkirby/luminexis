@@ -264,6 +264,37 @@ def distance(api, left, right, w, h, label, log, results, detail=False):
     return results[key]
 
 
+# With a CPU reference, OpenCL may depart from darktable's own CPU picture in
+# fewer than one pixel in 10,000. LUMINEXIS gets no such allowance.
+OPENCL_DEPARTURE = 1e-4
+
+
+def cpu_reference(api, photo, directory, case, bounds, steps, log):
+    """darktable's CPU picture of every step, the arbiter between two GPU pictures."""
+    command = commands_for(api, photo, directory, case, "cpu", bounds, "proof")["dt"]
+    output = execute(api, command, "darktable CPU reference", log, "proof")[0]
+    if len(records("P844_STEP", output)) != len(steps):
+        raise RuntimeError("darktable CPU reference has another number of steps")
+    for step in range(len(steps)):
+        (directory / f"dt-{step}.f32").replace(directory / f"cpu-{step}.f32")
+    return output
+
+
+def against_cpu(api, directory, step, a, b, w, h, log, distances):
+    """Errors and notes for one step judged against darktable's CPU picture."""
+    cpu = directory / f"cpu-{step}.f32"
+    errors = []
+    lx_ok, lx = distance(api, cpu, b, w, h, f"Vulkan vs darktable CPU step {step}", log, distances, True)
+    dt_ok, dt = distance(api, cpu, a, w, h, f"OpenCL vs darktable CPU step {step}", log, distances, True)
+    if not lx_ok:
+        errors.append(f"step {step} LUMINEXIS departs from darktable CPU: {lx}")
+    if not dt_ok:
+        match = re.search(r"at_or_over_0\.5=(\d+)", dt)
+        if match is None or int(match[1]) >= w * h * OPENCL_DEPARTURE:
+            errors.append(f"step {step} OpenCL departs too far from darktable CPU: {dt}")
+    return errors, [f"Step {step} against darktable CPU. LUMINEXIS: {lx}. OpenCL: {dt}."]
+
+
 def prepare_reference(api, photo, directory, case, backend, bounds, steps, log, distances):
     if case in ("zoom", "pan", "loupe"):
         commands = commands_for(api, photo, directory, case, "cpu", bounds, "reference")
@@ -311,7 +342,8 @@ def validate_pair(dt, lx, backend, expected, api):
 
 
 def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps, reference, distances,
-           memory=False, base_binary=None, saved=None, strict=False, diagnostic_mismatch=False, edit_step=None):
+           memory=False, base_binary=None, saved=None, strict=False, diagnostic_mismatch=False, edit_step=None,
+           by_cpu=False):
     commands = commands_for(api, photo, directory, case, backend, bounds, mode)
     if base_binary is not None:
         commands["base"] = [base_binary, *commands["lx"][1:]]
@@ -368,6 +400,11 @@ def paired(api, photo, directory, case, backend, bounds, mode, order, log, steps
                                           f"base vs CPU full crop step {step}", log, distances, True)
                     if not ok:
                         errors.append(f"step {step} base departs from CPU full crop: {extent}")
+            if by_cpu:
+                found, note = against_cpu(api, directory, step, a, b, w, h, log, distances)
+                errors += found
+                notes += note
+                continue
             if case == "export-file":
                 execute(api, [api.DEVELOP_LX, "compare-tiff", a, b, str(w), str(h)], f"TIFF step {step}", log, "proof")
                 continue

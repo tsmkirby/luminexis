@@ -13,8 +13,8 @@ measured again outside it.
 separate functions without AVX2, so every operator in them was a call. They are written out now (`each3!` in `lx-vmath`). colorout alone:
 535 → 38 ms on one thread at 24 MP. All 51 CPU rows report the same picture agreement with darktable as before the fix.
 
-**Result: LUMINEXIS is faster in all 80 rows with a verdict** (51 CPU, 29 GPU). The other 22 GPU rows have none, because darktable's
-OpenCL picture and ours differ by more than the limit. darktable → LUMINEXIS, milliseconds, median of seven pairs.
+**Result: LUMINEXIS is faster in all 80 rows with a verdict** (51 CPU, 29 GPU). In the other 22 GPU rows darktable's OpenCL picture and
+ours differ by more than the limit; [P8-61](P8-61-result.md) judged them against darktable's CPU picture. darktable → LUMINEXIS, milliseconds, median of seven pairs.
 
 1080p window:
 

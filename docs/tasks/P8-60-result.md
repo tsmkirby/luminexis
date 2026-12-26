@@ -16,5 +16,5 @@ RTX 4090, seven runs, darktable 5.6.2 (OpenCL) → LUMINEXIS before → now. Mem
 The pictures keep the same agreement with darktable, and renders into used scratch are bit-identical (`a_fit_view_shares_its_full_sensor_scratch`).
 `LX_PIPE_MEMORY=1` now names every pool allocation.
 
-**Open:** the 45 MP file in a 4K window. About 1.2 GB there are the stage pictures of 83 MB each that make edits fast, and 0.9 GB is scratch kept for the
+**Open:** 4K windows, where the D750 also needs more (2.5 against 1.2 GB, P8-61). On the 45 MP file: About 1.2 GB there are the stage pictures of 83 MB each that make edits fast, and 0.9 GB is scratch kept for the
 next highlights or white balance edit. The planes of unused stages (Base Curve) could be left out.

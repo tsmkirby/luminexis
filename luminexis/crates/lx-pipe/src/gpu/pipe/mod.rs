@@ -1343,8 +1343,10 @@ impl GpuPipe {
                 self.pool.recycle(pre_tail, size, IMAGE);
             }
             self.native_suffix_ready = false;
-            self.pool.drop_idle();
         }
+        // The full-sensor scratch of the raw stages is larger than all planes
+        // created below. Keeping it too would nearly double the peak of a Fit.
+        self.pool.drop_idle();
         let stride = super::layout::row_stride(width);
         let f32_bytes = u64::from(stride) * u64::from(height) * 16;
         let line_bytes = u64::from(stride) * u64::from(height) * 4;

@@ -179,7 +179,7 @@ def signature(outcome):
                  ("P844_STEP", "P844_ROUTE", "P844_CONTEXT", "P844_CACHE", "P844_BOUNDARY"))
 
 
-def measure(camera, backend, case, window, scratch, log, faults, seed_highlights=False):
+def measure(camera, backend, case, window, scratch, log, faults, seed_highlights=False, by_cpu=False):
     source = legacy.PHOTOS[camera]
     original = legacy.hash_file(source)
     photo = scratch / source.name
@@ -204,7 +204,12 @@ def measure(camera, backend, case, window, scratch, log, faults, seed_highlights
         distances = {}
         reference = retry_faults(lambda: matrix.prepare_reference(
             legacy, photo, scratch, case, backend, bounds, steps, log, distances), log, faults)
-        diagnostic = camera == "xt5" and backend == "gpu" and case in DETAIL
+        if by_cpu:
+            cpu = retry_faults(lambda: matrix.cpu_reference(
+                legacy, photo, scratch, case, bounds, steps, log), log, faults)
+            if reference is not None and matrix.records("P844_RAW", cpu) != matrix.records("P844_RAW", reference):
+                raise RuntimeError("darktable CPU reference decoded a different mosaic")
+        diagnostic = camera == "xt5" and backend == "gpu" and case in DETAIL and not by_cpu
         measured = {engine: [] for engine in ("dt", "lx")}
         memory_series = {engine: [] for engine in measured}
         evidence = []
@@ -214,7 +219,7 @@ def measure(camera, backend, case, window, scratch, log, faults, seed_highlights
             return retry_faults(lambda: matrix.paired(
                 legacy, photo, scratch, case, backend, bounds, mode, order, log,
                 steps, reference, distances, memory=monitor and mode == "sample",
-                strict=True, diagnostic_mismatch=diagnostic), log, faults)
+                strict=True, diagnostic_mismatch=diagnostic, by_cpu=by_cpu), log, faults)
 
         _, _, proof_notes, proof = pair("proof", ("dt", "lx"))
         evidence.extend(proof_notes)
@@ -235,7 +240,8 @@ def measure(camera, backend, case, window, scratch, log, faults, seed_highlights
             sample_guard()
         summary = {engine: matrix.stats(values) for engine, values in measured.items()}
         mismatch = diagnostic and any("picture differs" in note or "departs from CPU" in note for note in evidence)
-        return dict(status="not equal work" if mismatch else "verified", ns=summary,
+        status = "verified against CPU" if by_cpu else "not equal work" if mismatch else "verified"
+        return dict(status=status, ns=summary,
                     samples_ns=measured, evidence=list(dict.fromkeys(evidence)),
                     memory={engine: {label: matrix.stats([peak[label] for peak in peaks])
                                      for label in peaks[0]}
@@ -1154,6 +1160,8 @@ def main():
     cli.add_argument("--windows", nargs="+", choices=("1080p", "4k"), default=("1080p", "4k"))
     cli.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     cli.add_argument("--retry-blocked", action="store_true")
+    cli.add_argument("--cpu-reference", action="store_true",
+                     help="judge both GPU pictures against darktable's CPU picture (GPU rows only)")
     cli.add_argument("--seed-highlights", action="store_true",
                      help="retry GPU Highlights with the neutral module enabled in both Fit primes")
     args = cli.parse_args()
@@ -1196,6 +1204,8 @@ def main():
         return cpu_module_suite(args.retry_blocked, args.mode == "cpu-points")
     if args.mode == "native-sharpen":
         return native_sharpen_suite(args.retry_blocked)
+    if args.cpu_reference and set(args.backends) != {"gpu"}:
+        raise RuntimeError("--cpu-reference judges GPU rows only")
     required = (legacy.NATIVE, legacy.DEVELOP_DT, legacy.DEVELOP_LX)
     binary_hashes = {path.name: legacy.hash_file(path) for path in required}
     if any(row["binaries"] != binary_hashes for row in rows.values()):
@@ -1225,7 +1235,8 @@ def main():
                                 try:
                                     result = at_normal_speed(
                                         lambda: measure(camera, backend, case, window, Path(directory), log,
-                                                        faults, seed_highlights=args.seed_highlights), log)
+                                                        faults, seed_highlights=args.seed_highlights,
+                                                        by_cpu=args.cpu_reference), log)
                                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                                     if isinstance(error, matrix.MachineBusy):
                                         raise
