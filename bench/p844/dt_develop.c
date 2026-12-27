@@ -81,7 +81,11 @@ static gboolean change_one(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
       break;
     }
   }
-  if(!piece || (!piece->enabled && strcmp(op, "shadhi")))
+  const char *probe = g_getenv("P859_CPU_MODULE");
+  const gboolean spatial_probe = probe && !strcmp(probe, op)
+      && (!strcmp(op, "colorequal") || !strcmp(op, "atrous")
+          || !strcmp(op, "bilat") || !strcmp(op, "hazeremoval"));
+  if(!piece || (!piece->enabled && strcmp(op, "shadhi") && !spatial_probe))
   {
     fprintf(stderr, "P844 no eligible pipe item for %s at history cursor %d\n", op, dev->history_end);
     return FALSE;
@@ -256,6 +260,65 @@ static int compare_perceptual(const char *left, const char *right, const char *c
   return rejected && linear_pixels ? 22 : 0;
 }
 
+/* Stream the already-rendered float TIFFs, retaining a row per engine. */
+static int compare_perceptual_tiff(const char *left, const char *right, uint32_t width, uint32_t height)
+{
+  if(!width || !height) return 21;
+  TIFF *files[] = {TIFFOpen(left, "r"), TIFFOpen(right, "r")};
+  float *rows[2] = {NULL, NULL};
+  double maximum = 0.0, squared = 0.0;
+  uint64_t rejected = 0;
+  int status = 21;
+  for(int i = 0; i < 2; ++i)
+  {
+    uint32_t w, h;
+    uint16_t bits, format, channels, planar, photometric;
+    if(!files[i] || !TIFFGetField(files[i], TIFFTAG_IMAGEWIDTH, &w)
+       || !TIFFGetField(files[i], TIFFTAG_IMAGELENGTH, &h) || w != width || h != height
+       || !TIFFGetFieldDefaulted(files[i], TIFFTAG_BITSPERSAMPLE, &bits) || bits != 32
+       || !TIFFGetFieldDefaulted(files[i], TIFFTAG_SAMPLEFORMAT, &format) || format != SAMPLEFORMAT_IEEEFP
+       || !TIFFGetFieldDefaulted(files[i], TIFFTAG_SAMPLESPERPIXEL, &channels) || channels != 3
+       || !TIFFGetFieldDefaulted(files[i], TIFFTAG_PLANARCONFIG, &planar) || planar != PLANARCONFIG_CONTIG
+       || !TIFFGetField(files[i], TIFFTAG_PHOTOMETRIC, &photometric) || photometric != PHOTOMETRIC_RGB
+       || TIFFScanlineSize(files[i]) != (tmsize_t)width * 3 * sizeof(float))
+      goto done;
+    rows[i] = g_new(float, (size_t)width * 3);
+  }
+  for(uint32_t y = 0; y < height; ++y)
+  {
+    if(TIFFReadScanline(files[0], rows[0], y, 0) < 0
+       || TIFFReadScanline(files[1], rows[1], y, 0) < 0) goto done;
+    int invalid = 0;
+#ifdef P859_PARALLEL_COMPARE
+    #pragma omp parallel for reduction(max:maximum) reduction(+:squared,rejected) reduction(|:invalid)
+#endif
+    for(uint32_t x = 0; x < width; ++x)
+    {
+      const size_t k = (size_t)x * 3;
+      for(int c = 0; c < 3; ++c)
+        if(!isfinite(rows[0][k+c]) || !isfinite(rows[1][k+c])) invalid = 1;
+      const cmsCIELab a = rec2020_lab(rows[0] + k);
+      const cmsCIELab b = rec2020_lab(rows[1] + k);
+      const double distance = cmsCIE2000DeltaE(&a, &b, 1.0, 1.0, 1.0);
+      if(!isfinite(distance)) invalid = 1;
+      maximum = MAX(maximum, distance);
+      squared += distance * distance;
+      rejected += distance >= 0.5;
+    }
+    if(invalid) goto done;
+  }
+  printf("P873_TIFF_DE2000\t%.9g\t%.9g\t%" G_GUINT64_FORMAT "\n",
+         maximum, sqrt(squared / ((double)width * height)), rejected);
+  status = rejected ? 22 : 0;
+done:
+  for(int i = 0; i < 2; ++i)
+  {
+    g_free(rows[i]);
+    if(files[i]) TIFFClose(files[i]);
+  }
+  return status;
+}
+
 #ifdef _WIN32
 static LONG CALLBACK report_access_violation(EXCEPTION_POINTERS *exception)
 {
@@ -279,6 +342,9 @@ int main(int argc, char **argv)
 {
   if((argc == 5 || argc == 6) && !strcmp(argv[1], "--compare-perceptual"))
     return compare_perceptual(argv[2], argv[3], argv[4], argc == 6 ? g_ascii_strtoull(argv[5], NULL, 10) : 0);
+  if(argc == 6 && !strcmp(argv[1], "--compare-perceptual-tiff"))
+    return compare_perceptual_tiff(argv[2], argv[3], g_ascii_strtoull(argv[4], NULL, 10),
+                                   g_ascii_strtoull(argv[5], NULL, 10));
   if(argc != 10)
   {
     fprintf(stderr, "usage: p844-dt-develop RAW DATADIR MODULEDIR CONFIG CACHE FOLDER cpu|gpu METRIC MODE\n");

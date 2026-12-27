@@ -91,6 +91,45 @@ fn baseline(
     Ok(history)
 }
 
+/// Create one shared XMP for the darktable CLI and the native export replay.
+fn masked_export_history(history: &mut History, mask: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use lx_history::{BlendParams, StoredForm};
+    let base = Instance::base("exposure");
+    let defaults = history.defaults(&base)?;
+    let mut blend = BlendParams::from_bytes(&defaults.blend)?;
+    blend.mask_mode = BlendParams::UNIFORM;
+    blend.opacity = 100.0;
+    let forms = match mask {
+        "radial" => {
+            blend.mask_mode |= BlendParams::DRAWN;
+            blend.form_id = 2;
+            let circle = StoredForm {
+                id: 1, kind: 1, name: "Radial exposure".into(), version: 6, point_count: 1,
+                points: [0.48_f32, 0.51, 0.23, 0.08].into_iter().flat_map(f32::to_le_bytes).collect(),
+                source: [0; 8],
+            };
+            let group = StoredForm {
+                id: 2, kind: 4, name: "Exposure mask".into(), version: 6, point_count: 1,
+                // Child id, parent id, USE | SHOW, and unit opacity.
+                points: [1_u32, 2, 3, 1.0_f32.to_bits()].into_iter().flat_map(u32::to_le_bytes).collect(),
+                source: [0; 8],
+            };
+            vec![circle, group]
+        }
+        "luminosity" => {
+            blend.mask_mode |= BlendParams::PARAMETRIC;
+            blend.space = 4; // Scene-referred RGB.
+            blend.channel_flags = 1; // Input gray.
+            blend.ranges[0] = [0.12, 0.24, 0.65, 0.85];
+            Vec::new()
+        }
+        _ => return Err("expected radial or luminosity exposure mask".into()),
+    };
+    let local = history.add_masked_instance("exposure", format!("{mask} exposure"), None, &blend, &forms)?;
+    history.set_instance_param(&local, "exposure", 0.75)?;
+    Ok(())
+}
+
 fn crop_rgba(image: &ImageF32, rect: [u32; 4]) -> Result<ImageF32, String> {
     let [x, y, width, height] = rect;
     if image.channels != 4 || x + width > image.w || y + height > image.h {
@@ -194,6 +233,7 @@ fn compare_tiff(a: &Path, b: &Path, w: u32, h: u32) -> Result<(), Box<dyn std::e
     };
     let (left, right) = (decode(a)?, decode(b)?);
     let mut max_abs = 0.0_f64;
+    let mut squared = 0.0_f64;
     let mut bad = 0;
     for (&a, &b) in left.iter().zip(&right) {
         if !a.is_finite() || !b.is_finite() {
@@ -201,11 +241,13 @@ fn compare_tiff(a: &Path, b: &Path, w: u32, h: u32) -> Result<(), Box<dyn std::e
         }
         let diff = (f64::from(a) - f64::from(b)).abs();
         max_abs = max_abs.max(diff);
+        squared += diff * diff;
         bad += usize::from(diff > 1e-5);
     }
     println!(
-        "P844_RGB pixels={} over_1e-5={bad} max_abs={max_abs:e}",
-        left.len() / 3
+        "P844_RGB pixels={} over_1e-5={bad} max_abs={max_abs:e} rms={:e}",
+        left.len() / 3,
+        (squared / left.len() as f64).sqrt()
     );
     if bad != 0 {
         return Err("TIFF linear RGB parity failed".into());
@@ -284,8 +326,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err(format!("unknown metric {metric}").into()),
     };
     let mut history = if mode == "plan" {
-        let history = baseline(&source, metric)?;
-        fs::write(dir.join("base.xmp"), write_export_xmp(&history))?;
+        let mut history = baseline(&source, metric)?;
+        let masked = metric == "export-file" && env::var_os("P873_EXPOSURE_MASK").is_some();
+        if masked {
+            let mask = env::var("P873_EXPOSURE_MASK")?;
+            masked_export_history(&mut history, &mask)?;
+        }
+        let mut xmp = write_export_xmp(&history);
+        if masked {
+            // The benchmark uses a duplicate Exposure. The standard export
+            // writer emits the built-in order version without the instance list.
+            xmp = xmp.replacen("darktable:xmp_version=", &format!(
+                "darktable:iop_order_list=\"{}\" darktable:xmp_version=",
+                history.order().to_text(),
+            ), 1);
+        }
+        fs::write(dir.join("base.xmp"), xmp)?;
         history
     } else {
         let xmp = fs::read_to_string(dir.join("base.xmp"))?;

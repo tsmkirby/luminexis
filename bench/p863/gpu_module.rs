@@ -6,8 +6,173 @@ mod fixture;
 use lx_pipe::gpu::{GpuPipe, Stage};
 use std::{env, fs};
 
+fn floats(samples: &[u8]) -> Vec<f32> {
+    samples.chunks_exact(4).map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect()
+}
+
+fn report_proof(op: &str, output: &[f32], reference: &[u8], channels: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if output.len().checked_mul(4) != Some(reference.len()) {
+        return Err("GPU output does not match captured shape".into());
+    }
+    let (unequal, maximum, rms) = if matches!(op, "atrous" | "bilat") {
+        fixture::compare_lab(output, reference)?
+    } else {
+        fixture::compare(output, reference, channels)?
+    };
+    println!("P873_GPU_PROOF\t{op}\t{unequal}\t{maximum:.9e}\t{rms:.9e}");
+    if maximum > 1e-5 && let Some(path) = env::var_os("P873_NATIVE_OUTPUT") {
+        write_float_output(path, output)?;
+    }
+    Ok(())
+}
+
+fn write_float_output(path: impl AsRef<std::path::Path>, output: &[f32]) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    let mut file = BufWriter::new(fs::File::create(path)?);
+    for value in output {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    file.flush()
+}
+
+fn proof(op: &str, capture: &[u8], path: &str, timed: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (header, channels) = match op {
+        "colorequal" => (168, 4),
+        "atrous" => (288, 4),
+        "bilat" => (60, 4),
+        "hazeremoval" => (56, 4),
+        "highlights" => (232, 1),
+        "colorout" => (24, 4),
+        "finalscale" => (44, 4),
+        _ => return Err("no P8-73 GPU proof dispatch for this module".into()),
+    };
+    if capture.len() < header {
+        return Err("truncated GPU proof capture".into());
+    }
+    let word = |offset: usize| u32::from_le_bytes(capture[offset..offset + 4].try_into().unwrap());
+    let f = |offset: usize| f32::from_bits(word(offset));
+    let [w, h, iw, ih] = [word(0), word(4), word(16), word(20)];
+    let boundary = header + iw as usize * ih as usize * channels * 4;
+    let out_bytes = w as usize * h as usize * channels * 4;
+    if boundary + out_bytes != capture.len() || w == 0 || h == 0
+        || (matches!(op, "colorequal" | "atrous" | "bilat" | "hazeremoval" | "colorout") && [w, h] != [iw, ih])
+    {
+        return Err("invalid GPU proof geometry".into());
+    }
+    let input = floats(&capture[header..boundary]);
+    let scale = f(12);
+    let mut pipe = GpuPipe::new()?;
+    println!("P863_ADAPTER\t{}", pipe.adapter_line());
+    if timed && !matches!(op, "colorequal" | "bilat" | "colorout" | "finalscale") {
+        return Err("no matched resident timing dispatch for this module".into());
+    }
+    let mut elapsed = None;
+    let output = match op {
+        "colorequal" if timed => {
+            pipe.upload_rgba(&input, w, h)?;
+            pipe.set_colorequal(&fixture::colorequal(&capture[40..header]),
+                               &lx_op_colorequal::WORK_REC2020, scale / f(32));
+            let (time, output) = pipe.bench_resident_point_stage(Stage::ColorEqual, 1)?;
+            elapsed = Some(time);
+            output
+        }
+        "colorequal" => pipe.eval_colorequal(
+            &input, w, h, &fixture::colorequal(&capture[40..header]),
+            &lx_op_colorequal::WORK_REC2020, scale / f(32),
+        )?,
+        "atrous" => {
+            if word(36) != 6 {
+                return Err("unsupported committed atrous octave cap".into());
+            }
+            let params = lx_op_atrous::Params::from_history(2, &capture[40..header])
+                .ok_or("invalid atrous parameters")?;
+            pipe.eval_atrous(&input, &params, lx_op_atrous::Frame {
+                width: w as usize, height: h as usize, full_width: word(24) as usize,
+                full_height: word(28) as usize, scale, input_scale: f(32),
+            })?
+        }
+        "bilat" => {
+            use lx_op_bilat::{Mode, Params};
+            if word(40) != 1 {
+                return Err("expected local Laplacian mode".into());
+            }
+            let params = Params {
+                mode: Mode::LocalLaplacian, sigma_r: f(44), sigma_s: f(48),
+                detail: f(52), midtone: f(56),
+            };
+            let (time, output) = pipe.bench_resident_clarity(&input, [w, h], &params, f(32), scale)?;
+            elapsed = Some(time);
+            output
+        }
+        "hazeremoval" => {
+            let params = lx_op_hazeremoval::Params::from_history(3, &capture[40..header])
+                .ok_or("invalid haze removal parameters")?;
+            pipe.eval_hazeremoval(&input, w, h, params, scale, f(32))?
+        }
+        "highlights" => {
+            use lx_op_highlights::{Ctx, Data, Params, Roi, mode};
+            let params = Params::from_bytes(&capture[24..72]).ok_or("invalid highlights parameters")?;
+            if params.mode != mode::OPPOSED || word(228) != 0 || scale != 1.0 {
+                return Err("expected a scale-one cold Opposed capture".into());
+            }
+            let double = |offset| f64::from_le_bytes(capture[offset..offset + 8].try_into().unwrap());
+            let mut ctx = Ctx::mosaic(word(8));
+            ctx.xtrans = std::array::from_fn(|i| capture[192+6*i..198+6*i].try_into().unwrap());
+            ctx.temperature_coeffs = std::array::from_fn(|i| f(88 + 4*i));
+            ctx.processed_maximum = std::array::from_fn(|i| f(104 + 4*i));
+            ctx.temperature_enabled = word(120) != 0;
+            ctx.late_correction = word(124) != 0;
+            ctx.d65 = std::array::from_fn(|i| double(128 + 8*i));
+            ctx.as_shot = std::array::from_fn(|i| double(160 + 8*i));
+            let coord = |offset| i64::from(word(offset) as i32);
+            pipe.eval_highlights(&input, &Data { params }, &ctx,
+                &Roi::new(coord(72), coord(76), iw.into(), ih.into()),
+                &Roi::new(coord(80), coord(84), w.into(), h.into()),
+            )?
+        }
+        "finalscale" => {
+            use lx_op_finalscale::Roi;
+            if scale != 0.5 || f(40) != 1.0 || (24..40).step_by(4).any(|offset| word(offset) != 0) {
+                return Err("expected zero-origin half-size export of a scale-one image".into());
+            }
+            let input_roi = Roi::new(0, 0, iw as i32, ih as i32, f(40));
+            let output_roi = Roi::new(0, 0, w as i32, h as i32, scale);
+            let (time, output) = pipe.bench_resident_finalscale(&input, input_roi, output_roi)?;
+            elapsed = Some(time);
+            output
+        }
+        "colorout" => {
+            let (time, output) = pipe.bench_resident_colorout(&input, [w, h])?;
+            elapsed = Some(time);
+            output
+        }
+        _ => unreachable!(),
+    };
+    if timed {
+        write_float_output(path, &output)?;
+        println!("P873_NATIVE_TIMED\t{}", elapsed.ok_or("missing resident timing")?.as_nanos());
+        Ok(())
+    } else {
+        report_proof(op, &output, &fs::read(path)?, channels)
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if lx_par::threads() != 32 {
+        return Err("expected 32 native workers".into());
+    }
+    if let [mode, op, path, reference] = args.as_slice() {
+        if mode == "prove" {
+            return proof(op, &fs::read(path)?, reference, false);
+        }
+        if mode == "compare-rgba" {
+            return report_proof(op, &floats(&fs::read(path)?), &fs::read(reference)?, 4);
+        }
+        if mode == "time-resident" {
+            return proof(op, &fs::read(path)?, reference, true);
+        }
+    }
     let [op, path, count] = args.as_slice() else {
         return Err("usage: p863-gpu-module MODULE CAPTURE REPEATS".into());
     };

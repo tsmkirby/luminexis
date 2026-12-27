@@ -220,14 +220,26 @@ GPU before the picture is read back, except after Texture, Clarity, Dehaze, Defr
 CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU resize. Shadows & Highlights, Texture, Clarity and Dehaze now run
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
+**Modules alone, equal work** ([P8-73](tasks/P8-73-result.md)): the module function against darktable 5.6.2's own library, same input, size and settings, seven
+alternating pairs, 32 threads, median ms, LUMINEXIS / darktable. The CPU pictures are identical or within 1e-5, the GPU pictures within 0.001 ΔE.
+
+| Module | CPU, Fit (D750 / D850 / X-T5) | CPU, D750 full size | GPU, D750 |
+|---|---|---:|---:|
+| Mixer | 21 / 96, 19 / 98, 21 / 99 | 971 / 1,688 | Fit 9.5 / 22.2 |
+| Clarity | 6 / 31, 5 / 30, 6 / 31 | 78 / 234 | Fit 0.9 / 6.9 |
+| Dehaze | 20 / 25, 24 / 23, 23 / 22 (level) | no proof of equal work | not timed |
+| **Texture** | **70 / 20, 58 / 16, 58 / 16 (behind)** | **2,560 / 510 (behind)** | not timed |
+| Output profile | – | – | full size 1.2 / 1.6 |
+| Final resize to 50 % | – | – | 1.7 / 2.1 (level) |
+
 **Open gaps, being worked on before any new module:**
-- GPU modules alone: nine rows measured, Exposure is 0.01 ms behind. Highlights, demosaic, output profile and most full-size rows have no equal-work comparison yet. The CPU modules outside the default pipeline are not measured alone.
+- **Texture on the CPU is 3.5 to 5 times slower than darktable's** when it computes all four channels, as in CPU exports. CPU drags use a lightness-only version that has not been compared. Next (P8-74).
+- Modules alone: Exposure on the GPU is 0.01 ms behind. No equal-work GPU timing yet for Texture, Dehaze, highlights and demosaic, and none for Dehaze at full size on the CPU. Masked exports give the same picture on the CPU, but are not timed yet. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, also without a mask.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - **Drags on the CPU.** D850: a Mixer edit takes 148 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 805 at 100 %, because Texture must be computed for the whole photo before Clarity.
 - Clarity at 100 % on the GPU takes 177 ms per step on the D850. Masks with refinement, AI, paths or local sharpening still render the whole photo at 100 %. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags, other programs included.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
-- Masked exports run on the GPU (P8-27, P8-37), but are not timed against darktable.
 
 **Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.
 They contain no lower-quality previews. The darktable application does use them:
@@ -241,7 +253,7 @@ So a zoom can feel instant in darktable before it is finished. We compare finish
 
 ## Open items
 
-- **Speed:** every ported module is now at least as fast as darktable's best. The highlights "opposed" time is
+- **Speed:** every ported module measured so far is at least as fast as darktable's best, except Texture on the CPU (see Open gaps). The highlights "opposed" time is
   measured on a real decoded mosaic (`examples/gpu_bench_p474.rs`), because the main GPU benchmark does not yet feed
   raw mosaics.
 - **Soft proofing:** exact on the CPU, plus an interactive GPU preview (1.2-1.8 ms at Fit, about 16 ms at full

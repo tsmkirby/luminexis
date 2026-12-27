@@ -1368,7 +1368,8 @@ impl GpuPipe {
         repeats: usize,
     ) -> Result<(Duration, Vec<f32>), GpuError> {
         if !(1..=4000).contains(&repeats)
-            || !matches!(stage, Stage::Exposure | Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb | Stage::Sigmoid)
+            || !matches!(stage, Stage::Exposure | Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb | Stage::Sigmoid | Stage::ColorEqual)
+            || (stage == Stage::ColorEqual && repeats != 1)
         {
             return Err(GpuError::Message("invalid resident point-stage request".into()));
         }
@@ -1382,13 +1383,16 @@ impl GpuPipe {
             self.alloc_tail()?;
             self.ensure_bound()?;
         }
+        if stage == Stage::ColorEqual {
+            self.alloc_ce()?;
+        }
         self.write_params(&[stage]);
         let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no fixture image".into()))?;
         let source = images.source.as_ref().ok_or_else(|| GpuError::Message("no fixture input".into()))?;
         let mut warmup = self.core.device.create_command_encoder(&Default::default());
         let seed = match stage {
             Stage::Sigmoid => images.base.as_ref(),
-            Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb => Some(&images.exposure),
+            Stage::ColorIn | Stage::ChannelMixerRgb | Stage::ColorBalanceRgb | Stage::ColorEqual => Some(&images.exposure),
             _ => None,
         };
         if let Some(seed) = seed {
@@ -1397,6 +1401,14 @@ impl GpuPipe {
         self.encode(&mut warmup, stage, None, None);
         self.core.queue.submit([warmup.finish()]);
         self.core.wait();
+        if stage == Stage::ColorEqual {
+            // The production Mixer is in-place. Restore the original resident
+            // fixture before the single timed call, outside the measured span.
+            let mut restore = self.core.device.create_command_encoder(&Default::default());
+            restore.copy_buffer_to_buffer(source, 0, &images.exposure, 0, images.f32_bytes);
+            self.core.queue.submit([restore.finish()]);
+            self.core.wait();
+        }
 
         let start = std::time::Instant::now();
         let mut encoder = self.core.device.create_command_encoder(&Default::default());
@@ -1416,9 +1428,92 @@ impl GpuPipe {
             Stage::ChannelMixerRgb => self.read_optional(|images| images.channelmix.as_ref(), "mixer"),
             Stage::ColorBalanceRgb => self.read_optional(|images| images.ping.as_ref(), "balance"),
             Stage::Sigmoid => self.read_sigmoid(),
+            Stage::ColorEqual => self.read_colorequal(),
             _ => unreachable!(),
         }?;
         Ok((elapsed, output))
+    }
+
+    /// Replay the float Rec.2020 export boundary with a resident Lab fixture.
+    #[doc(hidden)]
+    pub fn bench_resident_colorout(
+        &mut self, input: &[f32], extent: [u32; 2],
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let [w, h] = extent;
+        self.bench_resident_rgba(input, extent, extent, |pipe, src| {
+            let dst = pipe.pooled("Color Output benchmark result", u64::from(w) * u64::from(h) * 16);
+            pipe.native_lab_convert(src, &dst, [w, h, w], true, true);
+            Ok(dst)
+        })
+    }
+
+    /// Submit one Local Laplacian call from a prepared Lab fixture.
+    #[doc(hidden)]
+    pub fn bench_resident_clarity(
+        &mut self, input: &[f32], extent: [u32; 2], params: &lx_op_bilat::Params,
+        iscale: f32, scale: f32,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let [w, h] = extent;
+        self.bench_resident_rgba(input, extent, extent, |pipe, src| {
+            if iscale == 1.0 && scale < 1.0 {
+                pipe.local_contrast_preview(src, [w, h, w], params, scale)
+            } else {
+                pipe.local_contrast_buffer(src, [w, h, w], params, iscale, scale)
+            }
+        })
+    }
+
+    /// Replay the standalone Lanczos export resampler on resident pixels.
+    #[doc(hidden)]
+    pub fn bench_resident_finalscale(
+        &mut self, input: &[f32], src: lx_op_finalscale::Roi, dst: lx_op_finalscale::Roi,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let extent_in = [src.width.max(0) as u32, src.height.max(0) as u32];
+        let extent_out = [dst.width.max(0) as u32, dst.height.max(0) as u32];
+        self.bench_resident_rgba(input, extent_in, extent_out, |pipe, pixels| {
+            pipe.finalscale_buffer(pixels, src, dst, lx_op_finalscale::Interpolator::FRESH_CONFIG, 4, extent_in[0])
+        })
+    }
+
+    fn bench_resident_rgba(
+        &mut self, input: &[f32], extent: [u32; 2], output: [u32; 2],
+        mut dispatch: impl FnMut(&mut Self, &wgpu::Buffer) -> Result<wgpu::Buffer, GpuError>,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let size = rgba_bytes(input, extent[0], extent[1])?;
+        let output_bytes = u64::from(output[0]) * u64::from(output[1]) * 16;
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if size == 0 || output_bytes == 0 || size.max(output_bytes) > limit {
+            return Err(GpuError::Message("resident RGBA benchmark exceeds device bounds".into()));
+        }
+        let src = self.pooled("resident RGBA benchmark input", size);
+        self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
+        self.core.queue.submit([]);
+        self.core.wait();
+        // Measure through a single final wait without diagnostic query copies.
+        let timestamps = self.timestamps.take();
+        let native_running = std::mem::replace(&mut self.native_running, true);
+        let result = (|| {
+            let warm = dispatch(self, &src)?;
+            self.core.wait();
+            if warm != src {
+                let bytes = warm.size();
+                self.pool.recycle(warm, bytes, IMAGE);
+            }
+            let clock = std::time::Instant::now();
+            let dst = dispatch(self, &src)?;
+            self.core.wait();
+            let elapsed = clock.elapsed();
+            let output = read_bytes(&self.core, &dst, output_bytes).map(|bytes| f32_from_bytes(&bytes));
+            if dst != src {
+                let bytes = dst.size();
+                self.pool.recycle(dst, bytes, IMAGE);
+            }
+            output.map(|output| (elapsed, output))
+        })();
+        self.native_running = native_running;
+        self.timestamps = timestamps;
+        self.pool.recycle(src, size, IMAGE);
+        result
     }
 
     pub fn eval_display(&mut self, rgba: &[f32], width: u32, height: u32) -> Result<Vec<u8>, GpuError> {

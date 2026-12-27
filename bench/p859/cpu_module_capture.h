@@ -33,6 +33,11 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   const gboolean balance = !strcmp(operation, "colorbalancergb");
   const gboolean highlights = !strcmp(operation, "highlights");
   const gboolean finalscale = !strcmp(operation, "finalscale");
+  const gboolean equalizer = !strcmp(operation, "colorequal");
+  const gboolean texture = !strcmp(operation, "atrous");
+  const gboolean clarity = !strcmp(operation, "bilat");
+  const gboolean haze = !strcmp(operation, "hazeremoval");
+  const size_t spatial_size = equalizer ? 128 : texture ? 248 : clarity ? 20 : haze ? 16 : 0;
   const unsigned lanes = (rawprepare || highlights || !strcmp(operation, "temperature")) ? 1 : 4;
   if(piece->dsc_in.datatype != (rawprepare ? TYPE_UINT16 : TYPE_FLOAT)
      || piece->dsc_in.channels != lanes
@@ -48,6 +53,27 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   }
   const void *sigmoid_params = NULL;
   const void *point_params = NULL;
+  const void *spatial_params = NULL;
+  if(spatial_size)
+  {
+    const dt_dev_history_item_t *item = dt_dev_get_history_item(module->dev, module->op);
+    const dt_iop_order_iccprofile_info_t *work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
+    if(!item || !item->enabled || module->params_size != spatial_size
+       || (texture || clarity ? colorspace != IOP_CS_LAB
+                              : colorspace != IOP_CS_RGB || !work || work->type != DT_COLORSPACE_LIN_REC2020))
+    {
+      fprintf(stderr, "P859 %s unsupported active parameters or input profile\n", operation);
+      return;
+    }
+    // Bilat copies the checked history struct directly. Haze has no commit transform.
+    spatial_params = clarity || haze ? piece->data : item->params;
+    int mode;
+    if(clarity)
+    {
+      memcpy(&mode, spatial_params, sizeof(mode));
+      if(mode != 1) return;
+    }
+  }
   if(mixer || balance)
   {
     const dt_dev_history_item_t *item = dt_dev_get_history_item(module->dev, module->op);
@@ -199,6 +225,10 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   uint32_t header[] = { out->width, out->height, filters, 0, in->width, in->height };
   memcpy(header + 3, &out->scale, sizeof(out->scale));
   int32_t origins[] = {in->x, in->y, out->x, out->y};
+  const int32_t spatial_extent[] = {piece->buf_in.width, piece->buf_in.height};
+  const float spatial_scale = haze ? piece->pipe->iscale : piece->iscale;
+  int32_t texture_octaves = 0;
+  if(texture) memcpy(&texture_octaves, piece->data, sizeof(texture_octaves));
   FILE *file = g_fopen(fixture, "wb");
   if(file)
   {
@@ -229,6 +259,10 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
                          && fwrite(chroma.as_shot, sizeof(chroma.as_shot), 1, file) == 1
                          && fwrite(piece->xtrans, 36, 1, file) == 1
                          && fwrite(&reuse, sizeof(reuse), 1, file) == 1
+                       : spatial_size ? fwrite(spatial_extent, sizeof(spatial_extent), 1, file) == 1
+                         && fwrite(&spatial_scale, sizeof(spatial_scale), 1, file) == 1
+                         && fwrite(&texture_octaves, sizeof(texture_octaves), 1, file) == 1
+                         && fwrite(spatial_params, spatial_size, 1, file) == 1
                        : colorout ? TRUE
                        : fwrite(coefficients, sizeof(coefficients), 1, file) == 1
                          && fwrite(piece->xtrans, 36, 1, file) == 1)

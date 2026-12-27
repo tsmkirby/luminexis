@@ -56,6 +56,18 @@ static void p863_gpu_capture(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *pi
   if(!actual || dt_opencl_copy_image_to_host(device, actual, dst,
                                               out->width, out->height, output_bpp) != CL_SUCCESS)
     goto release;
+  const char *proof_path = g_getenv("P873_GPU_OUTPUT");
+  if(proof_path)
+  {
+    // P8-73 compares the two device outputs directly, outside either clock.
+    if(!g_file_set_contents(proof_path, (const char *)actual, pixels * output_bpp, NULL))
+      goto release;
+    if(g_getenv("P873_GPU_TIMING"))
+      printf("P873_OPENCL_TIMED\t%s\t%" G_GINT64_FORMAT "\n", module->op, ns);
+    printf("P873_OPENCL_OUTPUT\t%s\n", module->op);
+    step = NULL;
+    goto release;
+  }
   double max_error = 0.0;
   guint64 over = 0;
   const dt_iop_order_iccprofile_info_t *work = strcmp(module->op, "colorin") ? NULL :

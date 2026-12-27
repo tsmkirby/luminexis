@@ -116,6 +116,23 @@ fn time_twice(output: &mut [f32], run: impl Fn(&mut [f32])) -> u128 {
     start.elapsed().as_nanos()
 }
 
+pub(crate) fn colorequal(bytes: &[u8]) -> lx_op_colorequal::Params {
+    let f = |index| f32::from_bits(word(bytes, 4 * index));
+    lx_op_colorequal::Params {
+        threshold: f(0),
+        smoothing_hue: f(1),
+        contrast: f(2),
+        white_level: f(3),
+        chroma_size: f(4),
+        param_size: f(5),
+        use_filter: word(bytes, 24) as i32,
+        saturation: std::array::from_fn(|i| f(7 + i)),
+        hue: std::array::from_fn(|i| f(15 + i)),
+        brightness: std::array::from_fn(|i| f(23 + i)),
+        hue_shift: f(31),
+    }
+}
+
 fn run_strips(input: &[f32], output: &mut [f32], stage: &(impl Fn(&[f32], &mut [f32]) + Sync)) {
     // Stock Fit dispatches the point stages in 1,024-pixel strips.
     const LANES: usize = 1024 * 4;
@@ -127,12 +144,14 @@ fn run_strips(input: &[f32], output: &mut [f32], stage: &(impl Fn(&[f32], &mut [
     });
 }
 
-fn compare(
+pub(crate) fn compare(
     output: &[f32],
     darktable: &[u8],
     lanes: usize,
-) -> Result<(usize, f64), Box<dyn std::error::Error>> {
+) -> Result<(usize, f64, f64), Box<dyn std::error::Error>> {
     let mut max_error = 0.0_f64;
+    let mut squared_error = 0.0;
+    let mut count = 0;
     let mut unequal = 0;
     for (i, (&native, reference)) in output.iter().zip(darktable.chunks_exact(4)).enumerate() {
         if lanes == 4 && i % 4 == 3 {
@@ -142,13 +161,29 @@ fn compare(
         if !native.is_finite() || !reference.is_finite() {
             return Err("nonfinite RAW module output".into());
         }
-        max_error = max_error.max((f64::from(native) - f64::from(reference)).abs());
+        let error = f64::from(native) - f64::from(reference);
+        max_error = max_error.max(error.abs());
+        squared_error += error * error;
+        count += 1;
         unequal += usize::from(native.to_bits() != reference.to_bits());
     }
-    if max_error > 1e-5 {
-        return Err(format!("RAW module output differs, max linear error {max_error:.9e}").into());
-    }
-    Ok((unequal, max_error))
+    Ok((unequal, max_error, (squared_error / f64::from(count)).sqrt()))
+}
+
+pub(crate) fn compare_lab(
+    output: &[f32],
+    reference: &[u8],
+) -> Result<(usize, f64, f64), Box<dyn std::error::Error>> {
+    let work = &lx_op_filmicrgb::color::LIN_REC2020;
+    let columns = std::array::from_fn(|c| std::array::from_fn(|r| work.matrix_out[r][c]));
+    let mut native_rgb = vec![0.0; output.len()];
+    let reference = reference.chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
+    let mut reference_rgb = vec![0.0; reference.len()];
+    lx_op_colorout::lab_to_linear(&columns, output, &mut native_rgb);
+    lx_op_colorout::lab_to_linear(&columns, &reference, &mut reference_rgb);
+    let reference_bytes: Vec<_> = reference_rgb.into_iter().flat_map(f32::to_le_bytes).collect();
+    compare(&native_rgb, &reference_bytes, 4)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -167,6 +202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scale = word(12);
     let in_width = word(16) as usize;
     let in_height = word(20) as usize;
+    let spatial = matches!(operation.to_str(), Some("colorequal" | "atrous" | "bilat" | "hazeremoval"));
     let lanes = if operation == "rawprepare" || operation == "temperature" || operation == "highlights" {
         1
     } else {
@@ -191,6 +227,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("colorbalancergb") => (156, 4),
         Some("highlights") => (232, 4),
         Some("finalscale") => (44, 4),
+        Some("colorequal") => (168, 4),
+        Some("atrous") => (288, 4),
+        Some("bilat") => (60, 4),
+        Some("hazeremoval") => (56, 4),
         _ => return Err("unknown CPU benchmark module".into()),
     };
     let payload = header_size + input_samples * bytes_per_input;
@@ -271,7 +311,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .chunks_exact(4)
             .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
             .collect::<Vec<_>>();
-        if operation == "highlights" {
+        if spatial {
+            let input_scale = f(8);
+            let roi_scale = f32::from_bits(scale);
+            let params = &capture[40..header_size];
+            if operation == "colorequal" {
+                use lx_op_colorequal as ce;
+                let profile = Some(&ce::WORK_REC2020);
+                let data = ce::commit_single_thread_reference(&colorequal(params), profile);
+                let mut work = ce::Work::default();
+                let mut run = || {
+                    assert!(ce::process_in(&data, profile, &input, &mut output,
+                                           width as i32, height as i32, roi_scale / input_scale,
+                                           false, &mut work));
+                };
+                run();
+                let start = Instant::now();
+                run();
+                ns = start.elapsed().as_nanos();
+            } else if operation == "atrous" {
+                use lx_op_atrous::{Frame, Params, process};
+                let params = Params::from_history(2, params).ok_or("invalid atrous parameters")?;
+                let frame = Frame {
+                    width, height, full_width: word(24) as usize, full_height: word(28) as usize,
+                    scale: roi_scale, input_scale,
+                };
+                // The shipped commit derives its octave cap from the full pipe.
+                // This replay supports the full-size cap of six bands.
+                if word(36) != 6 {
+                    return Err("unsupported committed atrous octave cap".into());
+                }
+                ns = time_twice(&mut output, |output| process(&input, output, &params, frame));
+            } else if operation == "bilat" {
+                use lx_op_bilat::{Mode, Params, process};
+                let params = Params {
+                    mode: Mode::LocalLaplacian, sigma_r: f(20), sigma_s: f(24),
+                    detail: f(28), midtone: f(32),
+                };
+                if word(40) != 1 {
+                    return Err("expected committed local Laplacian mode".into());
+                }
+                ns = time_twice(&mut output, |output| {
+                    process(&input, output, width, height, &params, input_scale, roi_scale);
+                });
+            } else {
+                use lx_op_hazeremoval::{Params, process};
+                let params = Params::from_history(3, params).ok_or("invalid haze parameters")?;
+                ns = time_twice(&mut output, |output| {
+                    process(&input, output, width, height, params, roi_scale, input_scale);
+                });
+            }
+        } else if operation == "highlights" {
             use lx_op_highlights::{CLIP_MAGICS, Ctx, Params, Roi, mode, opposed};
             let params = Params::from_bytes(&capture[24..72]).ok_or("invalid highlights parameters")?;
             if params.mode != mode::OPPOSED {
@@ -388,21 +478,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ns = time_twice(&mut output, |output| run_strips(&input, output, &stage));
         }
     }
-    let (unequal, max_error) = if operation == "colorin" {
-        // Color Input emits Lab. Compare in the pipe's linear working RGB.
-        let work = &lx_op_filmicrgb::color::LIN_REC2020;
-        let columns = std::array::from_fn(|c| std::array::from_fn(|r| work.matrix_out[r][c]));
-        let mut native_rgb = vec![0.0; output.len()];
-        let reference = capture[payload..].chunks_exact(4)
-            .map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect::<Vec<_>>();
-        let mut reference_rgb = vec![0.0; reference.len()];
-        lx_op_colorout::lab_to_linear(&columns, &output, &mut native_rgb);
-        lx_op_colorout::lab_to_linear(&columns, &reference, &mut reference_rgb);
-        let reference_bytes: Vec<_> = reference_rgb.into_iter().flat_map(f32::to_le_bytes).collect();
-        compare(&native_rgb, &reference_bytes, lanes)?
+    let (unequal, max_error, rms_error) = if matches!(operation.to_str(), Some("colorin" | "atrous" | "bilat")) {
+        // These modules emit Lab. Compare in the pipe's linear working RGB.
+        compare_lab(&output, &capture[payload..])?
     } else {
         compare(&output, &capture[payload..], lanes)?
     };
+    if spatial {
+        println!("P873_CPU_PROOF\t{width}\t{height}\t{scale:08x}\t{ns}\t{unequal}\t{max_error:.9e}\t{rms_error:.9e}");
+        return Ok(());
+    }
+    if max_error > 1e-5 {
+        return Err(format!("RAW module output differs, max linear error {max_error:.9e}").into());
+    }
     println!(
         "P859_CPU_MODULE_NATIVE\t{width}\t{height}\t{scale:08x}\t{ns}\t{unequal}\t{max_error:.9e}"
     );

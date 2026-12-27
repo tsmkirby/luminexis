@@ -578,6 +578,7 @@ def build_cpu_modules(points_only=False):
     ports = tuple(f"lx-op-{op}" for op in (
         "rawprepare", "temperature", "sigmoid", "exposure", "colorout", "colorin",
         "channelmixerrgb", "colorbalancergb", "highlights", "finalscale", "filmicrgb",
+        "colorequal", "atrous", "bilat", "hazeremoval",
     ))
     build_native_driver(f"p859-{name}", "cpu_module.rs", {port: f"ports/{port}" for port in ports})
 
