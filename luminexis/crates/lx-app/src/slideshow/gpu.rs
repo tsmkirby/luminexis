@@ -100,7 +100,8 @@ impl Compositor {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        use lx_pipe::gpu::allocation::CheckedBuffer as _;
+        let uniform = device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("Slideshow fade parameters"),
             size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,

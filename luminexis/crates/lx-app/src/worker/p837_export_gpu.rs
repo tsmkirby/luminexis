@@ -437,3 +437,78 @@ pub(super) fn delta_e_2000(lab1: [f32; 3], lab2: [f32; 3]) -> f32 {
         + rt * (dcp / sc) * (dhp_term / sh))
         .sqrt() as f32
 }
+
+
+/// Hash the exported samples, excluding the timestamp in the ICC header.
+#[test]
+fn original_presence_export_fingerprint() {
+    let _quiet = crate::heavy_test();
+    if crate::test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE", "native-vulkan").env_remove("LX_GPU");
+    }) { return; }
+    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work");
+    let mut inputs = vec![work.join("corpus/d750.nef")];
+    if std::env::var_os("LX_P875_THREE_CAMERAS").is_some() {
+        inputs.push(work.join("fullcorpus/nikon/Nikon_-_D850_-_14bit_14bit_compressed_(Lossless)_(3x2).NEF"));
+        inputs.push(work.join("fullcorpus/fujifilm/Fujifilm_-_X-T5_-_14bit_14bit_compressed_(3_2).RAF"));
+    }
+    for photo in inputs {
+        let before = lx_library::hash_file(&photo).unwrap();
+        let mut doc = native::Document::open(&photo).unwrap();
+        let mut state = doc.baseline.clone();
+        for id in [ControlId::Texture, ControlId::Clarity, ControlId::Dehaze] {
+            state.set(id, 30.);
+        }
+        let settings = Settings { profile: OutputProfile::Rec2020, ..Default::default() };
+        let image = doc.export_opened(Some(&state), &settings, None).unwrap().0;
+        assert_eq!(doc.gpu_resizes(), 0);
+        assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+        assert!(image.data.iter().all(|x| x.is_finite()));
+        eprintln!("P8-75 original {}x{} {:016x}", image.w, image.h, fnv(&image.data));
+    }
+}
+
+#[test]
+fn resized_presence_matches_host_linear_and_png16() {
+    let _quiet = crate::heavy_test();
+    if crate::test_support::run_isolated_with(|command| {
+        command.env("LX_TEST_RENDER_ENGINE", "native-vulkan")
+            .env_remove("LX_GPU").env_remove("LX_EXPORT_CPU_FINALSCALE");
+    }) { return; }
+    let photo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");
+    let before = lx_library::hash_file(&photo).unwrap();
+    for id in [ControlId::Texture, ControlId::Clarity, ControlId::Dehaze] {
+        let export = |gpu: bool| {
+            let temp = crate::test_support::scratch("presence-png-");
+            let settings = Settings {
+                destination: temp.path().to_owned(),
+                profile: OutputProfile::Rec2020,
+                format: crate::export::Format::Png { sixteen_bit: true },
+                size: crate::export::Size::Percent(50.),
+                ..Default::default()
+            };
+            let mut doc = native::Document::open(&photo).unwrap();
+            let mut state = doc.baseline.clone();
+            state.set(id, 30.);
+            let (image, icc) = doc.export_opened(Some(&state), &settings, None).unwrap();
+            assert_eq!(doc.gpu_resizes(), u64::from(gpu), "{id:?}");
+            assert!(image.data.iter().all(|x| x.is_finite()));
+            let path = crate::export::publish(&image, &icc, &settings, &Default::default(),
+                &photo, 1, &Default::default()).unwrap();
+            let png = image::open(path).unwrap();
+            let rgb = png.as_rgb16().unwrap();
+            assert_eq!(rgb.dimensions(), (image.w, image.h));
+            (image, rgb.as_raw().clone())
+        };
+        let (gpu, a) = export(true);
+        unsafe { std::env::set_var("LX_EXPORT_CPU_FINALSCALE", "1") };
+        let (host, b) = export(false);
+        unsafe { std::env::remove_var("LX_EXPORT_CPU_FINALSCALE") };
+        assert_eq!((gpu.w, gpu.h, gpu.channels), (host.w, host.h, host.channels));
+        let linear = gpu.data.iter().zip(&host.data).map(|(a,b)| (a-b).abs()).fold(0., f32::max);
+        let code = a.iter().zip(&b).map(|(a,b)| a.abs_diff(*b)).max().unwrap();
+        eprintln!("P8-75 {id:?} linear={linear:e} png16={code}");
+        assert!(linear <= 1e-5 && code <= 1);
+    }
+    assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+}

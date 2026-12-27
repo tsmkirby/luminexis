@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Masked exposure instances at the native graph's exposure stage.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 mod grouped;
 pub(super) use grouped::GroupedCoverage;
 
@@ -13,7 +14,6 @@ use crate::masks::{
 use lx_blend::{MaskPlane, Roi, drawn::circle::Circle};
 use lx_blend::{mask_profile::MaskProfile, rgb_mask::RgbMaskSpace};
 use lx_history::{BlendParams, History, Instance};
-use wgpu::util::DeviceExt;
 
 #[derive(Clone, Copy)]
 pub struct MaskedExposure {
@@ -170,7 +170,7 @@ impl GpuPipe {
                             "invalid native exposure mask coverage".into(),
                         ));
                     }
-                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("native exposure layer mask"),
                         contents: bytemuck::cast_slice(plane.weights()),
                         usage: wgpu::BufferUsages::STORAGE,
@@ -181,7 +181,7 @@ impl GpuPipe {
                     image_size,
                     roi,
                 } => {
-                    let coverage = device.create_buffer(&wgpu::BufferDescriptor {
+                    let coverage = device.checked_buffer(&wgpu::BufferDescriptor {
                         label: Some("native exposure circle mask"),
                         size: size as u64,
                         usage: wgpu::BufferUsages::STORAGE,

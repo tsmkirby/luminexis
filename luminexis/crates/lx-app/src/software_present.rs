@@ -5,6 +5,11 @@ use i_slint_core::{graphics::ImageInner, renderer::RendererSealed, window::Windo
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, platform::software_renderer::SoftwareRenderer};
 
 pub fn lost() -> bool {
+    if crate::library_viewport::poll_shared_device().is_ok() {
+        return false;
+    }
+    if loss_latched() { return true; }
+    eprintln!("GPU paint probe ran out of memory, retrying");
     crate::library_viewport::poll_shared_device().is_err()
 }
 

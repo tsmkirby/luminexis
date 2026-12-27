@@ -171,6 +171,9 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
             if let Err(error) = software.present(&ui) {
                 eprintln!("Software presentation failed: {error}");
             }
+            if !lx_app::software_present::loss_latched() {
+                ui.window().with_winit_window(|window| window.request_redraw());
+            }
             return EventResult::PreventDefault;
         }
         if let WindowEvent::DroppedFile(path) = event {

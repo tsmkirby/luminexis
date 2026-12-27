@@ -394,8 +394,11 @@ impl Hybrid {
         self.uploads = 0;
     }
 
-    /// Drop GPU pipes and mark the hybrid path unusable after a lost device.
-    /// CPU Fit caches stay so a replayed job can finish on the CPU.
+    /// The worker has discarded the failed graph and can rebuild it.
+    pub(super) fn retry_gpu(&mut self) {
+        self.gpu_fault = None;
+    }
+
     pub(super) fn abandon_gpu(&mut self, reason: &str) {
         self.gpu_fault = Some(reason.to_owned());
         if let Some(task) = self.preparing.take() {

@@ -16,6 +16,7 @@
 //! - display encode (after the pixelpipe; the matrix and sRGB TRC from
 //!   `lx-app/src/display.rs`, copied here so this crate does not depend on the app)
 
+pub mod allocation;
 mod color_mask;
 mod denoiseprofile;
 mod denoiseprofile_wavelet;

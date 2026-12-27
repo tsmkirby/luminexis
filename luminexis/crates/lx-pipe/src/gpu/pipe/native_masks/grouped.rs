@@ -1,5 +1,6 @@
 //! GPU coverage and exposure for nested drawn histories.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -193,7 +194,7 @@ impl<T: drawn::PointTransform> GroupCoverage<'_, T> {
             return None;
         }
         let bytes = form.points.as_slice();
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = self.device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("native drawn coverage"),
             size: self.size,
             usage: wgpu::BufferUsages::STORAGE,

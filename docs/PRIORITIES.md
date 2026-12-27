@@ -90,6 +90,7 @@ A task is done when:
   - Work merges when it is safe, the suites pass and it is no worse than main for the user.
   - Every remaining gap is listed with its numbers in the same commit, and work on it continues at once.
   - No new module or feature starts while a gap is open. Gaps never slide in favour of new work.
+- 2026-12-26: New modules start again once these four gaps are closed: (1) Clarity at 100 % on the GPU, alone and with Texture and Dehaze; (2) refined, AI, path and local-sharpening masks that render the whole photo at 100 %; (3) photos above about 134 MP on the GPU; (4) the missing equal-work comparisons with darktable, with a fix for every place where it turns out ahead. The remaining gaps are then worked on alongside the modules, not dropped: CPU drags with the Mixer or all three Presence controls, CPU drags at 5760x3240, graphics memory of Dehaze and of Clarity at 24 MP, and Exposure on the GPU (0.01 ms).
 - 2026-12-23: No thread limits: tests, benchmarks and builds use all 32 threads, on both sides of a comparison.
 - 2026-12-23: Astra 6.3 reviews and fixes the pipeline code; DeepSeek runs all tests, measurements and results.
 - 2026-12-23: One Auto button that mirrors Lightroom's: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation. It does NOT change white balance, which has its own Auto in the WB menu. Not a Tone Auto button. No Midtones slider.

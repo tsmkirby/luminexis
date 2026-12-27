@@ -1,6 +1,7 @@
 //! GPU-resident box-filtered checkpoints and batched colour measurements.
 //! The readback contains histograms and fit scores.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{
     Core, EncodeLut, GpuError, GpuPipe, ImageF32, SigmoidData, StagePipe, bind_n,
     build_stage_cached, grade_params, luma_cut, pack_display, pack_sigmoid, readback_buffer,
@@ -14,7 +15,6 @@ pub use lx_op_colorequal::Params as AnalysisMixerParams;
 use lx_op_colorequal::WORK_REC2020;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{sync::mpsc, time::Duration};
-use wgpu::util::DeviceExt;
 use wgpu::{Buffer, BufferUsages as Usage, CommandEncoder};
 
 const MAX_LONG_EDGE: u32 = 512;
@@ -111,7 +111,7 @@ impl AnalysisGpu {
             return Err(GpuError::Message("Fit mixer checkpoint exceeds the analysis binding limit".into()));
         }
         let padded = crate::gpu::layout::pad_rows(&source.data, w, h, stride);
-        let buffer = self.core.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = self.core.device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mixer Fit checkpoint"),
             contents: bytemuck::cast_slice(&padded),
             usage: Usage::STORAGE | Usage::COPY_SRC,
@@ -558,7 +558,7 @@ impl AnalysisGpu {
                     let upload =
                         self.core
                             .device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            .checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                                 label: Some("analysis Mixer node LUT"),
                                 contents: bytemuck::cast_slice(tables.as_flattened()),
                                 usage: Usage::COPY_SRC,
@@ -773,7 +773,7 @@ impl AnalysisGpu {
 
 fn data_buffer<T: bytemuck::Pod>(core: &Core, label: &str, content: &[T]) -> Buffer {
     core.device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        .checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
             contents: bytemuck::cast_slice(content),
             usage: Usage::STORAGE,
@@ -781,7 +781,7 @@ fn data_buffer<T: bytemuck::Pod>(core: &Core, label: &str, content: &[T]) -> Buf
 }
 
 fn empty_buffer(core: &Core, label: &str, size: u64, usage: Usage) -> Buffer {
-    core.device.create_buffer(&wgpu::BufferDescriptor {
+    core.device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
         usage,

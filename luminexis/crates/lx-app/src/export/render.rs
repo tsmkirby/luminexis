@@ -169,6 +169,10 @@ thread_local! {
 
 fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cache::Cache>), String> {
     let mut core = Core::headless_vulkan().map_err(|error| error.to_string())?;
+    core.device.on_uncaptured_error(std::sync::Arc::new(|error| {
+        eprintln!("Export GPU fault: {error}");
+        lx_pipe::gpu::allocation::report(&error);
+    }));
     let cache = crate::pipeline_cache::Cache::build_key().and_then(|key| {
         crate::pipeline_cache::Cache::open_for_build(
             &core,
@@ -189,6 +193,19 @@ fn open_export_gpu() -> std::result::Result<(GpuPipe, Option<crate::pipeline_cac
 pub(crate) fn with_export_pipe<T>(
     f: impl FnOnce(&mut GpuPipe) -> T,
 ) -> std::result::Result<T, String> {
+    if crate::worker::cpu_replay() {
+        return Err("CPU replay after GPU failure".into());
+    }
+    // Direct exports can run without the worker job guard.
+    if !lx_pipe::gpu::allocation::active() {
+        return match crate::library_viewport::catch_shared_gpu(|| with_export_pipe(f)) {
+            Ok(result) => result,
+            Err(error) => {
+                discard_export_pipe();
+                Err(error)
+            }
+        };
+    }
     EXPORT_GPU.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.pipe.is_none() {
@@ -198,6 +215,10 @@ pub(crate) fn with_export_pipe<T>(
         }
         Ok(f(slot.pipe.as_mut().expect("export GPU pipe")))
     })
+}
+
+pub(crate) fn discard_export_pipe() {
+    EXPORT_GPU.with(|slot| slot.borrow_mut().pipe = None);
 }
 
 /// Free the picture buffers of this thread's export pipe, if it has one.

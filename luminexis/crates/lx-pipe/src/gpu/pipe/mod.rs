@@ -9,6 +9,7 @@
 //! darktable defaults again is a second grade. Intermediates stay on the device.
 //! [`GpuPipe::run`] dispatches the stages [`super::plan::Plan`] marks.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 mod cmte;
 mod rawside;
 mod geometry;
@@ -407,13 +408,13 @@ impl GpuPipe {
                     ty: wgpu::QueryType::Timestamp,
                     count: 34,
                 }),
-                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                resolve: device.checked_buffer(&wgpu::BufferDescriptor {
                     label: Some("lx-pipe timestamp resolve"),
                     size: 272,
                     usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 }),
-                staging: device.create_buffer(&wgpu::BufferDescriptor {
+                staging: device.checked_buffer(&wgpu::BufferDescriptor {
                     label: Some("lx-pipe timestamp read"),
                     size: 272,
                     usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -1118,7 +1119,7 @@ impl GpuPipe {
             return Ok(0);
         }
         if self.display_hash_acc.is_none() {
-            self.display_hash_acc = Some(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            self.display_hash_acc = Some(self.core.device.checked_buffer(&wgpu::BufferDescriptor {
                 label: Some("display hash acc"),
                 size: 8,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
@@ -1261,6 +1262,11 @@ impl GpuPipe {
         if self.pool.poll_if_dropped() {
             self.core.wait();
         }
+    }
+
+    /// Retire the cheapest scratch before dropping checkpoints on failure.
+    pub fn drop_idle_buffers(&mut self) {
+        self.pool.drop_idle();
     }
 
     /// Destroy idle buffers and wait until the device has released them.
@@ -2410,7 +2416,7 @@ fn build_stage_with_module(
 }
 
 fn param_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+    device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2557,7 +2563,7 @@ fn with_readback<T>(core: &Core, src: &wgpu::Buffer, bytes: u64, copy: impl FnOn
 }
 
 pub(super) fn readback_buffer(core: &Core, bytes: u64) -> wgpu::Buffer {
-    core.device.create_buffer(&wgpu::BufferDescriptor {
+    core.device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("lx-pipe readback"),
         size: bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
@@ -2659,7 +2665,7 @@ mod tests {
         // More rows than fit all slots, a partial last slot and an offset.
         let (row, rows) = (4096_u64 * 16, 1000_u64);
         let words: Vec<u32> = (0..(row * (rows + 1) / 4) as u32).map(|i| i.wrapping_mul(0x9e37_79b1)).collect();
-        let src = core.device.create_buffer(&wgpu::BufferDescriptor {
+        let src = core.device.checked_buffer(&wgpu::BufferDescriptor {
             label: None, size: row * (rows + 1), usage: IMAGE, mapped_at_creation: false,
         });
         core.queue.write_buffer(&src, 0, bytemuck::cast_slice(&words));

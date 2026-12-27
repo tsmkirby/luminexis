@@ -56,6 +56,8 @@ impl Document {
     /// replayed job can finish without touching the dead mosaic buffer.
     pub(super) fn abandon_gpu(&mut self) {
         self.gpu_cache = Default::default();
+        self.presence_preview = Default::default();
+        self.detail_presence = Default::default();
         self.mask_base = None;
     }
 
@@ -337,6 +339,9 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        if super::cpu_replay() {
+            return self.frame(state, q, lut, fit);
+        }
         if let Err(error) = crate::library_viewport::poll_shared_device() {
             log_cpu_fallback("Fit device", &error);
             return self.frame(state, q, lut, fit);
@@ -665,7 +670,7 @@ impl Document {
             let state = state.clone();
             let photo = PhotoFrame::native_resident(w, h, move || {
                 if crate::library_viewport::check_shared_device().is_ok()
-                    && let Ok(image) = read() { return Arc::new(image); }
+                    && let Ok(Ok(image)) = crate::library_viewport::catch_shared_gpu(read) { return Arc::new(image); }
                 // Replay the exact published coordinates on loss, even when
                 // the CPU planner would choose a different pan margin.
                 let _guard = lx_pipe::cancel::Generation::default().begin();
@@ -829,8 +834,8 @@ impl Document {
         &mut self, state: &SemanticState, gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
         resize: Option<&crate::export::Settings>,
     ) -> Result<Option<(Arc<ImageF32>, bool)>, String> {
-        if lx_semantic::presence::active(state) {
-            log_cpu_fallback("Export", "Presence uses the Develop Presence GPU path");
+        // Only a finished linear image may go straight into finalscale.
+        if lx_semantic::presence::active(state) && !Self::resident_presence(state) {
             return Ok(None);
         }
         if std::env::var("LX_GPU").as_deref() == Ok("off") {
@@ -1132,7 +1137,9 @@ impl Document {
                 let source = self.source.clone();
                 let state = state.clone();
                 Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
-                    match crate::library_viewport::check_shared_device().and_then(|_| read().map_err(|e| e.to_string())) {
+                    match crate::library_viewport::check_shared_device()
+                        .and_then(|_| crate::library_viewport::catch_shared_gpu(read))
+                        .and_then(|result| result.map_err(|e| e.to_string())) {
                         Ok(image) => Arc::new(image),
                         Err(error) => {
                             log_cpu_fallback("Fit sampling", &error.to_string());
@@ -1369,6 +1376,19 @@ impl Document {
         let overlay = !masked && crate::masks::active(&state.mask_layers);
         let defringe = crate::masks::has_defringe(state);
         if lx_semantic::presence::active(state) {
+            // Use the same whole-frame or band plan as plain exports. Keep
+            // original size, ordered replay and host composition unchanged.
+            if Self::resident_presence(state) && crate::export::gpu_finalscale(settings.size)
+                && let Some((image, resized)) =
+                    self.try_gpu_export_linear(state, gpu.as_deref_mut(), Some(settings))?
+            {
+                let image = Arc::unwrap_or_clone(image);
+                return if resized {
+                    crate::export::finish_resized_linear(image, settings, &Default::default())
+                } else {
+                    crate::export::finish_linear_rec2020(image, settings, None, &Default::default())
+                };
+            }
             if let Some(image) = self.try_gpu_export_presence(state, gpu.as_deref_mut())? {
                 return crate::export::finish_linear_rec2020(
                     Arc::unwrap_or_clone(image), settings, None, &Default::default(),

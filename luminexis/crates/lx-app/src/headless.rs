@@ -1487,7 +1487,7 @@ pub fn p863_jpeg_export(
 
 /// Submit a fresh photo through the normal queue without opening it in Develop.
 /// The timer includes RAW decode, processing, encoding, sync and publication.
-/// The photo has no edit, so capture sharpening is at its default and the export
+/// LX_BENCH_EXPORT_EDIT selects a single edit. By default capture sharpening is on and the export
 /// takes the linear route. `LX_BENCH_EXPORT_SHARPENING=0` measures the Lab route.
 /// It reads the default edit from the RAW first, outside the timer.
 pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result<String> {
@@ -1507,6 +1507,30 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
         Err(std::env::VarError::NotPresent) => Source::Photo(raw.to_owned()),
         Err(error) => return Err(error.into()),
     };
+    let source = if let Ok(edit) = std::env::var("LX_BENCH_EXPORT_EDIT") {
+        use lx_semantic::ControlId::{Clarity, Dehaze, Texture};
+        let mut state = match source {
+            Source::Edited(_, state) => *state,
+            _ => crate::worker::native_edit_root(raw)?,
+        };
+        match edit.as_str() {
+            "texture" => state.set(Texture, 30.),
+            "clarity" => state.set(Clarity, 30.),
+            "dehaze" => state.set(Dehaze, 30.),
+            "defringe" => state.set_defringe(lx_semantic::defringe::Control::PurpleAmount, 70.),
+            "local" => {
+                use lx_semantic::masks::{Component, Layer, Source};
+                let mut layer = Layer::new(1);
+                layer.components.push(Component::new(Source::Parametric {
+                    channel: 0, points: [0.05, 0.2, 0.8, 0.95],
+                }));
+                layer.adjustments.exposure = 0.35;
+                state.mask_layers.push(layer);
+            }
+            _ => return Err(format!("Unknown export edit: {edit}").into()),
+        }
+        Source::Edited(raw.to_owned(), Box::new(state))
+    } else { source };
     let worker = crate::worker::Worker::spawn_offscreen(default_paths());
     let queue = Queue::new(worker.tx.clone());
     let settings = Settings {

@@ -504,14 +504,14 @@ impl Worker {
 fn pack_fit((w, h): FitBounds) -> u64 { (u64::from(w) << 32) | u64::from(h) }
 fn unpack_fit(value: u64) -> FitBounds { ((value >> 32) as u32, value as u32) }
 
-fn abandon_lost_gpu(
+fn discard_worker_gpu(
     gpu: &mut Option<native_gpu::PreparedGpu>,
     hybrid: &mut Hybrid,
     document: &mut Option<native::Document>,
     mask_thumbnails: &mut mask_thumbnails::Thumbnails,
     reason: &str,
 ) {
-    native::log_cpu_fallback("Worker device", reason);
+    eprintln!("Discarding worker GPU caches: {reason}");
     *gpu = None;
     hybrid.abandon_gpu(reason);
     if let Some(doc) = document.as_mut() {
@@ -520,29 +520,165 @@ fn abandon_lost_gpu(
     mask_thumbnails.abandon_gpu();
 }
 
-/// One guard at the worker job boundary. A panic with an unusable shared
-/// device latches the loss, drops GPU caches, and replays the same job on
-/// the CPU. A panic with a healthy device is resumed.
+thread_local! {
+    static CPU_REPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn cpu_replay() -> bool { CPU_REPLAY.get() }
+
+#[derive(Clone, Debug, PartialEq)]
+enum Picture {
+    Fit(FitBounds),
+    Detail(Option<([f32; 2], f32, bool)>),
+    Export(PathBuf, crate::export::Size, bool),
+    Thumbnails(u32, u32),
+    Other,
+}
+
+#[derive(Default)]
+struct Recovery {
+    // Pictures that did not fit in graphics memory, at most one of each kind.
+    // Fit and detail take turns in a zoomed drag: one must not unblock the other.
+    blocked: Vec<Picture>,
+    // The healthy pipe while a blocked picture renders on the CPU.
+    parked: Option<native_gpu::PreparedGpu>,
+    rebuild: Option<lx_pipe::gpu::Core>,
+    permanent: bool,
+    resume: bool,
+}
+
+impl Recovery {
+    fn cpu(&mut self, picture: &Picture) -> bool {
+        let kind = std::mem::discriminant(picture);
+        self.blocked.retain(|p| p == picture || std::mem::discriminant(p) != kind);
+        self.permanent || self.blocked.contains(picture)
+    }
+
+    fn block(&mut self, picture: &Picture) {
+        let kind = std::mem::discriminant(picture);
+        self.blocked.retain(|p| std::mem::discriminant(p) != kind);
+        self.blocked.push(picture.clone());
+    }
+}
+
+// Presentation can still require a texture after CPU processing. If even
+// that fails, keep the previous frame instead of publishing invalid pixels.
+trait FailedJob {
+    fn failed() -> Self;
+}
+impl<T, E: From<String>> FailedJob for Result<T, E> {
+    fn failed() -> Self { Err("GPU presentation failed after CPU replay".to_owned().into()) }
+}
+impl<T> FailedJob for Option<T> {
+    fn failed() -> Self { None }
+}
+impl FailedJob for mask_thumbnails::MaskThumbnails {
+    fn failed() -> Self { Self { images: Vec::new(), planes: Vec::new() } }
+}
+
+// Retry from a fresh graph. Never reuse a checkpoint or half-encoded
+// command stream after unwinding. Keep the device and compiled cache.
 macro_rules! gpu_job {
-    ($gpu:ident, $hybrid:ident, $document:ident, $mask_thumbnails:ident, $body:expr) => {{
-        let mut recovered = false;
+    ($recovery:ident, $picture:expr, $gpu:ident, $hybrid:ident, $document:ident, $mask_thumbnails:ident, $body:expr) => {{
+        use lx_pipe::gpu::allocation::{attempt, Failure};
+        let picture = &$picture;
+        if !$recovery.permanent && let Err(loss) = crate::library_viewport::check_shared_device() {
+            discard_worker_gpu(&mut $gpu, &mut $hybrid, &mut $document, &mut $mask_thumbnails, &loss);
+            crate::export::discard_export_pipe();
+            $recovery.rebuild = None;
+            $recovery.parked = None;
+            $recovery.permanent = true;
+        }
+        let mut cpu = $recovery.cpu(picture);
+        if cpu && !$recovery.permanent && !$recovery.resume {
+            $recovery.resume = true;
+            // Keep the pipe and its shaders. Rebuilding them at every turn of a
+            // zoomed drag would cost more than the picture.
+            if let Some(mut prepared) = $gpu.take() {
+                prepared.pipe.drop_idle_buffers();
+                $recovery.parked = Some(prepared);
+            }
+            if let Some(doc) = $document.as_mut() {
+                doc.abandon_gpu();
+            }
+            $hybrid.abandon_gpu("CPU replay");
+            $mask_thumbnails.abandon_gpu();
+        }
+        if !cpu && $recovery.resume {
+            $hybrid.retry_gpu();
+            if let Some(prepared) = $recovery.parked.take() {
+                $gpu = Some(prepared);
+            }
+            $recovery.resume = false;
+        }
+        let mut previous = None;
         loop {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
-                Ok(value) => break value,
-                Err(payload) => match crate::library_viewport::poll_shared_device() {
-                    Err(error) if !recovered => {
-                        recovered = true;
-                        abandon_lost_gpu(
-                            &mut $gpu,
-                            &mut $hybrid,
-                            &mut $document,
-                            &mut $mask_thumbnails,
-                            &error,
-                        );
-                        continue;
+            CPU_REPLAY.set(cpu);
+            let outcome = attempt(|| {
+                if !cpu && let Some(core) = &$recovery.rebuild {
+                    match native_gpu::PreparedGpu::rebuild(core.clone()) {
+                        Ok(prepared) => {
+                            $gpu = Some(prepared);
+                            $recovery.rebuild = None;
+                        }
+                        Err(error) => native::log_cpu_fallback("GPU restart", &error),
                     }
-                    _ => std::panic::resume_unwind(payload),
-                },
+                }
+                $body
+            });
+            CPU_REPLAY.set(false);
+            let failure = match outcome {
+                Ok(Ok(value)) => break value,
+                Ok(Err(failure)) => failure,
+                Err(payload) => {
+                    let _ = crate::library_viewport::poll_shared_device();
+                    if crate::library_viewport::check_shared_device().is_ok() {
+                        std::panic::resume_unwind(payload);
+                    }
+                    Failure::Other
+                }
+            };
+            let loss = crate::library_viewport::check_shared_device().err();
+            if cpu {
+                eprintln!("GPU presentation failed after CPU replay: {failure:?}");
+                break FailedJob::failed();
+            }
+            if let Some(prepared) = $gpu.as_mut() {
+                $recovery.rebuild = Some(prepared.pipe.core().clone());
+                if loss.is_none() {
+                    prepared.pipe.drop_idle_buffers();
+                }
+            }
+            crate::export::discard_export_pipe();
+            let reason = loss.as_deref().unwrap_or(match failure {
+                Failure::Memory => "out of graphics memory",
+                Failure::Other => "GPU validation or submission error",
+            });
+            discard_worker_gpu(&mut $gpu, &mut $hybrid, &mut $document, &mut $mask_thumbnails, reason);
+            if loss.is_none() && let Some(core) = &$recovery.rebuild {
+                // Only the failure path waits for retired buffers.
+                let _ = core.device.poll(slint::wgpu_30::wgpu::PollType::Wait {
+                    submission_index: None, timeout: Some(Duration::from_secs(5)),
+                });
+            }
+            if loss.is_some() || crate::library_viewport::check_shared_device().is_err()
+                || (failure == Failure::Other && previous == Some(failure))
+            {
+                $recovery.permanent = true;
+                $recovery.rebuild = None;
+                eprintln!("GPU disabled for this worker: {reason}");
+                cpu = true;
+            } else if previous.is_some() {
+                $recovery.resume = true;
+                eprintln!("{reason}: using CPU for {picture:?}");
+                if *picture != Picture::Other {
+                    $recovery.block(picture);
+                }
+                cpu = true;
+            } else {
+                eprintln!("{reason}: cleared GPU caches, retrying {picture:?} once");
+                previous = Some(failure);
+                $hybrid.retry_gpu();
             }
         }
     }};
@@ -861,6 +997,7 @@ fn full_range_texture(pixels: &SharedPixelBuffer<Rgba8Pixel>, fit: FitBounds) ->
 
 fn upload_display_pixels(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Option<slint::wgpu_30::wgpu::Texture> {
     use slint::wgpu_30::wgpu;
+    if cpu_replay() { return None; }
     let core = crate::library_viewport::engine_core()?;
     let w = pixels.width();
     let h = pixels.height();
@@ -1057,6 +1194,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
     let mut document: Option<native::Document> = None;
     let mut loaded_path: Option<PathBuf> = None;
     let mut gpu_start = vulkan.then(|| native_gpu::PreparedGpu::start_vulkan(paths.cache.clone()));
+    let mut recovery = Recovery::default();
     let mut gpu: Option<native_gpu::PreparedGpu> = None;
     if !vulkan {
         mixer.prewarm(&paths.cache);
@@ -1141,6 +1279,17 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         let mut thumbnail_request = None;
         for r in batch {
             let bounds = unpack_fit(fit.load(Ordering::Relaxed));
+            let picture = match &r {
+                Req::Load { .. } => {
+                    recovery.blocked.clear();
+                    Picture::Fit(bounds)
+                }
+                Req::Render(..) | Req::Before => Picture::Fit(bounds),
+                Req::Loupe { view, .. } => Picture::Detail(view.map(|v| (v.stage, v.scale, v.zooming))),
+                Req::ExportFrame { path, settings, .. } | Req::ExportFile { path, settings, .. } =>
+                    Picture::Export(path.clone(), settings.size, settings.dont_enlarge),
+                _ => Picture::Other,
+            };
             match r {
                 Req::MaskThumbnails { revision, frame, layers } => {
                     thumbnail_request = Some((revision, frame, layers));
@@ -1158,7 +1307,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _ = reply.send(edited_thumbnail(&path, edge, &state));
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         if loaded_path.as_ref() == Some(&path) {
                             if let Some(doc) = document.as_mut() {
                                 doc.export_opened(
@@ -1176,7 +1325,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _ = reply.send(result);
                 }
                 Req::ExportFile { path, state, settings, reply } => {
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         match document.as_mut().filter(|_| loaded_path.as_ref() == Some(&path)) {
                             Some(doc) => doc.export_file(
                                 state.as_deref(), &settings, gpu.as_mut().map(|gpu| &mut gpu.pipe),
@@ -1189,7 +1338,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 }
                 Req::ReleaseExport => crate::export::release_export_frame(),
                 Req::SlideshowFrame(request) => {
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         request.render(|path, state, settings| {
                             native::Document::export(&path, state, settings)
                         })
@@ -1199,7 +1348,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = tone_mask(&frame.linear(), control);
                     if rev == range_rev.load(Ordering::Relaxed) {
-                        let texture = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        let texture = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                             full_range_texture(&pixels, bounds)
                         });
                         let _ = tx.send(Msg::ToneMask { rev, pixels, texture });
@@ -1208,7 +1357,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 Req::ColourMask { rev, frame, weights } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = colour_mask(&frame.linear(), &weights);
                     if rev == range_rev.load(Ordering::Relaxed) {
-                        let texture = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        let texture = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                             full_range_texture(&pixels, bounds)
                         });
                         let _ = tx.send(Msg::ColourMask { rev, pixels, texture });
@@ -1219,7 +1368,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let (rev, amount) = (request.rev, request.amount);
                     if harmony_rev.load(Ordering::Relaxed) != rev { continue; }
                     let started = Instant::now();
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         (|| {
                             let doc = document.as_mut().ok_or("No photo")?;
                             if !crate::controller::same_edit(&main_state, &request.baseline) {
@@ -1258,7 +1407,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     };
                     let started = current();
                     let result = if started {
-                        Some(gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        Some(gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                             (|| {
                                 let doc = document.as_mut().ok_or("No photo")?;
                                 if !crate::controller::same_edit(&main_state, &request.baseline) {
@@ -1301,7 +1450,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     if document.is_none() { continue; }
                     for (tile, state) in states.iter().enumerate() {
                         if strip_rev.load(Ordering::Relaxed) != rev { break; }
-                        let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                             document.as_mut().unwrap().fit_readback(&mut hybrid, gpu.as_mut(), state, RenderReq { rev, full: true }, &lut, bounds)
                                 .map(|frame| VariantFrame { pixels: frame.pixels, hash: frame.hash, photo: Some(frame.photo) })
                         });
@@ -1337,7 +1486,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             }
                         }
                         let gpu_ready = decode_started.elapsed();
-                        let mut doc = decode.join().map_err(|_| "RAW decode panicked".to_string())??;
+                        let doc = decode.join().map_err(|_| "RAW decode panicked".to_string())??;
                         let decode_ms = decode_started.elapsed();
                         if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {
                             eprintln!("first load decode={decode_ms:?} gpu_wait={gpu_ready:?}");
@@ -1346,25 +1495,12 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         crate::auto_wb::resolve(&doc.source, &mut selected);
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
-                        let frame = {
-                            let mut recovered = false;
-                            loop {
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    doc.canvas(&mut hybrid, gpu.as_mut(), &selected, RenderReq { rev: 0, full: true }, &lut, bounds)
-                                })) {
-                                    Ok(frame) => break frame,
-                                    Err(payload) => match crate::library_viewport::poll_shared_device() {
-                                        Err(error) if !recovered => {
-                                            recovered = true;
-                                            abandon_lost_gpu(&mut gpu, &mut hybrid, &mut document, &mut mask_thumbnails, &error);
-                                            doc.abandon_gpu();
-                                            continue;
-                                        }
-                                        _ => std::panic::resume_unwind(payload),
-                                    },
-                                }
-                            }
-                        }?;
+                        let mut loading = Some(doc);
+                        let frame = gpu_job!(recovery, picture, gpu, hybrid, loading, mask_thumbnails, {
+                            loading.as_mut().unwrap().canvas(&mut hybrid, gpu.as_mut(), &selected,
+                                RenderReq { rev: 0, full: true }, &lut, bounds)
+                        })?;
+                        let doc = loading.unwrap();
                         let early_harmony = initial_harmony
                             .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
                             .and_then(|(rev, selection)| {
@@ -1404,7 +1540,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 }
                 Req::Before => {
                     if document.is_some() {
-                        let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                        let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                             document.as_mut().unwrap().canvas(&mut hybrid, gpu.as_mut(), &baseline_state, RenderReq { rev: 0, full: true }, &lut, bounds)
                         });
                         let _ = tx.send(match result {
@@ -1441,7 +1577,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         pending.push(Req::Loupe { token, state, view });
                         continue;
                     }
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                     (|| {
                         let core = crate::library_viewport::engine_core().ok_or("No shared GPU device")?;
                         crate::library_viewport::check_shared_device()?;
@@ -1475,6 +1611,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         lx_pipe::cancel::check()?;
                         let texture = match resident {
                             Some(texture) => texture,
+                            None if cpu_replay() => crate::library_viewport::catch_shared_gpu(||
+                                crate::loupe::upload(&core, &photo.linear(), &lut))??,
                             None => crate::loupe::upload(&core, &photo.linear(), &lut)?,
                         };
                         if profile {
@@ -1528,7 +1666,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     });
                     let faults = if trace_fit { page_faults() } else { 0 };
                     let started = Instant::now();
-                    let result = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         (|| {
                             let doc = document.as_mut().ok_or("No photo")?;
                             if before_fit.is_some_and(|cached| cached != bounds) {
@@ -1557,13 +1695,17 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
             }
         }
         if let Some((revision, frame, layers)) = thumbnail_request {
-            let thumbnails = gpu_job!(gpu, hybrid, document, mask_thumbnails, {
+            let picture = Picture::Thumbnails(frame.w, frame.h);
+            let thumbnails = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                 mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut)
             });
             let _ = tx.send(Msg::MaskThumbnails { revision, thumbnails });
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

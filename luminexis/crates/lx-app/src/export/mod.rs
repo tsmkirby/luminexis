@@ -14,7 +14,7 @@ mod tests;
 
 pub use metadata::Metadata;
 pub use render::{finish_linear_rec2020, render_native_export, render_native_export_on, render_native_export_stages};
-pub(crate) use render::{Rgb8Rows, finish_resized_linear, gpu_finalscale, output_roi, release_export_frame, with_export_pipe};
+pub(crate) use render::{Rgb8Rows, finish_resized_linear, gpu_finalscale, output_roi, discard_export_pipe, release_export_frame, with_export_pipe};
 #[cfg(test)]
 pub use render::render_export;
 pub use settings::*;

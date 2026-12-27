@@ -1,3 +1,4 @@
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{AgxGpu, CbrGpu, CeGpu, DimGpu};
 use crate::gpu::pipe::GpuPipe;
 use lx_op_agx::{base_profile_of, create_matrices, Data as AgxData, Profile as AgxProfile};
@@ -358,8 +359,6 @@ impl GpuPipe {
         profile: &CeProfile,
         roi: f32,
     ) {
-        use wgpu::util::DeviceExt as _;
-
         let data = lx_op_colorequal::commit_params(params, None);
         let mut packed = pack_ce(&data, profile, roi);
         packed.width = self.width;
@@ -370,7 +369,7 @@ impl GpuPipe {
             (&self.twins.ce_params, bytemuck::bytes_of(&packed)),
             (&self.twins.ce_luts, bytemuck::cast_slice(tables.as_flattened())),
         ] {
-            let upload = self.core.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let upload = self.core.device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("analysis colorequal candidate"),
                 contents: bytes,
                 usage: wgpu::BufferUsages::COPY_SRC,

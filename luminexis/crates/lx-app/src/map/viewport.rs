@@ -1,3 +1,4 @@
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use super::{
     Camera, Marker,
     data::{Earth, Geometry, Vertex},
@@ -7,7 +8,6 @@ use bytemuck::{Pod, Zeroable};
 use lx_library::{Coordinate, MapCell};
 use lx_pipe::gpu::Core;
 use slint::wgpu_30::wgpu;
-use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -40,7 +40,7 @@ struct Mesh {
 impl Mesh {
     fn new(device: &wgpu::Device, geometry: Geometry) -> Self {
         let len = geometry.vertices.len() as u32;
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Natural Earth geometry"),
             contents: bytemuck::cast_slice(&geometry.vertices),
             usage: wgpu::BufferUsages::VERTEX,
@@ -168,7 +168,7 @@ impl Viewport {
                 attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3, 2 => Uint32],
             })],
         );
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+        let uniforms = device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("Map camera"),
             size: size_of::<Uniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -307,7 +307,7 @@ impl Viewport {
 }
 
 fn pin_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+    device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("Map photo clusters"),
         size: (capacity * size_of::<Pin>()) as u64,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,

@@ -1,8 +1,8 @@
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{BaseGpu, StagePipe};
 use crate::gpu::pipe::build_stage_with_rounding;
 use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -34,7 +34,7 @@ impl Workspace {
             levels.push(next);
         }
         let buffer = |label, x: u32, y: u32| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            device.checked_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: u64::from(x) * u64::from(y) * 16,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -136,7 +136,7 @@ impl Fusion {
         }
         let s = cache.as_ref().unwrap();
         let params = |bytes: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("basecurve fusion parameters"),
                 contents: bytes,
                 usage: wgpu::BufferUsages::STORAGE,

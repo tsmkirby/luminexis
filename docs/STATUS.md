@@ -217,7 +217,9 @@ Exports, large photos and CPU drags (P8-37, P8-53 to P8-58), `main` before → n
 
 The decoded D750 and D850 pictures are identical in every pixel. darktable's peaks, measured earlier, are 2.7 GB (D750) and 4.4 GB (D850).
 CPU drags of five sliders take 11 to 23 % less time in 2560x1440 and 5760x3240 windows; GPU drags are unchanged. Half-size exports resize on the
-GPU before the picture is read back, except after Texture, Clarity, Dehaze, Defringe and some local adjustments: there the picture ends on the
+GPU before the picture is read back, since [P8-75](tasks/P8-75-result.md) also after Texture, Clarity and Dehaze (D850 at 50 %: 876 → 729, 937 → 829
+and 1,187 → 1,074 ms). When graphics memory runs out, the app frees it and tries once more; if that fails, only that picture is rendered on the
+CPU. This is tested with injected failures, not by filling the card. After Defringe and some local adjustments the picture still ends on the
 CPU, and uploading it again took 143 to 309 ms against 43 to 60 ms for the CPU resize. Shadows & Highlights, Texture, Clarity and Dehaze now run
 on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files open; their brightness has not been compared by eye yet.
 
@@ -233,7 +235,8 @@ alternating pairs, 32 threads, median ms, LUMINEXIS / darktable. The CPU picture
 | Output profile | – | – | full size 1.2 / 1.6 |
 | Final resize to 50 % | – | – | 1.7 / 2.1 (level) |
 
-**Open gaps, being worked on before any new module:**
+**Open gaps.** Clarity at 100 % on the GPU, the masks that render the whole photo, photos above 134 MP and the missing comparisons come before any new
+module; the others are worked on alongside the modules (owner, 2026-12-26):
 - Modules alone: Exposure on the GPU is 0.01 ms behind. No equal-work GPU timing yet for Texture, Dehaze, highlights and demosaic, and none for Dehaze at full size on the CPU. Masked exports give the same picture on the CPU, but are not timed yet. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, also without a mask.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - **Drags on the CPU.** D850: a Mixer edit takes 146 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 524 at 100 % (target 450), because Texture must be computed for the whole photo before Clarity.

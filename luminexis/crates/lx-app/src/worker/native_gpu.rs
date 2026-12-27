@@ -11,6 +11,12 @@ pub(super) struct PreparedGpu {
 }
 
 impl PreparedGpu {
+    pub(super) fn rebuild(core: Core) -> Result<Self, String> {
+        let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
+        pipe.set_memory_budget(3 << 30);
+        Ok(Self { pipe, cache: None, prewarm: None })
+    }
+
     pub fn open(cache_dir: PathBuf, prewarm: bool, use_cache: bool) -> Result<Self, String> {
         Self::open_with(cache_dir, prewarm, use_cache, false, Core::headless)
     }

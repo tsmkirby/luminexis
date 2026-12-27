@@ -1,3 +1,4 @@
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use crate::{display, masks::CoverageCache};
 use lx_core::ImageF32;
 use lx_mask::Shape;
@@ -5,7 +6,6 @@ use lx_pipe::gpu::Core;
 use lx_semantic::masks::{Layer, Source};
 use slint::{Rgba8Pixel, SharedPixelBuffer, wgpu_30::wgpu};
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
 
 pub enum Thumbnail {
     Texture(wgpu::Texture),
@@ -86,7 +86,7 @@ impl Thumbnails {
             .collect();
         let mut encoded = vec![0; photo.len()];
         display::encode_pixels(&photo, 4, lut, &mut encoded);
-        if self.gpu.is_none() && crate::library_viewport::check_shared_device().is_ok() {
+        if !super::cpu_replay() && self.gpu.is_none() && crate::library_viewport::check_shared_device().is_ok() {
             self.gpu = crate::library_viewport::engine_core().map(Gpu::new);
         }
         let planes = self.coverage.planes(&image, layers, rendered);
@@ -173,11 +173,12 @@ impl Gpu {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        let input = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let input = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(samples),
             usage: wgpu::BufferUsages::STORAGE,

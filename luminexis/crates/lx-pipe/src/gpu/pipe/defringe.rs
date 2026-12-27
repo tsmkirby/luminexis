@@ -1,7 +1,7 @@
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{Core, GpuError, StagePipe, bind_n, build_stage_with_rounding, with_readback};
 use crate::defringe::DefringeOptions;
 use lx_core::ImageF32;
-use wgpu::util::DeviceExt;
 
 /// GPU neighborhood correction with exact CPU detection and RGB conversion.
 pub struct DefringeGpu {
@@ -43,7 +43,7 @@ impl DefringeGpu {
         };
         let device = &self.core.device;
         let upload = |label: &str, contents: &[u8]| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -57,7 +57,7 @@ impl DefringeGpu {
             "defringe packed chroma and weights",
             bytemuck::cast_slice(&prepared.gpu_pixels()),
         );
-        let output = device.create_buffer(&wgpu::BufferDescriptor {
+        let output = device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("defringe output chroma"),
             size: area * 8,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,

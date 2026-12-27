@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Single-band decomposition and synthesis for profiled denoise on the GPU.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -105,7 +105,7 @@ fn dispatch(
     if params.extent.contains(&0) {
         return;
     }
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let uniform = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("profiled denoise band parameters"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,

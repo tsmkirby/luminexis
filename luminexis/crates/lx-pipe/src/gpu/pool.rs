@@ -4,6 +4,7 @@
 //! image graph drops idle buffers when its dimensions change. A budget evicts
 //! idle buffers (largest first) when an allocation would exceed it.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     bytes: u64,
@@ -70,14 +71,15 @@ impl Pool {
         if let Some(i) = self.idle.iter().position(|slot| slot.key == key) {
             return self.idle.swap_remove(i).buffer;
         }
-        self.allocated += bytes;
-        self.peak = self.peak.max(self.allocated);
-        device.create_buffer(&wgpu::BufferDescriptor {
+        let buffer = device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: bytes,
             usage,
             mapped_at_creation: false,
-        })
+        });
+        self.allocated += bytes;
+        self.peak = self.peak.max(self.allocated);
+        buffer
     }
 
     /// The smallest idle buffer that holds `bytes`. The caller only reads and

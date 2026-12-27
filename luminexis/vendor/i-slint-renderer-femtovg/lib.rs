@@ -178,6 +178,7 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
         // cannot be mapped after the device is lost. Catch that unwind so the
         // window can drop the frame and continue. RefCell borrows are released
         // by Drop during unwind; wgpu uses parking_lot, which does not poison.
+        DRAW_FAILED.set(false);
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.internal_render_transformed_body(
                 rotation_angle_degrees,
@@ -188,7 +189,7 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
         match rendered {
             Ok(result) => result,
             Err(payload) => {
-                if self.graphics_backend.gpu_unusable() {
+                if DRAW_FAILED.get() || self.graphics_backend.gpu_unusable() {
                     Ok(DrawOutcome::Skipped)
                 } else {
                     std::panic::resume_unwind(payload)
@@ -362,6 +363,9 @@ impl<B: GraphicsBackend> FemtoVGRenderer<B> {
             self.with_graphics_api(|api| callback.notify(RenderingState::AfterRendering, &api))?;
         }
 
+        if DRAW_FAILED.get() {
+            return Ok(DrawOutcome::Skipped);
+        }
         self.graphics_backend.present_surface(surface)?;
         Ok(DrawOutcome::Success)
     }
@@ -588,3 +592,14 @@ impl FemtoVGOpenGLRendererExt for FemtoVGRenderer<opengl::OpenGLBackend> {
 
 #[cfg(feature = "opengl")]
 pub type FemtoVGOpenGLRenderer = FemtoVGRenderer<opengl::OpenGLBackend>;
+
+// The shared device also services worker threads. Only invalidate the draw
+// on the thread that received the synchronous wgpu error.
+std::thread_local! {
+    static DRAW_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[doc(hidden)]
+pub fn invalidate_gpu_draw() {
+    DRAW_FAILED.set(true);
+}

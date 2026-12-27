@@ -1,10 +1,10 @@
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{build_stage_with_rounding, StagePipe};
 use bytemuck::{Pod, Zeroable};
 use lx_op_filmicrgb::{
     pixels::{get_scales, Ctx},
     Data,
 };
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -109,7 +109,7 @@ impl ReconPipes {
         let make = |name, bindings: &[(u32, bool)]| {
             build_stage_with_rounding(device, name, &code, name, bindings, true)
         };
-        let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let table = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("filmic reconstruction math"),
             contents: bytemuck::cast_slice(reconstruction_table()),
             usage: wgpu::BufferUsages::STORAGE,
@@ -181,7 +181,7 @@ impl ReconPipes {
         let height = ctx.roi_height as u32;
         let pixels = u64::from(stride) * u64::from(height);
         let buffer = |label, size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            device.checked_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -220,7 +220,7 @@ impl ReconPipes {
             delta: d.reconstruct_bloom_vs_details,
         };
         let param_buffer = |p: &Params| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("filmic-recon-params"),
                 contents: bytemuck::bytes_of(p),
                 usage: wgpu::BufferUsages::STORAGE,

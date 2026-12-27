@@ -3071,6 +3071,7 @@ dependencies = [
  "chrono",
  "flate2",
  "i-slint-core",
+ "i-slint-renderer-femtovg",
  "image",
  "lx-ai",
  "lx-blend",

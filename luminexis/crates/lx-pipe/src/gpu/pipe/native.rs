@@ -1,5 +1,6 @@
 //! Native RAW graph. Keep the source mosaic and graph intermediates on the
 //! shared device; the existing RGBA graph supplies the colour operations.
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{
     GpuError, GpuPipe, IMAGE, RunReport, Stage, bind_n, build_stage, pack_display, param_buffer,
     BayerDualOptions, BayerMode, XTrans, XTransMode,
@@ -613,7 +614,7 @@ impl GpuPipe {
         // A snapshot can outlive this pipe, so it must not be charged to its
         // scratch pool or returned there while another revision still owns it.
         let rgb = if snapshot {
-            self.core.device.create_buffer(&wgpu::BufferDescriptor {
+            self.core.device.checked_buffer(&wgpu::BufferDescriptor {
                 label: Some("live Fit linear snapshot"), size: bytes,
                 usage: IMAGE, mapped_at_creation: false,
             })

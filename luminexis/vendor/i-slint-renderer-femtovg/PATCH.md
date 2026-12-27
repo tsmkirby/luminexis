@@ -27,3 +27,10 @@ Patching every unwrap would miss the wgpu `expect` unless femtovg and wgpu were 
 5. Keep surface `Validation` as a skipped frame, not a `PlatformError`.
 6. Keep image and glyph uploads non-panicking on a lost device.
 7. Point `[patch.crates-io]` at this directory and re-run `tests/device_loss_paint.rs`.
+
+## P8-75
+
+The app calls `invalidate_gpu_draw` from the shared wgpu error callback.
+The flag belongs to the calling thread. Clear it on entry to each draw.
+Skip presentation on error, including a failed mapped upload on a device
+that can still map the next buffer. Keep the loss probe for other panics.

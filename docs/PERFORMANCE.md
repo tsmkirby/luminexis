@@ -118,6 +118,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |
 | Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |
 | If you must read back, do the last resize and conversion first, use a few small staging buffers, and write into memory that is already in use. | At 50% the export moves 97 instead of 389 MB: 917 → 846 ms (D750), 1,334 → 1,140 ms (D850). [P8-55 Sol, P8-56 Opus] |
+| When a picture does not fit in graphics memory, remember that for each kind of picture (Fit, zoomed view, export), and keep the pipe. | Fit and the zoomed view take turns in a drag. With one entry, each clears the other's and the failure repeats every step. [P8-75] |
 | Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
 | Avoid passes that only copy. | |
 | Add each new pipeline to the prewarm list in `gpu/pipe/rcd.rs`. | Otherwise the first use of the control waits for the shader compiler. |

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Resident color and mask kernels operating on registered GPU buffers.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use bytemuck::{Pod, Zeroable};
 use lx_blend::{ColorSpace, lab::MaskSettings, ranges::Parameters};
-use wgpu::util::DeviceExt;
 
 /// Pixel pitches and offset for a four-channel stage. Mask rows are tightly packed.
 #[derive(Clone, Copy, Debug)]
@@ -214,7 +214,7 @@ impl ColorMaskKernels {
             detail_response: pipeline("detail_response"),
             detail_blur: pipeline("detail_blur"),
             apply_detail: pipeline("apply_detail"),
-            detail_coefficients: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            detail_coefficients: device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("sigma-two details blur coefficients"),
                 contents: bytemuck::bytes_of(&detail_coefficients()),
                 usage: wgpu::BufferUsages::STORAGE,
@@ -244,7 +244,7 @@ impl ColorMaskKernels {
                 data.extend_from_slice(lut);
             }
         }
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("RGB masking profile"),
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::STORAGE,
@@ -540,7 +540,7 @@ impl ColorMaskKernels {
             ));
         }
         let upload = |label, contents| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -822,7 +822,7 @@ impl ColorMaskKernels {
             return Err(RasterError::InvalidGeometry);
         }
         let upload = |label, contents| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -890,7 +890,7 @@ impl ColorMaskKernels {
         if segments.is_empty() || area == 0 {
             return Ok(());
         }
-        let segments_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let segments_buffer = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("brush ROI segments"),
             contents: bytes,
             usage: wgpu::BufferUsages::STORAGE,
@@ -942,7 +942,7 @@ impl ColorMaskKernels {
             {
                 return Err(RasterError::InvalidGeometry);
             }
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let buffer = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
                 contents,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -1175,7 +1175,7 @@ impl ColorMaskKernels {
             return Err(lx_blend::BlendError::IncompatibleRoi);
         }
         let coefficients = super::native_lut::gauss_coeffs(sigma);
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mask Gaussian coefficients"),
             contents: bytemuck::bytes_of(&coefficients),
             usage: wgpu::BufferUsages::STORAGE,
@@ -1232,7 +1232,7 @@ fn prepare_mask(
         ));
     }
     let coefficients = ranges.prepare(space).map(|range| range.coefficients());
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let buffer = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("color blend ranges"),
         contents: bytemuck::bytes_of(&coefficients),
         usage: wgpu::BufferUsages::STORAGE,
@@ -1313,7 +1313,7 @@ fn bind(
     params: Params,
     buffers: &[(u32, &wgpu::Buffer)],
 ) -> wgpu::BindGroup {
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let uniform = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("color and mask parameters"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,

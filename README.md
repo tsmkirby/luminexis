@@ -195,7 +195,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - photos are opened read-only, and nothing is written next to them;
   - a local crash log (never uploaded);
   - catalogue backups before upgrades;
-  - a fallback to the CPU if the graphics card fails while you are editing.
+  - a fallback to the CPU if the graphics card fails while you are editing. If only its memory runs out, the app frees some and tries
+    again, and keeps using the card for every picture that fits.
 
 **In progress:**
 - **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS renders faster than darktable 5.6.2 in all
@@ -204,7 +205,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   than in darktable. Texture, tested on its own on the processor, is about 1.4 times faster.
   Dragging a slider while zoomed in is now smooth on the graphics card, also with a colour mixer edit or a simple mask. Clarity still takes about 0.2 seconds per step at 100% there, and without a graphics card about 0.25 seconds.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
-  Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on before new features.
+  Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on). White balance **Auto** estimates
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.

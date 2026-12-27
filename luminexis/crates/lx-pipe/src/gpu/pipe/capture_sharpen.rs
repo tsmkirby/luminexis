@@ -1,5 +1,5 @@
-use wgpu::util::DeviceExt;
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::stages::run::bind_at;
 use super::{GpuError, GpuPipe, Stage, StagePipe, build_stage_with_rounding, rgba_bytes};
 use crate::sharpening::{Output, Sharpening};
@@ -289,7 +289,7 @@ impl GpuPipe {
         let [nx, ny] = [width.div_ceil(16), height.div_ceil(16)];
         let bytes = u64::from(stride) * u64::from(height) * 4;
         let storage = |label, size| {
-            device.create_buffer(&wgpu::BufferDescriptor {
+            device.checked_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
                 usage: wgpu::BufferUsages::STORAGE,
@@ -503,7 +503,7 @@ impl Settings {
 }
 
 fn initialized(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
         contents,
         usage: wgpu::BufferUsages::STORAGE,

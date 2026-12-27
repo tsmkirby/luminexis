@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Resident one-channel RAW blending and mask preparation.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use bytemuck::{Pod, Zeroable};
-use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Pod, Zeroable)]
@@ -205,7 +205,7 @@ fn bind<const N: usize>(
     params: Params,
     buffers: [(u32, &wgpu::Buffer); N],
 ) -> wgpu::BindGroup {
-    let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let uniform = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("RAW blend parameters"),
         contents: bytemuck::bytes_of(&params),
         usage: wgpu::BufferUsages::UNIFORM,

@@ -1,11 +1,12 @@
 //! GPU preview for the app's existing local-exposure checkpoint.
 
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use crate::masks::{Coverage, CoverageCache, same_mask};
 use lx_core::ImageF32;
 use lx_mask::{BrushOp, Mode, Pos, Shape, Stroke};
 use lx_pipe::gpu::Core;
 use lx_semantic::masks::{Component, Layer, Source, tree_order};
-use slint::wgpu_30::wgpu::{self, util::DeviceExt};
+use slint::wgpu_30::wgpu;
 use std::{collections::HashSet, sync::Arc, time::Instant};
 
 pub(crate) struct BrushOverlay {
@@ -412,7 +413,7 @@ fn stamp(
 }
 
 fn upload(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Fit layer data"),
         contents,
         usage: wgpu::BufferUsages::STORAGE,
@@ -420,7 +421,7 @@ fn upload(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
 }
 
 fn buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+    device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("Fit layer work buffer"),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -486,7 +487,7 @@ mod tests {
 
     fn read_output(gpu: &MaskFit, layer: usize) -> Vec<f32> {
         let output = gpu.layers[layer].output.as_ref().unwrap();
-        let staging = gpu.core.device.create_buffer(&wgpu::BufferDescriptor {
+        let staging = gpu.core.device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("Fit mask parity readback"),
             size: output.size(),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,

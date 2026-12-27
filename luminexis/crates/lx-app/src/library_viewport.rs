@@ -1,3 +1,4 @@
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use slint::wgpu_30::{WGPUConfiguration, wgpu};
 use std::{
     collections::HashMap,
@@ -5,7 +6,6 @@ use std::{
     sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
     time::Instant,
 };
-use wgpu::util::DeviceExt;
 
 #[derive(Clone)]
 struct Device {
@@ -86,16 +86,17 @@ fn open_adapter(
         eprintln!("P522 shared GPU device={:?}", start.elapsed());
     }
     let fault = Arc::new(Mutex::new(None));
-    let errors = fault.clone();
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         eprintln!("Library GPU fault: {error}");
-        *lock_fault(&errors) = Some(error.to_string());
+        lx_pipe::gpu::allocation::report(&error);
+        i_slint_renderer_femtovg::invalidate_gpu_draw();
     }));
     let lost = fault.clone();
     device.set_device_lost_callback(move |reason, message| {
         // Destroyed is also reported for an explicitly invalidated live
         // device. During normal teardown the flag simply dies with Device.
         let error = format!("Device lost: {reason:?}: {message}");
+        eprintln!("{error}");
         lock_fault(&lost).get_or_insert(error);
     });
     eprintln!("Library GPU: {:?}, {:?}", adapter.get_info(), features);
@@ -197,20 +198,31 @@ pub(crate) fn poll_shared_device() -> Result<(), String> {
     if let Some(gpu) = GUI_DEVICE.get() {
         gpu.check()?;
         if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
-            lock_fault(&gpu.fault).get_or_insert_with(|| error.to_string());
+            eprintln!("GPU poll: {error}");
         }
         gpu.check()?;
         // The device-lost callback waits for work in flight, but the device is
         // unusable from the moment it is lost. Slint uploads glyphs through a
         // mapped buffer and panics when that fails, so try the same thing here.
-        let probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("device loss probe"),
-            size: 4,
-            usage: wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: true,
-        });
-        if let Err(error) = probe.get_mapped_range_mut(..) {
-            lock_fault(&gpu.fault).get_or_insert_with(|| format!("Device lost: {error}"));
+        for attempt in 0..2 {
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let probe = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("device loss probe"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            });
+            if let Some(error) = pollster::block_on(scope.pop()) {
+                lx_pipe::gpu::allocation::report(&error);
+                return Err("GPU memory exhausted during paint probe".into());
+            }
+            let Err(error) = probe.get_mapped_range_mut(..) else { break };
+            gpu.check()?;
+            if attempt == 1 {
+                let message = format!("GPU mapped upload failed twice: {error}");
+                eprintln!("{message}");
+                lock_fault(&gpu.fault).get_or_insert(message);
+            }
         }
         gpu.check()?;
     }
@@ -229,8 +241,12 @@ pub(crate) fn has_shared_device() -> bool {
 /// an unusable device latches the loss and returns that error. A panic with a
 /// healthy device is resumed, so a real bug is still reported.
 pub(crate) fn catch_shared_gpu<T>(work: impl FnOnce() -> T) -> Result<T, String> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-        Ok(value) => Ok(value),
+    match lx_pipe::gpu::allocation::attempt(work) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(reason)) => {
+            i_slint_renderer_femtovg::invalidate_gpu_draw();
+            Err(format!("GPU job discarded: {reason:?}"))
+        }
         Err(payload) => {
             if let Err(error) = poll_shared_device() {
                 Err(error)
@@ -338,7 +354,7 @@ impl Viewport {
                     Some(gpu) => gpu,
                     None => open_device()?.2,
                 };
-                let mut renderer = Renderer::new(gpu);
+                let mut renderer = catch_shared_gpu(|| Renderer::new(gpu))?;
                 renderer.gpu.check()?;
                 loop {
                     let mut next = lock_mailbox(&input.0);
@@ -350,12 +366,22 @@ impl Viewport {
                     }
                     let scene = next.take().unwrap();
                     drop(next);
-                    let frame = match catch_shared_gpu(|| renderer.render(scene, readback)) {
-                        Ok(Ok(frame)) => frame,
-                        Ok(Err(error)) => return Err(error),
+                    let frame = match catch_shared_gpu(|| renderer.render(&scene, readback)) {
+                        Ok(frame) => frame?,
                         Err(error) => {
-                            let _ = tx.send(Err(error));
-                            return Ok(());
+                            renderer.gpu.check()?;
+                            eprintln!("Library frame failed ({error}), dropping atlas and retrying");
+                            let device = renderer.gpu.clone();
+                            drop(renderer);
+                            renderer = catch_shared_gpu(|| Renderer::new(device))?;
+                            match catch_shared_gpu(|| renderer.render(&scene, readback)) {
+                                Ok(frame) => frame?,
+                                Err(error) => {
+                                    renderer.gpu.check()?;
+                                    eprintln!("Keeping previous library frame: {error}");
+                                    continue;
+                                }
+                            }
                         }
                     };
                     if tx.send(Ok(frame)).is_err() {
@@ -499,7 +525,7 @@ impl Renderer {
         }
     }
 
-    fn render(&mut self, scene: Scene, readback: bool) -> Result<Frame, String> {
+    fn render(&mut self, scene: &Scene, readback: bool) -> Result<Frame, String> {
         self.gpu.check()?;
         let size = scene.size;
         let [w, h] = size;
@@ -660,7 +686,7 @@ impl Renderer {
         } else {
             quads
         };
-        let buffer = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let buffer = d.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::VERTEX,
@@ -679,7 +705,7 @@ impl Renderer {
             })
         });
         let resolve = timestamps.then(|| {
-            d.create_buffer(&wgpu::BufferDescriptor {
+            d.checked_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: query_bytes,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
@@ -689,7 +715,7 @@ impl Renderer {
         let stride = (w * 4).div_ceil(256) * 256;
         let bytes = if readback { u64::from(stride) * u64::from(h) } else { 0 };
         let out = (readback || timestamps).then(|| {
-            d.create_buffer(&wgpu::BufferDescriptor {
+            d.checked_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: bytes + query_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -832,7 +858,7 @@ mod tests {
         let mut renderer = Renderer::new(open_device().unwrap().2);
         let frame = renderer
             .render(
-                Scene {
+                &Scene {
                     size: [128, 96],
                     cards: vec![Card {
                         rect: [12., 12., 64., 48.],
@@ -862,7 +888,7 @@ mod tests {
         // by Slint's wgpu 30 API, without opening a surface or OS window.
         let frame = renderer
             .render(
-                Scene {
+                &Scene {
                     size: [128, 96],
                     cards: vec![],
                     river: true,

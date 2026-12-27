@@ -7,6 +7,7 @@
 //! would be the wrong domain, so the graph pass is a timestamped no-op and the
 //! mosaic twin runs through `eval_*`.
 
+use crate::gpu::allocation::CheckedBuffer as _;
 use super::{bind_n, build_stage, build_stage_cached, build_stage_with_module, f32_from_bytes, param_buffer, read_bytes, LazyPipeline, StagePipe, IMAGE};
 use bytemuck::Zeroable;
 use crate::gpu::plan::Stage;
@@ -1336,7 +1337,7 @@ impl super::GpuPipe {
         width: u32, height: u32, out_w: u32, out_h: u32,
     ) {
         let core = &self.core;
-        let state = core.device.create_buffer(&wgpu::BufferDescriptor {
+        let state = core.device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some("highlights scan state"),
             size: u64::from(out_w.max(out_h)) * 16,
             usage: wgpu::BufferUsages::STORAGE,
@@ -1500,7 +1501,7 @@ impl super::GpuPipe {
         if bytes == 0 || bytes > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
             return Err(GpuError::Message(format!("{label} exceeds storage binding limit: {bytes}")));
         }
-        Ok(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+        Ok(self.core.device.checked_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size: bytes, usage: IMAGE, mapped_at_creation: false,
         }))
     }

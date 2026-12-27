@@ -1,12 +1,13 @@
 //! Full-resolution GPU composite for overlay masks on Native Export.
 //! Coverage matches the CPU compositor; exposure blend runs on the export pipe.
 
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use super::{active, Coverage};
 use lx_core::ImageF32;
 use lx_op_finalscale::Roi;
 use lx_pipe::gpu::{Core, GpuPipe};
 use lx_semantic::masks::{Layer, tree_order};
-use slint::wgpu_30::wgpu::{self, util::DeviceExt};
+use slint::wgpu_30::wgpu;
 
 const SHADER: &str = r#"
 @group(0) @binding(0) var<storage, read> p: array<u32>;
@@ -114,7 +115,7 @@ fn compose(core: &Core, source: &ImageF32, layers: &[Layer]) -> Result<Option<wg
 }
 
 fn upload(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("export mask data"),
         contents,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -122,7 +123,7 @@ fn upload(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
 }
 
 fn buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+    device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("export mask work"),
         size,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -159,7 +160,7 @@ fn dispatch(
 }
 
 fn readback(core: &Core, source: &wgpu::Buffer, bytes: u64) -> Result<Vec<f32>, String> {
-    let staging = core.device.create_buffer(&wgpu::BufferDescriptor {
+    let staging = core.device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("export mask readback"),
         size: bytes,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,

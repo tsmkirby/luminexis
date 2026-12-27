@@ -38,6 +38,7 @@ lx-mask = { path = "../lx-mask" }
 lx-ai = { path = "../lx-ai", default-features = false }
 lx-blend = { path = "../../../ports/lx-blend" }
 lx-par = { path = "../../../ports/lx-par" }
+i-slint-renderer-femtovg = { version = "1.19", default-features = false, features = ["wgpu-30"] }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }
 png = "0.17"
 # zlib-rs behind flate2 so the PNG writer can prime each deflate block with the

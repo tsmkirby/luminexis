@@ -1,8 +1,8 @@
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use bytemuck::{Pod, Zeroable};
 use lx_pipe::gpu::Core;
 use slint::wgpu_30::wgpu;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
-use wgpu::util::DeviceExt;
 
 const RADIUS: f32 = 0.86;
 const FULL_CHROMA: f32 = 0.25;
@@ -117,7 +117,7 @@ impl Viewport {
         for (dst, &node) in settings.nodes.iter_mut().zip(nodes) {
             *dst = node.to_radians();
         }
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::bytes_of(&settings),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -135,7 +135,7 @@ impl Viewport {
         let grid = bind(&self.grid);
         let cloud = bind(&self.cloud);
         let points = (!dots.is_empty()).then(|| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::cast_slice(dots),
                 usage: wgpu::BufferUsages::VERTEX,

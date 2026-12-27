@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use crate::gpu::allocation::CheckedBuffer as _;
 use bytemuck::{Pod, Zeroable};
 use lx_op_denoiseprofile::{
     BANDS, Committed, Geometry,
     gpu::{Filter, prepare},
 };
 use std::sync::Mutex;
-use wgpu::util::DeviceExt;
 
 use super::GpuError;
 
@@ -496,7 +496,7 @@ impl WaveletScratch {
 }
 
 fn storage(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
+    device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("profiled denoise work buffer"),
         size,
         usage: wgpu::BufferUsages::STORAGE,
@@ -505,7 +505,7 @@ fn storage(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
 }
 
 fn upload(device: &wgpu::Device, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("profiled denoise parameters"),
         contents,
         usage,

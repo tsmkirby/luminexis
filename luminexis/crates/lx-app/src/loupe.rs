@@ -1,6 +1,6 @@
+use lx_pipe::gpu::allocation::CheckedBuffer as _;
 use slint::wgpu_30::wgpu;
 use lx_pipe::gpu::Core;
-use wgpu::util::DeviceExt;
 
 pub const DEFAULT_SIZE: u32 = 640;
 pub const SIZES: [u32; 4] = [320, 480, 640, 800];
@@ -163,7 +163,7 @@ impl Renderer {
         let device = &self.core.device;
         let max = device.limits().max_texture_dimension_2d;
         if size[0] == 0 || size[1] == 0 || size[0] > max || size[1] > max { return Err("Viewport texture exceeds GPU limits".into()); }
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Loupe sample"), contents: bytemuck::cast_slice(params), usage: wgpu::BufferUsages::UNIFORM,
         });
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -281,7 +281,7 @@ mod tests {
 /// Test and screenshot helper. Readback is deliberately outside the display path.
 pub(crate) fn readback(core: &Core, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
     let stride = (texture.width() * 4).div_ceil(256) * 256;
-    let buf = core.device.create_buffer(&wgpu::BufferDescriptor {
+    let buf = core.device.checked_buffer(&wgpu::BufferDescriptor {
         label: Some("Offscreen loupe verification"),
         size: u64::from(stride) * u64::from(texture.height()),
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
