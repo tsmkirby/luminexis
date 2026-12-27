@@ -24,6 +24,7 @@ pub(super) struct Pipelines {
 
 #[derive(Clone)]
 struct Kernels {
+    remap: StagePipe,
     prepare: StagePipe,
     vertical: StagePipe,
     horizontal: StagePipe,
@@ -262,7 +263,7 @@ impl GpuPipe {
         });
         let mut gpu = GpuParams::new([width, height, stride, pad], params);
         self.laplacian_dispatch(
-            &kernels.prepare,
+            "prepare", &kernels.prepare,
             &[(0, src), (4, &seed)],
             &param_buf,
             &mut gpu,
@@ -282,7 +283,7 @@ impl GpuPipe {
             let halo = if level == 0 { pad } else { 0 };
             gpu.shape = [fw, fh, ow, oh];
             self.laplacian_dispatch(
-                &kernels.vertical,
+                "vertical", &kernels.vertical,
                 &[(1, pyramid.last().unwrap()), (4, &vertical)],
                 &param_buf,
                 &mut gpu,
@@ -290,7 +291,7 @@ impl GpuPipe {
                 [fw + 1, oh, LAYERS, halo],
             );
             self.laplacian_dispatch(
-                &kernels.horizontal,
+                "horizontal", &kernels.horizontal,
                 &[(1, &vertical), (4, &reduced)],
                 &param_buf,
                 &mut gpu,
@@ -313,7 +314,7 @@ impl GpuPipe {
             );
             gpu.shape = [fw, fh, cw, ch];
             self.laplacian_dispatch(
-                &kernels.collapse,
+                "collapse", &kernels.collapse,
                 &[
                     (1, fine),
                     (2, coarse),
@@ -335,7 +336,7 @@ impl GpuPipe {
         let (cw, ch) = dimensions[1];
         gpu.shape = [width, height, cw, ch];
         self.laplacian_dispatch(
-            &kernels.output,
+            "output", &kernels.output,
             &[
                 (0, src),
                 (1, &pyramid[0]),
@@ -363,10 +364,10 @@ impl GpuPipe {
         Ok(out)
     }
 
-    pub(super) fn clarity_pipelines(&mut self) -> [super::LazyPipeline; 8] {
+    pub(super) fn clarity_pipelines(&mut self) -> [super::LazyPipeline; 9] {
         let k = self.laplacian_kernels();
         let p = self.laplacian_planar_kernels();
-        [k.prepare, k.vertical, k.horizontal, k.collapse, k.output, p.terms, p.sum, p.output]
+        [k.prepare, k.remap, k.vertical, k.horizontal, k.collapse, k.output, p.terms, p.sum, p.output]
             .map(|stage| stage.pipeline)
     }
 
@@ -385,6 +386,7 @@ impl GpuPipe {
                         "prepare",
                         &[(0, true), (4, false), (6, true)],
                     ),
+                    remap: make("Clarity planar remap", "remap_lightness", reduce),
                     vertical: make("Local Laplacian vertical reduction", "vertical", reduce),
                     horizontal: make("Local Laplacian horizontal reduction", "horizontal", reduce),
                     collapse: make(
@@ -463,8 +465,15 @@ impl GpuPipe {
     ) {
         let [width, height, _, pad] = gpu.image;
         gpu.gains[2] = layer as f32;
+        // The original pyramid already stores L * 0.01 with the same rounding.
+        // Use that contiguous channel for the six window remaps.
+        let (stage, binding) = if layer != 0 && self.clarity_window.is_some() {
+            (&kernels.remap, 1)
+        } else {
+            (&kernels.prepare, 0)
+        };
         self.laplacian_dispatch(
-            &kernels.prepare, &[(0, src), (4, &pyramid[0])], param_buf, gpu, None,
+            "prepare", stage, &[(binding, src), (4, &pyramid[0])], param_buf, gpu, None,
             [width, height, 1, 0],
         );
         let mut remaining: u64 = dimensions.windows(2).map(|d|
@@ -478,11 +487,11 @@ impl GpuPipe {
             let halo = if level == 0 { pad } else { 0 };
             gpu.shape = [fw, fh, ow, oh];
             self.laplacian_dispatch(
-                &kernels.vertical, &[(1, &pyramid[level]), (4, scratch)], param_buf, gpu, batch.as_mut(),
+                "vertical", &kernels.vertical, &[(1, &pyramid[level]), (4, scratch)], param_buf, gpu, batch.as_mut(),
                 [fw + 1, oh, 1, halo],
             );
             self.laplacian_dispatch(
-                &kernels.horizontal, &[(1, scratch), (4, &pyramid[level + 1])], param_buf, gpu, batch.as_mut(),
+                "horizontal", &kernels.horizontal, &[(1, scratch), (4, &pyramid[level + 1])], param_buf, gpu, batch.as_mut(),
                 [ow, oh, 1, halo],
             );
             remaining -= u64::from(fw + 1 + ow) * u64::from(oh);
@@ -552,7 +561,7 @@ impl GpuPipe {
             .map(|r| u64::from(r[2]) * u64::from(r[3])).sum();
         for layer in 1..LAYERS {
             self.laplacian_plane_pyramid(
-                &kernels, src, &remapped, dimensions, &scratch, &param_buf, &mut gpu, layer,
+                &kernels, if self.clarity_window.is_some() { &original[0] } else { src }, &remapped, dimensions, &scratch, &param_buf, &mut gpu, layer,
             );
             let mut batch = if term_points <= u64::from(BAND_POINTS) {
                 self.laplacian_batch()
@@ -562,7 +571,7 @@ impl GpuPipe {
                 gpu.shape = [fw, fh, cw, ch];
                 gpu.rect = rects[level];
                 self.laplacian_dispatch(
-                    &planar.terms,
+                    "terms", &planar.terms,
                     &[
                         (1, &original[level]),
                         (2, &remapped[level]),
@@ -579,19 +588,26 @@ impl GpuPipe {
         }
         // The finer original levels are finished and have the size the
         // reconstruction needs, so it is written over them.
+        // Window sums form a small dependent chain. Keep the dispatch
+        // boundaries, but submit the chain once under the usual point cap.
+        let sum_points = term_points - u64::from(rects[0][2]) * u64::from(rects[0][3]);
+        let mut sums = if self.clarity_window.is_some() && sum_points <= u64::from(BAND_POINTS) {
+            self.laplacian_batch()
+        } else { None };
         for level in (1..levels - 1).rev() {
             let ((fw, fh), (cw, ch)) = (dimensions[level], dimensions[level + 1]);
             gpu.shape = [fw, fh, cw, ch];
             gpu.rect = rects[level];
             self.laplacian_dispatch(
-                &planar.sum,
+                "sum", &planar.sum,
                 &[(2, &terms[level]), (3, &original[level + 1]), (4, &original[level])],
                 &param_buf,
                 &mut gpu,
-                None,
+                sums.as_mut(),
                 [rects[level][2], rects[level][3], 1, 0],
             );
         }
+        if let Some(batch) = sums { self.core.queue.submit([batch.encoder.finish()]); }
         // Only the level-one reconstruction and the two level-zero terms
         // are still read. Retire everything else before allocating output.
         let reconstructed = original.swap_remove(1);
@@ -606,7 +622,7 @@ impl GpuPipe {
         let ((fw, fh), (cw, ch)) = (dimensions[0], dimensions[1]);
         gpu.shape = [fw, fh, cw, ch];
         self.laplacian_dispatch(
-            &planar.output,
+            "output", &planar.output,
             &[(0, src), (2, &terms0), (3, &reconstructed), (5, &out)],
             &param_buf,
             &mut gpu,
@@ -630,6 +646,7 @@ impl GpuPipe {
 
     fn laplacian_dispatch(
         &mut self,
+        label: &str,
         stage: &StagePipe,
         buffers: &[(u32, &wgpu::Buffer)],
         param_buf: &wgpu::Buffer,
@@ -637,9 +654,15 @@ impl GpuPipe {
         mut encoder: Option<&mut Batch>,
         [w, h, layers, pad]: [u32; 4],
     ) {
-        let mut bindings = buffers.to_vec();
-        bindings.push((6, param_buf));
-        let group = bind_at(&self.core.device, &stage.layout, &bindings);
+        let profile = self.timestamps.is_some()
+            && std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some();
+        let started = profile.then(std::time::Instant::now);
+        let before = self.last_twin_time;
+        let group = encoder.is_none().then(|| {
+            let mut bindings = buffers.to_vec();
+            bindings.push((6, param_buf));
+            bind_at(&self.core.device, &stage.layout, &bindings)
+        });
         let columns = w.div_ceil(16);
         let row_step = (BAND_POINTS / (w * layers) / 16).max(1) * 16;
         for start in (0..h).step_by(row_step as usize) {
@@ -677,7 +700,7 @@ impl GpuPipe {
                     this.record(
                         encoder,
                         &stage.pipeline,
-                        &group,
+                        group.as_ref().expect("unbatched Clarity"),
                         groups[0],
                         groups[1],
                         Some(0),
@@ -686,6 +709,11 @@ impl GpuPipe {
                 });
                 self.last_twin_time += elapsed;
             }
+        }
+        if let Some(start) = started.filter(|_| encoder.is_none()) {
+            eprintln!("clarity pass={label} layer={} size={w}x{h} bands={} gpu_ms={:.4} wall_ms={:.4}",
+                params.gains[2] as u32, h.div_ceil(row_step),
+                (self.last_twin_time - before).as_secs_f64() * 1e3, start.elapsed().as_secs_f64() * 1e3);
         }
     }
 }

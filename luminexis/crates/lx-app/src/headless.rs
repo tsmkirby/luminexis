@@ -357,7 +357,34 @@ impl GpuHeadless {
     }
 }
 
-/// Exposure, Dehaze or Clarity drags while zoomed: input to painted frame, plain and with a Mixer edit.
+/// Deterministic masks shared by the offscreen drag and window parity tests.
+pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
+    use lx_semantic::masks::{AiKind, Component, Layer, Raster, Source};
+    let mut layer = Layer::new(1);
+    layer.adjustments.exposure = 0.5;
+    let source = match edit {
+        "ai" => Source::Ai {
+            kind: AiKind::Subject, depth: Default::default(),
+            map: Raster { width: 1024, height: 768,
+                values: (0..1024*768).map(|i| ((i % 1024 + i / 1024) * 37) as u16).collect() },
+        },
+        "path" => Source::Path {
+            points: vec![[0.1, 0.2], [0.8, 0.1], [0.9, 0.8], [0.3, 0.9]], feather: 0.04,
+        },
+        "refine" | "local-sharpen" => {
+            if edit == "refine" { layer.refine = 1.; }
+            else { layer.adjustments.sharpening = 50.; }
+            Source::Geometry { shape: lx_mask::Shape::Radial {
+                center: [0.5; 2], radius: [0.32, 0.25], angle: 0.3, feather: 0.5,
+            }}
+        }
+        _ => return None,
+    };
+    layer.components.push(Component::new(source));
+    Some(layer)
+}
+
+/// Exposure, Dehaze or Clarity drags while zoomed, from input to painted frame.
 pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     use crate::controller::control_index;
     use lx_semantic::ControlId;
@@ -379,6 +406,17 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     // One edit at a time. `LX_ZOOM_EDITS` picks a subset.
     let chosen = std::env::var("LX_ZOOM_EDITS").unwrap_or_else(|_| "plain mixer clarity mask".into());
     for edit in chosen.split_whitespace() {
+        if !h.ctrl.state().mask_layers.is_empty() {
+            h.ctrl.set_bench_masks(Vec::new());
+            h.wait(timeout, |h| h.ctrl.settled())?;
+        }
+        if let Some(layer) = zoom_mask(edit) {
+            h.ctrl.set_bench_masks(vec![layer]);
+            h.wait(timeout, |h| h.ctrl.settled())?;
+            if !crate::masks::active(&h.ctrl.state().mask_layers) {
+                return Err(format!("inactive {edit} mask"));
+            }
+        }
         let blue = lx_semantic::mixer::index(lx_semantic::mixer::MixerId::new(
             lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
         h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });

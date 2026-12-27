@@ -45,6 +45,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 
 | Rule | Why, with evidence |
 |---|---|
+| Cut parallel work into more pieces than there are threads, and give a repeated filter its own scratch planes. | Guided filter of a refined mask, 3.4 MP: 69 → 26 ms with the same bits (256-pixel strips made only 10 jobs). [P8-76] |
 | Reuse large planes. A fresh `vec!` costs a page fault for every 4 KB, often more than the arithmetic. | RCD demosaic into fresh memory 60 ms, into a reused plane 23 ms (24 MP); 109 and 41 ms (45 MP). [P8-43 Opus] |
 | Lend scratch to tiles from a free list per render, one set per worker. Do not allocate or zero it per tile. | X-Trans tiles, sharpening tiles. [P8-53 Astra, P8-57 Opus] |
 | Keep a module's working memory for the length of a drag, not only within one call. Check that a reused buffer is not zero-filled when it grows back. | The Mixer alone, drag step: 22 → 10.4 ms with the same arithmetic. With 8 threads it was as fast as with 32, the sign of a memory limit. [P8-64 Int] |
@@ -118,6 +119,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |
 | Show the GPU texture directly. No readback for Fit, zoom or Loupe. | A readback costs 10 ms per region and 47 to 99 ms at 11.7 to 24 MP. [P8-43 Opus] |
 | If you must read back, do the last resize and conversion first, use a few small staging buffers, and write into memory that is already in use. | At 50% the export moves 97 instead of 389 MB: 917 → 846 ms (D750), 1,334 → 1,140 ms (D850). [P8-55 Sol, P8-56 Opus] |
+| If the wall time of a GPU stage is far above its device time, look for buffers that are created again. Run once with a much larger pool before you touch a shader. | Clarity at 100 %, D850: 11 ms on the device, 206 ms per step. The frame needed a little more than the 3 GB pool. With room: 46 ms. [P8-76] |
+| Two picture sizes that take turns need room for both. Drop the longest unused buffers first, not the largest. | The Fit render for the instruments threw away the planes of the zoomed view. All three Presence controls: about 165 → 98 ms. [P8-76] |
 | When a picture does not fit in graphics memory, remember that for each kind of picture (Fit, zoomed view, export), and keep the pipe. | Fit and the zoomed view take turns in a drag. With one entry, each clears the other's and the failure repeats every step. [P8-75] |
 | Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
 | Avoid passes that only copy. | |

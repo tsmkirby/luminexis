@@ -657,6 +657,7 @@ impl GpuPipe {
 
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
+        self.pool.next_frame();
         if self.native.is_some() { return self.run_native(); }
         self.run_graph(false, false, None)
     }
@@ -1549,6 +1550,7 @@ impl GpuPipe {
         if self.width == width && self.height == height && self.images.is_some() {
             return Ok(());
         }
+        let switching = self.images.is_some() && self.keeps_two_sizes();
         if let Some(old) = self.images.take() {
             self.display_readback = None;
             self.capture_sharpen.release();
@@ -1563,7 +1565,7 @@ impl GpuPipe {
         }
         // The full-sensor scratch of the raw stages is larger than all planes
         // created below. Keeping it too would nearly double the peak of a Fit.
-        self.pool.drop_idle();
+        if !switching { self.pool.drop_idle(); }
         let stride = super::layout::row_stride(width);
         let f32_bytes = u64::from(stride) * u64::from(height) * 16;
         let line_bytes = u64::from(stride) * u64::from(height) * 4;
@@ -1955,9 +1957,20 @@ impl Images {
 }
 
 impl GpuPipe {
+    /// While a zoomed view is dragged, small Fit renders for the instruments
+    /// alternate with it. With room for both, neither gives up its planes.
+    fn keeps_two_sizes(&self) -> bool {
+        self.pool.roomy() && !self.transient_frame
+    }
+
     fn destroy_buf(&mut self, buf: wgpu::Buffer, bytes: u64) {
-        drop(buf);
-        self.pool.destroy(bytes);
+        if self.keeps_two_sizes() {
+            let usage = buf.usage();
+            self.pool.recycle(buf, bytes, usage);
+        } else {
+            drop(buf);
+            self.pool.destroy(bytes);
+        }
     }
 
     fn destroy_images(&mut self, old: Images) {

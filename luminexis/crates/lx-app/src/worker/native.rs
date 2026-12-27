@@ -18,6 +18,7 @@ pub(super) struct Document {
     detail_sharp: Vec<f32>,
     detail_input: Vec<f32>,
     detail_masks: crate::masks::WindowCoverage,
+    fit_masks: Option<((u32, u32), crate::masks::CoverageCache)>,
     presence_preview: raw_prefix::PresencePreview,
     detail_presence: raw_prefix::PresencePreview,
     recycler: recycle::Recycler,
@@ -43,7 +44,7 @@ impl Document {
             source, history, applier, baseline, mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_input: Vec::new(),
-            detail_masks: Default::default(),
+            detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
     }
@@ -74,6 +75,7 @@ impl Document {
         self.detail_sharp = Vec::new();
         self.detail_input = Vec::new();
         self.detail_masks = Default::default();
+        self.fit_masks = None;
         self.detail_recycler = Default::default();
         self.detail_cache.release_recycled();
         self.recycler = Default::default();
@@ -219,7 +221,22 @@ impl Document {
                 &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| Self::grade_lab(lab, &grade),
             )?
         };
+        if !export && fit.is_some() && !defringe && crate::masks::active(&state.mask_layers) {
+            return self.fit_overlay(Arc::new(image), state);
+        }
         self.finish_photo_on(image, state, None)
+    }
+
+    fn fit_overlay(&mut self, source: Arc<ImageF32>, state: &SemanticState) -> Result<PhotoFrame, String> {
+        let size = (source.w, source.h);
+        let mut coverage = self.fit_masks.take().filter(|(old, _)| *old == size)
+            .map(|(_, cache)| cache).unwrap_or_default();
+        coverage.new_guide(&state.mask_layers);
+        let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+        self.fit_masks = Some((size, coverage.clone()));
+        let mut photo = PhotoFrame::native(image, Some(source));
+        photo.mask_coverage = Some(coverage);
+        Ok(photo)
     }
 
     /// CPU stock checkpoint immediately before defringe. The GPU graph is
@@ -424,11 +441,7 @@ impl Document {
                 Ok(None) => {}
                 Err(error) => log_cpu_fallback("Fit masks", &error),
             }
-            let mut coverage = crate::masks::CoverageCache::default();
-            let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
-            let mut photo = PhotoFrame::native(image, Some(source));
-            photo.mask_coverage = Some(coverage);
-            let photo = Arc::new(photo);
+            let photo = Arc::new(self.fit_overlay(source, state)?);
             return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
         }
         let start = Instant::now();
@@ -593,13 +606,36 @@ impl Document {
             detail_rects(visible, [fw, fh])
         };
         let mut window = window;
+        let masked = crate::masks::active(&state.mask_layers);
+        let margin = if masked { crate::masks::support(&state.mask_layers, [fw, fh]) }
+            else { 0 };
+        // Publish only inner. Local operations read mask_rect, and the RAW
+        // graph in turn needs its normal demosaic and capture margin around it.
+        let mut mask_rect = inner;
+        if margin != 0 {
+            let xtrans = self.source.input.filters == 9;
+            let grid = if xtrans { 96 } else { 736 };
+            let halo = if xtrans { 64 } else { 48 } + extra;
+            for axis in 0..2 {
+                let n = [fw, fh][axis];
+                let lo = inner[axis].saturating_sub(margin) / 32 * 32;
+                let hi = (inner[axis] + inner[axis + 2] + margin).div_ceil(32) * 32;
+                mask_rect[axis] = lo;
+                mask_rect[axis + 2] = hi.min(n) - lo;
+                window[axis] = lo.saturating_sub(halo) / grid * grid;
+                let end = if xtrans { hi + halo } else {
+                    (hi + 36 + extra - 10).div_ceil(92) * 92 + 20
+                };
+                window[axis + 2] = end.min(n) - window[axis];
+            }
+        }
         if gpu.is_none() && (extra >= 64 || state.get(lx_semantic::ControlId::Dehaze) != 0.)
             && self.source.input.filters != 9
         {
             // Leave the published margin alone. Only the demosaic needs the
             // 92-pixel RCD phase, while sharpening needs a multiple of 32.
             for axis in 0..2 {
-                let origin = inner[axis].saturating_sub(48 + extra) / 32 * 32;
+                let origin = mask_rect[axis].saturating_sub(48 + extra) / 32 * 32;
                 window[axis + 2] -= origin - window[axis];
                 window[axis] = origin;
             }
@@ -611,7 +647,7 @@ impl Document {
         let can_window = extent == [fw, fh] && self.source.metadata.orientation <= 0
             && (!texture || window[2].min(window[3]) >= 1024)
             && detail_region_eligible(state) && overlap.is_some()
-            && window != [0, 0, fw, fh];
+            && (margin != 0 || window != [0, 0, fw, fh]);
         if let Some([w, h]) = view.render_bounds(extent)
             && (!can_window || 5 * u64::from(window[2]) * u64::from(window[3]) >= 4 * u64::from(w) * u64::from(h))
         {
@@ -653,7 +689,6 @@ impl Document {
             }
         }
         lx_pipe::cancel::check()?;
-        let masked = crate::masks::active(&state.mask_layers);
         let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::resident_presence(state))).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
             self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, work, inner,
@@ -688,9 +723,10 @@ impl Document {
         if whole_presence && !cpu_clarity && !cpu_haze {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
+        let [x, y, w, h] = mask_rect;
         self.detail_recycler.reclaim();
         let readback = gpu.as_mut().filter(|_| masked && !texture).and_then(|gpu| {
-            self.gpu_cache.render_detail_into(&mut gpu.pipe, &self.source, &history, window, inner,
+            self.gpu_cache.render_detail_into(&mut gpu.pipe, &self.source, &history, window, mask_rect,
                 Self::display_controls(state), self.detail_recycler.plane())
                 .map_err(|e| log_cpu_fallback("Masked detail", &e)).ok()
         });
@@ -756,7 +792,21 @@ impl Document {
             ImageF32 { w, h, channels: 4, data }
         };
         if masked {
+            let start = Instant::now();
             crate::masks::apply_window(&mut image, &state.mask_layers, [x, y], [fw, fh], &mut self.detail_masks)?;
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!("mask window {mask_rect:?} published {inner:?} {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
+            }
+            if mask_rect != inner {
+                let stride = inner[2] as usize * 4;
+                for row in 0..inner[3] as usize {
+                    let at = (((inner[1] - y) as usize + row) * w as usize + (inner[0] - x) as usize) * 4;
+                    image.data.copy_within(at..at + stride, row * stride);
+                }
+                image.data.truncate(stride * inner[3] as usize);
+                image.w = inner[2];
+                image.h = inner[3];
+            }
         }
         let photo = Arc::new(PhotoFrame::native(image, None));
         self.detail_recycler.keep_window(photo.clone());
@@ -1704,6 +1754,54 @@ mod zoom_tests {
             }
         }
         assert_eq!(before, lx_library::hash_file(&path).unwrap());
+    }
+
+    #[test]
+    fn zoom_mask_windows_cpu() { zoom_mask_windows(false); }
+
+    #[test]
+    fn zoom_mask_windows_gpu() { zoom_mask_windows(true); }
+
+    fn zoom_mask_windows(device: bool) {
+        let _quiet = crate::heavy_test();
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let mut gpu = device.then(|| native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap());
+            let mut hybrid = Hybrid::new();
+            let lut = EncodeLut::new();
+            for name in ["ai", "path", "local-sharpen", "refine"] {
+                let mut state = doc.baseline.clone();
+                state.mask_layers = vec![crate::headless::zoom_mask(name).unwrap()];
+                state.set(lx_semantic::ControlId::Exposure, 0.25);
+                let full = doc.develop_full(gpu.as_mut(), &state).unwrap().linear();
+                for center in [[0., 0.], [1., 0.], [0.5; 2], [0., 1.], [1., 1.], [0.2, 0.5], [0.5, 0.2], [0.8, 0.7]] {
+                    let view = DetailView { scale: 1., stage: [720., 640.], center, loupe: None, zooming: false };
+                    let mut prior = state.clone();
+                    prior.set(lx_semantic::ControlId::Exposure, -0.25);
+                    doc.develop_view(&mut hybrid, gpu.as_mut(), &prior, view, &lut).unwrap();
+                    let (photo, region, _) = doc.develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut).unwrap();
+                    let region = region.expect("expected window");
+                    assert_eq!(region.scaled, None);
+                    let x = (region.norm[0] * full.w as f32).round() as usize;
+                    let y = (region.norm[1] * full.h as f32).round() as usize;
+                    let actual = photo.linear();
+                    assert!(actual.w < full.w && actual.h < full.h);
+                    let mut max = 0f32;
+                    for (row, pixels) in actual.data.chunks_exact(actual.w as usize * 4).enumerate() {
+                        let offset = ((y + row) * full.w as usize + x) * 4;
+                        for (a, b) in pixels.iter().zip(&full.data[offset..offset + pixels.len()]) {
+                            assert!(a.is_finite() && b.is_finite());
+                            if !device && name != "refine" { assert_eq!(a.to_bits(), b.to_bits(), "{name} {center:?} row {row}"); }
+                            max = max.max((a - b).abs());
+                        }
+                    }
+                    eprintln!("{name} {center:?} GPU={device} max={max:e}");
+                    assert!(max <= 1e-5);
+                }
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
     }
 
     fn presence_fixtures() -> [std::path::PathBuf; 2] {

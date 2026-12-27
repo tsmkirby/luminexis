@@ -13,7 +13,8 @@ pub(super) struct PreparedGpu {
 impl PreparedGpu {
     pub(super) fn rebuild(core: Core) -> Result<Self, String> {
         let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
-        pipe.set_memory_budget(3 << 30);
+        // The card was full a moment ago, so keep less this time.
+        pipe.set_memory_budget(lx_pipe::gpu::SMALL_BUDGET);
         Ok(Self { pipe, cache: None, prewarm: None })
     }
 
@@ -39,7 +40,8 @@ impl PreparedGpu {
         if let Some(cache) = &cache { core.pipeline_cache = Some(cache.gpu.clone()); }
         let cache_setup = started.elapsed().saturating_sub(device);
         let mut pipe = GpuPipe::with_core(core).map_err(|error| error.to_string())?;
-        pipe.set_memory_budget(3 << 30);
+        let budget = pipe.core().frame_budget();
+        pipe.set_memory_budget(budget);
         let pipe_setup = started.elapsed() - device - cache_setup;
         let prewarm = prewarm.then(|| {
             if develop { pipe.start_native_develop_prewarm() } else { pipe.start_native_bayer_prewarm() }

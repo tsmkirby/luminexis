@@ -128,18 +128,21 @@ impl MaskFit {
         let mut uploaded = 0;
         let mut dirty_pixels = 0;
         let mut rerendered = 0;
-        if !self
+        let changed_base = !self
             .base
             .as_ref()
-            .is_some_and(|(old, _)| Arc::ptr_eq(old, &source))
-        {
+            .is_some_and(|(old, _)| Arc::ptr_eq(old, &source));
+        if changed_base {
+            let same_size = self.base.as_ref().is_some_and(|(old, _)| [old.w, old.h] == size);
             uploaded += source.data.len() as u64 * 4;
             self.base = Some((
                 source.clone(),
                 upload(device, bytemuck::cast_slice(&source.data)),
             ));
-            self.layers.clear();
-            self.coverage = CoverageCache::default();
+            if !same_size || !crate::masks::fixed_coverage(layers) {
+                self.layers.clear();
+                self.coverage = CoverageCache::default();
+            }
         }
         let grouped = layers.iter().any(|layer| layer.group);
         if self.grouped != grouped {
@@ -150,7 +153,7 @@ impl MaskFit {
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut cpu = Coverage::new(&source);
         let mut changed_masks = HashSet::new();
-        let mut upstream_changed = false;
+        let mut upstream_changed = changed_base;
         let mut overlays = Vec::new();
         let previous = std::mem::take(&mut self.layers);
         let order = tree_order(layers);
@@ -575,6 +578,30 @@ mod tests {
             source.data.len() * 5
         );
         assert!(worst <= 1e-5, "max absolute error {worst}");
+    }
+
+    #[test]
+    fn fit_mask_reuses_weights_but_reblends_a_new_guide() {
+        let _quiet = crate::heavy_test();
+        let core = Core::headless().unwrap();
+        let mut gpu = MaskFit::new(core, crate::display::EncodeLut::new().codes());
+        for name in ["ai", "path", "refine"] {
+            let layers = [crate::headless::zoom_mask(name).unwrap()];
+            for v in [0.2, 0.4] {
+                let source = Arc::new(ImageF32::new(160, 96, 4, [v, 0.16, 0.12, 0.8].repeat(160 * 96)).unwrap());
+                let rendered = gpu.render(source.clone(), &layers).unwrap();
+                if v == 0.4 {
+                    let base = source.data.len() as u64 * 4;
+                    assert_eq!(rendered.uploaded == base, name != "refine");
+                }
+                let expected = crate::masks::apply(&source, &layers).unwrap();
+                let actual = read_output(&gpu, 0);
+                assert_eq!(expected.data.len(), actual.len());
+                for (a, b) in actual.iter().zip(&expected.data) {
+                    assert!((a - b).abs() <= 1e-5, "{name}");
+                }
+            }
+        }
     }
 
     #[test]

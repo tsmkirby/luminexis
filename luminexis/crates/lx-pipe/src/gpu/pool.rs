@@ -1,8 +1,9 @@
 //! GPU buffers kept and reused by exact size and usage.
 //!
 //! Keep differently sized scratch planes across multi-pass operations. The
-//! image graph drops idle buffers when its dimensions change. A budget evicts
-//! idle buffers (largest first) when an allocation would exceed it.
+//! image graph drops idle buffers when its dimensions change, unless the
+//! budget has room for two picture sizes. The budget evicts the longest
+//! unused idle buffers when an allocation would exceed it.
 
 use crate::gpu::allocation::CheckedBuffer as _;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,6 +15,8 @@ struct Key {
 struct Idle {
     key: Key,
     buffer: wgpu::Buffer,
+    /// The frame that used it last.
+    frame: u64,
 }
 
 pub struct Pool {
@@ -25,7 +28,11 @@ pub struct Pool {
     budget: u64,
     /// A buffer was dropped. The next create must poll the device first.
     needs_poll: bool,
+    frame: u64,
 }
+
+/// Frames an idle buffer survives without use.
+const KEEP_FRAMES: u64 = 16;
 
 /// A full-float image a stage reads and a later stage, or a readback, copies.
 pub const IMAGE: wgpu::BufferUsages =
@@ -33,7 +40,7 @@ pub const IMAGE: wgpu::BufferUsages =
 
 impl Pool {
     pub fn new() -> Self {
-        Self { idle: Vec::new(), allocated: 0, peak: 0, budget: u64::MAX, needs_poll: false }
+        Self { idle: Vec::new(), allocated: 0, peak: 0, budget: u64::MAX, needs_poll: false, frame: 0 }
     }
 
     pub fn set_budget(&mut self, bytes: u64) {
@@ -95,8 +102,25 @@ impl Pool {
         self.idle.push(Idle {
             key: Key { bytes, usage: usage.bits() },
             buffer,
+            frame: self.frame,
         });
         self.evict_until(0);
+    }
+
+    /// A new frame starts. Buffers that no recent frame used go, so the planes
+    /// of a zoomed view do not outlive a return to Fit for long.
+    pub fn next_frame(&mut self) {
+        self.frame += 1;
+        let oldest = self.frame.saturating_sub(KEEP_FRAMES);
+        let before = self.idle_bytes();
+        self.idle.retain(|slot| slot.frame >= oldest);
+        self.release(before - self.idle_bytes());
+    }
+
+    /// Whether a capped pool may hold the planes of two picture sizes at once.
+    /// The small budget, meant for small or unknown cards, may not.
+    pub fn roomy(&self) -> bool {
+        self.budget > crate::gpu::SMALL_BUDGET && self.budget != u64::MAX
     }
 
     /// Destroy idle buffers. Held buffers stay, and stay in [`Self::allocated`].
@@ -128,13 +152,14 @@ impl Pool {
         self.peak = self.allocated;
     }
 
-    /// Drop the largest idle buffers until `allocated + incoming` fits the budget.
+    /// Drop the longest unused idle buffers, the largest of them first, until `allocated + incoming` fits the budget.
     fn evict_until(&mut self, incoming: u64) {
         if self.budget == u64::MAX {
             return;
         }
         while self.allocated.saturating_add(incoming) > self.budget {
-            let Some(big) = self.idle.iter().enumerate().max_by_key(|(_, slot)| slot.key.bytes) else {
+            let Some(big) = self.idle.iter().enumerate().max_by_key(|(_, slot)|
+                (std::cmp::Reverse(slot.frame), slot.key.bytes)) else {
                 break;
             };
             let i = big.0;

@@ -7,6 +7,7 @@
 //! wants it too and the engine may not depend on this crate.
 
 use crate::image::{Mask, Rgb8};
+use rayon::prelude::*;
 
 impl Rgb8 {
     /// Luma, 0 to 1, from the encoded values (good enough for a guide).
@@ -32,13 +33,12 @@ pub fn refine(
     eps: f32,
 ) -> Mask {
     assert_eq!(guide.len(), width * height);
-    let p = mask.resampled(width, height).data;
-    let out = crate::guided::filter(guide, Some(&p), width, height, radius, eps);
-    Mask::new(
-        width,
-        height,
-        out.into_iter().map(|v| v.clamp(0.0, 1.0)).collect(),
-    )
+    // At the same size the resampling gives back the mask itself.
+    let sized = ((mask.width, mask.height) != (width, height)).then(|| mask.resampled(width, height));
+    let p = &sized.as_ref().unwrap_or(mask).data;
+    let mut out = crate::guided::filter(guide, Some(p), width, height, radius, eps);
+    out.par_iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
+    Mask::new(width, height, out)
 }
 
 #[cfg(test)]

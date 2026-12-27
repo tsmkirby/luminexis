@@ -36,7 +36,7 @@ mod pool;
 pub use color_mask::{ColorMaskKernels, ColorMaskRegion};
 pub use denoiseprofile::DenoiseProfile;
 pub use denoiseprofile_wavelet::DenoiseWaveletKernels;
-pub use device::Core;
+pub use device::{Core, SMALL_BUDGET};
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
 pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
 pub use pipe::DefringeGpu;

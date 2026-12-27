@@ -969,6 +969,11 @@ impl Controller {
         }
     }
 
+    pub(crate) fn set_bench_masks(&self, layers: Vec<lx_semantic::masks::Layer>) {
+        self.inner.borrow_mut().state.mask_layers = layers;
+        self.commit_current();
+    }
+
     fn apply_state(&self, s: SemanticState) {
         self.sharpening_preview.set(None);
         self.inner.borrow_mut().state = s;

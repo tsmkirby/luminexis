@@ -1,4 +1,4 @@
-# P1-04 — colorbalancergb port result
+# P1-04 â€” colorbalancergb port result
 
 CPU port of darktable 5.6.2 `colorbalancergb` (module version 5) into the std-only crate
 `ports/lx-op-colorbalancergb`. `process` is the real per-pixel path (the earlier identity
@@ -14,31 +14,31 @@ Source is `spikes/s4_dt_build/src/src/` (read-only). Line ranges are that tree.
 
 | C function | File | Lines |
 |---|---|---|
-| `opacity_masks` | `iop/colorbalancergb.c` | 551–577 |
-| `process` (pixel loop; mask-preview branch omitted) | `iop/colorbalancergb.c` | 579–944 |
-| `commit_params` (numeric part; checkerboard colours omitted) | `iop/colorbalancergb.c` | 1087–1242 |
-| `dt_apply_transposed_color_matrix` | `common/colorspaces_inline_conversions.h` | 121–128 |
-| `dt_D65_XYZ_to_xyY`, `dt_xyY_to_XYZ` | same | 246–256, 272–279 |
-| `dt_XYZ_2_JzAzBz` | same | 849–892 |
-| `dt_JzAzBz_2_XYZ` | same | 912–974 |
-| `XYZ_to_LMS`, `LMS_to_XYZ` | same | 1006–1015 |
-| `gradingRGB_to_LMS`, `LMS_to_gradingRGB` | same | 1035–1044 |
-| `LMS_to_Yrg`, `Yrg_to_LMS`, `Yrg_to_Ych`, `Ych_to_Yrg`, `make_Ych`, `Ych_to_gradingRGB` | same | 1052–1162 |
-| `gamut_check_Yrg` | same | 1200–1234 |
-| `Y_to_dt_UCS_L_star`, `dt_UCS_L_star_to_Y` | same | 1274–1283 |
-| `xyY_to_dt_UCS_UV`, `dt_UCS_LUV_to_JCH`, `xyY_to_dt_UCS_JCH`, `dt_UCS_JCH_to_xyY` | same | 1286–1386 |
-| `dt_UCS_JCH_to_HSB`, `dt_UCS_HSB_to_JCH`, `dt_UCS_JCH_to_HCB`, `dt_UCS_HCB_to_JCH` | same | 1389–1418 |
-| `Delta_H`, `dt_UCS_22_build_gamut_LUT` | `common/darktable_ucs_22_helpers.h` | 8–109 |
-| `lookup_gamut`, `soft_clip` | same | 132–163 |
-| JzAzBz gamut LUT inside `commit_params` | `iop/colorbalancergb.c` | 1194–1235 |
-| `dt_vector_log2`, `dt_vector_exp2`, `dt_vector_powf`, `dt_vector_clipneg`, `sqf` | `common/math.h` | 291, 530–664, 740–744 |
-| `dt_fast_hypotf` (libm `hypotf` body) | `common/math.h` | 398–401 |
-| `dt_colormatrix_mul`, `dt_colormatrix_transpose` | `common/dttypes.h` | 205–229 |
-| CAT16 `XYZ_D50_to_D65_CAT16`, `XYZ_D65_to_D50_CAT16` | `common/chromatic_adaptation.h` | 375–383, 390–398 |
+| `opacity_masks` | `iop/colorbalancergb.c` | 551â€“577 |
+| `process` (pixel loop; mask-preview branch omitted) | `iop/colorbalancergb.c` | 579â€“944 |
+| `commit_params` (numeric part; checkerboard colours omitted) | `iop/colorbalancergb.c` | 1087â€“1242 |
+| `dt_apply_transposed_color_matrix` | `common/colorspaces_inline_conversions.h` | 121â€“128 |
+| `dt_D65_XYZ_to_xyY`, `dt_xyY_to_XYZ` | same | 246â€“256, 272â€“279 |
+| `dt_XYZ_2_JzAzBz` | same | 849â€“892 |
+| `dt_JzAzBz_2_XYZ` | same | 912â€“974 |
+| `XYZ_to_LMS`, `LMS_to_XYZ` | same | 1006â€“1015 |
+| `gradingRGB_to_LMS`, `LMS_to_gradingRGB` | same | 1035â€“1044 |
+| `LMS_to_Yrg`, `Yrg_to_LMS`, `Yrg_to_Ych`, `Ych_to_Yrg`, `make_Ych`, `Ych_to_gradingRGB` | same | 1052â€“1162 |
+| `gamut_check_Yrg` | same | 1200â€“1234 |
+| `Y_to_dt_UCS_L_star`, `dt_UCS_L_star_to_Y` | same | 1274â€“1283 |
+| `xyY_to_dt_UCS_UV`, `dt_UCS_LUV_to_JCH`, `xyY_to_dt_UCS_JCH`, `dt_UCS_JCH_to_xyY` | same | 1286â€“1386 |
+| `dt_UCS_JCH_to_HSB`, `dt_UCS_HSB_to_JCH`, `dt_UCS_JCH_to_HCB`, `dt_UCS_HCB_to_JCH` | same | 1389â€“1418 |
+| `Delta_H`, `dt_UCS_22_build_gamut_LUT` | `common/darktable_ucs_22_helpers.h` | 8â€“109 |
+| `lookup_gamut`, `soft_clip` | same | 132â€“163 |
+| JzAzBz gamut LUT inside `commit_params` | `iop/colorbalancergb.c` | 1194â€“1235 |
+| `dt_vector_log2`, `dt_vector_exp2`, `dt_vector_powf`, `dt_vector_clipneg`, `sqf` | `common/math.h` | 291, 530â€“664, 740â€“744 |
+| `dt_fast_hypotf` (libm `hypotf` body) | `common/math.h` | 398â€“401 |
+| `dt_colormatrix_mul`, `dt_colormatrix_transpose` | `common/dttypes.h` | 205â€“229 |
+| CAT16 `XYZ_D50_to_D65_CAT16`, `XYZ_D65_to_D50_CAT16` | `common/chromatic_adaptation.h` | 375â€“383, 390â€“398 |
 
 `process` builds the pipe matrices the same way as the C file: `matrix_in` then CAT16 D50?D65
 then `XYZ_D65_to_LMS_2006`, and on the way out `matrix_out * XYZ_D65_to_D50_CAT16`. Hue rotation
-uses the ?30° Yrg shift only for the grading hues (`CONVENTIONAL_DEG_TO_YRG_RAD`). The global
+uses the ?30Â° Yrg shift only for the grading hues (`CONVENTIONAL_DEG_TO_YRG_RAD`). The global
 hue angle is `deg2radf` with no shift. `DT_PIXEL_SIMD_CHANNELS` is 4, so matrix apply writes
 alpha 0. Fixtures are alpha 0 on both sides; alpha error is 0 everywhere.
 
@@ -73,7 +73,7 @@ Public API: `process(input, w, h, &Params, &WorkProfile) -> Vec<f32>`, `commit_p
 cargo test --release --manifest-path ports/lx-op-colorbalancergb/Cargo.toml --test oracle --offline -- --nocapture --test-threads=1
 ```
 
-18 cases, 512×341, linear Rec.2020 (the JSON names the profile and does not embed matrices; the
+18 cases, 512Ã—341, linear Rec.2020 (the JSON names the profile and does not embed matrices; the
 test uses `WorkProfile::linear_rec2020()`, the LCMS D50 colorant matrix darktable stores, plus
 `mat3SSEinv`). Tolerance remains max abs 1e-5. The test fails. Every case's maximum is above
 1e-5. Means are far smaller. Alpha max is 0.
@@ -112,7 +112,7 @@ Worst Jz pixel, leica c9 index 59932 (pixel 14983, channel R):
 - port `[2.6275144, 2.5805316, 2.2270029]`
 - abs `[6.328e-4, 6.239e-4, 5.579e-5]`
 
-R and G move in opposite directions; B stays within 5.6e-5. That is an Az (red–green opponent)
+R and G move in opposite directions; B stays within 5.6e-5. That is an Az (redâ€“green opponent)
 error, not a luminance error. The same pixel under c1 (UCS, default saturation) differs by at
 most 1.91e-6. `saturation_formula` and `saturation_global` are read only inside the perceptual
 branch, so both cases share the XYZ that enters it.
@@ -144,7 +144,7 @@ bit-identical, so the gap is not the hypotenuse.
 
 - OpenCL `process_cl` and `data/kernels/extended.cl` `colorbalancergb`
 - GTK: `gui_init` / `gui_update`, sliders, `color_picker_apply`, the paint helpers
-- Mask preview (`mask_display`): the checkerboard branch in `process` (lines 908–936). The render
+- Mask preview (`mask_display`): the checkerboard branch in `process` (lines 908â€“936). The render
   path is the `else` branch, `dt_vector_clipneg` only
 - Presets, `legacy_params`, and the GUI-only `pipe_RGB_to_Ych` / picker conversions
 - `get_minimum_saturation`, `gamut_map_HSB`, and `D65_adapt_iccprofile` are not called by `process`

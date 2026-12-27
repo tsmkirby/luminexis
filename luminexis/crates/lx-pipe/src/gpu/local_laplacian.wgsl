@@ -74,6 +74,18 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>,
     plane[(layer * h + y) * w + x] = l;
 }
 
+// Windowed planar path. The first pyramid has already normalized L.
+@compute @workgroup_size(16, 16)
+fn remap_lightness(@builtin(global_invocation_id) id: vec3<u32>,
+                   @builtin(local_invocation_index) lane: u32) {
+    rounding_lane = lane;
+    let w = params.image.x;
+    let y = params.band.x + id.y;
+    if id.x >= w || id.y >= params.band.y || y >= params.image.y { return; }
+    let i = y * w + id.x;
+    plane[i] = remap(fine[i], gamma(u32(params.gains.z) - 1u), id.x < (w & ~3u));
+}
+
 fn unpad(i: u32, pad: u32, n: u32) -> u32 {
     return min(max(i, pad) - pad, n - 1u);
 }

@@ -17,6 +17,20 @@ pub struct Core {
     poll_fault: Option<Arc<std::sync::Mutex<Option<String>>>>,
 }
 
+/// The budget where the card's memory is unknown or shared with the system.
+pub const SMALL_BUDGET: u64 = 3 << 30;
+
+fn budget_for(memory: Option<u64>) -> u64 {
+    memory.map_or(SMALL_BUDGET, |bytes| (bytes / 2).clamp(SMALL_BUDGET, 8 << 30))
+}
+
+#[test]
+fn frame_budget_follows_the_card() {
+    for (memory, budget) in [(None, 3), (Some(4), 3), (Some(8), 4), (Some(12), 6), (Some(24), 8)] {
+        assert_eq!(budget_for(memory.map(|gb: u64| gb << 30)), budget << 30);
+    }
+}
+
 impl Core {
     pub fn headless() -> Result<Self, GpuError> {
         pollster::block_on(Self::open())
@@ -140,6 +154,28 @@ impl Core {
     pub fn with_poll_fault(mut self, fault: Arc<std::sync::Mutex<Option<String>>>) -> Self {
         self.poll_fault = Some(fault);
         self
+    }
+
+    /// Bytes a frame may keep in pooled buffers before idle ones are dropped:
+    /// half of a discrete card, from 3 to 8 GB. A 45 MP photo with Clarity at
+    /// 100 % needs over 3 GB, and dropping buffers of 700 MB and making them
+    /// again on every step took four times as long as the work itself.
+    pub fn frame_budget(&self) -> u64 {
+        budget_for(self.discrete_memory())
+    }
+
+    /// Memory of a discrete card. Vulkan only; `None` where it is not known.
+    fn discrete_memory(&self) -> Option<u64> {
+        if self.info.device_type != wgpu::DeviceType::DiscreteGpu { return None; }
+        // SAFETY: a read-only query on handles the live wgpu device owns.
+        unsafe {
+            let device = self.device.as_hal::<wgpu::hal::api::Vulkan>()?;
+            let heaps = device.shared_instance().raw_instance()
+                .get_physical_device_memory_properties(device.raw_physical_device());
+            // Bit 0 is DEVICE_LOCAL.
+            heaps.memory_heaps[..heaps.memory_heap_count as usize].iter()
+                .filter(|heap| heap.flags.as_raw() & 1 != 0).map(|heap| heap.size).max()
+        }
     }
 
     pub fn wait(&self) {

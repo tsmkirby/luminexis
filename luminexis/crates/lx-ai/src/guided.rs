@@ -20,12 +20,20 @@ use rayon::prelude::*;
 /// passes are parallel over whole rows and whole columns, which leaves
 /// every sum in its own order, so the answer is the serial one's bits.
 pub fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut out = Vec::new();
+    box_mean_into(src, w, h, r, &mut Vec::new(), &mut out);
+    out
+}
+
+/// [`box_mean`] with a caller's planes. What they hold does not matter.
+fn box_mean_into(src: &[f32], w: usize, h: usize, r: usize, rows: &mut Vec<f32>, out: &mut Vec<f32>) {
     assert_eq!(src.len(), w * h);
-    let mut rows = vec![0.0f32; w * h];
+    if src.is_empty() { return out.clear(); }
+    rows.resize(w * h, 0.0);
+    out.resize(w * h, 0.0);
     rows.par_chunks_mut(w)
         .zip(src.par_chunks(w))
-        .for_each(|(out, row)| {
-            let mut sum = vec![0.0f32; w + 1];
+        .for_each_init(|| vec![0.0f32; w + 1], |sum, (out, row)| {
             for (x, v) in row.iter().enumerate() {
                 sum[x + 1] = sum[x] + v;
             }
@@ -36,29 +44,49 @@ pub fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
             }
         });
     // Down the columns. The prefix sum of a column has to be walked in
-    // one piece to keep the bits, but the difference of two of them is
-    // a row at a time, so the plane is read in order: `cols` holds the
-    // whole prefix, row y + 1 being the sum of rows 0..=y.
-    let mut cols = vec![0.0f32; w * (h + 1)];
-    for y in 0..h {
-        let (prev, next) = cols.split_at_mut((y + 1) * w);
-        let prev = &prev[y * w..];
-        next[..w]
-            .iter_mut()
-            .zip(prev.iter().zip(&rows[y * w..(y + 1) * w]))
-            .for_each(|(o, (p, v))| *o = p + v);
-    }
-    let mut out = vec![0.0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
-        let a = y.saturating_sub(r);
-        let b = (y + r + 1).min(h);
-        let n = (b - a) as f32;
-        let (lo, hi) = (&cols[a * w..(a + 1) * w], &cols[b * w..(b + 1) * w]);
-        for (o, (l, u)) in line.iter_mut().zip(lo.iter().zip(hi)) {
-            *o = (u - l) / n;
+    // one piece to keep the bits, but columns do not depend on each other:
+    // strips of them run in parallel, and a strip keeps only the prefix
+    // rows its window still needs. Prefix row j is the sum of rows 0..j.
+    const STRIP: usize = 64;
+    let keep = (2 * r + 2).min(h + 1);
+    let (rows, target) = (&rows[..], Plane(out.as_mut_ptr()));
+    (0..w.div_ceil(STRIP)).into_par_iter().for_each_init(Vec::new, |ring, strip| {
+        let x = strip * STRIP;
+        let n = STRIP.min(w - x);
+        ring.clear();
+        ring.resize(keep * n, 0.0f32);
+        let mut done = 0;
+        for y in 0..h {
+            let a = y.saturating_sub(r);
+            let b = (y + r + 1).min(h);
+            while done < b {
+                let (from, to) = ((done % keep) * n, ((done + 1) % keep) * n);
+                let row = &rows[done * w + x..][..n];
+                for (k, v) in row.iter().enumerate() {
+                    ring[to + k] = ring[from + k] + v;
+                }
+                done += 1;
+            }
+            let count = (b - a) as f32;
+            let (lo, hi) = (&ring[(a % keep) * n..][..n], &ring[(b % keep) * n..][..n]);
+            // SAFETY: each strip writes its own columns of `out`, inside
+            // its w * h values, and nothing reads them before the loop ends.
+            let line = unsafe { std::slice::from_raw_parts_mut(target.at(y * w + x), n) };
+            for (o, (l, u)) in line.iter_mut().zip(lo.iter().zip(hi)) {
+                *o = (u - l) / count;
+            }
         }
     });
-    out
+}
+
+/// The output plane, shared by strips that write different columns.
+struct Plane(*mut f32);
+unsafe impl Sync for Plane {}
+impl Plane {
+    /// SAFETY: `at` must stay inside the plane.
+    unsafe fn at(&self, at: usize) -> *mut f32 {
+        unsafe { self.0.add(at) }
+    }
 }
 
 /// `p` filtered against the guide `i`, both planes `w`×`h`, with
@@ -71,41 +99,58 @@ pub fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
 /// tone guide does not.
 pub fn filter(i: &[f32], p: Option<&[f32]>, w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
     assert_eq!(i.len(), w * h);
+    if let Some(p) = p { assert_eq!(p.len(), w * h); }
+    // A drag filters the same window again and again. Fresh planes would
+    // cost more than the filter, so small ones stay with the thread.
+    const KEEP: usize = 8 << 20;
+    thread_local! {
+        static PLANES: std::cell::RefCell<[Vec<f32>; 6]> = const { std::cell::RefCell::new([const { Vec::new() }; 6]) };
+    }
+    PLANES.with_borrow_mut(|planes| {
+        let out = filter_into(i, p, w, h, r, eps, planes);
+        if w * h > KEEP { *planes = Default::default(); }
+        out
+    })
+}
+
+fn filter_into(
+    i: &[f32], p: Option<&[f32]>, w: usize, h: usize, r: usize, eps: f32,
+    [rows, product, mean_i, corr_i, mean_p, corr_ip]: &mut [Vec<f32>; 6],
+) -> Vec<f32> {
     let n = w * h;
-    let mean_i = box_mean(i, w, h, r);
-    let ii: Vec<f32> = i.par_iter().map(|v| v * v).collect();
-    let corr_i = box_mean(&ii, w, h, r);
+    let multiply = |out: &mut Vec<f32>, other: &[f32]| {
+        out.resize(n, 0.0);
+        out.par_iter_mut().zip(i).zip(other).for_each(|((o, a), b)| *o = a * b);
+    };
+    box_mean_into(i, w, h, r, rows, mean_i);
+    multiply(product, i);
+    box_mean_into(product, w, h, r, rows, corr_i);
     // Guiding by the picture itself: the mean and the correlation of
     // `p` are the guide's own, to the bit, so they are not taken twice.
-    let (mean_p, corr_ip) = match p {
-        None => (None, None),
-        Some(p) => {
-            assert_eq!(p.len(), n);
-            let ip: Vec<f32> = i.par_iter().zip(p).map(|(a, b)| a * b).collect();
-            (Some(box_mean(p, w, h, r)), Some(box_mean(&ip, w, h, r)))
+    match p {
+        None => {
+            mean_p.clone_from(mean_i);
+            corr_ip.clone_from(corr_i);
         }
-    };
-    let mean_p = mean_p.as_deref().unwrap_or(&mean_i);
-    let corr_ip = corr_ip.as_deref().unwrap_or(&corr_i);
-    let mut a = vec![0.0f32; n];
-    let mut b = vec![0.0f32; n];
-    a.par_iter_mut()
-        .zip(b.par_iter_mut())
-        .enumerate()
-        .for_each(|(k, (a, b))| {
-            let var_i = corr_i[k] - mean_i[k] * mean_i[k];
-            let cov_ip = corr_ip[k] - mean_i[k] * mean_p[k];
+        Some(p) => {
+            box_mean_into(p, w, h, r, rows, mean_p);
+            multiply(product, p);
+            box_mean_into(product, w, h, r, rows, corr_ip);
+        }
+    }
+    // The coefficients a and b replace the correlation and the mean of `p`.
+    corr_ip.par_iter_mut().zip(mean_p.par_iter_mut())
+        .zip(mean_i.par_iter().zip(corr_i.par_iter()))
+        .for_each(|((a, b), (mean_i, corr_i))| {
+            let var_i = corr_i - mean_i * mean_i;
+            let cov_ip = *a - mean_i * *b;
             *a = cov_ip / (var_i + eps);
-            *b = mean_p[k] - *a * mean_i[k];
+            *b -= *a * mean_i;
         });
-    let mean_a = box_mean(&a, w, h, r);
-    let mean_b = box_mean(&b, w, h, r);
-    mean_a
-        .par_iter()
-        .zip(&mean_b)
-        .zip(i)
-        .map(|((a, b), i)| a * i + b)
-        .collect()
+    let (mean_a, mean_b) = (corr_i, mean_i);
+    box_mean_into(corr_ip, w, h, r, rows, mean_a);
+    box_mean_into(mean_p, w, h, r, rows, mean_b);
+    mean_a.par_iter().zip(mean_b.par_iter()).zip(i).map(|((a, b), i)| a * i + b).collect()
 }
 
 #[cfg(test)]
@@ -165,12 +210,29 @@ mod tests {
     #[test]
     fn the_parallel_box_mean_is_the_serial_ones_bits() {
         // Values with no exact sum, so an order that differed would show.
-        let (w, h) = (137usize, 83usize);
-        let src: Vec<f32> = (0..w * h)
-            .map(|k| ((k * 2654435761usize) % 1000) as f32 / 7.0 - 60.0)
-            .collect();
-        for r in [1usize, 5, 40, 200] {
-            assert_eq!(box_mean(&src, w, h, r), serial_box_mean(&src, w, h, r));
+        for (w, h) in [(137usize, 83usize), (600, 90), (256, 1), (1, 40)] {
+            let src: Vec<f32> = (0..w * h)
+                .map(|k| ((k * 2654435761usize) % 1000) as f32 / 7.0 - 60.0)
+                .collect();
+            for r in [1usize, 5, 40, 200] {
+                assert_eq!(box_mean(&src, w, h, r), serial_box_mean(&src, w, h, r));
+            }
+        }
+    }
+
+    #[test]
+    fn the_filter_keeps_the_bits_of_its_plain_form_whatever_ran_before() {
+        for (w, h) in [(137usize, 83usize), (300, 70), (41, 97)] {
+            let i: Vec<f32> = (0..w * h).map(|k| ((k * 2654435761usize) % 1000) as f32 / 1000.0).collect();
+            let p: Vec<f32> = (0..w * h).map(|k| (k % w) as f32 / w as f32).collect();
+            let mean = |v: &[f32]| serial_box_mean(v, w, h, 9);
+            let times = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).collect::<Vec<_>>();
+            let (mi, mp, ii, ip) = (mean(&i), mean(&p), mean(&times(&i, &i)), mean(&times(&i, &p)));
+            let a: Vec<f32> = (0..w * h).map(|k| (ip[k] - mi[k] * mp[k]) / (ii[k] - mi[k] * mi[k] + 1e-3)).collect();
+            let b: Vec<f32> = (0..w * h).map(|k| mp[k] - a[k] * mi[k]).collect();
+            let (a, b) = (mean(&a), mean(&b));
+            let expected: Vec<f32> = (0..w * h).map(|k| a[k] * i[k] + b[k]).collect();
+            assert_eq!(filter(&i, Some(&p), w, h, 9, 1e-3), expected);
         }
     }
 

@@ -31,7 +31,7 @@ Every module follows [`PERFORMANCE.md`](PERFORMANCE.md) from the start; its fill
 
 1. **Visible over invisible.**
    - Perceptual parity counts as a pass: max abs difference at or below 1e-5 in linear float, or within 1 code value
-     at 16-bit, or Î”E2000 below 0.5 on real photos.
+     at 16-bit, or ΔE2000 below 0.5 on real photos.
    - Record the number and move on. Never spend time or budget investigating, re-running or blocking a merge on
      floating-point rounding.
 2. **Close concrete gaps first, in this order:**

@@ -1204,7 +1204,7 @@ it answers those with whatever `rcd_demosaic` does instead, and the totals becom
 against the port's 51,039). Adding `--methods 5` restricts both to the fixtures the shipped object can
 actually serve, and the two agree exactly: **51,039 / 12,167,930** each.
 
-## P4-51 CPU — in progress
+## P4-51 CPU â€” in progress
 
 Reviewing DeepSeek's partial CPU optimization. The GPU twin is out of scope. I will record benchmark, parity, and thread-mode results here as the CPU work proceeds.
 ### P4-51 CPU progress (Codex, 2026-12-15)

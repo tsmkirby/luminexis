@@ -143,7 +143,7 @@ A folder scan or in-place import of 69 RAW files (2.6 GB) peaks at 0.8 GB of mem
 | Loupe | 41 | 8 | 181 | 14 | 159 | 15 |
 | JPEG export with file, default sharpening | 613 | 627 | 1,132 | 1,005 | 1,054 | 930 |
 
-**Slider drags while zoomed in** (P8-67 to P8-74). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its
+**Slider drags while zoomed in** (P8-67 to P8-76). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its
 filter margin are. During a drag the zoomed picture comes first; Fit and the instruments follow about four times a second (once a
 second on the CPU) and on release.
 One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU:
@@ -152,20 +152,28 @@ One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU:
 |---|---:|---:|---:|---:|
 | No other edit | 19 / 5 | 20 / 5 | 37 / 7 | 41 / 8 |
 | Mixer edit | 38 / 19 | 54 / 18 | 146 / 37 | 118 / 48 |
-| Clarity | 30 / 7 | 33 / 7 | 68 / 9 | 253 / 177 |
+| Clarity | 30 / 7 | 33 / 7 | 68 / 9 | 253 / 46 |
 | Texture | 27 / 6 | 27 / 5 | 64 / 10 | 101 / 18 |
 | Dehaze | 22 / 5 | 25 / 5 | 47 / 7 | 40 / 6 |
-| Clarity, Texture and Dehaze | 33 / 8 | 35 / 7 | 88 / 12 | 524 / 293 |
+| Clarity, Texture and Dehaze | 33 / 8 | 35 / 7 | 88 / 12 | 524 / 80 |
 | Radial mask | 35 / 29 | 36 / 20 | 79 / 44 | 44 / 18 |
+| AI mask | 23 / 15 | – | – | 38 / 22 |
+| Path mask | 23 / 14 | – | – | 37 / 22 |
+| Mask with local sharpening | 29 / 37 | – | – | 53 / 47 |
+| Refined mask | 32 / 31 | – | – | 80 / 79 |
+
+[P8-76](tasks/P8-76-result.md), old and new in the same run: at 100 % on the GPU Clarity went from 206 to 46 ms, all three Presence controls from 282 to 80,
+an AI mask from 825 to 22, a path from 1,043 to 22, local sharpening from 1,326 to 47 and a refined mask from 1,937 to 79. On the CPU
+the masks took 1,074 to 1,808 ms. Clarity had to drop and create its largest buffers at every step, because the frame needed slightly
+more than the fixed 3 GB of pooled graphics memory. The limit is now half of a discrete card, from 3 to 8 GB.
 
 Before P8-71 and P8-72 the CPU took 1,086 ms with Texture and 5,565 with Dehaze at 100 %, before P8-72 526 with Clarity and 1,052 with all three.
 Dragging Dehaze itself on the CPU takes 42 / 49 / 112 / 160 ms.
 
-Dragging Dehaze itself takes 10 / 10 / 23 / 40 ms on the GPU, dragging Clarity 6 / 5 / 8 / 36. The Clarity figure at 100 % is from a run with that
-edit alone; right after other edits it was 259. Global Texture, Clarity and Dehaze now stay on the graphics card from RAW to display and
+Dragging Dehaze itself takes 10 / 10 / 23 / 40 ms on the GPU, dragging Clarity 6 / 5 / 8 / 36. These two are from before P8-76. Global Texture, Clarity and Dehaze now stay on the graphics card from RAW to display and
 export (P8-69). Before the three rounds, 100 % took 87 / 58 ms without other edits, 3,021 / 1,177 with a Mixer edit, 1,293 / 2,031 with Clarity and 1,114 / 677 with a
-mask. On the GPU at 100 % the X-T5 takes 216 ms
-with Clarity and 5 with Dehaze, the D750 57 and 6. Not compared with darktable. Reports:
+mask. On the GPU at 100 % the D750 takes 24 ms
+with Clarity and 44 with all three; the X-T5 took 216 with Clarity before P8-76. Not compared with darktable. Reports:
 [P8-67](tasks/P8-67-result.md), [P8-68](tasks/P8-68-result.md), [P8-69](tasks/P8-69-result.md),
 [P8-70](tasks/P8-70-result.md), [P8-71](tasks/P8-71-result.md),
 [P8-72](tasks/P8-72-result.md),
@@ -235,12 +243,12 @@ alternating pairs, 32 threads, median ms, LUMINEXIS / darktable. The CPU picture
 | Output profile | – | – | full size 1.2 / 1.6 |
 | Final resize to 50 % | – | – | 1.7 / 2.1 (level) |
 
-**Open gaps.** Clarity at 100 % on the GPU, the masks that render the whole photo, photos above 134 MP and the missing comparisons come before any new
+**Open gaps.** Photos above 134 MP on the GPU and the missing comparisons come before any new
 module; the others are worked on alongside the modules (owner, 2026-12-26):
 - Modules alone: Exposure on the GPU is 0.01 ms behind. No equal-work GPU timing yet for Texture, Dehaze, highlights and demosaic, and none for Dehaze at full size on the CPU. Masked exports give the same picture on the CPU, but are not timed yet. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, also without a mask.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - **Drags on the CPU.** D850: a Mixer edit takes 146 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 524 at 100 % (target 450), because Texture must be computed for the whole photo before Clarity.
-- Clarity at 100 % on the GPU takes 177 ms per step on the D850. Masks with refinement, AI, paths or local sharpening still render the whole photo at 100 %. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags, other programs included.
+- Cards with less than about 16 GB keep a smaller pool, so Clarity at 100 % on a 45 MP photo is slower there: with a 4 GB pool 80 ms on this PC, with 3 GB 172. Not tested on such a card. A refined mask inside a group still renders the whole photo. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags before P8-76, other programs included; the app alone now peaks at 9.0 GB there, before 5.3.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
 

@@ -739,7 +739,7 @@ impl Protection {
             (change > MAX_NEUTRAL_DELTA_E).then_some((i, change))
         }) {
             if trace {
-                eprintln!("    neutral sample {i} Î”E {change:.3}");
+                eprintln!("    neutral sample {i} ΔE {change:.3}");
             }
             return false;
         }

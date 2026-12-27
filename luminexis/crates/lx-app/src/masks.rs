@@ -195,9 +195,23 @@ pub(crate) fn apply(source: &ImageF32, layers: &[Layer]) -> Result<ImageF32, Str
 pub(crate) struct CoverageCache {
     layers: Vec<Layer>,
     combined: HashMap<u64, Arc<[f32]>>,
+    shapes: HashMap<u64, Arc<[f32]>>,
 }
 
 impl CoverageCache {
+    // A changed guide invalidates ranges, refined weights and their consumers.
+    // Independent sibling layers can still share their finished planes.
+    pub(crate) fn new_guide(&mut self, layers: &[Layer]) {
+        self.resize_to(layers);
+        if !fixed_coverage(layers) {
+            for layer in layers {
+                if layer.group || !fixed_coverage(std::slice::from_ref(layer)) {
+                    self.combined.remove(&layer.id);
+                }
+            }
+        }
+    }
+
     fn resize_to(&mut self, layers: &[Layer]) {
         // A change invalidates this layer and every later raster consumer.
         let unchanged = self
@@ -213,6 +227,7 @@ impl CoverageCache {
             }
             for layer in &self.layers[unchanged..] {
                 self.combined.remove(&layer.id);
+                self.shapes.remove(&layer.id);
             }
             self.layers = layers.to_vec();
         }
@@ -263,6 +278,7 @@ pub(crate) fn apply_cached(
     cache.resize_to(layers);
     let mut coverage = Coverage::new(source);
     std::mem::swap(&mut coverage.combined, &mut cache.combined);
+    std::mem::swap(&mut coverage.shapes, &mut cache.shapes);
     let mut processed = vec![0.0; result.data.len()];
     for (index, _, enabled) in tree_order(layers) {
         let layer = &layers[index];
@@ -299,19 +315,50 @@ pub(crate) fn apply_cached(
         }
     }
     cache.combined = coverage.combined;
+    cache.shapes = coverage.shapes;
     Ok(result)
 }
 
-/// Feather and range falloffs are evaluated at the pixel. No guided passes,
-/// native history instances or spatial local adjustments on this route.
+fn radius([w, h]: [usize; 2], refine: f32) -> usize {
+    ((w.min(h) as f32 * 0.02) * refine).round().max(1.) as usize
+}
+
+// Pixels a window needs around it. The independent moment boxes feed the
+// coefficient boxes, hence two radii. A window starts its running sums nearer
+// than the whole photo does, so refined weights differ in the last f32 bits.
+pub(crate) fn support(layers: &[Layer], extent: [u32; 2]) -> u32 {
+    let mut reach = 0;
+    let mut sharp = 0;
+    for (i, _, enabled) in tree_order(layers) {
+        let layer = &layers[i];
+        if !enabled { continue; }
+        if layer.refine > 0. {
+            reach = reach.max(2 * radius(extent.map(|v| v as usize), layer.refine) as u32);
+        }
+        if layer.adjustments.sharpening != 0. { sharp += 32; }
+    }
+    reach + sharp
+}
+
+pub(crate) fn fixed_coverage(layers: &[Layer]) -> bool {
+    layers.iter().all(|l| l.refine == 0. && fixed_components(l))
+}
+
+/// None of the layer's masks reads the picture.
+fn fixed_components(layer: &Layer) -> bool {
+    layer.components.iter().all(|c| matches!(c.source,
+        Source::Geometry { shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. } }
+        | Source::Ai { .. } | Source::Path { .. } | Source::Circle { .. } | Source::Ellipse { .. }))
+}
+
 pub(crate) fn window_supported(layers: &[Layer]) -> bool {
     !native::needed(layers) && layers.iter().all(|layer| {
-        layer.refine == 0. && layer.adjustments.sharpening == 0.
+        (layer.refine == 0. || layer.parent.is_none())
             && layer.adjustments.local.is_empty()
             && layer.components.iter().all(|c| matches!(c.source, Source::Geometry {
                 shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. }
                     | Shape::Color { .. } | Shape::Luminance { .. }
-            }))
+            } | Source::Ai { .. } | Source::Path { .. }))
     })
 }
 
@@ -319,6 +366,7 @@ pub(crate) fn window_supported(layers: &[Layer]) -> bool {
 pub(crate) struct WindowCoverage {
     region: [u32; 6],
     cache: CoverageCache,
+    sharp: Vec<f32>,
 }
 
 pub(crate) fn apply_window(
@@ -330,29 +378,48 @@ pub(crate) fn apply_window(
     coverage.origin = origin.map(|n| n as usize);
     coverage.extent = extent.map(|n| n as usize);
     let region = [origin[0], origin[1], image.w, image.h, extent[0], extent[1]];
-    // Groups may depend on any child. Only retain coverage if the entire
-    // tree is independent of the changing guide.
-    let fixed = layers.iter().flat_map(|l| &l.components).all(|c| matches!(c.source,
-        Source::Geometry { shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. } }));
-    if !fixed || saved.region != region {
+    if saved.region != region {
         saved.cache = Default::default();
         saved.region = region;
     }
-    if fixed {
-        saved.cache.resize_to(layers);
-        coverage.combined = std::mem::take(&mut saved.cache.combined);
-    }
+    saved.cache.new_guide(layers);
+    coverage.combined = std::mem::take(&mut saved.cache.combined);
+    coverage.shapes = std::mem::take(&mut saved.cache.shapes);
     // All range masks sample the original guide, even above another edit.
     let mut edits = Vec::new();
     for (i, _, enabled) in tree_order(layers) {
         let layer = &layers[i];
         let ev = layer.adjustments.exposure;
-        if enabled && layer.has_coverage() && ev != 0. {
-            edits.push((lx_op_exposure::Data::from_committed(0., ev, 0., 0., false),
-                coverage.layer(layers, layer.id)?));
+        let amount = layer.adjustments.sharpening;
+        if enabled && layer.has_coverage() && (ev != 0. || amount != 0.) {
+            edits.push((ev, amount, coverage.layer(layers, layer.id)?));
         }
     }
-    if fixed { saved.cache.combined = coverage.combined; }
+    saved.cache.combined = coverage.combined;
+    saved.cache.shapes = coverage.shapes;
+    saved.cache.new_guide(layers);
+    let roi = coverage.roi;
+    let mut pending = Vec::new();
+    for (ev, amount, weights) in edits {
+        if ev != 0. {
+            pending.push((lx_op_exposure::Data::from_committed(0., ev, 0., 0., false), weights.clone()));
+        }
+        if amount != 0. {
+            apply_strips(image, &pending);
+            pending.clear();
+            let controls = lx_pipe::sharpening::Sharpening { amount, ..Default::default() };
+            let mut output = controls.render_rec2020_into(image, 1., lx_pipe::sharpening::Output::Image,
+                std::mem::take(&mut saved.sharp));
+            blend(&image.data, &mut output.data, MaskPlane::new(roi, &weights).map_err(error)?)?;
+            saved.sharp = std::mem::replace(&mut image.data, output.data);
+        }
+    }
+    apply_strips(image, &pending);
+    Ok(())
+}
+
+fn apply_strips(image: &mut ImageF32, edits: &[(lx_op_exposure::Data, Arc<[f32]>)]) {
+    if edits.is_empty() { return; }
     let stride = image.w as usize * 4;
     lx_par::par_bands_mut(&mut image.data, stride, 4, |y, rows| {
         let mut scratch = [0.; 4096];
@@ -361,7 +428,7 @@ pub(crate) fn apply_window(
             let width = pixels.len() / 4;
             let roi = Roi { x: 0, y: 0, width, height: 1, scale: 1. };
             let output = &mut scratch[..pixels.len()];
-            for (data, weights) in &edits {
+            for (data, weights) in edits {
                 let mask = MaskPlane::new(roi, &weights[start..start + width]).expect("mask strip");
                 lx_op_exposure::process(data, pixels, width, 4, output);
                 blend(pixels, output, mask).expect("matching mask and image strips");
@@ -369,7 +436,39 @@ pub(crate) fn apply_window(
             }
         }
     });
-    Ok(())
+}
+
+#[test]
+fn guided_window_and_fixed_cache() {
+    let (w, h) = (511u32, 351u32);
+    let mut image = ImageF32 { w, h, channels: 4,
+        data: (0..w*h*4).map(|k| ((k*71)%509) as f32 / 509.).collect() };
+    for name in ["ai", "path", "refine", "local-sharpen"] {
+        let layers = [crate::headless::zoom_mask(name).unwrap()];
+        let halo = support(&layers, [w,h]);
+        let refined = name == "refine";
+        if refined { assert_eq!(halo, 14); }
+        let mut saved = WindowCoverage::default();
+        for gain in [0.75, 1.25] {
+            for v in &mut image.data { *v *= gain; }
+            let expected = apply_cached(&image, &layers, 1., &mut Default::default()).unwrap();
+            let lo = 96;
+            let end = 256 + halo;
+            let crop = |source: &ImageF32, from: u32, to: u32| (from..to).flat_map(|y| {
+                let offset = ((y*source.w+from)*4) as usize;
+                source.data[offset..offset+((to-from)*4) as usize].iter().copied()
+            }).collect::<Vec<_>>();
+            let mut work = ImageF32 { w: end-lo, h: end-lo, channels: 4, data: crop(&image, lo, end) };
+            let prior = saved.cache.combined.get(&1).cloned();
+            apply_window(&mut work, &layers, [lo; 2], [w,h], &mut saved).unwrap();
+            if let Some(old) = prior { assert!(Arc::ptr_eq(&old, &saved.cache.combined[&1])); }
+            assert_eq!(saved.cache.combined.contains_key(&1), !refined);
+            for (a,b) in crop(&work, 128-lo, 256-lo).iter().zip(crop(&expected, 128, 256)) {
+                if refined { assert!((a - b).abs() <= 1e-5, "{name} {a} {b}"); }
+                else { assert_eq!(a.to_bits(), b.to_bits(), "{name}"); }
+            }
+        }
+    }
 }
 
 #[test]
@@ -444,6 +543,8 @@ pub(crate) struct Coverage<'a> {
     extent: [usize; 2],
     roi: Roi,
     combined: HashMap<u64, Arc<[f32]>>,
+    /// Coverage before refinement, where it does not read the picture.
+    shapes: HashMap<u64, Arc<[f32]>>,
 }
 
 impl<'a> Coverage<'a> {
@@ -460,6 +561,7 @@ impl<'a> Coverage<'a> {
                 scale: 1.0,
             },
             combined: HashMap::new(),
+            shapes: HashMap::new(),
         }
     }
 
@@ -496,33 +598,41 @@ impl<'a> Coverage<'a> {
             self.combined.insert(id, weights.clone());
             return Ok(weights);
         }
-        let mut planes = Vec::with_capacity(layer.components.len());
-        for component in &layer.components {
-            planes.push(self.component(&layers[..index], component)?);
+        let refined = layer.refine > 0.0 && !layer.components.is_empty();
+        if let Some(shape) = self.shapes.get(&id).filter(|shape| refined && shape.len() == combined.len()) {
+            combined.copy_from_slice(shape);
+        } else {
+            let mut planes = Vec::with_capacity(layer.components.len());
+            for component in &layer.components {
+                planes.push(self.component(&layers[..index], component)?);
+            }
+            let registered = planes
+                .iter()
+                .zip(&layer.components)
+                .map(|(plane, component)| {
+                    let operation = match component.mode {
+                        Mode::Add => MaskCombine::Add,
+                        Mode::Subtract => MaskCombine::Subtract,
+                        Mode::Intersect => MaskCombine::Intersect,
+                    };
+                    Ok((MaskPlane::new(self.roi, plane).map_err(error)?, operation))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            lx_blend::compose_mask(self.roi, &registered, &mut combined).map_err(error)?;
+            // The guide moves with every edit below it, a drawn shape does not.
+            if refined && fixed_components(layer) {
+                self.shapes.insert(id, combined.as_slice().into());
+            }
         }
-        let registered = planes
-            .iter()
-            .zip(&layer.components)
-            .map(|(plane, component)| {
-                let operation = match component.mode {
-                    Mode::Add => MaskCombine::Add,
-                    Mode::Subtract => MaskCombine::Subtract,
-                    Mode::Intersect => MaskCombine::Intersect,
-                };
-                Ok((MaskPlane::new(self.roi, plane).map_err(error)?, operation))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        lx_blend::compose_mask(self.roi, &registered, &mut combined).map_err(error)?;
-        if layer.refine > 0.0 && !planes.is_empty() {
-            let guide = self
-                .image
-                .data
-                .chunks_exact(4)
-                .map(crate::photo::luma)
-                .collect::<Vec<_>>();
-            let radius = ((self.roi.width.min(self.roi.height) as f32 * 0.02) * layer.refine)
-                .round()
-                .max(1.0) as usize;
+        if refined {
+            let pixels = &self.image.data;
+            let mut guide = vec![0f32; pixels.len() / 4];
+            lx_par::par_bands_mut(&mut guide, 1, 4096, |first, band| {
+                for (v, pixel) in band.iter_mut().zip(pixels[first * 4..].chunks_exact(4)) {
+                    *v = crate::photo::luma(pixel);
+                }
+            });
+            let radius = radius(self.extent, layer.refine);
             combined = lx_ai::refine(
                 &lx_ai::Mask::new(self.roi.width, self.roi.height, combined),
                 &guide,
@@ -536,7 +646,7 @@ impl<'a> Coverage<'a> {
         lx_blend::raw::prepare_mask(
             &mut combined,
             100.0 * layer.opacity,
-            layer.invert && !planes.is_empty(),
+            layer.invert && !layer.components.is_empty(),
         );
         let weights: Arc<[f32]> = combined.into();
         self.combined.insert(id, weights.clone());
@@ -666,11 +776,23 @@ impl<'a> Coverage<'a> {
                         border: [*feather; 2],
                     })
                     .collect();
-                drawn::path::sample_stored(&knots, size, &drawn::Identity)
-                    .map_err(geometry_error)?
-                    .outline()
-                    .rasterize_roi(roi, &mut plane)
+                // Clipping the polygon before rasterization changes edge rounding.
+                // Keep the finished window in the same cache as the other shapes.
+                let path = drawn::path::sample_stored(&knots, [width as u32, height as u32], &drawn::Identity)
                     .map_err(geometry_error)?;
+                if [roi.width, roi.height] == self.extent {
+                    path.outline().rasterize_roi(roi, &mut plane).map_err(geometry_error)?;
+                } else {
+                    let mut full = vec![0.; width * height];
+                    path.outline().rasterize_roi(Roi { width, height, ..roi }, &mut full)
+                        .map_err(geometry_error)?;
+                    lx_par::par_bands_mut(&mut plane, roi.width, 16, |first, rows| {
+                        for (dy, row) in rows.chunks_exact_mut(roi.width).enumerate() {
+                            let at = (top + first + dy) * width + left;
+                            row.copy_from_slice(&full[at..at + roi.width]);
+                        }
+                    });
+                }
             }
             Source::Path { .. } => {}
             Source::Parametric { channel, points } => {
@@ -719,7 +841,7 @@ impl<'a> Coverage<'a> {
             Source::Ai { kind, map, depth } => sample_raster(
                 map,
                 (*kind == AiKind::Depth).then_some(*depth),
-                roi,
+                roi, self.origin, self.extent,
                 &mut plane,
             )?,
         }
@@ -735,7 +857,7 @@ impl<'a> Coverage<'a> {
 fn sample_raster(
     map: &Raster,
     depth: Option<DepthRange>,
-    roi: Roi,
+    roi: Roi, [left, top]: [usize; 2], [fw, fh]: [usize; 2],
     plane: &mut [f32],
 ) -> Result<(), String> {
     let (width, height) = (map.width as usize, map.height as usize);
@@ -744,9 +866,9 @@ fn sample_raster(
     }
     lx_par::par_bands_mut(plane, roi.width, 16, |start, rows| {
         for (row, weights) in rows.chunks_exact_mut(roi.width).enumerate() {
-            let y = (start + row) * height / roi.height;
+            let y = (top + start + row) * height / fh;
             for (x, weight) in weights.iter_mut().enumerate() {
-                let value = f32::from(map.values[y * width + x * width / roi.width]) / 65535.0;
+                let value = f32::from(map.values[y * width + (left + x) * width / fw]) / 65535.0;
                 *weight = if let Some(depth) = depth {
                     let low = if depth.near == 0.0 {
                         1.0
