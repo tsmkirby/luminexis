@@ -1862,14 +1862,6 @@ impl GpuPipe {
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
         let (x, y) = if native.raw.is_some() && self.sensor_key.is_none() { (0, 0) } else { (input_roi.x, input_roi.y) };
-        let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
-            None
-        } else {
-            Some(self.geometry_buffer(
-                input, [native.width, native.height, w, h, 1, 0, x as u32, y as u32], native.width, w,
-            )?)
-        };
-        let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
         let filters = if native.raw.is_some() {
             lx_op_rawprepare::shifted_filters(
                 native.filters,
@@ -1879,6 +1871,18 @@ impl GpuPipe {
         } else {
             native.filters
         };
+        if output_roi.scale < 1.0 && u64::from(w) * u64::from(h) * 16 > self.demosaic_plane_limit {
+            let out = self.native_bayer_fit_in_bands(input, native, [x as u32, y as u32, w, h], filters, output_roi)?;
+            return Ok((out, ow, oh, output_roi.scale));
+        }
+        let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
+            None
+        } else {
+            Some(self.geometry_buffer(
+                input, [native.width, native.height, w, h, 1, 0, x as u32, y as u32], native.width, w,
+            )?)
+        };
+        let mut elapsed = crop.as_ref().map_or(Duration::ZERO, |_| self.last_twin_time);
         self.demosaic_is_scratch = [w, h] != [ow, oh] || output_roi.scale != 1.0;
         let demosaiced = self.rcd_buffer(crop.as_ref().unwrap_or(input), w, h, filters, native.scaler);
         self.demosaic_is_scratch = false;
@@ -1908,6 +1912,74 @@ impl GpuPipe {
         self.pool.recycle(demosaiced, bytes, IMAGE);
         self.last_twin_time += elapsed;
         Ok((out?, ow, oh, output_roi.scale))
+    }
+
+    /// Demosaic and resample a photo whose camera RGB does not fit one buffer.
+    /// The bands start on the RCD tile grid and only rows inside their halo are
+    /// sampled, so the picture is that of the whole plane.
+    fn native_bayer_fit_in_bands(
+        &mut self, input: &wgpu::Buffer, native: &NativeInput, [x, y, w, h]: [u32; 4],
+        filters: u32, output: Roi,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        const HALO: u32 = 160;
+        let kernel = Interpolator::FRESH_CONFIG;
+        let plan = |before: u32, after: i32| lx_op_finalscale::prepare_plan(kernel, before as i32, after, 0, output.scale)
+            .map_err(|e| GpuError::Message(e.to_string()))?
+            .ok_or_else(|| GpuError::Message("missing Fit resampling plan".into()));
+        let [horizontal, vertical] = [plan(w, output.width)?, plan(h, output.height)?];
+        let (ow, oh) = (output.width as u32, output.height as usize);
+        let taps = |row: usize| {
+            let [length, _, index] = vertical.meta[row];
+            let taps = &vertical.index[index as usize..][..vertical.lengths[length as usize] as usize];
+            taps.iter().min().map_or(0, |&v| v as u32)..taps.iter().max().map_or(0, |&v| v as u32 + 1)
+        };
+        // Tall bands: each seam renders its halo twice.
+        let height = (self.demosaic_plane_limit.min(1 << 30) / (u64::from(w) * 16)).min(u64::from(h)) as u32;
+        let bytes = u64::from(ow) * oh as u64 * 16;
+        let out = self.pooled("native banded Fit", bytes);
+        let mut elapsed = Duration::ZERO;
+        let mut next = 0;
+        while next < oh {
+            crate::cancel::check_gpu()?;
+            let begin = next;
+            let mut source = taps(next);
+            let top = source.start.saturating_sub(HALO) / super::rcd::VALID * super::rcd::VALID;
+            let rows = height.min(h - top);
+            let trusted = if top + rows == h { h } else { top + rows.saturating_sub(HALO) };
+            while next < oh {
+                let span = taps(next);
+                if span.end > trusted { break; }
+                source.end = source.end.max(span.end);
+                next += 1;
+            }
+            if next == begin {
+                self.pool.recycle(out, bytes, IMAGE);
+                return Err(GpuError::Message("Fit demosaic band exceeds the device limits".into()));
+            }
+            let mosaic = self.geometry_buffer(
+                input, [native.width, native.height, w, rows, 1, 0, x, y + top], native.width, w,
+            )?;
+            elapsed += self.last_twin_time;
+            self.demosaic_is_scratch = true;
+            let rgba = self.rcd_buffer(&mosaic, w, rows, filters, native.scaler);
+            self.demosaic_is_scratch = false;
+            let size = mosaic.size();
+            self.pool.recycle(mosaic, size, IMAGE);
+            let rgba = rgba?;
+            elapsed += self.last_twin_time;
+            let band = self.finalscale_rows(&rgba, w, source.start - top, [&horizontal, &vertical], begin..next, source)?;
+            elapsed += self.last_twin_time;
+            let mut encoder = self.core.device.create_command_encoder(&Default::default());
+            let row = u64::from(ow) * 16;
+            encoder.copy_buffer_to_buffer(&band, 0, &out, begin as u64 * row, (next - begin) as u64 * row);
+            self.core.queue.submit([encoder.finish()]);
+            for buffer in [band, rgba] {
+                let size = buffer.size();
+                self.pool.recycle(buffer, size, IMAGE);
+            }
+        }
+        self.last_twin_time = elapsed;
+        Ok(out)
     }
 
     fn native_bayer_preview_buffer(

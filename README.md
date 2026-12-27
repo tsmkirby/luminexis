@@ -189,6 +189,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - culling and filters;
   - copy, paste and sync of edits across photos, as in Lightroom, including Texture, Clarity and Dehaze. The window
     opens with nothing ticked: you choose each setting to copy, masks and crop included, or use Check All.
+- **Very large photos:** above about 134 MP, too, views and most exports are rendered on the graphics card.
 - **Export:** JPEG, TIFF and PNG rendered on the GPU, carrying the camera's EXIF, maker notes and XMP. PNG and compressed
   TIFF files are smaller than darktable's and are written faster (PNG many times faster).
 - **Workspaces:** Color, Print and Slideshow (the Map is hidden for now).

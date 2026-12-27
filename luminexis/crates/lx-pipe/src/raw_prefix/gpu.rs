@@ -271,13 +271,13 @@ impl NativeGpuSourceCache {
     // An export passes `one_shot`. Develop keeps its buffers for the next render.
     fn render_bands(
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
-        display: NativeGpuDisplay, w: u32, h: u32, gpu_masks: bool, lab: bool, one_shot: bool,
+        display: NativeGpuDisplay, [w, h, halo]: [u32; 3], gpu_masks: bool, lab: bool, one_shot: bool,
     ) -> Result<ImageF32, String> {
         let stride = w as usize * 4;
         let len = stride * h as usize;
         // The host image starts at readback, after the first band's GPU work.
         let mut data = Vec::new();
-        self.each_band(pipe, source, history, display, w, h, gpu_masks, one_shot, |pipe, y, first, rows| {
+        self.each_band(pipe, source, history, display, [w, h, halo], gpu_masks, one_shot, |pipe, y, first, rows| {
             if data.is_empty() {
                 data = vec![0.0; len];
             }
@@ -296,13 +296,18 @@ impl NativeGpuSourceCache {
     }
 
     /// Render the bands in order. `publish(pipe, y, first, rows)` reads the
-    /// interior rows of the finished band that starts at row `y`.
+    /// interior rows of the finished band that starts at row `y`. `halo` rows
+    /// are added for stages that read across pixels.
     fn each_band(
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
-        display: NativeGpuDisplay, w: u32, h: u32, gpu_masks: bool, one_shot: bool,
+        display: NativeGpuDisplay, [w, h, halo]: [u32; 3], gpu_masks: bool, one_shot: bool,
         mut publish: impl FnMut(&mut GpuPipe, u32, u32, u32) -> Result<(), crate::gpu::GpuError>,
     ) -> Result<(), String> {
-        let bands: Vec<_> = if source.input.filters == 9 {
+        let bands: Vec<_> = if halo > 0 {
+            // Two or three grid steps of interior, because the halo costs more here.
+            let halo = halo + BAYER_BAND_HALO;
+            band_rows(h, BAYER_BAND_GRID, halo, 2 * halo + 3 * BAYER_BAND_GRID - 1).collect()
+        } else if source.input.filters == 9 {
             xtrans_sensor_bands(h).collect()
         } else if one_shot {
             export_sensor_bands(h).collect()
@@ -448,8 +453,8 @@ impl NativeGpuSourceCache {
             return Ok((image, false));
         }
         pipe.set_native_stage_trace(None);
-        if let Some([w, h]) = linear_bands(source, history, &key) {
-            if let Some(output_roi) = output_roi {
+        if let Some([w, h, halo]) = linear_bands(pipe, source, history, &key) {
+            if let Some(output_roi) = output_roi.filter(|_| halo == 0) {
                 let output = output_roi(w, h)?;
                 if let Some(image) = self.resize_in_bands(
                     pipe, source, history, [w, h], &output, gpu_masks, display, true,
@@ -457,7 +462,7 @@ impl NativeGpuSourceCache {
                     return Ok((Arc::new(image), true));
                 }
             }
-            let image = self.render_bands(pipe, source, history, display, w, h, gpu_masks, false, true)?;
+            let image = self.render_bands(pipe, source, history, display, [w, h, halo], gpu_masks, false, true)?;
             return Ok((Arc::new(image), false));
         }
         self.run_whole_linear(pipe, source, history, gpu_masks, display)?;
@@ -489,10 +494,10 @@ impl NativeGpuSourceCache {
     ) -> Result<Option<[u32; 2]>, String> {
         self.bind_source(source);
         let key = FitKey::full(history, gpu_masks, display)?;
-        let Some([w, h]) = linear_bands(source, history, &key) else { return Ok(None) };
+        let Some([w, h, halo]) = linear_bands(pipe, source, history, &key) else { return Ok(None) };
         if self.held_full(&key).is_some() { return Ok(None); }
         pipe.set_native_stage_trace(None);
-        self.each_band(pipe, source, history, display, w, h, gpu_masks, true, |pipe, y, first, rows| {
+        self.each_band(pipe, source, history, display, [w, h, halo], gpu_masks, true, |pipe, y, first, rows| {
             let top = (y + first) as usize;
             pipe.read_export_rows([first, rows], false, held([w, h]), |row, pixels| publish([w, h], top + row, pixels))
         })?;
@@ -609,8 +614,8 @@ impl NativeGpuSourceCache {
                     return Ok(image);
                 }
                 pipe.set_native_stage_trace(None);
-                let image = if let Some([w, h]) = linear_bands(source, history, &key) {
-                    self.render_bands(pipe, source, history, display, w, h, gpu_masks, false, false)?
+                let image = if let Some([w, h, halo]) = linear_bands(pipe, source, history, &key) {
+                    self.render_bands(pipe, source, history, display, [w, h, halo], gpu_masks, false, false)?
                 } else {
                     self.run_whole_linear(pipe, source, history, gpu_masks, display)?;
                     read_gpu_linear(pipe)?
@@ -686,7 +691,7 @@ impl NativeGpuSourceCache {
         if !pipe.tracing_native_stages() && exports_in_bands(source, history) {
             let [l, t, r, b] = source.input.crop;
             let (w, h) = (source.input.width - l - r, source.input.height - t - b);
-            return self.render_bands(pipe, source, history, NativeGpuDisplay::default(), w, h, false, true, true);
+            return self.render_bands(pipe, source, history, NativeGpuDisplay::default(), [w, h, 0], false, true, true);
         }
         self.run_whole_lab(pipe, source, history)?;
         read_gpu_lab(pipe)
@@ -704,9 +709,10 @@ impl NativeGpuSourceCache {
     }
 }
 
-/// The size of a full linear render that goes through sensor bands, or `None`
-/// if the whole picture is rendered at once.
-fn linear_bands(source: &RawSource, history: &History, key: &FitKey) -> Option<[u32; 2]> {
+/// The size of a full linear render that goes through sensor bands and the halo
+/// they need for the Mixer and Texture, or `None` if the whole picture is
+/// rendered at once. Those two go in bands only if the picture does not fit a buffer.
+fn linear_bands(pipe: &GpuPipe, source: &RawSource, history: &History, key: &FitKey) -> Option<[u32; 3]> {
     let [l, t, r, b] = source.input.crop;
     let (w, h) = (source.input.width - l - r, source.input.height - t - b);
     let unmasked = history.active_forms().is_empty()
@@ -720,7 +726,17 @@ fn linear_bands(source: &RawSource, history: &History, key: &FitKey) -> Option<[
     if banded && std::env::var_os("LX_PIPE_MEMORY").is_some() {
         eprintln!("native full render {w}x{h}: sensor bands");
     }
-    banded.then_some([w, h])
+    if banded { return Some([w, h, 0]); }
+    let limit = u64::from(pipe.core().device.limits().max_storage_buffer_binding_size).min(pipe.demosaic_plane_limit());
+    let exposures_fit = key.gpu_masks || history.active_forms().is_empty()
+        && history.order().entries().iter().filter(|id| id.operation == "exposure")
+            .all(|id| history.effective(id).is_ok_and(|state| !state.enabled || word(&state.blend, 0) == 0));
+    if source.input.filters == 9 || u64::from(w) * u64::from(h) * 16 <= limit || w < 1024 || !exposures_fit
+        || key.display.scale != NativeGpuDisplay::PHOTO_SCALE
+    {
+        return None;
+    }
+    super::zoom_halo(source, history).filter(|&halo| halo > 0).map(|halo| [w, h, halo])
 }
 
 /// A Lab export ends at a host image, so a large per-pixel edit is rendered in
@@ -1663,6 +1679,86 @@ fn one_shot_sharpened_bands_hold_less_and_keep_every_bit() {
             .render_export_linear(&mut pipe, &source, &history, false, display, None).unwrap();
         assert_eq!((export.w, export.h), (full.w, full.h));
         assert!(export.data.iter().zip(&full.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} full size");
+    }
+}
+
+/// A photo whose camera RGB does not fit one buffer is demosaiced in bands for
+/// every smaller view, with the pixels of the whole plane.
+#[test]
+fn views_demosaiced_in_bands_keep_every_bit() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let plain = source.history(Default::default()).expect("D750 history");
+    let mut cropped = plain.clone();
+    cropped.add_module("crop").unwrap();
+    cropped.set_enabled("crop", true).unwrap();
+    for (field, value) in [("cx", 0.13), ("cy", 0.21)] {
+        cropped.set_param("crop", field, value).unwrap();
+    }
+    for history in [&plain, &cropped] {
+        for fit in [[400, 300], [1920, 1080], [3840, 2160], [5120, 2880]] {
+            let render = |rows: Option<u64>| {
+                let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
+                if let Some(rows) = rows { pipe.limit_demosaic_plane(6032 * rows * 16); }
+                render_gpu(&mut pipe, &source, history, Some(fit)).unwrap()
+            };
+            let whole = render(None);
+            for rows in [700, 1111, 2500] {
+                let bands = render(Some(rows));
+                assert_eq!((bands.w, bands.h), (whole.w, whole.h));
+                assert!(bands.data.iter().zip(&whole.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{fit:?} {rows}");
+            }
+        }
+    }
+}
+
+/// The Mixer and Texture of a photo that does not fit one buffer go through
+/// bands with their own halo.
+#[test]
+fn oversized_photos_render_mixer_and_texture_in_bands() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let plain = source.history(Default::default()).expect("D750 history");
+    let mut mixer = plain.clone();
+    mixer.add_module("colorequal").unwrap();
+    mixer.set_enabled("colorequal", true).unwrap();
+    mixer.set_param("colorequal", "sat_blue", 1.4).unwrap();
+    let display = NativeGpuDisplay {
+        sharpening: Some((Sharpening::default(), Output::Image)),
+        scale: NativeGpuDisplay::PHOTO_SCALE,
+        ..Default::default()
+    };
+    let mut texture = plain.clone();
+    let id = Instance::base("atrous");
+    let mut blend = texture.blend_params(&id).unwrap();
+    blend.mask_mode = 1;
+    blend.mode = 0x1a;
+    blend.opacity = 100.0;
+    let mut params = lx_op_atrous::Params::default();
+    params.y[0] = [0.5, 0.6, 0.7, 0.6, 0.5, 0.5];
+    let bytes: Vec<u8> = params.octaves.to_le_bytes().into_iter()
+        .chain(params.x.as_flattened().iter().chain(params.y.as_flattened()).chain([&params.mix])
+            .flat_map(|value| value.to_le_bytes()))
+        .collect();
+    texture.add_masked_instance("atrous", String::new(), Some(&bytes), &blend, &[]).unwrap();
+    for (name, history, halo) in [("mixer", mixer, 64), ("texture", texture, 510)] {
+        let render = |limit: Option<u64>| {
+            let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
+            if let Some(limit) = limit { pipe.limit_demosaic_plane(limit); }
+            let key = FitKey::full(&history, false, display).unwrap();
+            assert_eq!(linear_bands(&pipe, &source, &history, &key).map(|[.., halo]| halo), limit.map(|_| halo), "{name}");
+            NativeGpuSourceCache::default()
+                .render_export_linear(&mut pipe, &source, &history, false, display, None).unwrap().0
+        };
+        let (whole, bands) = (render(None), render(Some(1 << 28)));
+        assert_eq!((bands.w, bands.h), (whole.w, whole.h));
+        let error = bands.data.iter().zip(&whole.data).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("{name} in bands: {error:e}");
+        assert!(error <= 1e-5, "{name}: {error:e}");
     }
 }
 

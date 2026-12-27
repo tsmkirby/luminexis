@@ -256,15 +256,14 @@ From Highlights on, the rows and the GPU times of Texture and Dehaze are from [P
 ranges of the seven runs overlap. Full-size masked exports of the D850 with one local Exposure: radial mask CPU 1,332 / 2,873, GPU 445 / 647;
 luminosity mask CPU 1,381 / 2,857, GPU 440 / 614.
 
-**Open gaps.** Photos above 134 MP on the GPU come before any new
-module; the others are worked on alongside the modules (owner, 2026-12-26):
+**Open gaps.** The four that came before any new module are closed (P8-76 to P8-78). These are worked on alongside the modules (owner, 2026-12-26):
 - Modules alone: Exposure on the GPU is 0.01 ms behind. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, which differs from its own CPU picture there; ours does not.
 - Masked Exposure from an imported edit still goes through the CPU when the photo is cropped, turned or lens corrected, or when the mask is feathered or blurred.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - **Drags on the CPU.** D850: a Mixer edit takes 146 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 524 at 100 % (target 450), because Texture must be computed for the whole photo before Clarity.
 - Cards with less than about 16 GB keep a smaller pool, so Clarity at 100 % on a 45 MP photo is slower there: with a 4 GB pool 80 ms on this PC, with 3 GB 172. Not tested on such a card. A refined mask inside a group still renders the whole photo. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags before P8-76, other programs included; the app alone now peaks at 9.0 GB there, before 5.3.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
-- GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
+- Above about 134 MP (2 GB per plane) views, 100 % regions and exports run on the GPU in bands ([P8-78](tasks/P8-78-result.md)): 151 MP at 50 % 0.9 s, CPU 1.8; with a Mixer edit 3.4 against 8.8. Tested with a tiled D850 file, not with a real one. Clarity and Dehaze at 100 % and at full size, the blend of local adjustments in exports, and turned or lens corrected full-size pictures still use the CPU there.
 
 **Reduced previews in darktable.** The matched rows above contain none of darktable's reduced previews. Older figures came from darktable-cli's export pipe, which demosaics at full quality and then resizes.
 They contain no lower-quality previews. The darktable application does use them:

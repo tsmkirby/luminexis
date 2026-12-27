@@ -223,6 +223,18 @@ impl GpuPipe {
         Ok(self.dispatch_finalscale(src, [in_stride, 0, height, ow, oh, channels], h, v, false))
     }
 
+    /// The output rows `rows` of a resize, from the input rows `source` that
+    /// start at row `first` of `src`.
+    pub(super) fn finalscale_rows(
+        &mut self, src: &wgpu::Buffer, stride: u32, first: u32,
+        plans: [&AxisPlan; 2], rows: Range<usize>, source: Range<u32>,
+    ) -> Result<wgpu::Buffer, GpuError> {
+        let extent = [stride, first, source.end - source.start, plans[0].meta.len() as u32, rows.len() as u32, 4];
+        let h = packed_plan(plans[0])?;
+        let v = pack_plan_rows(plans[1], rows, source.start)?;
+        Ok(self.dispatch_finalscale(src, extent, h, v, false))
+    }
+
     pub(super) fn finalscale_export_rows(
         &mut self,
         src: &wgpu::Buffer,

@@ -2673,7 +2673,11 @@ impl super::GpuPipe {
         params.packed_u16 = u32::from(packed);
         let bytes = align_up(len as u64 * if packed { 2 } else { 4 }, 16);
         let limit=u64::from(self.core.device.limits().max_storage_buffer_binding_size);
-        if bytes>limit || u64::from(width)*u64::from(height)*16>limit { return Err(GpuError::Message("native RAW exceeds storage binding limit".into())); }
+        // One sample per pixel here. A camera RGB plane may be larger than one
+        // binding: views are demosaiced in bands, and the stages that need a
+        // whole plane check it themselves.
+        let mask = if geom.opposed { self.hl_eval_mask_bytes(width, height, geom.linear) } else { 0 };
+        if bytes>limit || (u64::from(width)*u64::from(height)*4).max(mask)>limit { return Err(GpuError::Message("native RAW exceeds storage binding limit".into())); }
         let reuse = resident.as_ref().and_then(|buffer| buffer.as_ref()).cloned();
         let keep_resident = resident.is_some();
         let src = if let Some(buffer) = reuse {

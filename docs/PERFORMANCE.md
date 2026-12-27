@@ -127,6 +127,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
 | Avoid passes that only copy. | |
 | Add each new pipeline to the prewarm list in `gpu/pipe/rcd.rs`. | Otherwise the first use of the control waits for the shader compiler. |
+| When one plane does not fit a buffer, work in bands on the tile grid of the demosaic and sample them with the resize plan of the whole picture. Put the size check in the stage that needs the plane, not at the door. | 151 MP: every GPU route was refused by one early check. Bands give the same bits as the whole plane. [P8-78] |
 | Take size limits from the device, not from a constant. Return an error and let the CPU take over when a picture does not fit. | A fixed 8,192 px sent large photos to the CPU without need. The real limit is one plane per binding, about 134 MP. [P8-58 Opus] |
 
 ## 7. Tried, and not worth trying again without a new reason

@@ -310,6 +310,8 @@ pub struct GpuPipe {
     native_running: bool,
     native_history_uses_sigmoid: bool,
     native_exposure_layers: Option<native_masks::ExposureLayers>,
+    /// A demosaic for a smaller view that needs a larger plane runs in bands.
+    demosaic_plane_limit: u64,
     grouped_mask_kernels: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::ColorMaskKernels>>>,
     grouped_coverage: Option<native_masks::GroupedCoverage>,
     grouped_camera: Option<native::GroupedCamera>,
@@ -444,6 +446,7 @@ impl GpuPipe {
         aux += raw.aux_bytes();
         aux += cmte.aux;
 
+        let demosaic_plane_limit = u64::from(core.device.limits().max_storage_buffer_binding_size);
         Ok(Self {
             core,
             pool: Pool::new(),
@@ -500,6 +503,7 @@ impl GpuPipe {
             native_running: false,
             native_history_uses_sigmoid: true,
             native_exposure_layers: None,
+            demosaic_plane_limit,
             grouped_mask_kernels: Default::default(),
             grouped_coverage: None,
             grouped_camera: None,
@@ -1304,6 +1308,15 @@ impl GpuPipe {
 
     /// The full-sensor RGB of a demosaic. A resize follows in most views, and
     /// then the larger highlights scratch, idle by now, serves as well.
+    pub(crate) fn demosaic_plane_limit(&self) -> u64 {
+        self.demosaic_plane_limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit_demosaic_plane(&mut self, bytes: u64) {
+        self.demosaic_plane_limit = bytes;
+    }
+
     fn pooled_demosaic(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
         if self.demosaic_is_scratch { self.pooled_at_least(label, bytes) } else { self.pooled(label, bytes) }
     }

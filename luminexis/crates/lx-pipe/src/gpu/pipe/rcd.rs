@@ -9,7 +9,7 @@ const BATCHES_PER_SUBMISSION: usize = 8;
 const QUEUED_SUBMISSIONS: usize = 3;
 const WATCHDOG: std::time::Duration = std::time::Duration::from_millis(100);
 const TILE: u32 = 112;
-const VALID: u32 = 92;
+pub(super) const VALID: u32 = 92;
 const SHADER: &str = include_str!("../rcd.wgsl");
 // CPU port's proven rcpss mantissas, copied from rcp_table.rs, little-endian.
 pub(super) const RCP: &[u8; 8192] = include_bytes!("../rcd_rcp.bin");
