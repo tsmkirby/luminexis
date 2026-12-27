@@ -195,32 +195,11 @@ pub fn mean_blur(buf: &mut [f32], scratch: &mut Scratch, width: i32, height: i32
     // Small pictures stay on the calling thread.
     let min = if n <= 16_384 { usize::MAX } else { 1 };
 
-    let blocks = row.div_ceil(COLUMN_LANES);
-    {
-        let src = &*buf;
-        let out = SyncBuf::from_mut(&mut temp);
-        lx_par::par_index(blocks, min, |block| {
-            let first = block * COLUMN_LANES;
-            let lanes = COLUMN_LANES.min(row - first);
-            if lanes == COLUMN_LANES {
-                // SAFETY: the block lies inside every row of both buffers and
-                // belongs to this worker.
-                unsafe { run::<COLUMN_LANES>(two, src.as_ptr().add(first), row, out.ptr().add(first), row, hu, c) };
-                return;
-            }
-            let mut from = vec![0.0f32; hu * COLUMN_LANES];
-            let mut to = vec![0.0f32; hu * COLUMN_LANES];
-            for (j, line) in from.chunks_exact_mut(COLUMN_LANES).enumerate() {
-                line[..lanes].copy_from_slice(&src[j * row + first..][..lanes]);
-            }
-            // SAFETY: both blocks hold `hu` full steps.
-            unsafe { run::<COLUMN_LANES>(two, from.as_ptr(), COLUMN_LANES, to.as_mut_ptr(), COLUMN_LANES, hu, c) };
-            for (j, line) in to.chunks_exact(COLUMN_LANES).enumerate() {
-                // SAFETY: these columns belong to this worker.
-                unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), out.ptr().add(j * row + first), lanes) };
-            }
-        });
-    }
+    let out = SyncBuf::from_mut(&mut temp);
+    lx_par::par_index(row.div_ceil(COLUMN_LANES), min, |block| {
+        // SAFETY: each block exclusively owns these columns.
+        unsafe { columns(buf, &out, block, row, hu, two, c) };
+    });
 
     // Walk the same pixel in independent rows directly. Packing and
     // unpacking a full pair of transposed strips dominated narrow blurs.
@@ -245,33 +224,122 @@ fn horizontal<const C: usize, const TWO: bool>(
     src: &[f32], output: &mut [f32], steps: usize, height: usize, min: usize, c: &[f32; 8],
 ) {
     let rows = ROW_LANES / C;
-    let row = steps * C;
     let out = SyncBuf::from_mut(output);
     lx_par::par_index(height.div_ceil(rows), min, |group| {
-        let first = group * rows;
-        let count = rows.min(height - first);
-        // SAFETY: this group owns count complete rows. A partial group
-        // uses one pixel at a time and never touches a missing row.
-        unsafe {
-            let from = src.as_ptr().add(first * row);
-            let to = out.ptr().add(first * row);
-            if count == rows {
-                #[cfg(target_arch = "x86_64")]
-                if std::arch::is_x86_feature_detected!("avx2") {
-                    return rows_avx2::<C, TWO>(from, to, row, steps, c);
-                }
-                recurse::<ROW_LANES, TWO, C>(from, row, to, row, steps, c);
-            } else {
-                for r in 0..count {
-                    recurse::<C, TWO, C>(from.add(r * row), C, to.add(r * row), C, steps, c);
-                }
+        // SAFETY: distinct groups write disjoint rows.
+        unsafe { row_group::<C, TWO>(src, &out, steps, height, group, c) };
+    });
+}
+
+// SAFETY: each call owns a valid group of rows in a matching destination.
+unsafe fn row_group<const C: usize, const TWO: bool>(
+    src: &[f32], out: &SyncBuf<'_>, steps: usize, height: usize, group: usize, c: &[f32; 8],
+) {
+    let rows = ROW_LANES / C;
+    let row = steps * C;
+    let first = group * rows;
+    let count = rows.min(height - first);
+    // SAFETY: this group owns count complete rows. A partial group
+    // uses one pixel at a time and never touches a missing row.
+    unsafe {
+        let from = src.as_ptr().add(first * row);
+        let to = out.ptr().add(first * row);
+        if count == rows {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return rows_avx2::<C, TWO>(from, to, row, steps, c);
+            }
+            recurse::<ROW_LANES, TWO, C>(from, row, to, row, steps, c);
+        } else {
+            for r in 0..count {
+                recurse::<C, TWO, C>(from.add(r * row), C, to.add(r * row), C, steps, c);
             }
         }
+    }
+}
+
+// SAFETY: the caller owns this column block for all rows of the destination.
+// All lane groups start on an even boundary for two-channel rounding.
+unsafe fn columns(
+    src: &[f32], out: &SyncBuf<'_>, block: usize, row: usize, height: usize,
+    two: bool, c: &[f32; 8],
+) {
+    let mut first = block * COLUMN_LANES;
+    let end = row.min(first + COLUMN_LANES);
+    macro_rules! scan {
+        ($lanes:expr) => {
+            while end - first >= $lanes {
+                unsafe {
+                    run::<$lanes>(two, src.as_ptr().add(first), row,
+                        out.ptr().add(first), row, height, c);
+                }
+                first += $lanes;
+            }
+        };
+    }
+    scan!(COLUMN_LANES);
+    scan!(16);
+    scan!(8);
+    scan!(2);
+    scan!(1);
+}
+
+/// Schedule a UV pair and four moments together. The two recurrences
+/// have different arithmetic, so keep their own lane layout in each job.
+pub fn mean_pair(pair: &mut [f32], quad: &mut [f32], scratch: &mut Scratch,
+    w: i32, h: i32, sigma: f32,
+) {
+    let (w, h) = (w as usize, h as usize);
+    assert_eq!(pair.len(), w * h * 2);
+    assert_eq!(quad.len(), w * h * 4);
+    let c = params(sigma);
+    let mut p = scratch.take(pair.len());
+    let mut q = scratch.take(quad.len());
+    let min = if pair.len() <= 16_384 { usize::MAX } else { 1 };
+    let (po, qo) = (SyncBuf::from_mut(&mut p), SyncBuf::from_mut(&mut q));
+    // Queue independent blocks from both planes at once. Grouping a
+    // pair block with two quad blocks left too few jobs at Fit.
+    let split = (2 * w).div_ceil(COLUMN_LANES);
+    lx_par::par_index(split + (4 * w).div_ceil(COLUMN_LANES), min, |i| unsafe {
+        // SAFETY: each job owns one column block in one destination.
+        if i < split {
+            columns(pair, &po, i, 2 * w, h, true, &c);
+        } else {
+            columns(quad, &qo, i - split, 4 * w, h, false, &c);
+        }
     });
+    let (po, qo) = (SyncBuf::from_mut(pair), SyncBuf::from_mut(quad));
+    let split = h.div_ceil(ROW_LANES / 2);
+    lx_par::par_index(split + h.div_ceil(ROW_LANES / 4), min, |i| unsafe {
+        // SAFETY: each job owns one group of rows in one destination.
+        if i < split {
+            row_group::<2, true>(&p, &po, w, h, i, &c);
+        } else {
+            row_group::<4, false>(&q, &qo, w, h, i - split, &c);
+        }
+    });
+    scratch.give(p);
+    scratch.give(q);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paired_scans_match_separate_planes() {
+        for (w, h) in [(1, 1), (31, 13), (339, 227)] {
+            let mut scratch = Scratch::new(w * h);
+            let mut p = correction(w * 2, h);
+            let mut q = correction(w * 4, h);
+            p[0] = -0.;
+            q[1] = f32::NAN;
+            let (mut a, mut b) = (p.clone(), q.clone());
+            super::mean_blur(&mut p, &mut scratch, w as i32, h as i32, 2, 0.5);
+            super::mean_blur(&mut q, &mut scratch, w as i32, h as i32, 4, 0.5);
+            super::mean_pair(&mut a, &mut b, &mut scratch, w as i32, h as i32, 0.5);
+            assert!(a.iter().chain(&b).zip(p.iter().chain(&q)).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
     /// A picture of hard edges and noise in the range of the brightness
     /// correction, large enough to run on several threads.
     fn correction(w: usize, h: usize) -> Vec<f32> {

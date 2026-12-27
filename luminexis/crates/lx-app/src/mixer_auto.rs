@@ -273,6 +273,7 @@ mod tests {
 
     #[test]
     fn mixer_release_uses_the_native_graph() {
+        let _quiet = crate::heavy_test();
         let mut pipe = GpuPipe::new().unwrap();
         let mut analysis = pipe.analysis().unwrap();
         let mosaic: Vec<_> = (0..65 * 53)

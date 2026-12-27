@@ -231,6 +231,7 @@ mod tests {
 
     #[test]
     fn block_streams_round_trip_at_every_size() {
+        let _quiet = crate::heavy_test();
         for len in [0usize, 1, 2, 17, BLOCK - 1, BLOCK, BLOCK + 1, 3 * BLOCK + 91] {
             let data = noise(len, 0x2545_f491_4f6c_dd1d);
             for level in [1, 6, 9] {

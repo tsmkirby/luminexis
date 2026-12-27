@@ -35,6 +35,9 @@ pub struct StockCache {
     pub(super) haze: Option<(u64, CameraRgb)>,
     pub(super) ambient: Option<(usize, bool, lx_op_hazeremoval::Ambient)>,
     pub(super) texture: lx_op_atrous::LightnessScratch,
+    // Lab and RGB before a windowed collapse. Released at the end of a drag.
+    pub(super) clarity_spare: Vec<Vec<f32>>,
+    pub(super) after_clarity: Option<[u32; 4]>,
     pub(super) after_haze: Option<[u32; 4]>,
     // One unscaled Bayer checkpoint, shared with the Fit resampler.
     pub(super) sensor: Option<(u64, CameraRgb)>,
@@ -62,7 +65,7 @@ pub struct StockCache {
 impl StockCache {
     pub(super) fn bind_source(&mut self, source_id: u64) {
         if self.source_id != source_id {
-            *self = Self { source_id, window: self.window, after_haze: self.after_haze, retain_detail: self.retain_detail, ..Default::default() };
+            *self = Self { source_id, window: self.window, after_haze: self.after_haze, after_clarity: self.after_clarity, retain_detail: self.retain_detail, ..Default::default() };
         }
     }
 
@@ -77,6 +80,16 @@ impl StockCache {
         self.raw = fit.raw.clone();
         self.opposed = fit.opposed.clone();
         self.sensor = fit.sensor.clone();
+    }
+
+    /// Clarity keeps the full camera and pyramid. Only the final stock
+    /// picture depends on the expansion rectangle.
+    pub fn set_clarity_window(&mut self, rect: Option<[u32; 4]>) {
+        if self.after_clarity != rect {
+            self.clear_stock();
+            self.after_clarity = rect;
+            if rect.is_none() { self.clarity_spare.clear(); }
+        }
     }
 
     /// Crop only after the whole-image ambient estimate and guided filter.
@@ -124,6 +137,7 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+        self.clarity_spare.clear();
         self.texture = Default::default();
         self.mixer_work = Default::default();
         self.drop_mixer();
@@ -356,6 +370,7 @@ impl StockCache {
         // Reuse only retired, exclusively owned storage within this render.
         // Never zero or overwrite a checkpoint that another view still holds.
         let mut spare = Vec::new();
+        spare.append(&mut self.clarity_spare);
         // Called only after the complete-image lookup missed.
         if let Some((_, image)) = self.stock.take()
             && let Ok(image) = Arc::try_unwrap(image)

@@ -828,6 +828,7 @@ mod tests {
     use super::*;
     #[test]
     fn small_offscreen_viewport() {
+        let _quiet = crate::heavy_test();
         let mut renderer = Renderer::new(open_device().unwrap().2);
         let frame = renderer
             .render(

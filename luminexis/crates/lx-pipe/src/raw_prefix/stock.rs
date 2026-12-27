@@ -1009,6 +1009,50 @@ fn render(
             }
             continue;
         }
+        // A global Laplacian with only the display conversion left needs
+        // the full Lab input, but never a full-size output or mask plane.
+        if operation == "bilat" && global && fit.is_none()
+            && let Some(rect) = cache.as_deref().and_then(|c| c.after_clarity)
+            && history.order().entries().iter().skip_while(|id| *id != instance).skip(1)
+                // The CPU suffix returns at colorout. Display-only entries
+                // beyond it never receive the cropped Lab picture.
+                .take_while(|id| id.operation != "colorout")
+                .all(|id| id.operation == "finalscale"
+                    || history.effective(id).is_ok_and(|state| !state.enabled))
+            && let Ok(blend) = BlendParams::from_bytes(&state.blend)
+            && blend.mask_mode == BlendParams::UNIFORM
+            && masks.as_ref().is_some_and(|m| matches!(m.blend_space(instance),
+                Ok(Some(HistoryBlendSpace::Color(ColorSpace::Lab)))))
+            && let params = edit_params::local_contrast(&state.params)?
+            && params.mode == lx_op_bilat::Mode::LocalLaplacian
+        {
+            let [x, y, w, h] = rect.map(|n| n as usize);
+            if w == 0 || h == 0 || x + w > width || y + h > height {
+                return Err("Clarity window outside the photo".into());
+            }
+            let input = MaskRoi { x: 0, y: 0, width, height, scale: roi.scale };
+            let region = MaskRoi { x: x as i32, y: y as i32, width: w, height: h, ..input };
+            let mut result = super::overwrite_buffer(&mut spare, w * h * 4);
+            lx_op_bilat::process_window(&src, &mut result, width, height, &params, [x, y, w, h]);
+            let weights = vec![(blend.opacity * 0.01).clamp(0., 1.); w * h];
+            let mask = lx_blend::MaskPlane::new(region, &weights).map_err(|e| e.to_string())?;
+            lx_blend::lab::blend(&src, input, &mut result, region, mask,
+                lx_blend::BlendMode::from_bits(blend.mode), false).map_err(|e| e.to_string())?;
+            if let Ok(buf) = Arc::try_unwrap(src) { spare.push(buf); }
+            if let Some(cache) = cache.as_deref_mut() {
+                cache.clarity_spare = spare.extract_if(.., |v| v.len() == width * height * 4)
+                    .take(2).collect();
+            }
+            src = Arc::new(result);
+            width = w;
+            height = h;
+            samples = w * h;
+            observe(operation, &src);
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!("lx-pipe stage bilat {w}x{h} {:.2} ms", stage_started.elapsed().as_secs_f64() * 1e3);
+            }
+            continue;
+        }
         // The export Lab return below needs no RGB destination.
         if operation != "colorout" || export.is_none() {
             output = match operation {

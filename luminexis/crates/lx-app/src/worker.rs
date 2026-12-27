@@ -1572,6 +1572,7 @@ mod tests {
 
     #[test]
     fn export_uses_the_develop_amount_and_preserves_v1_stock_pixels() {
+        let _quiet = crate::heavy_test();
         use crate::export::{OutputProfile, Settings};
         use lx_semantic::sharpening::Control;
 
@@ -1631,6 +1632,7 @@ mod tests {
 
     #[test]
     fn bridge_enables_one_mapper_and_preparation_preserves_the_loaded_render() {
+        let _quiet = crate::heavy_test();
         let mut paths = crate::default_paths();
         let scratch = crate::test_support::scratch("mapper-chain-");
         let data = scratch.path();

@@ -2,6 +2,7 @@
 //! Arithmetic follows the shipped GCC lowering; bilateral uses six logical slices.
 mod bilateral;
 mod laplacian;
+pub use laplacian::process_window;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

@@ -9,6 +9,7 @@ use std::path::Path;
 
 #[test]
 fn presence_and_defringe_gpu_export_match_cpu_picture_and_band_seams() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");
@@ -91,6 +92,7 @@ fn presence_and_defringe_gpu_export_match_cpu_picture_and_band_seams() {
 /// Its resized export must not go back to a full-size readback and host resize.
 #[test]
 fn default_photo_resized_export_uses_the_gpu_finalscale() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");
@@ -131,6 +133,7 @@ fn default_photo_resized_export_uses_the_gpu_finalscale() {
 /// smaller export has to resize that composite before it is read back.
 #[test]
 fn masked_resized_export_uses_the_gpu_finalscale() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");
@@ -182,6 +185,7 @@ fn masked_resized_export_uses_the_gpu_finalscale() {
 /// bytes that the encoder made from the whole float picture.
 #[test]
 fn default_photo_jpeg_rows_match_the_float_picture() {
+    let _quiet = crate::heavy_test();
     use crate::export::{Format, Picture, Size};
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
@@ -212,6 +216,7 @@ fn default_photo_jpeg_rows_match_the_float_picture() {
 
 #[test]
 fn local_mask_adjustments_gpu_export_match_cpu_picture_and_band_seams() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");
@@ -306,6 +311,7 @@ fn local_mask_adjustments_gpu_export_match_cpu_picture_and_band_seams() {
 
 #[test]
 fn cropped_local_mask_gpu_export_matches_cpu_picture() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");

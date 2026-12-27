@@ -11,6 +11,7 @@ const WAIT: Duration = test_support::COMPLETION;
 
 #[test]
 fn native_routes_never_call_bridge() {
+    let _quiet = crate::heavy_test();
     if test_support::run_isolated_with(|command| {
         command.env("LX_TEST_FORBID_DTBRIDGE", "1")
             .env("LX_TEST_RENDER_ENGINE", "native")

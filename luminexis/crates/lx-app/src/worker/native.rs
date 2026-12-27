@@ -612,6 +612,7 @@ impl Document {
         {
             self.detail_cache.prepare_detail(&self.stock_cache, None);
             self.detail_cache.set_haze_window(None);
+            self.detail_cache.set_clarity_window(None);
             std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
             std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
             std::mem::swap(&mut self.presence_preview, &mut self.detail_presence);
@@ -635,6 +636,16 @@ impl Document {
             && Self::resident_presence(state);
         if !can_window && !whole_presence {
             return Ok((self.develop_full(gpu, state)?, None, None));
+        }
+        if cpu_clarity && whole_presence {
+            // The entire camera and all upstream filters have already been
+            // accounted for by the pyramid. Only capture sharpening follows.
+            for axis in 0..2 {
+                let origin = inner[axis].saturating_sub(48) / 32 * 32;
+                let end = (inner[axis] + inner[axis + 2] + 48).min([fw, fh][axis]);
+                window[axis] = origin;
+                window[axis + 2] = end - origin;
+            }
         }
         lx_pipe::cancel::check()?;
         let masked = crate::masks::active(&state.mask_layers);
@@ -681,6 +692,7 @@ impl Document {
         let mut image = if let Some(image) = readback { image } else {
             self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity && !cpu_haze).then_some(window));
             self.detail_cache.set_haze_window(cpu_haze.then_some(window));
+            self.detail_cache.set_clarity_window(cpu_clarity.then_some(window));
             let edit = sharpen::Edit::new(state);
             let grade = edit.grade(state);
             let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
@@ -699,7 +711,7 @@ impl Document {
             let stock = result?;
             // Global Clarity needs the full pyramid. Capture sharpening and
             // publication need only the aligned window with its support.
-            let stock = if cpu_clarity {
+            let stock = if cpu_clarity && [stock.w, stock.h] != [window[2], window[3]] {
                 if [stock.w, stock.h] != [fw, fh] || stock.channels != 4 {
                     return Err("unexpected global Clarity extent".into());
                 }
@@ -1807,13 +1819,55 @@ mod zoom_tests {
         cpu_presence_windows(lx_semantic::ControlId::Clarity);
     }
 
+    #[test]
+    fn cpu_combined_presence_windows() {
+        use lx_semantic::ControlId::{Clarity, Texture, Dehaze};
+        check_presence_windows(&[Clarity, Texture, Dehaze]);
+    }
+
     fn cpu_presence_windows(control: lx_semantic::ControlId) {
+        check_presence_windows(&[control]);
+    }
+
+    #[test]
+    fn cpu_mixer_and_presence_replay_changes() {
+        use lx_semantic::ControlId::{Clarity, Exposure, Contrast, Texture, Dehaze, Tint};
+        use lx_semantic::mixer::{Band, MixerChannel, MixerId};
         let _quiet = crate::heavy_test();
         for path in presence_fixtures() {
             let before = lx_library::hash_file(&path).unwrap();
             let mut doc = Document::open(&path).unwrap();
             let mut state = doc.baseline.clone();
-            state.set(control, 30.);
+            state.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), -20.);
+            for (id, value) in [(Exposure, 0.3), (Contrast, 12.), (Clarity, 30.),
+                (Texture, 30.), (Dehaze, 30.), (Exposure, 0.5), (Tint, 15.),
+                (Clarity, -20.), (Texture, 0.), (Clarity, 0.)] {
+                state.set(id, value);
+                let warm = doc.ungraded_shared(&state, Some((640, 480))).unwrap();
+                let mut cold = Document::from_source(doc.source.clone()).unwrap();
+                let fresh = cold.ungraded_shared(&state, Some((640, 480))).unwrap();
+                assert!(warm.data == fresh.data, "{id:?} {value}");
+            }
+            assert_eq!(before, lx_library::hash_file(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn cpu_mixer_all_corners() {
+        check_presence_windows(&[]);
+    }
+
+    fn check_presence_windows(controls: &[lx_semantic::ControlId]) {
+        let _quiet = crate::heavy_test();
+        for path in presence_fixtures() {
+            let before = lx_library::hash_file(&path).unwrap();
+            let mut doc = Document::open(&path).unwrap();
+            let mut state = doc.baseline.clone();
+            if controls.is_empty() {
+                use lx_semantic::mixer::{Band, MixerChannel, MixerId};
+                state.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), -20.);
+            }
+            for &control in controls { state.set(control, 30.); }
             state.set(lx_semantic::ControlId::Exposure, 0.3);
             let full = doc.full(&state).unwrap().linear();
             doc = Document::from_source(doc.source.clone()).unwrap();
@@ -1823,6 +1877,12 @@ mod zoom_tests {
             for center in [[0.,0.], [1.,0.], [0.5,0.5], [0.,1.], [1.,1.]] {
                 let view = DetailView { scale: 1., stage: [640., 480.], center, loupe: None, zooming: false };
                 let (photo, region, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
+                if controls.contains(&lx_semantic::ControlId::Clarity) {
+                    // Pixel equality alone also passes a whole render followed by a crop.
+                    let history = Document::render_history(&doc.source, &doc.history, &state, false).unwrap();
+                    let stock = doc.detail_cache.cached_stock_shared(&history, None).unwrap().unwrap();
+                    assert!(stock.w < full.w && stock.h < full.h, "whole Clarity output at {center:?}");
+                }
                 let norm = region.unwrap().norm;
                 let x = (norm[0] * full.w as f32).round() as usize;
                 let y = (norm[1] * full.h as f32).round() as usize;
@@ -1830,7 +1890,7 @@ mod zoom_tests {
                 assert!(part.w < full.w && part.h < full.h);
                 for (i, row) in part.data.chunks_exact(part.w as usize * 4).enumerate() {
                     let start = ((y + i) * full.w as usize + x) * 4;
-                    assert!(row == &full.data[start..start + row.len()], "{control:?} {center:?} row {i}");
+                    assert!(row == &full.data[start..start + row.len()], "{controls:?} {center:?} row {i}");
                 }
             }
             assert_eq!(before, lx_library::hash_file(&path).unwrap());

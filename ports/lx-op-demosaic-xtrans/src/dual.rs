@@ -255,7 +255,7 @@ pub fn smooth_detail_mask(input: &[f32], w: usize, h: usize) -> Vec<f32> {
             ((at(-a, -b) + at(-a, b)) + (at(-b, -a) + at(-b, a)))
                 + ((at(b, -a) + at(b, a)) + (at(a, -b) + at(a, b)))
         };
-        // GIMPLE 6090â€“6393: pairwise symmetric tap groups and
+        // GIMPLE 6090–6393: pairwise symmetric tap groups and
         // reassociated sum of the 13 weighted terms.
         let t0 = k[14] * mixed(4, 2);
         let t1 = k[9] * mixed(4, 1);

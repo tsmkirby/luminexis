@@ -1,10 +1,10 @@
-# LUMINEXIS â€” engineering status
+# LUMINEXIS — engineering status
 
 This page holds the detailed engineering status that used to live in the README: how closely each ported module matches
 darktable, how fast it runs, and what remains. The README gives the short version.
 
 **Reference:** darktable 5.6.2 (the shipped Windows build). **Test machine:** i9-13900K, RTX 4090.
-**Timing image:** Leica M10 at full resolution (5976Ã—3984) unless noted. Times are milliseconds, median of several runs.
+**Timing image:** Leica M10 at full resolution (5976×3984) unless noted. Times are milliseconds, median of several runs.
 
 ## What "parity" means
 
@@ -21,30 +21,30 @@ The speeds in this table are earlier single-module timings. They have not been r
 | Module | Exact on the CPU | GPU version | Speed vs darktable's best |
 |---|---|---|---|
 | Four-control sharpening | Exact darktable USM base with a monotonic capture-driven fine-detail contribution | Mask, USM, deconvolution, composition and four Alt outputs run on the resident GPU. The native RAW graph converts at its Lab boundary. | See [P4-95](tasks/P4-95-result.md) for timings, corpus review and remaining integration. |
-| exposure, sharpen, sigmoid | bit-exact | âœ” | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
-| rawprepare, temperature | bit-exact | âœ” bit-exact | 0.58 / 0.34 vs 4 / 3 |
-| colorin (matrix and ICC paths) | bit-exact | âœ” matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |
+| exposure, sharpen, sigmoid | bit-exact | ✔ | 0.8 / 1.4 / 0.8 vs 16 / 50 / 16 |
+| rawprepare, temperature | bit-exact | ✔ bit-exact | 0.58 / 0.34 vs 4 / 3 |
+| colorin (matrix and ICC paths) | bit-exact | ✔ matrix path | 11.3 vs 18; ICC lookup-table path 150 vs 220 |
 | colorout (matrix, LUT, ICC, soft proof, gamut check) | bit-exact | display encode | ICC lookup-table path 149 vs 167 |
-| AgX | bit-exact (one case undefined in darktable) | âœ” | 0.81 vs 17 |
-| channelmixerrgb | bit-exact | âœ” | 18.2 vs 35 |
-| colorbalancergb | bit-exact | âœ” | 0.8 vs 18 |
-| rgbcurve | bit-exact | âœ” | 0.8 |
-| colorequal | bit-exact | âœ” | 87.6 vs 297 |
-| Filmic rgb (incl. highlight reconstruction) | bit-exact | âœ” | 7.1 vs 22; reconstruction 158 vs 365 |
-| Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | âœ” | 0.7 vs 18; fusion 19.7 vs 152 |
-| toneequal | bit-exact, native Rust | âœ” bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
-| highlights (all seven modes) | bit-exact | âœ” | opposed (default) 7.3 vs 9; clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
-| RCD demosaic | bit-exact | âœ” bit-exact | 19.3 vs 43 |
+| AgX | bit-exact (one case undefined in darktable) | ✔ | 0.81 vs 17 |
+| channelmixerrgb | bit-exact | ✔ | 18.2 vs 35 |
+| colorbalancergb | bit-exact | ✔ | 0.8 vs 18 |
+| rgbcurve | bit-exact | ✔ | 0.8 |
+| colorequal | bit-exact | ✔ | 87.6 vs 297 |
+| Filmic rgb (incl. highlight reconstruction) | bit-exact | ✔ | 7.1 vs 22; reconstruction 158 vs 365 |
+| Base curve (incl. exposure fusion) | bit-exact (one case undefined in darktable) | ✔ | 0.7 vs 18; fusion 19.7 vs 152 |
+| toneequal | bit-exact, native Rust | ✔ bit-exact | GPU 5.3, CPU 66 vs 78 (CPU; darktable has no GPU path) |
+| highlights (all seven modes) | bit-exact | ✔ | opposed (default) 7.3 vs 9; clip 0.36 vs 3; LCh 0.77 vs 3; inpaint 18 vs 40; segmentation 401 vs 426; Laplacian 687 vs 1,085 (clip 0.5) |
+| RCD demosaic | bit-exact | ✔ bit-exact | 19.3 vs 43 |
 | Bayer PPG, VNG4, monochrome and photosite color passthrough | bit-exact on shipped synthetic cases at 1 and 8 workers | Native full-resolution selection, bit-exact on tested GPU cases | See [P4-93](tasks/P4-93-result.md) |
 | Bayer RCD dual | bit-exact on shipped threshold, mask and white-balance cases | Native full-resolution selection, within 1e-5 | See [P4-93](tasks/P4-93-result.md) |
 | Bayer demosaic previews | Half-size and mono paths bit-exact on shipped synthetic cases | Native preview selects the sampler and scales downstream geometry. Standalone WGSL samplers within 1e-5 of CPU | See [P4-93](tasks/P4-93-result.md) |
 | Bayer LMMSE | all five refinement settings bit-exact against darktable's single-thread result (260 synthetic captures, 5 full frames) at 1 and 8 workers | native GPU stage within 1e-5 on Vulkan and DX12 (all five refinements) | GPU beats darktable CPU in all five modes; CPU 1.8-35.6% faster than before but still behind darktable CPU. See [P4-93](tasks/P4-93-result.md) |
 | Bayer AMaZE and AMaZE dual | bit-exact against darktable's single-thread result (darktable differs across threads on multi-tile images) on full-resolution Leica and Sony photos, dual and mask output, and 144 synthetic captures, at 1 and 8 workers; for 16–32 px images darktable reads outside the sensor data, and we use defined zeros | native GPU stage within 1e-5 on Vulkan and DX12 | GPU AMaZE dual beats darktable CPU; GPU AMaZE single still slower. See [P4-93](tasks/P4-93-result.md) |
-| flip, crop, gamma | bit-exact | âœ” bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
-| finalscale (4 resampling filters) | bit-exact | âœ” bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
-| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | âœ” every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
+| flip, crop, gamma | bit-exact | ✔ bit-exact | flip 0.9, crop 0.5 vs 17 / 11 |
+| finalscale (4 resampling filters) | bit-exact | ✔ bit-exact | Lanczos3 (darktable's default) 2.0 vs 5; 61 MP 4.8 vs 9 |
+| X-Trans demosaic (all modes) | bit-exact (FDC: darktable's single-thread result) | ✔ every mode (dual within 1e-5, others bit-exact) | X-T5 40 MP: 1-pass 94 vs 210; 3-pass 350 vs 356; VNG 7.6 vs 65 |
 | lensfun 0.3.4 library (foundation for lens correction) | bit-exact vs the shipped DLL (full database, every model) | n/a (library) | geometry + subpixel at 1080p 14.9 vs 27.3 (DLL) |
-| lens correction (lensfun, embedded metadata, manual vignette) | bit-exact (incl. native reading of camera correction data) | âœ” (embedded and vignette bit-exact; lensfun within 1e-5) | CPU 32 threads: 247 vs 255 (Nikon), 406 vs 563 (X-T5), 755 vs 881 (61 MP Sony); runs in the native pipeline |
+| lens correction (lensfun, embedded metadata, manual vignette) | bit-exact (incl. native reading of camera correction data) | ✔ (embedded and vignette bit-exact; lensfun within 1e-5) | CPU 32 threads: 247 vs 255 (Nikon), 406 vs 563 (X-T5), 755 vs 881 (61 MP Sony); runs in the native pipeline |
 | rotatepixels (Fuji diagonal sensors) | bit-exact at 1 and 8 workers on both FinePix corpus RAFs and 24 synthetic cases (ROI, transforms, masks) | ✔ within 5.96e-7, in the native RAW geometry stage | CPU 1.30–1.66× faster than darktable (which has no OpenCL path); GPU 0.30–0.58 ms |
 | RAW decoding: rawspeed (darktable's own decoder), full port | The 88-file corpus matches darktable at 1, 8 and 16 workers, with bit-exact pixels and metadata for 79 decodes and nine matching typed rejections. Lossy JPEG DNG via `lx-jpeg` matches 25 synthetic archive cases at 1 and 8 workers (no lossy files among the 11 corpus DNGs). The `lx-pipe` native RAW input adapter matches the shipped loader on 77 decoded files and 10 rejections. The debug gate covers all 87 adapter inputs, including both compressed RAFs. The app decodes natively. | n/a | **Faster than darktable in every camera family**: overall 1.07× / 1.03× darktable's speed at 8 / 16 workers, with Nikon, Pentax and Canon at 1.05–1.18× after the final pass. [Timings and verification](tasks/P4-90-result.md) |
 | JPEG: libjpeg-turbo 3.2.1, full port | **complete in functionality and output**: every encode/decode mode, lossless transforms and TurboJPEG match the shipped DLLs bit for bit; all 129 diagnostic codes; C call-sequence emulation deliberately not ported (owner decision) | n/a | **Faster than the shipped DLL** for whole encode and decode at all three test sizes; at 4K, encode 31.6 vs 34.8 ms and decode 49.5 vs 53.6 ms (median, Rust vs DLL). [Release speed results](tasks/P4-88-speed-result.md) |
@@ -53,8 +53,8 @@ The speeds in this table are earlier single-module timings. They have not been r
 | Native pipeline (bridge-free WP5) | **CPU: bit-exact with darktable's single-thread output on all 48 reference frames** (stock, semantic edits, drawn masks; Fit and full) at 1 and 8 workers, plus lens-corrected frames. Native export audit: 100 sources, 314 of 315 paired comparisons exact (23 sources still fail before export). Mixer Auto recomputes on release. The app renders natively; darktable is used only by tests. | Vulkan 41/48 within 1e-5 (all masked frames; AgX fixed); colour equalizer and Color Balance RGB edits remain | **GPU repeated Fit 5.6 ms vs darktable OpenCL 23.7 ms**; first render Fit 319 / full 592 ms vs 483 / 675 ms. [P7-05](tasks/P7-05-result.md) |
 | RAW decoding: LibRaw 0.22.0, full port in progress | **CR3:** pixels, colour, levels, geometry and previews exact on 12/12, and the native RAW input path matches darktable's loader on all 12. **Sigma X3F:** exact against an X3F-enabled build of the same source. **DNG:** packed and lossless JPEG sensor output exact on 10/10. **Every other corpus family** (Nikon, Minolta, Sony, Fujifilm, Panasonic/Leica, Olympus, Pentax, Canon CR2/CRW, Samsung, Phase One/Leaf, Hasselblad, Kodak, Epson, Sinar): sensor output exact on 79/79 corpus files, faster than LibRaw on most. LibRaw's own processing (dcraw_process) **exact on all 112 processable corpus files plus 47 extra legacy and medium-format files** in sRGB, camera-space AHD and half size, at 1 and 8 workers; CR3 processing faster than LibRaw. Remaining: some maker-note metadata, decoder variants and API branches. | Pending | CR3 unpack 272 / 58 / 65 ms vs LibRaw 217 / 60 / 63 ms at 1 / 8 / 16 workers; X3F unpack 2.2–2.9× faster than LibRaw. [Verification and timings](tasks/P4-91-result.md) |
 | Export metadata | The five built-in ICC profiles match LittleCMS at the same creation time. Custom RGB profiles are reserialized through LittleCMS. Rust carries standard camera EXIF and supported IPTC IIM records, and emits PNG eXIf and cICP. Whole-file parity is 0/72 in the export matrix. | n/a (container metadata) | Built-in ICC serialization medians 3–92 µs in release. End-to-end speed parity is open. |
-| local contrast (local Laplacian, bilateral) | bit-exact | âœ” bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
-| shadows and highlights (Gaussian, bilateral) | bit-exact | âœ” bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
+| local contrast (local Laplacian, bilateral) | bit-exact | ✔ bit-exact | GPU 6.1 vs 82 (OpenCL); bilateral 30 vs 34. CPU 77 / 31 |
+| shadows and highlights (Gaussian, bilateral) | bit-exact | ✔ bit-exact | GPU Gaussian 49 vs 73 (OpenCL); bilateral 21 vs 56 |
 | Profiled denoise | bit-exact against darktables single-thread CPU result in every mode and history version (81 synthetic cases) at 1 and 8 workers, at full and preview scales | Vulkan within 1e-5 on all 24 RAW cases, bit-exact on legacy alpha | **faster than darktables fastest backend on all 24 RAW speed rows** (Nikon Fit wavelets 3.2-5.1 vs 10.7-12.0 ms OpenCL). [P4-94](tasks/P4-94-result.md) |
 | AI masks and AI denoise (GreyCard) | `lx-ai`: subject, background, sky, landscape, object, people and depth masks, and Bayer/X-Trans AI denoise (fast, balanced, best). **Every model bit-identical to GreyCard on the CPU** at Fit and full resolution (48/48), at 1 and 8 workers; AI masks combine with drawn and parametric masks. Models downloaded on first use after licence confirmation, SHA-256 checked. | WebGPU qualification in progress | faster than GreyCard in 25 of 48 measurements; see [P5-31](tasks/P5-31-result.md) |
 | Colour mixer / colour strip Auto (engine) | solves the 8 hue bands toward the Live wheel relationship with the same Amount rules (100% = skin-protected optimum, 100-200% toward the unconstrained best fit); wheel plus mixer beats either alone by 0.36-7.82 fit points on the advice corpus; deterministic at 1 and 8 workers. UI pending owner review. | n/a | 44-97 ms per solve at Fit. [P5-30](tasks/P5-30-result.md) |
@@ -143,33 +143,23 @@ A folder scan or in-place import of 69 RAW files (2.6 GB) peaks at 0.8 GB of mem
 | Loupe | 41 | 8 | 181 | 14 | 159 | 15 |
 | JPEG export with file, default sharpening | 613 | 627 | 1,132 | 1,005 | 1,054 | 930 |
 
-**Slider drags while zoomed in** (P8-67 to P8-71). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its
-filter margin are. During a drag the zoomed picture comes first; Fit and the instruments follow about four times a second and on release.
-One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU, before P8-71:
+**Slider drags while zoomed in** (P8-67 to P8-72). Below 100 % the photo is rendered at the size it is shown; at 100 % only the visible area and its
+filter margin are. During a drag the zoomed picture comes first; Fit and the instruments follow about four times a second (once a
+second on the CPU) and on release.
+One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU:
 
 | D850 | Fit | 1.2x Fit | 2x Fit | 100 % |
 |---|---:|---:|---:|---:|
-| No other edit | 18 / 5 | 23 / 5 | 37 / 7 | 43 / 8 |
-| Mixer edit | 58 / 19 | 67 / 19 | 208 / 41 | 189 / 53 |
-| Clarity | 34 / 7 | 41 / 7 | 79 / 9 | 541 / 177 |
-| Texture | 89 / 6 | 208 / 5 | 469 / 10 | 1,086 / 18 |
-| Dehaze | 125 / 5 | 280 / 5 | 542 / 7 | 5,565 / 6 |
-| Clarity, Texture and Dehaze | – / 8 | – / 7 | – / 12 | – / 293 |
-| Radial mask | 35 / 29 | 37 / 20 | 82 / 44 | 49 / 18 |
+| No other edit | 19 / 5 | 20 / 5 | 37 / 7 | 41 / 8 |
+| Mixer edit | 36 / 19 | 52 / 19 | 148 / 41 | 116 / 53 |
+| Clarity | 30 / 7 | 33 / 7 | 68 / 9 | 253 / 177 |
+| Texture | 31 / 6 | 31 / 5 | 76 / 10 | 146 / 18 |
+| Dehaze | 22 / 5 | 25 / 5 | 47 / 7 | 40 / 6 |
+| Clarity, Texture and Dehaze | 39 / 8 | 42 / 7 | 102 / 12 | 805 / 293 |
+| Radial mask | 35 / 29 | 36 / 20 | 79 / 44 | 44 / 18 |
 
-P8-71 changed the CPU only. Its table comes from a later session in which the computer ran at about half the speed of the one above, for both versions,
-so compare only within one table:
-
-| D850, CPU, before → after P8-71 | Fit | 1.2x Fit | 2x Fit | 100 % |
-|---|---:|---:|---:|---:|
-| No other edit | 26 → 25 | 32 → 32 | 71 → 69 | 80 → 80 |
-| Mixer edit | 81 → 66 | 177 → 146 | 337 → 297 | 283 → 251 |
-| Clarity | 45 → 43 | 53 → 51 | 129 → 142 | 866 → 856 |
-| Texture | 160 → 41 | 377 → 50 | 841 → 155 | 2,096 → 264 |
-| Dehaze | 142 → 28 | 335 → 33 | 641 → 78 | 6,980 → 64 |
-| Clarity, Texture and Dehaze | – → 52 | – → 66 | – → 212 | – → 1,624 |
-
-Dragging Dehaze itself on the CPU takes 55 / 77 / 199 / 237 ms.
+Before P8-71 and P8-72 the CPU took 1,086 ms with Texture and 5,565 with Dehaze at 100 %, before P8-72 526 with Clarity and 1,052 with all three.
+Dragging Dehaze itself on the CPU takes 42 / 49 / 112 / 160 ms.
 
 Dragging Dehaze itself takes 10 / 10 / 23 / 40 ms on the GPU, dragging Clarity 6 / 5 / 8 / 36. The Clarity figure at 100 % is from a run with that
 edit alone; right after other edits it was 259. Global Texture, Clarity and Dehaze now stay on the graphics card from RAW to display and
@@ -177,7 +167,8 @@ export (P8-69). Before the three rounds, 100 % took 87 / 58 ms without other edi
 mask. On the GPU at 100 % the X-T5 takes 216 ms
 with Clarity and 5 with Dehaze, the D750 57 and 6. Not compared with darktable. Reports:
 [P8-67](tasks/P8-67-result.md), [P8-68](tasks/P8-68-result.md), [P8-69](tasks/P8-69-result.md),
-[P8-70](tasks/P8-70-result.md), [P8-71](tasks/P8-71-result.md).
+[P8-70](tasks/P8-70-result.md), [P8-71](tasks/P8-71-result.md),
+[P8-72](tasks/P8-72-result.md).
 
 Also: 45 MP 16-bit Deflate TIFF 4.0 → 0.8 s, import of 69 cached RAWs 1.7 → 0.3 s, 56 thumbnails 3.9 → 1.3 s. 2,336 CPU pictures from eight
 cameras are bit-identical to the version before. Reports: [P8-44](tasks/P8-44-result.md), [P8-45](tasks/P8-45-result.md),
@@ -232,8 +223,7 @@ on the GPU above 8,192 pixels a side. Two Phase One and Leaf IIQ "Sv2" files ope
 **Open gaps, being worked on before any new module:**
 - GPU modules alone: nine rows measured, Exposure is 0.01 ms behind. Highlights, demosaic, output profile and most full-size rows have no equal-work comparison yet. The CPU modules outside the default pipeline are not measured alone.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
-- **One timed test fails in the full lx-app run.** `edit_storage_timings_and_full_state` passes alone (12 to 18 ms, limit 20) but not beside other tests. Fix planned in P8-72.
-- **Drags on the CPU with Clarity or a Mixer edit.** D850 after P8-71: Clarity 856 ms per step at 100 %, with Texture and Dehaze 1,624. A Mixer edit 297 at 2x Fit and 251 at 100 %, target 120. The guided filter of the Mixer runs again on every Exposure step.
+- **Drags on the CPU.** D850: a Mixer edit takes 148 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 805 at 100 %, because Texture must be computed for the whole photo before Clarity.
 - Clarity at 100 % on the GPU takes 177 ms per step on the D850. Masks with refinement, AI, paths or local sharpening still render the whole photo at 100 %. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags, other programs included.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
 - GPU pictures above about 134 MP (2 GB per plane) are processed on the CPU.
@@ -269,8 +259,8 @@ So a zoom can feel instant in darktable before it is finished. We compare finish
   test process. It has been seen in the Library, panel-restart, screenshot and semantic-bridge tests. Two real causes
   were fixed (concurrent darktable initialisation, and offscreen windows keeping render workers alive), which made it
   rarer but did not remove it. Reruns pass; the root cause is still open.
-- **Slow "no advice" searches:** advice appears 0.4â€“0.8 s after opening a photo, including the first photo after
-  launch. When a chosen relationship has no safe suggestion, the search can still take 1.7â€“2.1 s to conclude that
+- **Slow "no advice" searches:** advice appears 0.4–0.8 s after opening a photo, including the first photo after
+  launch. When a chosen relationship has no safe suggestion, the search can still take 1.7–2.1 s to conclude that
   (Leica M10 with Square), because each rejected candidate is rendered and measured.
 
 - **Edit history save queue:** saves are written in the background (0.7 ms each). If the app is killed while several

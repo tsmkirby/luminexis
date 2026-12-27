@@ -1,4 +1,4 @@
-// GPL-3.0-or-later. Frequency domain chroma from darktable xtrans.c:518â€“1624.
+// GPL-3.0-or-later. Frequency domain chroma from darktable xtrans.c:518–1624.
 use crate::fdc_tables::{KERNELS, MODULATION};
 use crate::markesteijn::{hexmap, offset, sq, Tile, N};
 use crate::{fc, XTrans, TILESIZE as TS};

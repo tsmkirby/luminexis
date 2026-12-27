@@ -433,13 +433,29 @@ impl CollapseLevel<'_> {
 }
 
 pub(crate) fn process(input: &[f32], output: &mut [f32], w: usize, h: usize, p: &Params) {
-    if w <= 1 || h <= 1 {
+    process_window(input, output, w, h, p, [0, 0, w, h]);
+}
+
+/// Keep the full reduction and its padding phase. Only expansion and
+/// assembly follow the support of the requested Lab rectangle.
+pub fn process_window(
+    input: &[f32], output: &mut [f32], w: usize, h: usize, p: &Params,
+    [left, top, width, height]: [usize; 4],
+) {
+    assert_eq!(p.mode, crate::Mode::LocalLaplacian);
+    assert!(left <= w && width <= w - left && top <= h && height <= h - top);
+    assert_eq!(input.len(), w * h * 4);
+    assert_eq!(output.len(), width * height * 4);
+    if w <= 1 || h <= 1 || width == 0 || height == 0 {
         return;
     }
     let levels = ((usize::BITS - 1 - w.min(h).leading_zeros()) as usize).min(30);
     // Upstream indexes padded[-1] at this size. Preserve input as safe fallback.
     if levels < 2 {
-        output.copy_from_slice(input);
+        for (dy, row) in output.chunks_exact_mut(width * 4).enumerate() {
+            let offset = ((top + dy) * w + left) * 4;
+            row.copy_from_slice(&input[offset..offset + width * 4]);
+        }
         return;
     }
 
@@ -474,10 +490,10 @@ pub(crate) fn process(input: &[f32], output: &mut [f32], w: usize, h: usize, p: 
     // Follow the expansion footprint back from the requested output crop.
     let mut rects = Vec::with_capacity(levels);
     rects.push(Rect {
-        x: pad,
-        y: pad,
-        w,
-        h,
+        x: pad + left,
+        y: pad + top,
+        w: width,
+        h: height,
     });
     for l in 0..levels - 2 {
         let halo = if l == 0 { 2 * pad } else { 0 };
@@ -521,22 +537,19 @@ pub(crate) fn process(input: &[f32], output: &mut [f32], w: usize, h: usize, p: 
         parent: rects[1],
         pad,
     };
-    lx_par::par_bands_mut(output, w * 4, 16, |start, band| {
-        let src = &input[start * w * 4..][..band.len()];
-        let mut f0 = vec![0.0; w];
-        let mut f1 = vec![0.0; w];
-        for (dy, (row, colors)) in band
-            .chunks_exact_mut(w * 4)
-            .zip(src.chunks_exact(w * 4))
-            .enumerate()
-        {
+    lx_par::par_bands_mut(output, width * 4, 16, |start, band| {
+        let mut f0 = vec![0.0; width];
+        let mut f1 = vec![0.0; width];
+        for (dy, row) in band.chunks_exact_mut(width * 4).enumerate() {
+            let y = top + start + dy;
+            let colors = &input[(y * w + left) * 4..][..width * 4];
             let remap = RowRemap {
                 low: &mut f0,
                 high: &mut f1,
                 params: p,
                 avx2,
             };
-            collapse.row(pad + start + dy, Some(remap), |x, v| {
+            collapse.row(pad + y, Some(remap), |x, v| {
                 let idx = 4 * x;
                 row[idx] = 100.0 * v;
                 row[idx + 1..idx + 3].copy_from_slice(&colors[idx + 1..idx + 3]);

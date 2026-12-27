@@ -1,4 +1,4 @@
-﻿# P4-65 result â€” filmic rgb
+﻿# P4-65 result — filmic rgb
 
 ## Phase B (Sol)
 
@@ -26,7 +26,7 @@ Gate verification: `LX_THREADS=1 cargo test --offline --release -- --nocapture -
 
 Undefined-in-darktable evidence: the existing alpha exclusion remains as documented in P4-21-result.md and docs/ports/filmicrgb.md (CPU `process()` lacks a final alpha copy; lane 3 may be padding or undefined). Fixture outputs zero that lane before comparison. No RGB case was excluded or classified as undefined: the zero-grey and NaN/infinity probes have reproduced RGB bit patterns. No fixture or tolerance changes were made.
 
-## Phase B acceptance â€” PASS (2026-12-19)
+## Phase B acceptance — PASS (2026-12-19)
 
 - `LX_THREADS=1`: Gate 1 197/197, Gate 2 197/197, tolerance 0 (38.43 s test suite).
 - `LX_THREADS` unset: Gate 1 197/197, Gate 2 197/197, tolerance 0 (37.04 s test suite). Log: `ports/lx-op-filmicrgb/cref/continuation-default.log`.

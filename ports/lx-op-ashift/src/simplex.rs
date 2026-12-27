@@ -1,6 +1,6 @@
-//! Nelderâ€“Mead from darktable's ashift_nmsimplex.c.
+//! Nelder–Mead from darktable's ashift_nmsimplex.c.
 //!
-//! Copyright (C) 2016â€“2020 darktable developers (GPL-3.0-or-later).
+//! Copyright (C) 2016–2020 darktable developers (GPL-3.0-or-later).
 //!
 //! Original implementation copyright (c) 1997-2011 Michael F. Hutt.
 //! Permission is hereby granted, free of charge, to any person obtaining

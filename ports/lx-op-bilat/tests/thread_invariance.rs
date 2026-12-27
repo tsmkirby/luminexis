@@ -28,6 +28,20 @@ fn serial_and_six_worker_results_are_bit_identical() {
             result
         };
         let serial = run("1");
+        if p.mode == Mode::LocalLaplacian {
+            for threads in ["1", "8", "32"] {
+                std::env::set_var("LX_THREADS", threads);
+                for (x, y) in [(0, 0), (440, 0), (189, 61), (0, 138), (440, 138)] {
+                    let mut window = vec![-123.; 81 * 59 * 4];
+                    lx_op_bilat::process_window(&input, &mut window, w, h, &p, [x, y, 81, 59]);
+                    for (dy, row) in window.chunks_exact(81 * 4).enumerate() {
+                        let start = ((y + dy) * w + x) * 4;
+                        assert!(row.iter().zip(&serial[start..]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{threads} workers, ({x}, {y}), row {dy}");
+                    }
+                }
+            }
+        }
         let threaded = run("6");
         for (i, (a, b)) in serial.iter().zip(&threaded).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "mode {:?}, lane {i}", p.mode);

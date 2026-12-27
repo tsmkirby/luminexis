@@ -432,6 +432,7 @@ int main(int argc, char **argv) {
 /// `png` crate and by libpng, pixel for pixel against the source.
 #[test]
 fn png_round_trips_at_every_size_and_depth() {
+    let _quiet = crate::heavy_test();
     let folder = scratch();
     let source = folder.path().join("roundtrip.nef");
     fs::write(&source, b"original").unwrap();
@@ -478,6 +479,7 @@ fn png_round_trips_at_every_size_and_depth() {
 /// boundaries are fixed, so the pool width cannot change the stream.
 #[test]
 fn png_output_is_identical_at_every_thread_count() {
+    let _quiet = crate::heavy_test();
     let folder = scratch();
     let source = folder.path().join("threads.nef");
     fs::write(&source, b"original").unwrap();
@@ -1118,6 +1120,7 @@ fn finishing_applies_all_output_profiles_and_sharpening() {
 /// crate writes when it compresses them one after the other.
 #[test]
 fn tiff_strips_match_the_serial_encoder() {
+    let _quiet = crate::heavy_test();
     use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
     fn strips(bytes: &[u8]) -> Vec<Vec<u8>> {
         let mut decoder = tiff::decoder::Decoder::new(std::io::Cursor::new(bytes)).unwrap();

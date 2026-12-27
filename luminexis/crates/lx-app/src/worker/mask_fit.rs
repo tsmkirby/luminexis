@@ -510,6 +510,7 @@ mod tests {
 
     #[test]
     fn appended_and_rewound_strokes_match_the_fit_cpu_compositor() {
+        let _quiet = crate::heavy_test();
         let core = Core::headless().unwrap();
         let mut gpu = MaskFit::new(core, crate::display::EncodeLut::new().codes());
         let source = Arc::new(
@@ -577,6 +578,7 @@ mod tests {
 
     #[test]
     fn grouped_exposure_matches_cpu_when_members_move() {
+        let _quiet = crate::heavy_test();
         let core = Core::headless().unwrap();
         let mut gpu = MaskFit::new(core, crate::display::EncodeLut::new().codes());
         let source = Arc::new(ImageF32::new(160, 96, 4, [0.2, 0.16, 0.12, 0.8].repeat(160 * 96)).unwrap());

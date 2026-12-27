@@ -7,6 +7,7 @@ use std::path::Path;
 
 #[test]
 fn masked_gpu_export_matches_cpu_picture_and_band_seams() {
+    let _quiet = crate::heavy_test();
     if crate::test_support::run_isolated_with(|command| {
         command.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
         command.env_remove("LX_GPU");

@@ -35,6 +35,9 @@ fn render(threads: Option<&str>) -> Vec<u32> {
 #[test]
 fn serial_and_banded_processing_are_bit_exact() {
     let serial = render(Some("1"));
+    for threads in ["8", "32"] {
+        assert_eq!(serial, render(Some(threads)), "{threads} workers");
+    }
     let banded = render(None);
     assert_eq!(serial, banded, "serial and banded output differ");
     assert_eq!(banded, render(None), "banded output is not reproducible");

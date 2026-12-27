@@ -578,6 +578,7 @@ mod tests {
 
     #[test]
     fn three_group_levels_replay_in_darktable() {
+        let _quiet = crate::heavy_test();
         if crate::test_support::run_isolated() { return; }
         let directory = crate::test_support::scratch("grouped-oracle-");
         let original = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -658,6 +659,7 @@ mod tests {
 
     #[test]
     fn grouped_drawn_exposure_integrated_gpu_twin() {
+        let _quiet = crate::heavy_test();
         use lx_pipe::gpu::{Core, GpuPipe};
         use lx_pipe::raw_prefix::{NativeGpuSourceCache, render_stock};
         let photo = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -710,6 +712,7 @@ mod tests {
 
     #[test]
     fn grouped_presence_inherited_and_own_replays_in_darktable() {
+        let _quiet = crate::heavy_test();
         if crate::test_support::run_isolated_with(|command| {
             // Haze Removal sums ambient light with an OpenMP float reduction.
             // Use its one-worker result as the oracle for every LX_THREADS value.

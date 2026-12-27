@@ -1725,7 +1725,7 @@ impl super::GpuPipe {
         }
     }
 
-    /// Device time for one raw-side kernel at `width`ÃƒÆ’Ã¢â‚¬â€`height`, repeated.
+    /// Device time for one raw-side kernel at `width`×`height`, repeated.
     /// Mosaic kernels (rawprepare, temperature, highlights) run on a one-float
     /// buffer of that size. Colorin runs on RGBA. Nothing is read back.
     pub fn bench_raw(

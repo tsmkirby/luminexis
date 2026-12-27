@@ -54,6 +54,7 @@ struct DeferredFit {
 }
 
 const LIVE_FIT: std::time::Duration = std::time::Duration::from_millis(250);
+const LIVE_FIT_CPU: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct Inner {
     /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
@@ -1182,13 +1183,16 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else { return false };
         if !ui.get_zoom_ready() { return false; }
         let mut i = self.inner.borrow_mut();
+        // On the CPU a Fit render delays the next zoomed picture, so it runs
+        // less often. It must still run: the instruments never stand still.
+        let every = if i.last_frame_info.gpu { LIVE_FIT } else { LIVE_FIT_CPU };
         let Some(live) = &mut i.deferred_fit else { return false };
         let Some(next) = live.queued.take() else { return false };
         if same_frame(&next, &live.rendering) { return false; }
         let shown = std::mem::replace(&mut live.rendering, next);
         live.ready_since = None;
         ui.set_zoom_ready(false);
-        let fit = live.fit_at.elapsed() >= LIVE_FIT;
+        let fit = live.fit_at.elapsed() >= every;
         if fit { live.fit_at = Instant::now(); }
         drop(i);
         if fit { self.send_render(shown, false, Instant::now()); }

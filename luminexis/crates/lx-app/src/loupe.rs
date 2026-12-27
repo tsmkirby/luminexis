@@ -224,6 +224,7 @@ mod tests {
 
     #[test]
     fn sample_exact_source_pixels() {
+        let _quiet = crate::heavy_test();
         let core = Core::headless().expect("GPU device");
         let dimensions = wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 };
         let source = core.device.create_texture(&wgpu::TextureDescriptor {

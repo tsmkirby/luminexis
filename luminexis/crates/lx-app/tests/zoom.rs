@@ -91,6 +91,16 @@ fn zoom_drag_refreshes_fit_and_instruments() {
 #[test]
 fn long_zoom_drag_keeps_picture_and_instruments_live() {
     if test_support::run_isolated() { return; }
+    long_zoom_drag();
+}
+
+#[test]
+fn long_zoom_drag_keeps_instruments_live_on_the_cpu() {
+    if test_support::run_isolated_with(|c| { c.env("LX_GPU", "off").env("LX_PIPELINE", "native-cpu"); }) { return; }
+    long_zoom_drag();
+}
+
+fn long_zoom_drag() {
     let raw = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
     let h = GpuHeadless::new().unwrap();
     let timeout = test_support::COMPLETION;
