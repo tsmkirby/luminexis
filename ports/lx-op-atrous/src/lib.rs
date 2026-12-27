@@ -2,8 +2,10 @@
 //! and common/curve_tools.c). Copyright darktable developers.
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
+mod fused;
+pub use fused::Scratch;
 mod lightness;
-pub use lightness::{process_lightness, LightnessScratch};
+pub use lightness::{process_lightness, process_uniform_l, LightnessScratch};
 
 pub const BANDS: usize = 6;
 const CURVES: usize = 5;
@@ -86,8 +88,7 @@ impl Curve {
         let h01 = (-2.0 * d3 + 3.0 * d2) as f32;
         let h11 = (d3 - d2) as f32;
         // The shipped curve_tools object groups the endpoint and tangent terms.
-        let value = (h10 * m[i] + h11 * m[i + 1]) * h
-            + (h00 * self.y[i] + h01 * self.y[i + 1]);
+        let value = (h10 * m[i] + h11 * m[i + 1]) * h + (h00 * self.y[i] + h01 * self.y[i + 1]);
         value.max(0.0).min(1.0)
     }
 }
@@ -178,6 +179,22 @@ fn weight_exp(x: f32) -> f32 {
     f32::from_bits(integer.wrapping_add(0x3f80_0000).max(0) as u32)
 }
 
+pub fn process(input: &[f32], output: &mut [f32], params: &Params, frame: Frame) {
+    process_with_scratch(input, output, params, frame, &mut Scratch::default());
+}
+
+/// Reuse the two coarse planes across consecutive calls.
+pub fn process_with_scratch(
+    input: &[f32],
+    output: &mut [f32],
+    params: &Params,
+    frame: Frame,
+    scratch: &mut Scratch,
+) {
+    fused::filter::<4>(input, output, params, frame, scratch, None);
+}
+
+#[cfg(test)]
 fn decompose(
     center: [f32; 4],
     input: &[f32],
@@ -219,7 +236,8 @@ fn decompose(
     std::array::from_fn(|c| sum[c] / weights[c])
 }
 
-pub fn process(input: &[f32], output: &mut [f32], params: &Params, frame: Frame) {
+#[cfg(test)]
+fn reference(input: &[f32], output: &mut [f32], params: &Params, frame: Frame) {
     assert_eq!(input.len(), frame.width * frame.height * 4);
     assert_eq!(input.len(), output.len());
     let bands = bands(params, frame);
@@ -258,4 +276,40 @@ pub fn process(input: &[f32], output: &mut [f32], params: &Params, frame: Frame)
             *out += *base;
         }
     });
+}
+
+#[test]
+fn fused_matches_scalar_by_bits() {
+    let mut scratch = Scratch::default();
+    let mut params = Params::default();
+    params.y[0][2] = 0.7;
+    params.y[1][4] = 0.2;
+    params.y[3][3] = 0.1;
+    params.y[4][5] = 0.25;
+    for (width, height) in [(129, 101), (5, 3), (1, 1), (8, 8), (65, 64)] {
+        let frame = Frame {
+            width,
+            height,
+            full_width: 6032,
+            full_height: 4032,
+            scale: 1.,
+            input_scale: 1.,
+        };
+        let mut input: Vec<_> = (0..width * height * 4)
+            .map(|i| (i % 197) as f32 * 0.4 - 27.)
+            .collect();
+        input[0] = -0.;
+        input[1] = f32::NAN;
+        if width >= 8 {
+            input[28] = f32::NAN;
+            input[31] = -0.;
+        }
+        let mut expected = vec![0.; input.len()];
+        reference(&input, &mut expected, &params, frame);
+        let mut actual = vec![f32::NAN; input.len()];
+        process_with_scratch(&input, &mut actual, &params, frame, &mut scratch);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{width}x{height} sample {i}");
+        }
+    }
 }

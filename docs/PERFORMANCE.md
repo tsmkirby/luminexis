@@ -112,6 +112,7 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | For a sliding box mean, keep the horizontal means in a ring of rows and add whole rows for the vertical pass. No transposes. Run tiles in parallel, not the passes inside a tile. | Dehaze kernel at 2349x1563: 566 → 146 ms, same bits. [P8-71] |
 | When a crop moves into a stage, test the size of the stored result as well as its pixels. | A whole render that is cropped afterwards passes every pixel test. The stage log showed 8288x5520. [P8-72] |
 | On the CPU, let the instruments refresh rarely during a zoomed drag (once a second), but never stop them. | Their Fit render took 55 to 59 ms out of every second step. [P8-72] |
+| For a filter that reads five rows far apart (a dilated wavelet), hand out the rows grouped by their remainder modulo the step, so that neighbouring jobs share four of the five rows. Add up the detail in the same pass as the blur, and let each row carry its replicated edges for the next scale. | Texture, four channels, D750 full size: 2,560 → 352 ms, same bits; darktable 530. [P8-74] |
 | If a blend keeps only lightness, compute only lightness. | Texture on the CPU, D850 at 100 %: 2,096 → 264 ms per step. [P8-70, P8-71] |
 | When you crop after a whole-picture stage, keep the block phase of the next stage (32 pixels for sharpening). | A larger halo alone did not give the same pixels. [P8-70] |
 | Keep separate checkpoints for Fit and for the zoomed view. | With one set, each view throws away the other's demosaic on every step. [P8-67] |

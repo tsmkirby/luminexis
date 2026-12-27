@@ -1063,6 +1063,7 @@ fn render(
                 _ => vec![0.0; src.len()],
             };
         }
+        let mut texture_blended = false;
         match operation {
             "channelmixerrgb" => {
                 let (params, context, profiles) =
@@ -1239,13 +1240,24 @@ fn render(
                 if let Some(gpu) = gpu {
                     output = gpu;
                 } else {
-                    if global && let Some(cache) = cache.as_deref_mut()
-                        && BlendParams::from_bytes(&state.blend).is_ok_and(|p|
-                            p.mask_mode == BlendParams::UNIFORM && p.mode == 0x1a)
-                    {
-                        lx_op_atrous::process_lightness(&src, &mut output, &params, frame, &mut cache.texture);
+                    // A uniform Lab L blend keeps the original a and b. Check the
+                    // actual blend space even on export, where there is no drag cache.
+                    let uniform_l = BlendParams::from_bytes(&state.blend).ok().filter(|p|
+                        (global || export.is_some()) && p.mask_mode == BlendParams::UNIFORM
+                        && p.mode == 0x1a && masks.as_ref().is_some_and(|m| matches!(
+                            m.blend_space(instance), Ok(Some(HistoryBlendSpace::Color(ColorSpace::Lab))))));
+                    let mut local = lx_op_atrous::Scratch::default();
+                    let scratch = cache.as_deref_mut().map_or(&mut local, |c| &mut c.texture);
+                    if global && let Some(blend) = &uniform_l {
+                        // Global histories have no raster consumers. Avoid a full
+                        // mask allocation and a second Lab read and write.
+                        lx_op_atrous::process_uniform_l(&src, &mut output, &params, frame, scratch,
+                            (blend.opacity * 0.01).clamp(0., 1.));
+                        texture_blended = true;
+                    } else if uniform_l.is_some() {
+                        lx_op_atrous::process_lightness(&src, &mut output, &params, frame, scratch);
                     } else {
-                        lx_op_atrous::process(src.as_slice(), &mut output, &params, frame);
+                        lx_op_atrous::process_with_scratch(&src, &mut output, &params, frame, scratch);
                     }
                 }
             }
@@ -1371,7 +1383,7 @@ fn render(
             }
             _ => unreachable!(),
         }
-        if let Some(masks) = &mut masks {
+        if !texture_blended && let Some(masks) = &mut masks {
             let space = masks.blend_space(instance).map_err(|error| error.to_string())?;
             if let Some(space) = space {
                 let blend_lab = match space {
@@ -1649,4 +1661,35 @@ pub(super) fn sigmoid_params(bytes: &[u8]) -> Result<sigmoid::Params, String> {
         purity: value(48),
         base_primaries: word(bytes, 52) as i32,
     })
+}
+
+#[test]
+fn uniform_texture_matches_lab_blend() {
+    let mut scratch = lx_op_atrous::Scratch::default();
+    for (width, height) in [(67, 53), (5, 3), (128, 97)] {
+        let frame = lx_op_atrous::Frame {
+            width, height, full_width: 6032, full_height: 4032, scale: 1., input_scale: 1.,
+        };
+        let roi = MaskRoi { x: 0, y: 0, width, height, scale: 1. };
+        let mut params = lx_op_atrous::Params::default();
+        params.y[0][2] = 0.7;
+        let mut input: Vec<_> = (0..width * height * 4).map(|i| (i % 197) as f32 - 42.).collect();
+        input[0] = -0.;
+        input[1] = f32::from_bits(1);
+        input[6] = f32::NAN;
+        let mut processed = vec![0.; input.len()];
+        lx_op_atrous::process(&input, &mut processed, &params, frame);
+        for weight in [0., 0.375, 1.] {
+            let weights = vec![weight; width * height];
+            let mask = lx_blend::MaskPlane::new(roi, &weights).unwrap();
+            let mut expected = processed.clone();
+            lx_blend::lab::blend(&input, roi, &mut expected, roi, mask,
+                lx_blend::BlendMode::from_bits(0x1a), false).unwrap();
+            let mut actual = vec![f32::NAN; input.len()];
+            lx_op_atrous::process_uniform_l(&input, &mut actual, &params, frame, &mut scratch, weight);
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
 }

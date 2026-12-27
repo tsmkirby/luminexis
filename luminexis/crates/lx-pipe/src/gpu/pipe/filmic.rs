@@ -435,6 +435,17 @@ fn precise_spirv_mapped(source: &str, entry: &str, bindings: &[(u32, bool)]) -> 
 }
 
 fn precise_spirv_mapped_rounding(source: &str, entry: &str, bindings: &[(u32, bool)], native_rounding: bool) -> Vec<u32> {
+    // Both Mixer shaders store their own rounding lane before loading it.
+    // gauss_fast fills [begin, start] in its own tile column before either
+    // scan. Inactive lanes return and gauss_line never reads the tile.
+    // The non-f64 variant inserts an ieee_lane assignment at each
+    // rounding_lane assignment. Its ieee_round slots follow the same rule.
+    const CE: &str = include_str!("../colorequal.wgsl");
+    let mixer = source == include_str!("../gauss.wgsl")
+        || source.starts_with(CE)
+        || (source.contains("ieee_lane = lane;") && source.starts_with(&CE.replace(
+            "rounding_lane = lane;", "rounding_lane = lane;\n    ieee_lane = lane;",
+        )));
     let source = if native_rounding {
         source.replacen(
             "const native_rounding = false;",
@@ -461,7 +472,7 @@ fn precise_spirv_mapped_rounding(source: &str, entry: &str, bindings: &[(u32, bo
             descriptor_set: 0, binding: index as u32, binding_array_size: None,
         })
     }).collect();
-    let options = naga::back::spv::Options {
+    let mut options = naga::back::spv::Options {
         binding_map,
         fake_missing_bindings: bindings.is_empty(),
         bounds_check_policies: BoundsCheckPolicies {
@@ -472,6 +483,9 @@ fn precise_spirv_mapped_rounding(source: &str, entry: &str, bindings: &[(u32, bo
         },
         ..Default::default()
     };
+    if mixer {
+        options.zero_initialize_workgroup_memory = naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
+    }
     let mut words = naga::back::spv::write_vec(
         &module,
         &info,
@@ -565,5 +579,27 @@ fn precise_sparse_vulkan_bindings_validate() {
         let output = std::process::Command::new(validator).args(["--target-env", "vulkan1.0"]).arg(&path).output().unwrap();
         crate::test_support::io_retry(|| std::fs::remove_file(&path)).unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn mixer_spirv_omits_workgroup_clear() {
+    let ce = [
+        include_str!("../colorequal.wgsl"), include_str!("../ucs_math.wgsl"),
+        include_str!("../ucs_div.wgsl"), include_str!("../ucrt_pow_tables_f64.wgsl"),
+        include_str!("../ucrt_pow_f64.wgsl"),
+    ].join("\n");
+    for (source, entry, rounding) in [
+        (include_str!("../gauss.wgsl"), "gauss_v", true),
+        (include_str!("../gauss.wgsl"), "gauss_h", true),
+        (ce.as_str(), "front", false),
+    ] {
+        let words = precise_spirv_mapped_rounding(source, entry, &[], rounding);
+        let mut i = 5;
+        while i < words.len() {
+            // Naga's workgroup initialization ends in OpControlBarrier.
+            assert_ne!(words[i] & 0xffff, 224, "{entry}");
+            i += (words[i] >> 16) as usize;
+        }
     }
 }
