@@ -13,7 +13,8 @@
 
 static __typeof__(((dt_iop_module_t *)0)->process_plain) shipped_process;
 static const char *fixture_path, *output_path;
-static gboolean sample, gpu;
+static gboolean sample, gpu, resident;
+static gint64 resident_ns;
 static int device = DT_DEVICE_CPU;
 static int calls, succeeded, team_size;
 
@@ -34,7 +35,15 @@ static gboolean invoke(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
   dt_opencl_events_reset(device);
   cl_mem src = dt_opencl_copy_host_to_image(device, (void *)input, in->width, in->height, sizeof(float));
   cl_mem dst = dt_opencl_alloc_device(device, out->width, out->height, 4 * sizeof(float));
-  gboolean ok = src && dst && module->process_cl(module, piece, src, dst, in, out) == CL_SUCCESS;
+  gboolean ok = src && dst && dt_opencl_finish(device);
+  const gint64 start = g_get_monotonic_time();
+  ok = ok && module->process_cl(module, piece, src, dst, in, out) == CL_SUCCESS;
+  if(resident)
+  {
+    /* Resident input to resident output, without the two transfers. */
+    ok = dt_opencl_finish(device) && ok;
+    resident_ns = 1000 * (g_get_monotonic_time() - start);
+  }
   if(ok) ok = dt_opencl_copy_image_to_host(device, output, dst, out->width, out->height, 4 * sizeof(float)) == CL_SUCCESS;
   ok = dt_opencl_finish(device) && ok;
   ok = dt_opencl_events_flush(device, TRUE) == CL_SUCCESS && ok;
@@ -84,7 +93,7 @@ static void capture(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
   memset(output, 0, bytes * 4);
   const gint64 start = sample ? g_get_monotonic_time() : 0;
   if(!invoke(module, piece, input, output, in, out)) return;
-  const gint64 ns = sample ? 1000 * (g_get_monotonic_time() - start) : 0;
+  const gint64 ns = resident ? resident_ns : sample ? 1000 * (g_get_monotonic_time() - start) : 0;
   if(sample && ns <= 0) return;
 
   GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
@@ -112,15 +121,16 @@ static void capture(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *piece,
 
 int main(int argc, char **argv)
 {
-  if((argc != 9 && argc != 10) || (strcmp(argv[8], "proof") && strcmp(argv[8], "sample")))
+  if((argc != 9 && argc != 10) || (strcmp(argv[8], "proof") && strcmp(argv[8], "sample") && strcmp(argv[8], "resident")))
   {
     fprintf(stderr, "usage: p844-dt RAW DATADIR MODULEDIR CONFIG CACHE FIXTURE|- OUTPUT proof|sample\n");
     return 2;
   }
   fixture_path = argv[6];
   output_path = argv[7];
-  sample = !strcmp(argv[8], "sample");
   gpu = argc == 10 && !strcmp(argv[9], "gpu");
+  resident = gpu && !strcmp(argv[8], "resident");
+  sample = resident || !strcmp(argv[8], "sample");
   char *args[] = {
     argv[0], "--datadir", argv[2], "--moduledir", argv[3], "--configdir", argv[4],
     "--cachedir", argv[5], "--library", ":memory:", "--threads", "32",

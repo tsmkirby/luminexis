@@ -896,6 +896,35 @@ impl super::GpuPipe {
         Ok(out)
     }
 
+    /// Opposed highlights as the resident graph queues it. The colour offset
+    /// is computed in every call.
+    #[doc(hidden)]
+    pub fn bench_resident_highlights(
+        &mut self, input: &[f32], data: &HlData, ctx: &HlCtx, roi_in: &Roi, roi_out: &Roi,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        let geom = classify_highlights(data, ctx)?;
+        let [wi, hi, wo, ho] = [roi_in.width, roi_in.height, roi_out.width, roi_out.height].map(|v| v.max(0) as u32);
+        if !geom.opposed || geom.linear || input.len() as u64 != u64::from(wi) * u64::from(hi) {
+            return Err(GpuError::Message("expected an opposed sensor mosaic".into()));
+        }
+        let count = wo as usize * ho as usize;
+        let bytes = align_up(count as u64 * 4, 16);
+        let mask_bytes = self.hl_eval_mask_bytes(wi, hi, geom.linear);
+        let (elapsed, mut output) = self.bench_resident(input, bytes, |pipe, src| {
+            let dst = pipe.pooled("highlights benchmark result", bytes);
+            let mask = pipe.pooled("highlights benchmark mask", mask_bytes);
+            // One command buffer, as in the graph of a photo.
+            let mut encoder = pipe.core.device.create_command_encoder(&Default::default());
+            pipe.dispatch_highlights(Some(&mut encoder), src, &dst, &mask, &geom, wi, hi, wi, wo, ho, wo,
+                roi_in.x as i32, roi_in.y as i32, roi_out.x as i32, roi_out.y as i32, None, None, false);
+            pipe.core.queue.submit([encoder.finish()]);
+            pipe.pool.recycle(mask, mask_bytes, IMAGE);
+            Ok(dst)
+        })?;
+        output.truncate(count);
+        Ok((elapsed, output))
+    }
+
     /// Reset the measured wall-clock peak for highlights compute submissions.
     pub fn reset_highlights_submission_peak(&self) {
         self.raw.hl_submission_peak_ns.store(0, std::sync::atomic::Ordering::Relaxed);

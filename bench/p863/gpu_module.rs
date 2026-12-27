@@ -63,9 +63,6 @@ fn proof(op: &str, capture: &[u8], path: &str, timed: bool) -> Result<(), Box<dy
     let scale = f(12);
     let mut pipe = GpuPipe::new()?;
     println!("P863_ADAPTER\t{}", pipe.adapter_line());
-    if timed && !matches!(op, "colorequal" | "bilat" | "colorout" | "finalscale") {
-        return Err("no matched resident timing dispatch for this module".into());
-    }
     let mut elapsed = None;
     let output = match op {
         "colorequal" if timed => {
@@ -86,10 +83,12 @@ fn proof(op: &str, capture: &[u8], path: &str, timed: bool) -> Result<(), Box<dy
             }
             let params = lx_op_atrous::Params::from_history(2, &capture[40..header])
                 .ok_or("invalid atrous parameters")?;
-            pipe.eval_atrous(&input, &params, lx_op_atrous::Frame {
+            let (time, output) = pipe.bench_resident_texture(&input, [w, h], &params, lx_op_atrous::Frame {
                 width: w as usize, height: h as usize, full_width: word(24) as usize,
                 full_height: word(28) as usize, scale, input_scale: f(32),
-            })?
+            })?;
+            elapsed = Some(time);
+            output
         }
         "bilat" => {
             use lx_op_bilat::{Mode, Params};
@@ -107,7 +106,9 @@ fn proof(op: &str, capture: &[u8], path: &str, timed: bool) -> Result<(), Box<dy
         "hazeremoval" => {
             let params = lx_op_hazeremoval::Params::from_history(3, &capture[40..header])
                 .ok_or("invalid haze removal parameters")?;
-            pipe.eval_hazeremoval(&input, w, h, params, scale, f(32))?
+            let (time, output) = pipe.bench_resident_haze(&input, [w, h], params, scale, f(32))?;
+            elapsed = Some(time);
+            output
         }
         "highlights" => {
             use lx_op_highlights::{Ctx, Data, Params, Roi, mode};
@@ -125,10 +126,12 @@ fn proof(op: &str, capture: &[u8], path: &str, timed: bool) -> Result<(), Box<dy
             ctx.d65 = std::array::from_fn(|i| double(128 + 8*i));
             ctx.as_shot = std::array::from_fn(|i| double(160 + 8*i));
             let coord = |offset| i64::from(word(offset) as i32);
-            pipe.eval_highlights(&input, &Data { params }, &ctx,
+            let (time, output) = pipe.bench_resident_highlights(&input, &Data { params }, &ctx,
                 &Roi::new(coord(72), coord(76), iw.into(), ih.into()),
                 &Roi::new(coord(80), coord(84), w.into(), h.into()),
-            )?
+            )?;
+            elapsed = Some(time);
+            output
         }
         "finalscale" => {
             use lx_op_finalscale::Roi;
@@ -167,7 +170,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return proof(op, &fs::read(path)?, reference, false);
         }
         if mode == "compare-rgba" {
-            return report_proof(op, &floats(&fs::read(path)?), &fs::read(reference)?, 4);
+            return report_proof(op, &floats(&fs::read(path)?), &fs::read(reference)?, if op == "highlights" { 1 } else { 4 });
+        }
+        if mode == "compare-cpu" {
+            // The capture ends with darktable's own CPU picture.
+            let capture = fs::read(path)?;
+            let output = fs::read(reference)?;
+            let start = capture.len().checked_sub(output.len()).ok_or("short capture")?;
+            return report_proof(op, &floats(&output), &capture[start..], if op == "highlights" { 1 } else { 4 });
         }
         if mode == "time-resident" {
             return proof(op, &fs::read(path)?, reference, true);

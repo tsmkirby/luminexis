@@ -7,6 +7,8 @@
 
 pub use lx_par::threads as kernel_threads;
 pub mod capture;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod avx2;
 
 pub const MAXR: usize = 12;
 
@@ -50,26 +52,35 @@ pub fn process(d: &Data, input: &[f32], width: usize, height: usize,
     let r64 = sigma_radius as f64;
     let sigma2 = ((r64 * r64) * (1.0f64 / 6.25)) as f32;
     let kernel = gaussian_kernel(rad, sigma2);
-    let wd = 2 * rad + 1;
-    let end_bulk = width & !3;
     let row_floats = width * 4;
 
-    lx_par::par_bands_mut(&mut out[..len], row_floats, 2, |y0, band| {
-        // Two scratch lines per band, reused down the band. Rows do not share them.
-        let mut scratch = vec![0.0f32; 2 * width];
-        let (temp, line) = scratch.split_at_mut(width);
-        for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
-            // Expose fixed loop bounds for the common Fit and 1:1 radii.
-            let mut run = |radius, taps| sharpen_row(d, input, row, temp, line, y0 + r,
-                width, height, radius, &kernel[..taps], end_bulk);
-            match rad {
-                1 => run(1, 3),
-                2 => run(2, 5),
-                3 => run(3, 7),
-                _ => run(rad, wd),
-            }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if lx_vmath::available() {
+        lx_par::par_bands_mut(&mut out[..len], row_floats, 2, |y0, band|
+            avx2::band(d, input, band, y0, width, height, &kernel));
+        return;
+    }
+    lx_par::par_bands_mut(&mut out[..len], row_floats, 2, |y0, band|
+        scalar_band(d, input, band, y0, width, height, rad, &kernel));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_band(d: &Data, input: &[f32], band: &mut [f32], y0: usize, width: usize, height: usize, rad: usize, kernel: &[f32]) {
+    let (wd, end_bulk, row_floats) = (2 * rad + 1, width & !3, width * 4);
+    // Two scratch lines per band, reused down the band. Rows do not share them.
+    let mut scratch = vec![0.0f32; 2 * width];
+    let (temp, line) = scratch.split_at_mut(width);
+    for (r, row) in band.chunks_exact_mut(row_floats).enumerate() {
+        // Expose fixed loop bounds for the common Fit and 1:1 radii.
+        let mut run = |radius, taps| sharpen_row(d, input, row, temp, line, y0 + r,
+            width, height, radius, &kernel[..taps], end_bulk);
+        match rad {
+            1 => run(1, 3),
+            2 => run(2, 5),
+            3 => run(3, 7),
+            _ => run(rad, wd),
         }
-    });
+    }
 }
 
 /// One output row. Vertical products are summed in ascending `k` (the bulk
@@ -106,12 +117,7 @@ fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], l
         *sum = red4_products(kernel, |k| window[k]);
     }
     for (value, px) in line.iter_mut().zip(center[inner.clone()].chunks_exact(4)) {
-        let diff = px[0] - *value;
-        let absdiff = diff.abs();
-        let detail = if absdiff > d.threshold {
-            1.0f32.copysign(diff) * (absdiff - d.threshold).max(0.0f32)
-        } else { 0.0 };
-        *value = px[0] + detail * d.amount;
+        *value = sharpened(d, px[0], *value);
     }
     row_out[..edge].copy_from_slice(&center[..edge]);
     row_out[inner.end..].copy_from_slice(&center[inner.end..]);
@@ -120,6 +126,17 @@ fn sharpen_row(d: &Data, input: &[f32], row_out: &mut [f32], temp: &mut [f32], l
         dst[1] = px[1];
         dst[2] = px[2];
     }
+}
+
+/// The new lightness of a pixel from its blurred one.
+#[inline(always)]
+fn sharpened(d: &Data, l: f32, blurred: f32) -> f32 {
+    let diff = l - blurred;
+    let absdiff = diff.abs();
+    let detail = if absdiff > d.threshold {
+        1.0f32.copysign(diff) * (absdiff - d.threshold).max(0.0f32)
+    } else { 0.0 };
+    l + detail * d.amount
 }
 
 #[inline(always)]
@@ -208,6 +225,32 @@ mod tests {
         process(&commit(&p), &src, 16, 16, 0.5, 1.0, &mut a);
         process(&Data::from_committed(2.5 * p.radius, p.amount, p.threshold), &src, 16, 16, 0.5, 1.0, &mut b);
         assert_eq!(a, b);
+    }
+    #[test] #[cfg(all(windows, target_arch = "x86_64"))]
+    fn vector_and_scalar_bands_have_the_same_bits() {
+        assert!(lx_vmath::available());
+        for rad in 1..=MAXR {
+            for (w, h) in [(2 * rad + 1, 2 * rad + 1), (2 * rad + 8, 30), (61, 40), (64, 33), (131, 29)] {
+                let mut src: Vec<f32> = (0..w * h * 4).map(|i| ((i * 7919 % 1009) as f32 - 100.0) * 0.137).collect();
+                src[w * 4 * (h / 2) + 4 * (w / 2)] = f32::NAN;
+                src[w * 4 * (h / 2) + 8] = -0.0;
+                src[w * 4 * (h / 2) + 16] = f32::INFINITY;
+                let d = Data { radius: rad as f32, amount: 0.75, threshold: 0.5 };
+                let kernel = gaussian_kernel(rad, (rad * rad) as f32 / 6.25);
+                // One band, and bands that start in the middle.
+                for rows in [h, 7] {
+                    let mut plain = vec![-9.0f32; src.len()];
+                    let mut fast = plain.clone();
+                    for (i, (a, b)) in plain.chunks_mut(rows * w * 4).zip(fast.chunks_mut(rows * w * 4)).enumerate() {
+                        scalar_band(&d, &src, a, i * rows, w, h, rad, &kernel);
+                        avx2::band(&d, &src, b, i * rows, w, h, &kernel);
+                    }
+                    for (i, (a, b)) in plain.iter().zip(&fast).enumerate() {
+                        assert!(a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(), "radius {rad} {w}x{h} at {i}: {a} {b}");
+                    }
+                }
+            }
+        }
     }
     #[test] fn radius_99_clamps_support() {
         let mut src=image(31,31); src[(15*31+15)*4]=100.0;

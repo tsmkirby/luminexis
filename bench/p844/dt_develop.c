@@ -84,7 +84,10 @@ static gboolean change_one(dt_develop_t *dev, dt_dev_pixelpipe_t *pipe,
   const char *probe = g_getenv("P859_CPU_MODULE");
   const gboolean spatial_probe = probe && !strcmp(probe, op)
       && (!strcmp(op, "colorequal") || !strcmp(op, "atrous")
-          || !strcmp(op, "bilat") || !strcmp(op, "hazeremoval"));
+          || !strcmp(op, "bilat") || !strcmp(op, "hazeremoval")
+          || !strcmp(op, "sharpen") || !strcmp(op, "shadhi") || !strcmp(op, "agx")
+          || !strcmp(op, "filmicrgb") || !strcmp(op, "basecurve") || !strcmp(op, "rgbcurve")
+          || !strcmp(op, "toneequal"));
   if(!piece || (!piece->enabled && strcmp(op, "shadhi") && !spatial_probe))
   {
     fprintf(stderr, "P844 no eligible pipe item for %s at history cursor %d\n", op, dev->history_end);

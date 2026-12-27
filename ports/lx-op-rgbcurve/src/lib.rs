@@ -278,7 +278,8 @@ fn make_curve(p: &Params, ch: usize, profile: Option<&WorkProfile>) -> LutCurve 
     let last_x = (x[n - 1] * (LUT_SIZE as f32 - 1.0)) as i32;
     let last_y = (y[n - 1] * out_max) as i32 as u16 as i32;
     let (min_y, max_y) = (0i32, out_max as i32);
-    for i in 0..LUT_SIZE {
+    lx_par::par_bands_mut(&mut table, 1, 2_048, |first, band| for (i, value) in band.iter_mut().enumerate() {
+        let i = first + i;
         let s = if (i as i32) < first_x {
             first_y
         } else if (i as i32) > last_x {
@@ -287,8 +288,8 @@ fn make_curve(p: &Params, ch: usize, profile: Option<&WorkProfile>) -> LutCurve 
             let v = ((interpolate(&x, &y, &tan, ty, i as f32 * res) * out_max) as f64 + 0.5) as i32;
             v.clamp(min_y, max_y)
         };
-        table[i] = s as f32 * (1.0 / 65536.0);
-    }
+        *value = s as f32 * (1.0 / 65536.0);
+    });
     let xm = x[n - 1];
     let xx = [0.7 * xm, 0.8 * xm, 0.9 * xm, xm];
     let yy = xx.map(|v| {
@@ -424,11 +425,12 @@ fn process_into_with_profile(
     if input.len() != w.saturating_mul(h).saturating_mul(4) || out.len() != input.len() {
         return;
     }
-    let curves = [
-        make_curve(params, 0, work_profile),
-        make_curve(params, 1, work_profile),
-        make_curve(params, 2, work_profile),
-    ];
+    // Only the manual mode reads the second and third curve.
+    let curve = |ch| match params.curve_autoscale {
+        Autoscale::AutomaticRgb if ch > 0 => LutCurve { table: Vec::new(), exp: [0.0; 3] },
+        _ => make_curve(params, ch, work_profile),
+    };
+    let curves = [curve(0), curve(1), curve(2)];
     lx_par::par_bands_mut(out, 4, 1_024, |i0, band| {
         process_band(input, i0, band, params, work_profile, &curves)
     });

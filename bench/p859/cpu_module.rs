@@ -5,6 +5,10 @@ use lx_op_sigmoid::{Params as Sigmoid, commit_params, strip_processor};
 use lx_op_temperature::{Data as Temperature, process, process_bayer_in_place};
 use std::{env, fs, time::Instant};
 
+#[allow(dead_code)]
+#[path = "../../luminexis/crates/lx-pipe/src/raw_prefix/edit_params.rs"]
+mod edit_params;
+
 #[cfg(windows)]
 #[link(name = "ucrt")]
 unsafe extern "C" {
@@ -183,7 +187,23 @@ pub(crate) fn compare_lab(
     lx_op_colorout::lab_to_linear(&columns, output, &mut native_rgb);
     lx_op_colorout::lab_to_linear(&columns, &reference, &mut reference_rgb);
     let reference_bytes: Vec<_> = reference_rgb.into_iter().flat_map(f32::to_le_bytes).collect();
-    compare(&native_rgb, &reference_bytes, 4)
+    let result = compare(&native_rgb, &reference_bytes, 4)?;
+    if result.1 > 1e-5
+        && let (Some(native), Some(reference)) = (env::var_os("P877_CPU_OUTPUT"), env::var_os("P877_CPU_REFERENCE"))
+    {
+        write_float_output(native, &native_rgb)?;
+        fs::write(reference, reference_bytes)?;
+    }
+    Ok(result)
+}
+
+fn write_float_output(path: impl AsRef<std::path::Path>, output: &[f32]) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    let mut file = BufWriter::new(fs::File::create(path)?);
+    for value in output {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    file.flush()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -202,7 +222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scale = word(12);
     let in_width = word(16) as usize;
     let in_height = word(20) as usize;
-    let spatial = matches!(operation.to_str(), Some("colorequal" | "atrous" | "bilat" | "hazeremoval"));
+    let spatial = matches!(operation.to_str(), Some("colorequal" | "atrous" | "bilat" | "hazeremoval"
+        | "sharpen" | "shadhi" | "agx" | "filmicrgb" | "basecurve" | "rgbcurve" | "toneequal"));
     let lanes = if operation == "rawprepare" || operation == "temperature" || operation == "highlights" {
         1
     } else {
@@ -231,6 +252,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("atrous") => (288, 4),
         Some("bilat") => (60, 4),
         Some("hazeremoval") => (56, 4),
+        Some("sharpen") => (52, 4),
+        Some("shadhi") => (88, 4),
+        Some("agx") => (184, 4),
+        Some("filmicrgb") => (156, 4),
+        Some("basecurve") => (560, 4),
+        Some("rgbcurve") => (556, 4),
+        Some("toneequal") => (112, 4),
         _ => return Err("unknown CPU benchmark module".into()),
     };
     let payload = header_size + input_samples * bytes_per_input;
@@ -353,6 +381,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 ns = time_twice(&mut output, |output| {
                     process(&input, output, width, height, &params, input_scale, roi_scale);
+                });
+            } else if operation == "sharpen" {
+                let data = lx_op_sharpen::commit(&lx_op_sharpen::Params {
+                    radius: f(16), amount: f(20), threshold: f(24),
+                });
+                ns = time_twice(&mut output, |output| {
+                    lx_op_sharpen::process(&data, &input, width, height, roi_scale, input_scale, output);
+                });
+            } else if operation == "shadhi" {
+                let params = lx_op_shadhi::params_from_history(5, params).ok_or("invalid shadhi params")?;
+                let data = lx_op_shadhi::commit(&params);
+                ns = time_twice(&mut output, |output| {
+                    lx_op_shadhi::process(&data, &input, width, height, roi_scale, input_scale, output);
+                });
+            } else if operation == "agx" {
+                let data = lx_op_agx::commit_params(&edit_params::agx(params)?);
+                ns = time_twice(&mut output, |output| {
+                    lx_op_agx::process(&data, lx_op_agx::WORK_REC2020, &input, width * height, output);
+                });
+            } else if operation == "filmicrgb" {
+                use lx_op_filmicrgb::{color::LIN_REC2020, pixels::{Ctx, process}};
+                let data = lx_op_filmicrgb::commit_params(&edit_params::filmic(params)?);
+                let context = Ctx {
+                    roi_width: width, roi_height: height, roi_scale, iscale: input_scale,
+                    buf_w: word(24), buf_h: word(28), fast_pipe: false,
+                    work: Some(&LIN_REC2020), export: Some(&LIN_REC2020),
+                };
+                ns = time_twice(&mut output, |output| process(&data, &context, &input, width * height, output));
+            } else if operation == "basecurve" {
+                let data = lx_op_basecurve::commit_params(&edit_params::basecurve(params)?);
+                let profile = lx_op_basecurve::rec2020_profile();
+                ns = time_twice(&mut output, |output| {
+                    lx_op_basecurve::process(&data, &input, width, height, roi_scale, input_scale, Some(&profile), output);
+                });
+            } else if operation == "rgbcurve" {
+                let params = edit_params::rgbcurve(params)?;
+                let profile = lx_op_rgbcurve::WorkProfile::default();
+                // The production call commits LUTs internally. The oracle's
+                // matching timed span includes commit_params before process.
+                ns = time_twice(&mut output, |output| {
+                    lx_op_rgbcurve::process_into(&input, output, width, height, &params, &profile);
+                });
+            } else if operation == "toneequal" {
+                use lx_op_toneequal::{Params, Roi, commit_params, modify_roi_in, process_single_thread_reference};
+                let params = Params::from_bytes(params).ok_or("invalid toneequal params")?;
+                let mut data = commit_params(&params);
+                let roi = Roi::new(0, 0, width as i64, height as i64, roi_scale);
+                modify_roi_in(&mut data, (i64::from(word(24)), i64::from(word(28))), &roi);
+                ns = time_twice(&mut output, |output| {
+                    process_single_thread_reference(&data, &input, output, &roi).expect("valid toneequal fixture");
                 });
             } else {
                 use lx_op_hazeremoval::{Params, process};
@@ -478,13 +556,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ns = time_twice(&mut output, |output| run_strips(&input, output, &stage));
         }
     }
-    let (unequal, max_error, rms_error) = if matches!(operation.to_str(), Some("colorin" | "atrous" | "bilat")) {
+    let (unequal, max_error, rms_error) = if matches!(operation.to_str(), Some("colorin" | "atrous" | "bilat" | "sharpen" | "shadhi")) {
         // These modules emit Lab. Compare in the pipe's linear working RGB.
         compare_lab(&output, &capture[payload..])?
     } else {
         compare(&output, &capture[payload..], lanes)?
     };
     if spatial {
+        if !matches!(operation.to_str(), Some("atrous" | "bilat" | "sharpen" | "shadhi")) && max_error > 1e-5
+            && let Some(path) = env::var_os("P877_CPU_OUTPUT")
+        {
+            write_float_output(path, &output)?;
+        }
         println!("P873_CPU_PROOF\t{width}\t{height}\t{scale:08x}\t{ns}\t{unequal}\t{max_error:.9e}\t{rms_error:.9e}");
         return Ok(());
     }

@@ -169,6 +169,18 @@ fn gpu_demosaic(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pattern = std::array::from_fn(|y| std::array::from_fn(|x| bytes[16 + y * 6 + x]));
     let mut pipe = GpuPipe::new()?;
     println!("P844_ADAPTER\t{}", pipe.adapter_line());
+    let method = if filters == 9 { "markesteijn-1" } else { "rcd" };
+    let record = format!(
+        "P844\tdemosaic\t{method}\tgpu\t32\t0,0,{w},{h},1\tf32-mosaic-to-camera-rgb\twarm-once\tgreen=off,smooth=off,capture=off\t{:x}",
+        Sha256::digest(&bytes)
+    );
+    if mode == "resident" {
+        let (time, pixels) = pipe.bench_resident_demosaic(
+            &input, [w, h], filters, maximum, (filters == 9).then_some(&pattern))?;
+        fs::write(out, bytemuck::cast_slice(&pixels))?;
+        println!("{record}\nP844_NS\t{}", time.as_nanos());
+        return Ok(());
+    }
     let mut render = || {
         if filters == 9 {
             pipe.eval_xtrans(&input, w, h, &pattern, XTransMode::Markesteijn1)
@@ -181,11 +193,7 @@ fn gpu_demosaic(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let pixels = render()?;
     let elapsed = start.map(|timer| timer.elapsed());
     fs::write(out, bytemuck::cast_slice(&pixels))?;
-    let method = if filters == 9 { "markesteijn-1" } else { "rcd" };
-    println!(
-        "P844\tdemosaic\t{method}\tgpu\t32\t0,0,{w},{h},1\tf32-mosaic-to-camera-rgb\twarm-once\tgreen=off,smooth=off,capture=off\t{:x}",
-        Sha256::digest(&bytes)
-    );
+    println!("{record}");
     if let Some(elapsed) = elapsed {
         println!("P844_NS\t{}", elapsed.as_nanos());
     }
@@ -400,6 +408,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut stock = StockCache::default();
     let mut resident = NativeGpuSourceCache::default();
+    // P8-77 measures the float TIFF export render before the encoder, with
+    // the same in-place Color Output path as the production export queue.
+    let mask_profile = if metric == "export-file" && env::var_os("P877_MASK_RENDER").is_some() {
+        Some(lx_op_colorout::commit(
+            lx_op_colorout::ProfileType::LinRec2020,
+            lx_op_colorout::Intent::RelativeColorimetric,
+        ).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     for (index, (roi, scale, changed)) in steps.into_iter().enumerate() {
         let [x, y, width, height] = roi;
         let (op, params) = if changed {
@@ -446,6 +464,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 render_stock_cached_shared(&mut stock, &source, &history, None)?
             };
             std::sync::Arc::new(crop_rgba(&full, roi)?)
+        } else if let Some(profile) = &mask_profile {
+            let mut lab = if let Some(pipe) = &mut gpu {
+                resident.render_lab(pipe, &source, &history)?
+            } else {
+                lx_pipe::raw_prefix::render_export_lab_with_resize_policy(&source, &history, |w, h| {
+                    Ok(lx_op_finalscale::Roi::new(0, 0, w as i32, h as i32, 1.0))
+                }, true)?
+            };
+            lx_op_colorout::process_in_place(profile, &mut lab.data).map_err(|error| error.to_string())?;
+            std::sync::Arc::new(lab)
         } else if metric.starts_with("export") {
             let lab = if let Some(pipe) = &mut gpu {
                 resident.render_lab(pipe, &source, &history)?
@@ -505,6 +533,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             render_stock_cached_shared(&mut stock, &source, &history, Some([bw, bh]))?
         };
         if metric == "export-file" {
+            if mask_profile.is_some() && let Some(start) = start {
+                println!("P877_RENDER_NS\t{}", start.elapsed().as_nanos());
+            }
             publish_tiff(&dir.join(format!("lx-{index}.tif")), &image)?;
         }
         let elapsed = start.map(|timer| timer.elapsed());

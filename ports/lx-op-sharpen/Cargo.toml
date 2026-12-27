@@ -10,4 +10,5 @@ path = "src/lib.rs"
 
 [dependencies]
 lx-par = { path = "../lx-par" }
+lx-vmath = { path = "../lx-vmath" }
 rayon = "1"

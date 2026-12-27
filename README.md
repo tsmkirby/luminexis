@@ -115,14 +115,17 @@ and colour consistency across a shoot.
 ### Fast, and exact
 Every darktable module is first ported **exactly**: its output matches the shipped darktable build bit for bit. Only
 then is it multithreaded and given a GPU version, without changing the result. The goal is to be at least as fast as
-darktable at its best. Per module, on the GPU (earlier single-module timings, not yet repeated with the matched method used for
-the whole-render figures below):
+darktable at its best. Per module, on the GPU (Demosaic, Texture, Dehaze and Highlights measured with the same matched method as
+the whole-render figures below, the other three earlier):
 
 | Full-resolution 24 MP photo, on the GPU | LUMINEXIS | darktable |
 |---|---:|---:|
 | Filmic rgb | 7 ms | 22 ms |
 | Tone equalizer | 5 ms | 78 ms |
-| Demosaic (RCD) | 19 ms | 43 ms |
+| Demosaic (RCD) | 8 ms | 64 ms |
+| Texture | 18 ms | 144 ms |
+| Dehaze | 168 ms | 238 ms |
+| Highlights | 2 ms | 3 ms |
 | Colour equalizer | 88 ms | 297 ms |
 
 And in Develop, a whole render including all steps, on a 45 MP photo in a 1080p window (darktable → LUMINEXIS): opening
@@ -202,7 +205,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS renders faster than darktable 5.6.2 in all
   110 tests: Fit, edits (the colour mixer included), 100% zoom, pan and Loupe at 1080p and 4K, on three cameras (Nikon and Fujifilm), on the
   graphics card and on the processor alone, and full-size export rendering. From RAW file to finished JPEG (sharpening off) takes less than half the time. First renders and full-size exports also need less graphics memory
-  than in darktable. Texture, tested on its own on the processor, is about 1.4 times faster.
+  than in darktable. A full-size export with a local exposure mask takes less than half the time on the processor and about 0.7 times as long on the graphics card.
   Dragging a slider while zoomed in is now smooth on the graphics card, also with a colour mixer edit, Clarity or a mask (drawn, path, AI or with a refined edge). At 100% on a 45 MP photo, Clarity takes about 0.05 seconds per step there, and without a graphics card about 0.25 seconds.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.

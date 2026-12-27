@@ -1482,17 +1482,25 @@ impl GpuPipe {
         })
     }
 
-    fn bench_resident_rgba(
+    pub(super) fn bench_resident_rgba(
         &mut self, input: &[f32], extent: [u32; 2], output: [u32; 2],
+        dispatch: impl FnMut(&mut Self, &wgpu::Buffer) -> Result<wgpu::Buffer, GpuError>,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        rgba_bytes(input, extent[0], extent[1])?;
+        self.bench_resident(input, u64::from(output[0]) * u64::from(output[1]) * 16, dispatch)
+    }
+
+    /// Time one warmed stage from resident input to resident output.
+    pub(super) fn bench_resident(
+        &mut self, input: &[f32], output_bytes: u64,
         mut dispatch: impl FnMut(&mut Self, &wgpu::Buffer) -> Result<wgpu::Buffer, GpuError>,
     ) -> Result<(Duration, Vec<f32>), GpuError> {
-        let size = rgba_bytes(input, extent[0], extent[1])?;
-        let output_bytes = u64::from(output[0]) * u64::from(output[1]) * 16;
+        let size = (input.len() as u64 * 4).next_multiple_of(16);
         let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
         if size == 0 || output_bytes == 0 || size.max(output_bytes) > limit {
-            return Err(GpuError::Message("resident RGBA benchmark exceeds device bounds".into()));
+            return Err(GpuError::Message("resident benchmark exceeds device bounds".into()));
         }
-        let src = self.pooled("resident RGBA benchmark input", size);
+        let src = self.pooled("resident benchmark input", size);
         self.core.queue.write_buffer(&src, 0, bytemuck::cast_slice(input));
         self.core.queue.submit([]);
         self.core.wait();

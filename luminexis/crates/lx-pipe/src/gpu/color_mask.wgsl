@@ -292,7 +292,9 @@ fn rgb_mask(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.y * params.extent.x + id.x;
     let src = input_image[input_index(id.xy)];
     let dst = processed_image[id.y * params.output_stride + id.x];
-    weights[index] = rgb_coverage(input_mask[index], src.xyz, dst.xyz);
+    // Without a drawn form the mask is one constant.
+    let shape = input_mask[min(index, arrayLength(&input_mask) - 1u)];
+    weights[index] = rgb_coverage(shape, src.xyz, dst.xyz);
 }
 
 fn rgb_coverage(shape: f32, src: vec3<f32>, dst: vec3<f32>) -> f32 {
@@ -417,7 +419,7 @@ fn masked_exposure(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let index = id.y * params.output_stride + id.x;
-    let sample = input_mask[id.y * params.extent.x + id.x];
+    let sample = input_mask[min(id.y * params.extent.x + id.x, arrayLength(&input_mask) - 1u)];
     let weight = select(sample, 1.0 - sample, params.flags != 0u) * params.opacity;
     let orig = output_image[index].xyz;
     let edited = (orig - params.exposure_black) * params.exposure_scale;

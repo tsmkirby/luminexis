@@ -238,14 +238,28 @@ alternating pairs, 32 threads, median ms, LUMINEXIS / darktable. The CPU picture
 |---|---|---:|---:|
 | Mixer | 21 / 96, 19 / 98, 21 / 99 | 971 / 1,688 | Fit 9.5 / 22.2 |
 | Clarity | 6 / 31, 5 / 30, 6 / 31 | 78 / 234 | Fit 0.9 / 6.9 |
-| Dehaze | 20 / 25, 24 / 23, 23 / 22 (level) | no proof of equal work | not timed |
-| Texture ([P8-74](tasks/P8-74-result.md)) | 15 / 20, 12 / 17, 13 / 18 | 352 / 530 (D850 659 / 947, X-T5 569 / 830) | not timed |
+| Dehaze | 20 / 25, 24 / 23, 23 / 22 (level) | 568 / 1,244 | Fit 7.6 / 21.4, full 168 / 238 (D850 325 / 403) |
+| Texture ([P8-74](tasks/P8-74-result.md)) | 15 / 20, 12 / 17, 13 / 18 | 352 / 530 (D850 659 / 947, X-T5 569 / 830) | Fit 0.9 / 6.5, full 18 / 144 (D850 34 / 275) |
+| Highlights | – | – | full 2.0 / 3.0 (D850 3.0 / 3.3, X-T5 2.6 / 3.1) |
+| Demosaic | – | – | full 8 / 64 (D850 16 / 111, X-T5 46 / 190) |
+| Shadows & Highlights | 3.8 / 18.4 | 88 / 255 | – |
+| AgX | 18 / 34 | 481 / 919 | – |
+| Filmic | 13 / 32 | 325 / 840 | – |
+| Base curve | 0.7 / 1.0 (level) | 23 / 22 (level) | – |
+| RGB curve | 0.5 / 2.1 | 24 / 23 (level) | – |
+| Tone equalizer | 4.2 / 3.7 (level) | 66 / 71 (level) | – |
+| Sharpen (darktable's) | 0.4 / 0.4 (level) | 22 / 21 (level) | – |
 | Output profile | – | – | full size 1.2 / 1.6 |
 | Final resize to 50 % | – | – | 1.7 / 2.1 (level) |
 
-**Open gaps.** Photos above 134 MP on the GPU and the missing comparisons come before any new
+From Highlights on, the rows and the GPU times of Texture and Dehaze are from [P8-77](tasks/P8-77-result.md); one CPU Fit figure means the D750. "Level" means the
+ranges of the seven runs overlap. Full-size masked exports of the D850 with one local Exposure: radial mask CPU 1,332 / 2,873, GPU 445 / 647;
+luminosity mask CPU 1,381 / 2,857, GPU 440 / 614.
+
+**Open gaps.** Photos above 134 MP on the GPU come before any new
 module; the others are worked on alongside the modules (owner, 2026-12-26):
-- Modules alone: Exposure on the GPU is 0.01 ms behind. No equal-work GPU timing yet for Texture, Dehaze, highlights and demosaic, and none for Dehaze at full size on the CPU. Masked exports give the same picture on the CPU, but are not timed yet. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, also without a mask.
+- Modules alone: Exposure on the GPU is 0.01 ms behind. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, which differs from its own CPU picture there; ours does not.
+- Masked Exposure from an imported edit still goes through the CPU when the photo is cropped, turned or lens corrected, or when the mask is feathered or blurred.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
 - **Drags on the CPU.** D850: a Mixer edit takes 146 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 524 at 100 % (target 450), because Texture must be computed for the whole photo before Clarity.
 - Cards with less than about 16 GB keep a smaller pool, so Clarity at 100 % on a 45 MP photo is slower there: with a 4 GB pool 80 ms on this PC, with 3 GB 172. Not tested on such a card. A refined mask inside a group still renders the whole photo. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags before P8-76, other programs included; the app alone now peaks at 9.0 GB there, before 5.3.

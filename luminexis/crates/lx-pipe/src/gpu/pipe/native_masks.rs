@@ -53,11 +53,15 @@ struct ExposureLayer {
     coverage: wgpu::Buffer,
     exposures: Vec<MaskedExposure>,
     invert: bool,
+    /// Ranges of the stage's input that narrow the coverage.
+    ranges: Option<(lx_blend::ranges::Parameters, lx_blend::rgb_mask::MaskSettings)>,
 }
 
 pub(super) struct ExposureLayers {
     kernels: std::sync::Arc<ColorMaskKernels>,
     layers: Vec<ExposureLayer>,
+    /// The RGB profile and the weights of a layer with ranges.
+    parametric: Option<[wgpu::Buffer; 2]>,
 }
 
 pub(super) struct ExposureHistory {
@@ -200,6 +204,7 @@ impl GpuPipe {
                 coverage,
                 exposures: layer.exposures.to_vec(),
                 invert: false,
+                ranges: None,
             });
         }
         self.core.queue.submit([encoder.finish()]);
@@ -213,6 +218,7 @@ impl GpuPipe {
         self.native_exposure_layers = Some(ExposureLayers {
             kernels,
             layers: uploaded,
+            parametric: None,
         });
         self.plan.touch(Stage::Exposure);
         Ok(())
@@ -458,13 +464,20 @@ impl ExposureLayers {
             output_stride: stride,
         };
         for layer in &self.layers {
+            let mut coverage = &layer.coverage;
+            if let (Some((ranges, settings)), Some([profile, weights])) = (&layer.ranges, &self.parametric) {
+                // The ranges read the input only, so the picture stands in for the processed one.
+                self.kernels.rgb_mask(device, encoder, region, ranges, *settings, profile, true,
+                    image, image, coverage, weights).expect("ranges were checked at commit");
+                coverage = weights;
+            }
             for instance in &layer.exposures {
                 self.kernels.masked_exposure(
                     device,
                     encoder,
                     region,
                     image,
-                    &layer.coverage,
+                    coverage,
                     instance.exposure,
                     instance.opacity_percent,
                     layer.invert,

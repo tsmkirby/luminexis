@@ -122,6 +122,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 | If the wall time of a GPU stage is far above its device time, look for buffers that are created again. Run once with a much larger pool before you touch a shader. | Clarity at 100 %, D850: 11 ms on the device, 206 ms per step. The frame needed a little more than the 3 GB pool. With room: 46 ms. [P8-76] |
 | Two picture sizes that take turns need room for both. Drop the longest unused buffers first, not the largest. | The Fit render for the instruments threw away the planes of the zoomed view. All three Presence controls: about 165 → 98 ms. [P8-76] |
 | When a picture does not fit in graphics memory, remember that for each kind of picture (Fit, zoomed view, export), and keep the pipe. | Fit and the zoomed view take turns in a drag. With one entry, each clears the other's and the failure repeats every step. [P8-75] |
+| Blend masks on the device. Look at old fallbacks again when the kernels they waited for exist. | A masked Exposure copied the 45 MP picture to the CPU and back: 989 of 1,430 ms. With kernels we already had: 445. [P8-77] |
+| What a reused checkpoint keeps, the next history must clear. Test masked, plain and masked again on one pipe. | Masks of the last history stayed on the reused mosaic. [P8-77] |
 | Do not upload a finished host picture just to run one step on the GPU. | Upload and GPU resize 143 to 309 ms, host resize 43 to 60 ms. Reverted. [P8-58 Opus] |
 | Avoid passes that only copy. | |
 | Add each new pipeline to the prewarm list in `gpu/pipe/rcd.rs`. | Otherwise the first use of the control waits for the shader compiler. |
@@ -154,6 +156,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
    slow in its place. An export with sharpening takes another route than one without. [P8-56]
 8. **Take the stage apart** before you name a cause: allocation, page faults, waiting, arithmetic, copying. `LX_PIPE_STAGE_MS=1` prints the CPU stage times,
    `LX_PIPE_MEMORY=1` every GPU pool allocation.
+   Time a GPU module through the call the app uses. Highlights went out in many submissions in the test and in one in the app: 3.7 against 3.0 ms. [P8-77]
+   Check that a comparison reads two files of the same kind. We compared Lab with RGB once and saw a difference that was not there. [P8-77]
 9. **Memory counts.** Report peak process memory and peak graphics memory next to the time.
 10. **Drag at every zoom, with other edits active.** Fit, 1.2x, 2x and 100 %, each plain, with a Mixer edit, a mask and Clarity
     (`bench/p844/zoom_drag.sh`). Fit took 5 ms while 100 % with a Mixer edit took 1,177. Record the rendered size at each stop. [P8-67]

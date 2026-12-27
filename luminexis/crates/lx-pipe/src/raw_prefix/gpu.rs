@@ -1042,6 +1042,8 @@ fn prepare_gpu_with_mosaic(
     // Plan the same sensor window at unity as at Fit. Cropping after
     // RCD changes its border neighbourhood and the highlights reduction.
     let fitting = fit.is_some();
+    let cropped = geometry.crop.is_some();
+    let orientation = geometry.flip.unwrap_or(0);
     let rotate_on = geometry.rotate.is_some();
     if planned_crop && input.filters != 9 && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
@@ -1389,11 +1391,16 @@ fn prepare_gpu_with_mosaic(
         };
         if gpu_masks {
             if effective("lens")?.enabled || !pipe.try_set_grouped_exposures(
-                history, bias, [input.width, input.height], raw.crop, roi,
+                history, bias, [input.width, input.height], raw.crop, roi, None,
             ).map_err(map_error)? {
                 return Err("unsupported drawn exposure history for the native GPU graph".into());
             }
-        } else {
+        // The picture stays on the device when the masks only pass rawprepare.
+        } else if effective("lens")?.enabled || rotate_on || orientation != 0 || cropped
+            || !pipe.try_set_grouped_exposures(
+                history, bias, [input.width, input.height], raw.crop, roi, Some(colorin.camera_to_lab()),
+            ).map_err(map_error)?
+        {
             pipe.set_native_exposure_history(Some(history), bias, Some(colorin.camera_to_lab()))
                 .map_err(map_error)?;
         }
@@ -1656,6 +1663,43 @@ fn one_shot_sharpened_bands_hold_less_and_keep_every_bit() {
             .render_export_linear(&mut pipe, &source, &history, false, display, None).unwrap();
         assert_eq!((export.w, export.h), (full.w, full.h));
         assert!(export.data.iter().zip(&full.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} full size");
+    }
+}
+
+/// A reused mosaic must not carry masks into the next history, whichever of the
+/// two mask routes drew them.
+#[test]
+fn masks_do_not_outlive_their_history_on_a_reused_mosaic() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let plain = source.history(Default::default()).expect("D750 history");
+    let masked = |channel: u32| {
+        let mut history = plain.clone();
+        let mut blend = history.blend_params(&Instance::base("exposure")).unwrap();
+        blend.mask_mode = 1 | 4;
+        blend.space = 4;
+        blend.mode = 0x18;
+        blend.opacity = 100.0;
+        blend.channel_flags = 1 << channel;
+        blend.ranges[channel as usize] = [0.05, 0.1, 0.4, 0.6];
+        let id = history.add_masked_instance("exposure", "range".into(), None, &blend, &[]).unwrap();
+        history.set_instance_param(&id, "exposure", 1.0).unwrap();
+        history
+    };
+    // An input range stays on the device, an output range is blended by the CPU.
+    let histories = [masked(0), plain.clone(), masked(4), plain.clone(), masked(0), masked(4), masked(0)];
+    let mut reused = GpuPipe::with_core(core.clone()).unwrap();
+    let mut cache = NativeGpuSourceCache::default();
+    let fresh: Vec<_> = histories[..3].iter().map(|history| {
+        let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
+        NativeGpuSourceCache::default().render_lab(&mut pipe, &source, history).unwrap()
+    }).collect();
+    assert!(fresh[0].data != fresh[1].data && fresh[2].data != fresh[1].data);
+    for (step, (history, expected)) in histories.iter().zip([0, 1, 2, 1, 0, 2, 0]).enumerate() {
+        let image = cache.render_lab(&mut reused, &source, history).unwrap();
+        assert!(image.data.iter().zip(&fresh[expected].data).all(|(a, b)| a.to_bits() == b.to_bits()), "step {step}");
     }
 }
 

@@ -567,10 +567,10 @@ lx-par = {{ path = "{root}/ports/lx-par" }}
         result.check_returncode()
 
 
-def build_cpu_modules(points_only=False):
+def build_cpu_modules(points_only=False, parallel_compare=False):
     name = "cpu-points" if points_only else "cpu-modules"
     legacy.DEVELOP_DT = WORK / f"p859-dt-{name}.exe"
-    legacy.build(develop_only=True, cpu_module_probe=True)
+    legacy.build(develop_only=True, cpu_module_probe=True, parallel_compare=parallel_compare)
     if not points_only:
         with gate("heavy"):
             legacy.run(["cargo", "build", "--offline", "--locked", "--release", "-p", "lx-pipe",
@@ -578,7 +578,8 @@ def build_cpu_modules(points_only=False):
     ports = tuple(f"lx-op-{op}" for op in (
         "rawprepare", "temperature", "sigmoid", "exposure", "colorout", "colorin",
         "channelmixerrgb", "colorbalancergb", "highlights", "finalscale", "filmicrgb",
-        "colorequal", "atrous", "bilat", "hazeremoval",
+        "colorequal", "atrous", "bilat", "hazeremoval", "sharpen", "shadhi",
+        "agx", "basecurve", "rgbcurve", "toneequal",
     ))
     build_native_driver(f"p859-{name}", "cpu_module.rs", {port: f"ports/{port}" for port in ports})
 

@@ -401,7 +401,12 @@ impl GpuPipe {
 
     /// Drop later-stage overlays without dirtying RAW or demosaic.
     pub fn reset_native_optional_controls(&mut self) {
-        if let Some(input) = self.native.as_mut() { input.haze = None; }
+        // A reused mosaic must not keep the masks of the last history.
+        self.native_exposure_layers = None;
+        if let Some(input) = self.native.as_mut() {
+            input.haze = None;
+            input.exposure_history = None;
+        }
         self.set_texture_bands(Vec::new());
         self.native_lab.clarity_key = None;
         // Live flags decide whether a stage runs or copies. A reused mosaic must

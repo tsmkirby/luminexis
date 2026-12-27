@@ -37,7 +37,15 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   const gboolean texture = !strcmp(operation, "atrous");
   const gboolean clarity = !strcmp(operation, "bilat");
   const gboolean haze = !strcmp(operation, "hazeremoval");
-  const size_t spatial_size = equalizer ? 128 : texture ? 248 : clarity ? 20 : haze ? 16 : 0;
+  const gboolean sharpen = !strcmp(operation, "sharpen");
+  const gboolean shadhi = !strcmp(operation, "shadhi");
+  const gboolean agx = !strcmp(operation, "agx");
+  const gboolean filmic = !strcmp(operation, "filmicrgb");
+  const gboolean basecurve = !strcmp(operation, "basecurve");
+  const gboolean rgbcurve = !strcmp(operation, "rgbcurve");
+  const gboolean toneequal = !strcmp(operation, "toneequal");
+  const size_t spatial_size = equalizer ? 128 : texture ? 248 : clarity ? 20 : haze ? 16 :
+      sharpen ? 12 : shadhi ? 48 : agx ? 144 : filmic ? 116 : basecurve ? 520 : rgbcurve ? 516 : toneequal ? 72 : 0;
   const unsigned lanes = (rawprepare || highlights || !strcmp(operation, "temperature")) ? 1 : 4;
   if(piece->dsc_in.datatype != (rawprepare ? TYPE_UINT16 : TYPE_FLOAT)
      || piece->dsc_in.channels != lanes
@@ -59,7 +67,7 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
     const dt_dev_history_item_t *item = dt_dev_get_history_item(module->dev, module->op);
     const dt_iop_order_iccprofile_info_t *work = dt_ioppr_get_pipe_work_profile_info(piece->pipe);
     if(!item || !item->enabled || module->params_size != spatial_size
-       || (texture || clarity ? colorspace != IOP_CS_LAB
+       || (texture || clarity || sharpen || shadhi ? colorspace != IOP_CS_LAB
                               : colorspace != IOP_CS_RGB || !work || work->type != DT_COLORSPACE_LIN_REC2020))
     {
       fprintf(stderr, "P859 %s unsupported active parameters or input profile\n", operation);
@@ -187,6 +195,7 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
     printf("P859_OPPOSED_WARMUP\n");
     darktable.unmuted = DT_DEBUG_PIPE;
   }
+  if(rgbcurve) module->commit_params(module, (dt_iop_params_t *)spatial_params, piece->pipe, piece);
   module->process(module, piece, input, output, in, out);
   if(highlights)
   {
@@ -196,6 +205,7 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   piece->pipe->dsc = descriptor;
   module->dev->chroma = chroma;
   const gint64 start = g_get_monotonic_time();
+  if(rgbcurve) module->commit_params(module, (dt_iop_params_t *)spatial_params, piece->pipe, piece);
   module->process(module, piece, input, output, in, out);
   const gint64 ns = 1000 * (g_get_monotonic_time() - start);
   float coefficients[4];
@@ -225,7 +235,8 @@ static void p859_cpu_module_capture(dt_iop_module_t *module, dt_dev_pixelpipe_io
   uint32_t header[] = { out->width, out->height, filters, 0, in->width, in->height };
   memcpy(header + 3, &out->scale, sizeof(out->scale));
   int32_t origins[] = {in->x, in->y, out->x, out->y};
-  const int32_t spatial_extent[] = {piece->buf_in.width, piece->buf_in.height};
+  const int32_t spatial_extent[] = {toneequal ? piece->iwidth : piece->buf_in.width,
+                                    toneequal ? piece->iheight : piece->buf_in.height};
   const float spatial_scale = haze ? piece->pipe->iscale : piece->iscale;
   int32_t texture_octaves = 0;
   if(texture) memcpy(&texture_octaves, piece->data, sizeof(texture_octaves));

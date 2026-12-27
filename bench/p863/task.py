@@ -45,7 +45,8 @@ def build(p, mode):
         dependencies = {f"lx-op-{op}": f"ports/lx-op-{op}" for op in (
             "rawprepare", "temperature", "sigmoid", "exposure", "colorout", "colorin",
             "channelmixerrgb", "colorbalancergb", "highlights", "finalscale", "filmicrgb",
-            "colorequal", "atrous", "bilat", "hazeremoval",
+            "colorequal", "atrous", "bilat", "hazeremoval", "sharpen", "shadhi",
+            "agx", "basecurve", "rgbcurve", "toneequal",
         )}
         dependencies["lx-pipe"] = "luminexis/crates/lx-pipe"
         p.build_native_driver("p863-gpu-module", "gpu_module.rs", dependencies, source_dir="p863")

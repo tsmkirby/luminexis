@@ -145,13 +145,19 @@ impl GpuPipe {
         if self.presence.texture_bands.is_empty() { return Ok(()); }
         let (w, h, stride) = (self.width, self.height, self.stride);
         let image = self.images.as_ref().unwrap().exposure.clone();
+        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 2);
+        self.texture_lab(&image, [w, h, stride])?;
+        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 1);
+        Ok(())
+    }
+
+    fn texture_lab(&mut self, image: &wgpu::Buffer, [w, h, stride]: [u32; 3]) -> Result<(), GpuError> {
         let bytes = u64::from(w) * u64::from(h) * 4;
         let device = self.core.device.clone();
         let [extract, band, restore] = self.texture_pipelines();
         let mut src = self.pooled("Texture L", bytes);
         let mut dst = self.pooled("Texture coarse L", bytes);
         let detail = self.pooled("Texture accumulated L", bytes);
-        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 2);
         let rows = (2_000_000 / w / 8).max(1) * 8;
         let result: Result<(), GpuError> = (|| {
             for (level, b) in self.presence.texture_bands.iter().enumerate() {
@@ -165,14 +171,14 @@ impl GpuPipe {
                     let mut encoder = device.create_command_encoder(&Default::default());
                     // Extract the whole first level before any halo can read it.
                     if level == 0 && y == 0 {
-                        encode(&mut encoder, &device, &extract, &[(0, &image), (4, &params), (6, &src)],
+                        encode(&mut encoder, &device, &extract, &[(0, image), (4, &params), (6, &src)],
                             [groups[0], h.div_ceil(8)]);
                     }
                     encode(&mut encoder, &device, &band,
                         &[(4, &params), (5, &src), (6, &dst), (7, &detail)], groups);
                     if level + 1 == self.presence.texture_bands.len() {
                         encode(&mut encoder, &device, &restore,
-                            &[(1, &image), (4, &params), (5, &dst), (7, &detail)], groups);
+                            &[(1, image), (4, &params), (5, &dst), (7, &detail)], groups);
                     }
                     self.core.queue.submit([encoder.finish()]);
                 }
@@ -181,9 +187,41 @@ impl GpuPipe {
             Ok(())
         })();
         for buf in [src, dst, detail] { self.pool.recycle(buf, bytes, IMAGE); }
-        result?;
-        self.convert_export_lab_in_place(&image, [w, h, stride, 0], 1);
-        Ok(())
+        result
+    }
+
+    /// The Texture bands of Develop on a resident Lab picture. The timed span
+    /// includes a copy of the input, because the stage works in place.
+    #[doc(hidden)]
+    pub fn bench_resident_texture(
+        &mut self, input: &[f32], extent: [u32; 2], params: &lx_op_atrous::Params, frame: lx_op_atrous::Frame,
+    ) -> Result<(std::time::Duration, Vec<f32>), GpuError> {
+        let [w, h] = extent;
+        let previous = std::mem::replace(&mut self.presence.texture_bands, lx_op_atrous::bands(params, frame));
+        let result = self.bench_resident_rgba(input, extent, extent, |pipe, src| {
+            let image = pipe.pooled("Texture benchmark picture", src.size());
+            let mut encoder = pipe.core.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(src, 0, &image, 0, src.size());
+            pipe.core.queue.submit([encoder.finish()]);
+            pipe.texture_lab(&image, [w, h, w])?;
+            Ok(image)
+        });
+        self.presence.texture_bands = previous;
+        result
+    }
+
+    /// Dehaze as Develop runs it, with the ambient estimate on the device.
+    #[doc(hidden)]
+    pub fn bench_resident_haze(
+        &mut self, input: &[f32], extent: [u32; 2], params: lx_op_hazeremoval::Params, scale: f32, input_scale: f32,
+    ) -> Result<(std::time::Duration, Vec<f32>), GpuError> {
+        let (radius, guide) = params.radii(scale, input_scale);
+        let config = HazeParams {
+            extent, radius: radius as u32, strength: params.strength, floor: params.distance,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        self.bench_resident_rgba(input, extent, extent,
+            |pipe, src| Ok(pipe.haze_buffer(src, config, guide, true, true, None)))
     }
 
     /// Contrast equalizer with the shipped OpenCL decomposition and synthesis order.

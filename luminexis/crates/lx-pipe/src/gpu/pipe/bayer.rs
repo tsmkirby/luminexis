@@ -118,6 +118,20 @@ impl GpuPipe {
         self.read_bayer_eval(out?, [width, height])
     }
 
+    /// RCD, or one-pass Markesteijn with an X-Trans pattern, on a resident mosaic.
+    #[doc(hidden)]
+    pub fn bench_resident_demosaic(
+        &mut self, input: &[f32], [w, h]: [u32; 2], filters: u32, scaler: f32, xtrans: Option<&[[u8; 6]; 6]>,
+    ) -> Result<(Duration, Vec<f32>), GpuError> {
+        if input.len() as u64 != u64::from(w) * u64::from(h) {
+            return Err(GpuError::Message("invalid mosaic length".into()));
+        }
+        self.bench_resident(input, input.len() as u64 * 16, |pipe, src| match xtrans {
+            Some(cfa) => pipe.xtrans_buffer(src, w, h, cfa, super::xtrans::XTransMode::Markesteijn1),
+            None => pipe.bayer_buffer(src, w, h, filters, scaler, BayerMode::Rcd, 0.0, 1, BayerDualOptions::DEFAULT),
+        })
+    }
+
     /// Time full-resolution demosaic on a resident mosaic using device timestamps.
     pub fn bench_bayer(
         &mut self,

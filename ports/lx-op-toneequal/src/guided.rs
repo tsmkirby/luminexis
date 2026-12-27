@@ -563,41 +563,76 @@ fn eigf_variance(
 ) {
     let _pass = crate::profile::Pass::new("eigf_stats_inclusive");
     let n = width * height;
-    let mut min = [1e7; 4];
-    let mut max = [0.0; 4];
-    for k in 0..n {
-        let g = guide[k];
-        let m = mask[k];
-        let values = [g, g * g, m, g * m];
-        out[4 * k..4 * k + 4].copy_from_slice(&values);
-        for c in 0..4 {
-            min[c] = crate::crt::minss(min[c], values[c]);
-            max[c] = crate::crt::maxss(max[c], values[c]);
-        }
-    }
+    let (min, max) = fill_with_range::<4>(&mut out[..4 * n], |k| {
+        let (g, m) = (guide[k], mask[k]);
+        [g, g * g, m, g * m]
+    });
     crate::gauss::blur(out, width as i32, height as i32, 4, sigma, &min, &max);
-    for k in 0..n {
-        out[4 * k + 1] -= out[4 * k] * out[4 * k];
-        out[4 * k + 3] -= out[4 * k] * out[4 * k + 2];
-    }
+    lx_par::par_bands_mut(&mut out[..4 * n], 4, 4096, |_, band| {
+        for px in band.chunks_exact_mut(4) {
+            px[1] -= px[0] * px[0];
+            px[3] -= px[0] * px[2];
+        }
+    });
 }
 
 fn eigf_variance_no_mask(guide: &[f32], out: &mut [f32], width: usize, height: usize, sigma: f32) {
     let _pass = crate::profile::Pass::new("eigf_stats_inclusive");
     let n = width * height;
-    let mut min = [1e7; 4];
-    let mut max = [0.0; 4];
-    for k in 0..n {
-        let g = guide[k];
-        let values = [g, g * g];
-        out[2 * k..2 * k + 2].copy_from_slice(&values);
-        for c in 0..2 {
-            min[c] = crate::crt::minss(min[c], values[c]);
-            max[c] = crate::crt::maxss(max[c], values[c]);
+    let (min, max) = fill_with_range::<2>(&mut out[..2 * n], |k| [guide[k], guide[k] * guide[k]]);
+    crate::gauss::blur(out, width as i32, height as i32, 2, sigma, &min, &max);
+    lx_par::par_bands_mut(&mut out[..2 * n], 2, 4096, |_, band| {
+        for px in band.chunks_exact_mut(2) { px[1] -= px[0] * px[0]; }
+    });
+}
+
+/// Fill the picture and return the range of each channel, starting from
+/// `[0, 1e7]` like the source. `minss` and `maxss` forget everything before a
+/// NaN, so a band that met one replaces the result of the bands before it.
+fn fill_with_range<const C: usize>(out: &mut [f32], value: impl Fn(usize) -> [f32; C] + Sync) -> ([f32; 4], [f32; 4]) {
+    let bands = std::sync::Mutex::new(Vec::new());
+    lx_par::par_bands_mut(out, C, 4096, |start, band| {
+        let (mut min, mut max, mut fresh) = ([1e7f32; C], [0.0f32; C], [false; C]);
+        for (i, px) in band.chunks_exact_mut(C).enumerate() {
+            let values = value(start + i);
+            px.copy_from_slice(&values);
+            for c in 0..C {
+                min[c] = crate::crt::minss(min[c], values[c]);
+                max[c] = crate::crt::maxss(max[c], values[c]);
+                fresh[c] |= values[c].is_nan();
+            }
+        }
+        bands.lock().unwrap().push((start, min, max, fresh));
+    });
+    let mut bands = bands.into_inner().unwrap();
+    bands.sort_unstable_by_key(|band| band.0);
+    let (mut min, mut max) = ([1e7; 4], [0.0; 4]);
+    for (_, low, high, fresh) in bands {
+        for c in 0..C {
+            min[c] = if fresh[c] { low[c] } else { crate::crt::minss(min[c], low[c]) };
+            max[c] = if fresh[c] { high[c] } else { crate::crt::maxss(max[c], high[c]) };
         }
     }
-    crate::gauss::blur(out, width as i32, height as i32, 2, sigma, &min, &max);
-    for k in 0..n {
-        out[2 * k + 1] -= out[2 * k] * out[2 * k];
+    (min, max)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::fill_with_range;
+    use crate::crt::{maxss, minss};
+
+    #[test]
+    fn banded_range_is_the_serial_one() {
+        let n = 50_000;
+        for bad in [None, Some(0), Some(n / 2), Some(n - 1)] {
+            let source: Vec<f32> = (0..n).map(|i| if bad == Some(i) { f32::NAN }
+                else { ((i * 7919) % 10_007) as f32 * 1e-3 - 1.0 }).collect();
+            let (mut low, mut high) = (1e7, 0.0);
+            for &v in &source { low = minss(low, v); high = maxss(high, v); }
+            let mut out = vec![0.0; n * 2];
+            let (min, max) = fill_with_range::<2>(&mut out, |k| [source[k], 1.0]);
+            assert_eq!([min[0].to_bits(), max[0].to_bits(), min[1].to_bits()], [low.to_bits(), high.to_bits(), 1f32.to_bits()]);
+            assert!(out.chunks_exact(2).zip(&source).all(|(px, v)| px[0].to_bits() == v.to_bits()));
+        }
     }
 }

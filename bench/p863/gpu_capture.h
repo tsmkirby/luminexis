@@ -37,8 +37,19 @@ static void p863_gpu_capture(dt_iop_module_t *module, dt_dev_pixelpipe_iop_t *pi
   float *actual = NULL;
   if(!src || !dst) goto release;
   step = "warmup call";
-  if(module->process_cl(module, piece, src, dst, in, out) != CL_SUCCESS ||
-     !dt_opencl_finish(device)) goto release;
+  /* Opposed keeps its colour offset under the clip value. Warm with another
+     one, or the timed call would skip half of the module. */
+  float clip = 0.0f;
+  const gboolean highlights = !strcmp(module->op, "highlights");
+  if(highlights)
+  {
+    memcpy(&clip, (char *)piece->data + 16, sizeof(clip));
+    const float other = clip * 0.5f;
+    memcpy((char *)piece->data + 16, &other, sizeof(other));
+  }
+  const cl_int warm = module->process_cl(module, piece, src, dst, in, out);
+  if(highlights) memcpy((char *)piece->data + 16, &clip, sizeof(clip));
+  if(warm != CL_SUCCESS || !dt_opencl_finish(device)) goto release;
 
   step = "timed calls";
   const gint64 start = g_get_monotonic_time();
