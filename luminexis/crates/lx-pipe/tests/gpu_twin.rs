@@ -801,6 +801,34 @@ fn colorbalance_vulkan_preserves_ucs_vibrance() {
 
 
 #[test]
+fn own_vibrance_and_saturation_match_the_cpu() {
+    let mut rgba = Vec::new();
+    for value in [0.0, 0.002, 0.02, 0.1, 0.4, 1.0, 3.0] {
+        for hue in 0..24 {
+            for pale in [0.0, 0.1, 0.4, 0.8, 0.97, 1.0] {
+                let angle = f32::to_radians(hue as f32 * 15.0);
+                for shift in [0.0, 2.0943952, 4.1887903] {
+                    rgba.push(value * (pale + (1.0 - pale) * 0.5 * (1.0 + f32::cos(angle + shift))));
+                }
+                rgba.push(0.5);
+            }
+        }
+    }
+    let pixels = rgba.len() as u32 / 4;
+    let (params, profile) = (CbrParams::default(), CbrProfile::linear_rec2020());
+    let mut pipe = vulkan_precision_pipe();
+    for (vibrance, saturation) in [(0.6, 0.0), (1.0, 0.0), (-0.6, 0.0), (-1.0, 0.0), (0.0, 0.6), (0.0, 1.0), (0.0, -1.0), (0.4, -0.3), (-0.2, 0.7)] {
+        let controls = lx_vibrance::Controls { vibrance, saturation };
+        let mut cpu = cbr_process(&rgba, pixels as usize, 1, &params, &profile);
+        controls.apply(&mut cpu);
+        let gpu = pipe.eval_colorbalance_with(&rgba, pixels, 1, &params, &profile, controls).unwrap();
+        for (lane, (&want, &got)) in cpu.iter().zip(&gpu).enumerate() {
+            assert!((want - got).abs() <= 1.0e-5 * want.abs().max(1.0), "{controls:?}, lane {lane}: {want} vs {got}");
+        }
+    }
+}
+
+#[test]
 fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
     let mut pipe = vulkan_precision_pipe();
     let params = CeParams {

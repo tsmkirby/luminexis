@@ -1,0 +1,10 @@
+[package]
+name = "lx-vibrance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+lx-par = { path = "../../../ports/lx-par" }
+lx-vmath = { path = "../../../ports/lx-vmath" }

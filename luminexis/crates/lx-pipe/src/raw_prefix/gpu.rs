@@ -1354,10 +1354,10 @@ fn prepare_gpu_with_mosaic(
                 &lx_op_colorequal::WORK_REC2020,
                 scale,
             ),
-            "colorbalancergb" => pipe.set_colorbalance(
-                &edit_params::color_balance(&state.params)?,
-                &lx_op_colorbalancergb::WorkProfile::linear_rec2020(),
-            ),
+            "colorbalancergb" => {
+                let (params, controls) = edit_params::color_balance(&state.params)?;
+                pipe.set_colorbalance_with(&params, &lx_op_colorbalancergb::WorkProfile::linear_rec2020(), controls);
+            }
             "basecurve" => pipe
                 .set_basecurve_with_scale(&edit_params::basecurve(&state.params)?, scale, 1.0)
                 .map_err(map_error)?,

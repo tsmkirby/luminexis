@@ -162,6 +162,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 9. **Memory counts.** Report peak process memory and peak graphics memory next to the time.
 10. **Drag at every zoom, with other edits active.** Fit, 1.2x, 2x and 100 %, each plain, with a Mixer edit, a mask and Clarity
     (`bench/p844/zoom_drag.sh`). Fit took 5 ms while 100 % with a Mixer edit took 1,177. Record the rendered size at each stop. [P8-67]
+    The test computer switches between two speeds by itself: the same program gave 60 ms and then 130. Alternate old and new, look at every
+    single value, and repeat with more pairs when they fall into two groups. [P8-33]
 11. **A fresh settings folder for every run.** A saved edit from the run before changed the "plain" rows. [P8-67]
 12. **Write down what did not help,** with its numbers, and take the code out again.
 

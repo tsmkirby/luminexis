@@ -94,3 +94,4 @@ A task is done when:
 - 2026-12-23: No thread limits: tests, benchmarks and builds use all 32 threads, on both sides of a comparison.
 - 2026-12-23: Astra 6.3 reviews and fixes the pipeline code; DeepSeek runs all tests, measurements and results.
 - 2026-12-23: One Auto button that mirrors Lightroom's: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation. It does NOT change white balance, which has its own Auto in the WB menu. Not a Tone Auto button. No Midtones slider.
+- 2026-12-27: The new Vibrance and Saturation were shown as before/after pictures on four photos and approved as they are (P8-33).

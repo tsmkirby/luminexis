@@ -1,6 +1,18 @@
 use super::word;
 
-pub(super) fn color_balance(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> {
+/// Color Balance settings, and our own Vibrance and Saturation. Those two
+/// sliders are stored in Color Balance's fields of the same names, but
+/// `lx-vibrance` replaces darktable's formulas for them (P8-33).
+pub(super) fn color_balance(bytes: &[u8]) -> Result<(lx_op_colorbalancergb::Params, lx_vibrance::Controls), String> {
+    let mut params = color_balance_fields(bytes)?;
+    let controls = lx_vibrance::Controls {
+        vibrance: std::mem::take(&mut params.vibrance),
+        saturation: std::mem::take(&mut params.saturation_global),
+    };
+    Ok((params, controls))
+}
+
+fn color_balance_fields(bytes: &[u8]) -> Result<lx_op_colorbalancergb::Params, String> {
     let bytes: &[u8; 132] = bytes
         .try_into()
         .map_err(|_| "invalid colorbalancergb v5 parameters")?;

@@ -12,6 +12,7 @@ ai-denoise = ["dep:lx-ai"]
 [dependencies]
 lx-ai = { path = "../lx-ai", optional = true }
 lx-grade = { path = "../lx-grade" }
+lx-vibrance = { path = "../lx-vibrance" }
 lx-rawspeed = { path = "../../../ports/lx-rawspeed" }
 lx-libraw = { path = "../../../ports/lx-libraw" }
 lx-core = { path = "../lx-core" }

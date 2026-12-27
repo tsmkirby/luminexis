@@ -28,6 +28,7 @@ The speeds in this table are earlier single-module timings. They have not been r
 | AgX | bit-exact (one case undefined in darktable) | ✔ | 0.81 vs 17 |
 | channelmixerrgb | bit-exact | ✔ | 18.2 vs 35 |
 | colorbalancergb | bit-exact | ✔ | 0.8 vs 18 |
+| Vibrance and Saturation (our own, not a darktable port) | nothing to match; replaces the two sliders inside Color Balance, whose port stays bit-exact | ✔ within 1e-5 | 2 MP view on the processor: 1.0–1.5 ms. Drags take as long as with darktable's formulas. See [P8-33](tasks/P8-33-result.md) |
 | rgbcurve | bit-exact | ✔ | 0.8 |
 | colorequal | bit-exact | ✔ | 87.6 vs 297 |
 | Filmic rgb (incl. highlight reconstruction) | bit-exact | ✔ | 7.1 vs 22; reconstruction 158 vs 365 |

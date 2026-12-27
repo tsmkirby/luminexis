@@ -75,7 +75,7 @@ pub(super) fn pack_cbr(d: &Committed, profile: &CbrProfile) -> CbrGpu {
         hue_r11: hue.cos(),
         l_white,
         use_opacity_masks: u32::from(use_opacity_masks),
-        pad1: 0.0, pad2: 0.0,
+        own_vibrance: 0.0, own_saturation: 0.0,
         input_t: flatten(&input_t), output_t: flatten(&output_t),
         gamut_soft_floor: if d.saturation_formula == lx_op_colorbalancergb::SaturationFormula::DtUcs {
             gamut_soft_floor(&d.gamut_lut, l_white)
@@ -685,7 +685,15 @@ impl GpuPipe {
     }
 
     pub fn set_colorbalance(&mut self, params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile) {
-        self.twins.store_cbr(params, profile);
+        self.set_colorbalance_with(params, profile, Default::default());
+    }
+
+    /// Color Balance followed by our own Vibrance and Saturation.
+    pub fn set_colorbalance_with(
+        &mut self, params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile,
+        controls: lx_vibrance::Controls,
+    ) {
+        self.twins.store_cbr(params, profile, controls);
         self.engage(super::LIVE_CBR, StageKey::ColorBalanceRgb);
         self.plan.set_key(StageKey::ColorBalanceRgb, self.twins.keys[2]);
     }
@@ -859,7 +867,15 @@ impl GpuPipe {
         &mut self, rgba: &[f32], width: u32, height: u32,
         params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile,
     ) -> Result<Vec<f32>, crate::gpu::GpuError> {
-        self.twins.store_cbr(params, profile);
+        self.eval_colorbalance_with(rgba, width, height, params, profile, Default::default())
+    }
+
+    pub fn eval_colorbalance_with(
+        &mut self, rgba: &[f32], width: u32, height: u32,
+        params: &lx_op_colorbalancergb::Params, profile: &lx_op_colorbalancergb::WorkProfile,
+        controls: lx_vibrance::Controls,
+    ) -> Result<Vec<f32>, crate::gpu::GpuError> {
+        self.twins.store_cbr(params, profile, controls);
         let (src, dst, bytes, stride) = self.scratch_pair(rgba, width, height)?;
         self.twins.upload(&self.core.queue, width, height, stride);
         let group = bind_at(self.core.device.as_ref(), &self.twins.cbr.layout, &[

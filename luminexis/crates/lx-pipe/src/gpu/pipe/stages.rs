@@ -209,8 +209,8 @@ struct CbrGpu {
     hue_r11: f32,
     l_white: f32,
     use_opacity_masks: u32,
-    pad1: f32,
-    pad2: f32,
+    own_vibrance: f32,
+    own_saturation: f32,
     input_t: [f32; 16],
     output_t: [f32; 16],
     gamut_soft_floor: [f32; 4],
@@ -519,7 +519,7 @@ impl Twins {
             aux_bytes: 0,
         };
         twins.store_sharpen(&SharpParamsIn::default(), 1.0, 1.0);
-        twins.store_cbr(&CbrParamsIn::default(), &CbrProfile::linear_rec2020());
+        twins.store_cbr(&CbrParamsIn::default(), &CbrProfile::linear_rec2020(), Default::default());
         twins.store_rgb(&RgbParamsIn::default(), &RgbProfile::default());
         twins.store_base(&BaseParamsIn::default(), 1.0, 1.0);
         twins.store_agx(&AgxParamsIn::default(), AGX_2020);
@@ -591,13 +591,15 @@ impl Twins {
         }
     }
 
-    fn store_cbr(&mut self, params: &CbrParamsIn, profile: &CbrProfile) {
+    fn store_cbr(&mut self, params: &CbrParamsIn, profile: &CbrProfile, controls: lx_vibrance::Controls) {
         let committed = cbr_commit(params, profile);
         self.cbr_gpu = run::pack_cbr(&committed, profile);
+        self.cbr_gpu.own_vibrance = controls.vibrance;
+        self.cbr_gpu.own_saturation = controls.saturation;
         self.cbr_table.clear();
         self.cbr_table.extend_from_slice(&committed.gamut_lut);
         self.cbr_table.resize(512, 0.0);
-        self.keys[2] = run::mix_params_cbr(params, profile);
+        self.keys[2] = mix(&[run::mix_params_cbr(params, profile) as u32, controls.vibrance.to_bits(), controls.saturation.to_bits()]);
     }
 
     fn store_rgb(&mut self, params: &RgbParamsIn, profile: &RgbProfile) {

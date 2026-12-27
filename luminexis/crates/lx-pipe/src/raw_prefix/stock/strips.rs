@@ -108,7 +108,10 @@ pub(super) fn run_points(
     }
     if spare.is_some() && (!spatial || enabled.is_empty()) { return Ok(None); }
     let grades = enabled.iter().filter(|(id, _)| id.operation == "colorbalancergb")
-        .map(|(_, state)| Ok(balance::commit_params(&edit_params::color_balance(&state.params)?, &profile)))
+        .map(|(_, state)| {
+            let (params, controls) = edit_params::color_balance(&state.params)?;
+            Ok((balance::commit_params(&params, &profile), controls))
+        })
         .collect::<Result<Vec<_>, String>>()?;
     let mut grades = grades.iter();
 
@@ -149,9 +152,11 @@ pub(super) fn run_points(
                 }));
             }
             "colorbalancergb" => {
-                let grade = balance::strip_processor(grades.next().expect("one grade per stage"), &profile);
+                let (committed, controls) = grades.next().expect("one grade per stage");
+                let grade = balance::strip_processor(committed, &profile);
                 stages.push(Box::new(move |src, dst| {
                     grade(src, dst);
+                    controls.apply(dst);
                     Ok(())
                 }));
             }
@@ -246,9 +251,11 @@ pub(super) fn render_default(
     let piece = mixer::commit_params(&settings, &context);
     let working = balance::WorkProfile::linear_rec2020();
     let committed = grade.map(|(_, state)| -> Result<_, String> {
-        Ok(balance::commit_params(&edit_params::color_balance(&state.params)?, &working))
+        let (params, controls) = edit_params::color_balance(&state.params)?;
+        Ok((balance::commit_params(&params, &working), controls))
     }).transpose()?;
-    let balance = committed.as_ref().map(|committed| balance::strip_processor(committed, &working));
+    let balance = committed.as_ref()
+        .map(|(committed, controls)| (balance::strip_processor(committed, &working), controls));
     let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
@@ -314,8 +321,9 @@ pub(super) fn render_default(
                 return;
             }
             mark(&mut stamp, &timings, 3);
-            let toned = if let Some(balance) = &balance {
+            let toned = if let Some((balance, controls)) = &balance {
                 balance(rgb, graded);
+                controls.apply(graded);
                 mark(&mut stamp, &timings, 4);
                 &*graded
             } else {
@@ -387,7 +395,8 @@ pub(super) fn render_balance(
         || out.operation != "colorout" { return Ok(None); }
     let started = Instant::now();
     let profile = balance::WorkProfile::linear_rec2020();
-    let committed = balance::commit_params(&edit_params::color_balance(&controls.params)?, &profile);
+    let (settings, chroma) = edit_params::color_balance(&controls.params)?;
+    let committed = balance::commit_params(&settings, &profile);
     let process = balance::strip_processor(&committed, &profile);
     let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
@@ -406,6 +415,7 @@ pub(super) fn render_balance(
             let temp = &mut scratch[..src.len()];
             let mut stamp = timings.as_ref().map(|_| Instant::now());
             process(src, rgb);
+            chroma.apply(rgb);
             mark(&mut stamp, &timings, 4);
             map_tone(rgb, tone);
             mark(&mut stamp, &timings, 5);

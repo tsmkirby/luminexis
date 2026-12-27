@@ -1128,10 +1128,10 @@ fn render(
                 }
             }
             "colorbalancergb" => {
-                let params = edit_params::color_balance(&state.params)?;
+                let (params, controls) = edit_params::color_balance(&state.params)?;
                 let profile = lx_op_colorbalancergb::WorkProfile::linear_rec2020();
                 if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "colorbalancergb", |pipe| {
-                    pipe.eval_colorbalance(src.as_slice(), width as u32, height as u32, &params, &profile)
+                    pipe.eval_colorbalance_with(src.as_slice(), width as u32, height as u32, &params, &profile, controls)
                 }) {
                     output = gpu;
                 } else {
@@ -1143,6 +1143,7 @@ fn render(
                         &params,
                         &profile,
                     );
+                    controls.apply_parallel(&mut output);
                 }
             }
             "colorequal" => {

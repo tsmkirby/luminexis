@@ -384,7 +384,7 @@ pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
     Some(layer)
 }
 
-/// Exposure, Dehaze or Clarity drags while zoomed, from input to painted frame.
+/// Exposure, Dehaze, Clarity, Vibrance or Saturation drags while zoomed, from input to painted frame.
 pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     use crate::controller::control_index;
     use lx_semantic::ControlId;
@@ -398,6 +398,8 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
         "exposure" => ControlId::Exposure,
         "dehaze" => ControlId::Dehaze,
         "clarity" => ControlId::Clarity,
+        "vibrance" => ControlId::Vibrance,
+        "saturation" => ControlId::Saturation,
         _ => return Err(format!("unknown LX_ZOOM_DRAG {drag}")),
     });
     let centre = [h.ui.get_loupe_stage_w() * 0.5, h.ui.get_loupe_stage_h() * 0.5];
@@ -1525,12 +1527,12 @@ pub fn p863_jpeg_export(
 
 /// Submit a fresh photo through the normal queue without opening it in Develop.
 /// The timer includes RAW decode, processing, encoding, sync and publication.
-/// LX_BENCH_EXPORT_EDIT selects a single edit. By default capture sharpening is on and the export
+/// LX_BENCH_EXPORT_TIFF writes a 16-bit TIFF instead of a JPEG. LX_BENCH_EXPORT_EDIT selects a single edit. By default capture sharpening is on and the export
 /// takes the linear route. `LX_BENCH_EXPORT_SHARPENING=0` measures the Lab route.
 /// It reads the default edit from the RAW first, outside the timer.
 pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result<String> {
     use crate::export::queue::{Queue, Source};
-    use crate::export::{Format, Settings, Size};
+    use crate::export::{Format, Settings, Size, TiffCompression, TiffDepth};
     let size = match std::env::var("LX_BENCH_EXPORT_PERCENT") {
         Ok(percent) => Size::Percent(percent.parse()?),
         Err(std::env::VarError::NotPresent) => Size::Original,
@@ -1565,22 +1567,33 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
                 layer.adjustments.exposure = 0.35;
                 state.mask_layers.push(layer);
             }
-            _ => return Err(format!("Unknown export edit: {edit}").into()),
+            // `vibrance=60`, `saturation=-30`
+            other => match other.split_once('=') {
+                Some(("vibrance", amount)) => state.set(lx_semantic::ControlId::Vibrance, amount.parse()?),
+                Some(("saturation", amount)) => state.set(lx_semantic::ControlId::Saturation, amount.parse()?),
+                _ => return Err(format!("Unknown export edit: {edit}").into()),
+            },
         }
         Source::Edited(raw.to_owned(), Box::new(state))
     } else { source };
     let worker = crate::worker::Worker::spawn_offscreen(default_paths());
     let queue = Queue::new(worker.tx.clone());
+    // 16-bit TIFF for comparisons: JPEG turns a rounding difference into a changed block.
+    let (format, label) = if std::env::var_os("LX_BENCH_EXPORT_TIFF").is_some() {
+        (Format::Tiff { depth: TiffDepth::Sixteen, compression: TiffCompression::None }, "TIFF 16-bit")
+    } else {
+        (Format::Jpeg { quality: 95, subsampling: Default::default() }, "JPEG q95")
+    };
     let settings = Settings {
         destination: destination.to_owned(),
-        format: Format::Jpeg { quality: 95, subsampling: Default::default() },
+        format,
         size,
         open_folder: false,
         add_to_library: false,
         ..Default::default()
     };
     let (elapsed, _, _, w, h, path) = export_bench_one(&queue, source, settings)?;
-    Ok(format!("export_ms={:.2} {w}x{h} JPEG q95 sRGB threads={} {}",
+    Ok(format!("export_ms={:.2} {w}x{h} {label} sRGB threads={} {}",
         elapsed.as_secs_f64() * 1000.0, lx_par::threads(), path.display()))
 }
 

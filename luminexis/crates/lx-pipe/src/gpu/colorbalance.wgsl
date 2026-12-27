@@ -33,8 +33,8 @@ struct CbrParams {
     hue_r11: f32,
     l_white: f32,
     use_opacity_masks: u32,
-    pad1: f32,
-    pad2: f32,
+    own_vibrance: f32,
+    own_saturation: f32,
     input_t: array<vec4<f32>, 4>,
     output_t: array<vec4<f32>, 4>,
     gamut_soft_floor: vec4<f32>,
@@ -458,6 +458,78 @@ fn perceptual_jz(xyz_in: vec4<f32>, op: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(xo, yo, xyz_p.z, 0.0);
 }
 
+// Our own Vibrance and Saturation: the twin of crates/lx-vibrance, which explains the steps.
+const WIDE_LUMA = vec3<f32>(0.28803704, 0.7118773, 0.00008563272);
+
+fn chroma_smoothstep(x: f32) -> f32 {
+    let t = clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn chroma_skin_weight(p: vec3<f32>, value: f32, spread: f32) -> f32 {
+    if (!(spread > 0.0)) { return 1.0; }
+    var hue = 0.0;
+    if (p.x >= value) {
+        hue = (p.y - p.z) / spread;
+    } else if (p.y >= value) {
+        hue = 2.0 + (p.z - p.x) / spread;
+    } else {
+        hue = 4.0 + (p.x - p.y) / spread;
+        if (hue > 3.0) { hue -= 6.0; }
+    }
+    hue *= 60.0;
+    let away = select(chroma_smoothstep(-hue / 55.0), chroma_smoothstep((hue - 30.0) / 20.0), hue >= 0.0);
+    return 0.27 + 0.73 * away;
+}
+
+fn chroma_vibrance_gain(wide: vec3<f32>, fullness: f32, amount: f32) -> f32 {
+    let p = max(wide, vec3<f32>(0.0));
+    let value = max(p.x, max(p.y, p.z));
+    let spread = value - min(p.x, min(p.y, p.z));
+    let saturation = spread / value;
+    if (amount < 0.0) {
+        let keep = max(1.0 + 0.95 * amount, 0.0);
+        return exp((1.244 - 0.423 * saturation) * log(keep));
+    }
+    let pale = 1.0 - saturation;
+    let room = 1.4 * pale * (0.45 + 0.55 * pale);
+    let bright = value / 0.6;
+    let weight = value * value / (value * value + 0.0004) / (0.896 * (1.0 + bright * sqrt(bright)));
+    let gain = 1.0 + amount * room * weight * chroma_skin_weight(p, value, spread);
+    let knee = max(fullness, 0.85);
+    let aim = fullness * gain;
+    let left = 1.0 - knee;
+    if (aim <= knee) { return gain; }
+    if (left < 1.0e-6) { return 1.0; }
+    return (knee + left * (1.0 - exp(-(aim - knee) / left))) / fullness;
+}
+
+fn chroma_controls(rgb: vec3<f32>) -> vec3<f32> {
+    var wide = vec3<f32>(
+        dot(vec3<f32>(0.8352421, 0.048834067, 0.11592386), rgb),
+        dot(vec3<f32>(0.05402629, 0.9289216, 0.017052118), rgb),
+        dot(vec3<f32>(-0.0023429624, 0.036345545, 0.9659974), rgb));
+    let y = dot(WIDE_LUMA, wide);
+    if (!(y > 0.0) || y > 3.4e38) { return rgb; }
+    if (params.own_vibrance != 0.0) {
+        let lowest = min(rgb.x, min(rgb.y, rgb.z));
+        let gain = chroma_vibrance_gain(wide, (y - lowest) / y, params.own_vibrance);
+        wide = y + gain * (wide - y);
+    }
+    if (params.own_saturation != 0.0) {
+        let amount = params.own_saturation;
+        let inside = max(wide, vec3<f32>(0.0));
+        let grey = dot(WIDE_LUMA, inside);
+        let limit = max(1.0, max(inside.x, max(inside.y, inside.z))) * (1.0 - WIDE_LUMA);
+        let moved = max(grey + clamp((1.0 + amount) * (inside - grey), -limit, limit), vec3<f32>(0.0));
+        wide = moved + (wide - inside) * (1.0 + min(amount, 0.0));
+    }
+    return max(vec3<f32>(
+        dot(vec3<f32>(1.2005768, -0.05751776, -0.14305907), wide),
+        dot(vec3<f32>(-0.06992757, 1.0806112, -0.010683711), wide),
+        dot(vec3<f32>(0.0055429363, -0.040797386, 1.0352545), wide)), vec3<f32>(0.0));
+}
+
 fn grade_pixel(gid: vec3<u32>, jzazbz: bool) {
     if (gid.x >= params.width || gid.y >= params.height) { return; }
     let i = gid.y * params.stride + gid.x;
@@ -517,6 +589,9 @@ fn grade_pixel(gid: vec3<u32>, jzazbz: bool) {
     }
     var outp = apply_t_params(params.output_t, xyz);
     clipneg(&outp);
+    if (params.own_vibrance != 0.0 || params.own_saturation != 0.0) {
+        outp = vec4<f32>(chroma_controls(outp.xyz), outp.w);
+    }
     dst[i] = outp;
 }
 

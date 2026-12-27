@@ -25,6 +25,7 @@ wall of technical modules.
 darktable exposes about 90 modules, each with its own vocabulary. LUMINEXIS gives you the controls photographers
 already know: Temp, Tint, Exposure, Highlights, Shadows, Whites, Blacks, Vibrance, a colour mixer and grading.
 It maps them onto darktable's modules underneath. You never need to know that "Shadows" is a tone-equalizer band.
+Vibrance and Saturation are our own: Vibrance lifts pale colours and goes easy on skin, Saturation changes every colour alike.
 
 - **Touch the photo.**
   - Drag up or down on any part of the image to adjust its tone.
@@ -223,8 +224,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - chromatic aberration correction;
 - a redesigned Print workspace;
 - [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md), including DCP camera profiles,
-  LCP lens corrections, and supported XMP looks such as Adobe Color and Vintage;
-- new Vibrance and Saturation controls.
+  LCP lens corrections, and supported XMP looks such as Adobe Color and Vintage.
 
 ## Repository guide
 

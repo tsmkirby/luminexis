@@ -3537,6 +3537,7 @@ dependencies = [
  "lx-par",
  "lx-rawspeed",
  "lx-semantic",
+ "lx-vibrance",
  "naga",
  "pollster",
  "rawler",
@@ -3568,6 +3569,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "lx-vibrance"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+ "lx-vmath",
 ]
 
 [[package]]
