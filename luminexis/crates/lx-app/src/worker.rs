@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 mod hybrid;
 pub(crate) mod geometry;
+pub mod perspective;
 
 pub(crate) fn pick_registration(
     source: &lx_pipe::raw_input::RawSource, state: &SemanticState,
@@ -369,6 +370,9 @@ pub enum Req {
     Harmony(Box<HarmonySearch>),
     MixerAuto(Box<MixerAutoReq>),
     AutoWb(Box<AutoWbReq>),
+    Perspective(Box<LightAutoReq>, perspective::Action),
+    /// Look for straight lines ahead of the automatic buttons.
+    PerspectiveLines(Box<LightAutoReq>),
     LightAuto(Box<LightAutoReq>),
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
@@ -457,6 +461,7 @@ pub enum Msg {
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
     MixerAuto { rev: u64, result: Result<Option<crate::mixer_auto::MixerAutoResult>, String> },
     AutoWb { rev: u64, photo: u64, result: Result<AutoWbResult, String> },
+    Perspective(Box<LightAutoReq>, perspective::Action, Option<lx_semantic::geometry::Edit>),
     LightAuto { rev: u64, photo: u64, result: Result<LightAuto, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
@@ -1312,7 +1317,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         while let Ok(r) = rx.try_recv() {
             pending.push(r);
         }
-        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_)));
+        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_) | Req::PerspectiveLines(_)));
         if advice_only && last_edit.elapsed() < ADVICE_IDLE {
             match rx.recv_timeout(ADVICE_IDLE.saturating_sub(last_edit.elapsed())) {
                 Ok(r) => pending.push(r),
@@ -1344,7 +1349,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         if !renders.is_empty() || export_waiting {
             let mut kept = Vec::with_capacity(batch.len());
             for r in batch {
-                if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_)) {
+                if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_) | Req::PerspectiveLines(_)) {
                     pending.push(r);
                 } else {
                     kept.push(r);
@@ -1791,6 +1796,19 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let result = doc.tone_curve_histogram(&request.state, (512, 512));
                         if request.is_current() {
                             let _ = tx.send(Msg::CurveInput { rev: request.rev, photo: request.photo, result });
+                        }
+                    }
+                }
+                Req::PerspectiveLines(request) => {
+                    if request.is_current() && let Some(doc) = document.as_mut() {
+                        doc.analyse_lines(&request.state, || !request.is_current());
+                    }
+                }
+                Req::Perspective(request, action) => {
+                    if request.is_current() {
+                        let result = document.as_mut().and_then(|doc| doc.perspective(&request, action));
+                        if request.is_current() {
+                            let _ = tx.send(Msg::Perspective(request, action, result));
                         }
                     }
                 }

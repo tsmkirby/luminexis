@@ -200,6 +200,10 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 ```
 - **Benchmark the plain case first and take the app's own route,** its separate camera for the 100 % view included. A benchmark that ran plain
   Exposure after the geometry cases showed 29 ms where the app needs 7 to 9. [P8-86a]
+- Do the analysis behind a button when its panel opens and the app is idle, with its own cancel token, so the press only solves and draws.
+  Queue it with the advice searches. Auto perspective on an X-Trans 40 MP file, GPU: 427 → 72 ms. [P8-86b]
+- Do not prepare the 100 % view while a panel forces the whole photo on screen. It held the worker for about 0.3 s exactly when Auto was
+  pressed. [P8-86b]
 
 ## 9. Checklist for each new module
 

@@ -56,6 +56,8 @@ struct StoredEdit<'a> {
     #[serde(default, skip_serializing_if = "geometry::Edit::is_default")]
     geometry: geometry::Edit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    guides: Vec<geometry::Guide>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mask_layers: Vec<masks::Layer>,
     #[serde(borrow)]
     mixer: BTreeMap<&'a str, f64>,
@@ -162,6 +164,7 @@ impl SemanticState {
             sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
             defringe: self.defringe,
             geometry: self.geometry,
+            guides: self.guides.clone(),
             mask_layers: self.mask_layers.clone(),
             controls: ALL
                 .into_iter()
@@ -262,6 +265,7 @@ impl SemanticState {
             sharpening,
             defringe: defringe::Values::default(),
             geometry: edit.geometry.normalized(),
+            guides: edit.guides,
             sharpening_preview: None,
             grades: edit.native_grades_shadows_midtones_highlights,
             wheel: edit.legacy_wheel,

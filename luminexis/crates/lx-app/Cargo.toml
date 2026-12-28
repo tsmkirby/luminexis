@@ -38,6 +38,7 @@ lx-history = { path = "../lx-history" }
 lx-mask = { path = "../lx-mask" }
 lx-ai = { path = "../lx-ai", default-features = false }
 lx-blend = { path = "../../../ports/lx-blend" }
+lx-op-ashift = { path = "../../../ports/lx-op-ashift" }
 lx-par = { path = "../../../ports/lx-par" }
 i-slint-renderer-femtovg = { version = "1.19", default-features = false, features = ["wgpu-30"] }
 slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg-wgpu", "unstable-wgpu-30", "renderer-software", "software-renderer-systemfonts"] }

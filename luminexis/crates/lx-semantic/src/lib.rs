@@ -364,6 +364,7 @@ pub struct SemanticState {
     sharpening: sharpening::Values,
     defringe: defringe::Values,
     geometry: geometry::Edit,
+    guides: Vec<geometry::Guide>,
     sharpening_preview: Option<sharpening::Control>,
     values: [f64; ALL.len()],
     mixer: [f64; mixer::COUNT],
@@ -413,6 +414,7 @@ impl Default for SemanticState {
             sharpening: sharpening::Values::default(), sharpening_preview: None,
             defringe: defringe::Values::default(),
             geometry: geometry::Edit::default(),
+            guides: Vec::new(),
             values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, calibration: Calibration::default(), noise: Noise::default(), tone_curve: Default::default(), character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850),
@@ -660,6 +662,7 @@ impl SemanticState {
         self.set_lens_profile(None);
         self.set_camera_profile(None);
         self.set_geometry(geometry::Edit::default());
+        self.set_perspective_guides(Vec::new());
         for id in ALL {
             self.reset(id);
         }
@@ -680,7 +683,7 @@ impl SemanticState {
         self.calibration == Calibration::default() && self.noise == Noise::default() && self.tone_curve == Default::default() && self.look.is_none() && self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
             && self.sharpening.is_default()
             && self.defringe.is_default()
-            && self.geometry.is_default()
+            && self.geometry.is_default() && self.guides.is_empty()
             && self.mixer.iter().all(|v| *v == 0.0)
             && self.wb_preset == WbPreset::AsShot
             && self.copied_exposure_base.is_none() && self.copied_wb_base.is_none()

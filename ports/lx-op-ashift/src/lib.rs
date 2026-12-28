@@ -1,5 +1,7 @@
 //! Darktable 5.6.2 ashift parameter ABI, perspective warp and fitting primitives.
 
+mod lsd;
+pub use lsd::{detect, structure};
 mod warp;
 pub use warp::*;
 
@@ -94,3 +96,4 @@ pub fn commit_params(params: &Params, focused: bool) -> Data {
         crop,
     }
 }
+

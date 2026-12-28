@@ -355,7 +355,8 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else { return };
         // A restored zoom view may already have dimensions but no texture.
         // Give the Fit analysis and foreground edits first use of the bridge.
-        let prefetch = ui.get_has_image() && crate::library_viewport::has_shared_device()
+        // The Crop panel shows the whole photo and needs the worker itself.
+        let prefetch = ui.get_has_image() && !ui.get_geometry_open() && crate::library_viewport::has_shared_device()
             && self.loupe.try_borrow().is_ok_and(|l| {
                 let have_full = l.source.as_ref().is_some_and(|f| f.region.is_none())
                     || l.baseline.as_ref().is_some_and(|f| f.region.is_none());

@@ -8,7 +8,7 @@ pub(crate) mod camera_look;
 mod color;
 mod edit_params;
 mod geometry;
-pub use geometry::{compose_orientation, committed_warp, MaskWarp, Warp};
+pub use geometry::{compose_orientation, committed_warp, warp_extent, MaskWarp, Warp};
 mod gpu;
 mod lens;
 pub use lens::LensGeometry;

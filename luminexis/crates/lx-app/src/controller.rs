@@ -20,6 +20,7 @@ mod settings;
 mod sharpening;
 mod defringe;
 mod geometry;
+mod guides;
 mod v2;
 mod edit_sync;
 mod auto_wb;
@@ -133,6 +134,7 @@ pub struct Controller {
     profiles: RefCell<profiles::ProfilesPanel>,
     curve: RefCell<curve::Panel>,
     masks: RefCell<masks::Panel>,
+    guides: guides::Panel,
     geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
 }
@@ -143,6 +145,11 @@ fn neutral_changed(v: f64, default: f64) -> bool {
 
 /// Two snapshots are the same edit when every control value and the preset match (the version counter is ignored).
 pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
+    a.perspective_guides() == b.perspective_guides() && same_picture(a, b)
+}
+
+// Guide endpoints belong to history but only solved controls change pixels.
+fn same_picture(a: &SemanticState, b: &SemanticState) -> bool {
     a.wb_preset == b.wb_preset
         && a.baseline == b.baseline
         && a.temperature_baseline == b.temperature_baseline
@@ -168,7 +175,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
 }
 
 fn same_frame(a: &SemanticState, b: &SemanticState) -> bool {
-    same_edit(a, b) && a.sharpening_preview() == b.sharpening_preview()
+    same_picture(a, b) && a.sharpening_preview() == b.sharpening_preview()
 }
 
 pub fn control_index(id: ControlId) -> usize {
@@ -360,6 +367,7 @@ impl Controller {
             profiles: RefCell::default(),
             curve: RefCell::default(),
             masks: RefCell::default(),
+            guides: Default::default(),
             geometry_drag: Cell::new(None),
             color: RefCell::default(),
             #[cfg(feature = "map-workspace")]
@@ -597,6 +605,7 @@ impl Controller {
         self.stale_mixer_auto("Loading photo…");
         self.cancel_light_auto();
         self.reset_masks();
+        self.guides.reset();
         self.geometry_drag.set(None);
         self.sharpening_preview.set(None);
         self.export.borrow_mut().develop = Some(raw.to_owned());
@@ -606,6 +615,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_message("Loading…".into());
             ui.set_defringe_picking(false);
+            ui.set_guide_mode(0);
             ui.set_geometry_open(false);
             ui.set_sharpening_preview_visible(false);
             ui.set_latency_text("".into());
@@ -1562,6 +1572,7 @@ impl Controller {
                 Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
                 Msg::AutoWb { rev, photo, result } => self.receive_auto_wb(rev, photo, result),
                 Msg::CurveInput { rev, photo, result } => self.receive_curve(rev, photo, result),
+                Msg::Perspective(req, action, answer) => self.receive_perspective(*req, action, answer),
                 Msg::LightAuto { rev, photo, result } => self.receive_light_auto(rev, photo, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {

@@ -3,12 +3,16 @@ import { ParamRow } from "widgets.slint";
 import { Pill, Disclosure, CheckLine } from "shell.slint";
 import { Tokens } from "tokens.slint";
 
+export struct GuideLine { ax: float, ay: float, bx: float, by: float, selected: bool }
+
 export component GeometryPanel inherits Rectangle {
     in property <int> aspect;
     in property <[float]> values;
     in property <bool> keep-inside;
     in-out property <bool> straightening;
     in-out property <bool> perspective;
+    in property <int> guide-mode;
+    callback tool(int);
     callback cancel-drag();
     callback adjust(int, float, bool);
     callback typed(int, string);
@@ -72,12 +76,27 @@ export component GeometryPanel inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 6px;
-            Pill { width: 133px; center-label: true; label: root.straightening ? "Cancel line" : "Straighten"; rounded: false;
-                selected: root.straightening; activated => { root.straightening = !root.straightening; } }
-            Disclosure { width: 133px; label: "Perspective"; open: root.perspective;
-                activated => { root.perspective = !root.perspective; } }
+            Pill { width: 87px; center-label: true; label: root.straightening ? "Cancel line" : "Straighten"; rounded: false;
+                selected: root.straightening; activated => { root.tool(0); root.straightening = !root.straightening; } }
+            Pill { width: 76px; compact: true; center-label: true; label: "Auto level"; rounded: false; activated => { root.tool(4); } }
+            Disclosure { width: 97px; label: "Perspective"; open: root.perspective;
+                activated => { root.perspective = !root.perspective; if !root.perspective { root.tool(0); } } }
         }
         if root.perspective: VerticalLayout {
+            HorizontalLayout {
+                spacing: 2px;
+                for caption[i] in ["Auto", "Verticals", "Horizontals", "Four lines"]: Pill {
+                    width: i == 0 ? 42px : i == 1 ? 65px : i == 2 ? 85px : 74px;
+                    label: caption; compact: true; center-label: true; rounded: false;
+                    selected: i > 0 && root.guide-mode == i;
+                    activated => { root.tool(i == 0 ? 5 : root.guide-mode == i ? 0 : i); }
+                }
+            }
+            if root.guide-mode != 0: HorizontalLayout {
+                Text { text: root.guide-mode == 3 ? "Draw two of each direction" : root.guide-mode == 1 ? "Draw upright lines" : "Draw level lines";
+                    color: Tokens.text; vertical-alignment: center; }
+                Pill { label: "Clear"; rounded: false; activated => { root.tool(6); } }
+            }
             for name[i] in ["Vertical", "Horizontal", "Shear"]: ParamRow {
                 cancellable: true; cancel-drag => { root.cancel-drag(); }
                 label: name; minimum: -100; maximum: 100; step: 1;
@@ -101,6 +120,8 @@ export component CropOverlay inherits Rectangle {
     in property <float> bottom;
     in property <int> grid;
     in property <bool> straightening;
+    in property <bool> guiding;
+    in property <[GuideLine]> guides;
     callback drag(int, int, float, float);
 
     Rectangle { x: 0px; width: root.width; y: 0px; height: root.height * root.top; background: #0009; }
@@ -141,8 +162,24 @@ export component CropOverlay inherits Rectangle {
         MoveTo { x: pointer.pressed-x / 1px; y: pointer.pressed-y / 1px; }
         LineTo { x: pointer.mouse-x / 1px; y: pointer.mouse-y / 1px; }
     }
+    for g in root.guides: Rectangle {
+        width: root.width; height: root.height;
+        Path {
+            width: root.width; height: root.height;
+            viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+            stroke: g.selected ? Tokens.focus : #fff; stroke-width: 2px;
+            MoveTo { x: g.ax * root.width / 1px; y: g.ay * root.height / 1px; }
+            LineTo { x: g.bx * root.width / 1px; y: g.by * root.height / 1px; }
+        }
+        for end in [false,true]: Rectangle {
+            x: root.width * (end ? g.bx : g.ax) - 5px;
+            y: root.height * (end ? g.by : g.ay) - 5px;
+            width: 10px; height: 10px; border-radius: 5px;
+            background: g.selected ? Tokens.focus : #fff; border-color: #171717; border-width: 1px;
+        }
+    }
     pointer := TouchArea {
-        mouse-cursor: root.straightening ? crosshair : default;
+        mouse-cursor: root.straightening || root.guiding ? crosshair : default;
         property <int> handle: -1;
         property <float> px: self.mouse-x / self.width;
         property <float> py: self.mouse-y / self.height;
@@ -151,8 +188,10 @@ export component CropOverlay inherits Rectangle {
                 && abs(self.mouse-y - self.height * y) <= 12px;
         }
         pointer-event(event) => {
-            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                self.handle = root.straightening ? 5 : self.near(root.left, root.top) ? 0
+            if (root.guiding && event.kind == PointerEventKind.down && event.button == PointerEventButton.right) {
+                root.drag(4,6,self.px,self.py);
+            } else if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.handle = root.guiding ? 6 : root.straightening ? 5 : self.near(root.left, root.top) ? 0
                     : self.near(root.right, root.top) ? 1
                     : self.near(root.left, root.bottom) ? 2
                     : self.near(root.right, root.bottom) ? 3

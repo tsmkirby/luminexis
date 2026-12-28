@@ -277,6 +277,18 @@ fn flip_roi(roi: flip::Roi) -> Roi {
     Roi::new(roi.x, roi.y, roi.width, roi.height, roi.scale)
 }
 
+/// Size of the picture that ashift receives. A diagonal sensor's picture is
+/// larger than its sensor area because it is turned upright first.
+pub fn warp_extent(source: &RawSource) -> [u32; 2] {
+    let [l, t, r, b] = source.input.crop;
+    let [w, h] = [source.input.width - l - r, source.input.height - t - b];
+    let (params, enabled) = source.input.rotatepixels_defaults();
+    let data = rotate::commit_params(params, enabled);
+    if !data.enabled { return [w, h]; }
+    let roi = data.modify_roi_out(Roi::new(0, 0, w as i32, h as i32, 1.), 1., Interpolator::FRESH_CONFIG);
+    [roi.width as u32, roi.height as u32]
+}
+
 /// Full-resolution warp for picker registration and crop fitting.
 pub fn committed_warp(source: &RawSource, history: &History) -> Result<Option<lx_op_ashift::Warp>,String> {
     let [l,t,r,b] = source.input.crop;
@@ -302,8 +314,8 @@ impl MaskWarp {
         let geo=Geometry::commit(source,history,dims,false)?;
         let Some(warp)=geo.warp else { return Ok(None) };
         let scale=(w as f32/geo.after_crop.width as f32).max(h as f32/geo.after_crop.height as f32).min(1.);
-        let input=Roi::new(0,0,(dims[0] as f32*scale).max(1.) as i32,
-            (dims[1] as f32*scale).max(1.) as i32,scale);
+        let input=Roi::new(0,0,(geo.before_warp.width as f32*scale).max(1.) as i32,
+            (geo.before_warp.height as f32*scale).max(1.) as i32,scale);
         let (plan,_)=geo.plan(Roi::new(0,0,w as i32,h as i32,scale));
         Ok(Some(Self {original:flip::image_orientation(source.metadata.orientation), input,
             output:plan.before_flip,warp,orientation:plan.flip.unwrap_or(0)}))

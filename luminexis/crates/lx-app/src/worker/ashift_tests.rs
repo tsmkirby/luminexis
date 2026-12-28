@@ -202,6 +202,21 @@ fn ashift_release_difference() {
 
 #[test]
 #[ignore = "set LX_ASHIFT_PHOTO to a camera original"]
+fn warp_extent_is_the_picture() {
+    let doc = Document::open(&fixture()).unwrap();
+    // The size every geometry calculation starts from is the picture the
+    // pipeline really feeds to the warp, also on a diagonal sensor.
+    let plain = Document::render_history(&doc.source, &doc.history, &doc.baseline, false).unwrap();
+    let plain = raw_prefix::render_stock(&doc.source, &plain, None).unwrap();
+    let mut extent = raw_prefix::warp_extent(&doc.source);
+    if raw_prefix::compose_orientation(doc.source.metadata.orientation, 0, false) & 4 != 0 {
+        extent.swap(0, 1);
+    }
+    assert_eq!([plain.w, plain.h], extent);
+}
+
+#[test]
+#[ignore = "set LX_ASHIFT_PHOTO to a camera original"]
 fn ashift_photo() {
     let path = fixture();
     let hash = lx_library::hash_file(&path).unwrap();

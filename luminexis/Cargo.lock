@@ -3085,6 +3085,7 @@ dependencies = [
  "lx-jpeg",
  "lx-library",
  "lx-mask",
+ "lx-op-ashift",
  "lx-op-colorequal",
  "lx-op-colorout",
  "lx-op-demosaic-xtrans",

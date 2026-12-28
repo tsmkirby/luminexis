@@ -31,6 +31,7 @@ pub enum SettingKind {
     Horizontal,
     Shear,
     KeepInside,
+    PerspectiveGuides,
 
 }
 
@@ -145,6 +146,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
             ("Horizontal", SettingKind::Horizontal),
             ("Shear", SettingKind::Shear),
             ("Keep inside photo", SettingKind::KeepInside),
+            ("Perspective guides", SettingKind::PerspectiveGuides),
         ] {
             out.push(SettingDescriptor { group: Group::CropGeometry, label: label.into(), kind });
         }

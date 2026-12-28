@@ -197,6 +197,9 @@ pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) 
 }
 
 pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> String {
+    if before.perspective_guides() != after.perspective_guides() {
+        return "Perspective guides".into();
+    }
     if before.geometry() != after.geometry() {
         return "Crop and geometry".into();
     }

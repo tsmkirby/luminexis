@@ -21,6 +21,7 @@ const PRESETS: [Aspect; 6] = [
 
 impl Controller {
     pub(super) fn wire_geometry(self: &Rc<Self>, ui: &MainWindow) {
+        self.wire_guides(ui);
         let controller = self.clone();
         ui.on_geometry_toggle(move || controller.toggle_geometry());
         let c = self.clone();
@@ -100,7 +101,13 @@ impl Controller {
         let controller = self.clone();
         ui.on_geometry_lock(move || controller.change_geometry(|edit| edit.locked = !edit.locked));
         let controller = self.clone();
-        ui.on_geometry_reset(move || controller.change_geometry(|edit| *edit = Edit::default()));
+        ui.on_geometry_reset(move || {
+            controller.guides.reset();
+            controller.edit(|state| {
+                state.set_geometry(Edit::default());
+                state.set_perspective_guides(Vec::new());
+            });
+        });
         let controller = self.clone();
         ui.on_geometry_pointer(move |phase, handle, x, y| {
             controller.crop_pointer(phase, handle, [x, y])
@@ -138,8 +145,10 @@ impl Controller {
         if !ui.get_geometry_open() {
             ui.invoke_menu_zoom(0.0);
         }
+        self.leave_guides();
         ui.set_straightening(false);
         ui.set_geometry_open(!ui.get_geometry_open());
+        self.prepare_perspective(ui.get_geometry_open());
         self.update_fit();
         ui.invoke_focus_keys();
         self.show_geometry();
@@ -160,6 +169,7 @@ impl Controller {
     pub(super) fn show_geometry(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let edit = self.inner.borrow().state.geometry();
+        self.show_guides(&ui);
         ui.set_geometry_values(slint::ModelRc::new(slint::VecModel::from(vec![
             edit.angle,
             edit.vertical,
@@ -217,6 +227,7 @@ impl Controller {
             return;
         };
         let edit = self.inner.borrow().state.geometry();
+        if handle == 6 { self.guide_pointer(phase, at); return; }
         if handle == 5 {
             if !ui.get_straightening() {
                 self.geometry_drag.set(None);

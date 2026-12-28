@@ -258,3 +258,6 @@ fn gpu_mask_pointer_tracks_coloured_subject() {
         assert_eq!(hash, lx_library::hash_file(&path).unwrap());
     }
 }
+
+#[path = "common/perspective.rs"]
+mod perspective;

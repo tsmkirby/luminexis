@@ -268,6 +268,11 @@ impl SemanticState {
                         self.geometry.shear = source.geometry.shear;
                     }
                 }
+                SettingKind::PerspectiveGuides => {
+                    if before.is_none_or(|old| old.guides != source.guides) {
+                        self.guides.clone_from(&source.guides);
+                    }
+                }
                 SettingKind::KeepInside => {
                     if before.is_none_or(|old| old.geometry.keep_inside != source.geometry.keep_inside) {
                         self.geometry.keep_inside = source.geometry.keep_inside;
@@ -620,6 +625,9 @@ fn transfer_fixture_source() -> SemanticState {
     geo.horizontal = 17.;
     geo.shear = 8.;
     geo.keep_inside = false;
+    s.set_perspective_guides(vec![geometry::Guide {
+        points: [[0.1, 0.2], [0.1, 0.8]], vertical: true,
+    }]);
     s.set_geometry(geo);
     s
 }
@@ -698,6 +706,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
         SettingKind::Vertical => s.geometry.vertical.to_string(),
         SettingKind::Horizontal => s.geometry.horizontal.to_string(),
         SettingKind::Shear => s.geometry.shear.to_string(),
+        SettingKind::PerspectiveGuides => format!("{:?}", s.guides),
         SettingKind::KeepInside => s.geometry.keep_inside.to_string(),
 
     }

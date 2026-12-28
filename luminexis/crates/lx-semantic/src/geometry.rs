@@ -128,7 +128,23 @@ impl Edit {
     }
 }
 
+/// Normalized points before the perspective warp, orientation and crop.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Guide {
+    pub points: [[f32; 2]; 2],
+    pub vertical: bool,
+}
+
 impl SemanticState {
+    pub fn perspective_guides(&self) -> &[Guide] { &self.guides }
+
+    pub fn set_perspective_guides(&mut self, guides: Vec<Guide>) {
+        if self.guides != guides {
+            self.guides = guides;
+            self.version += 1;
+        }
+    }
+
     pub fn geometry(&self) -> Edit {
         self.geometry
     }

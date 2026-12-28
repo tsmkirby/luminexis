@@ -235,3 +235,6 @@ impl Warp {
         Roi::new(x, y, width, height, s)
     }
 }
+#[path = "fit.rs"]
+mod fit;
+pub use fit::*;

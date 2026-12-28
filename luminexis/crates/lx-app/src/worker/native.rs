@@ -14,6 +14,7 @@ pub(super) struct Document {
     applier: Applier,
     pub baseline: SemanticState,
     auto_result: Option<(SemanticState, LightAuto)>,
+    pub(super) structure: Option<super::perspective::Structure>,
     mask_base: Option<(FitBounds, SemanticState, profiles::Chosen, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
@@ -50,7 +51,7 @@ impl Document {
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
-            notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
+            notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
@@ -307,6 +308,22 @@ impl Document {
 
     // Keep the displayed Fit checkpoints intact. Only the immutable sensor
     // prefix is shared with the short-lived analysis cache.
+    pub(super) fn structure_preview(&mut self, state: &SemanticState) -> Result<Arc<ImageF32>, String> {
+        let mut input = self.baseline.clone();
+        input.set_lens_options(state.lens_options);
+        input.set_lens_profile(state.lens_profile);
+        input.set_geometry(Default::default());
+        let fit = std::mem::take(&mut self.stock_cache);
+        self.stock_cache.prepare_detail(&fit, None);
+        let result = (|| {
+            self.apply_edit(&input)?;
+            let history = Self::render_history(&self.source, &self.history, &input, false)?.into_owned();
+            self.render_cached_stock_shared(&history, Some((1440, 1440)))
+        })();
+        self.stock_cache = fit;
+        result
+    }
+
     pub(super) fn light_auto(&mut self, request: &LightAutoReq) -> Result<LightAuto, String> {
         let base = self.auto_base(&request.state);
         // One answer per open document. Do not retain raster masks or reuse

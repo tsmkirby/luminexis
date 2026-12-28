@@ -225,6 +225,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Straighten and perspective** in the Crop tool: turn the photo with Angle, or draw a line along something that should be level or
   upright. Vertical, Horizontal and Shear correct perspective, and Keep inside photo leaves no empty corners. Masks stay on their subject
   when you crop, turn or straighten afterwards.
+- **Auto level and Auto perspective:** Auto level finds the straight lines in the photo and levels it. Auto (under Perspective) also makes
+  buildings upright. If there are no clear lines the photo stays as it is. Or draw the lines yourself: two or more uprights, two or more level
+  lines, or two of each, and drag their ends until it fits. The lines are saved with the photo.
 - **AI denoise** in the same panel, for Bayer and X-Trans RAWs: pick AI, then Fast, Balanced or Best. The first use of each needs a small download,
   after a licence question. Your photos stay on your computer. It runs in the background, so you can keep editing, and the result is kept for the
   next time you open the photo (up to 10 GB, changeable in Settings). Luminance starts stronger at high ISO.
@@ -275,5 +278,5 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 
 ## Licence
 
-GPL-3.0-or-later. See [`LICENSE`](LICENSE). LUMINEXIS builds on the work of the
+GPL-3.0-or-later. See [`LICENSE`](LICENSE). The straight-line detector (`ports/lx-op-ashift/src/lsd.rs`) is AGPL-3.0-or-later, as in darktable. LUMINEXIS builds on the work of the
 [darktable](https://www.darktable.org/) project, with thanks.

@@ -148,9 +148,8 @@ fn inside(source: &RawSource, edit: Edit, warp: lx_pipe::raw_prefix::Warp) -> [f
         reflect([l, r], [t, b])
     };
     let mut bounds = [x[0], x[1], y[0], y[1]];
-    let [left, top, right, bottom] = source.input.crop;
-    let original =
-        (source.input.width - left - right) as f32 / (source.input.height - top - bottom) as f32;
+    let [w, h] = lx_pipe::raw_prefix::warp_extent(source);
+    let original = w as f32 / h as f32;
     let aspect = edit
         .aspect
         .ratio(if swap { 1. / original } else { original })
