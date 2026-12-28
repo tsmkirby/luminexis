@@ -55,13 +55,28 @@ impl SemanticState {
     }
 
     pub fn live_grade(&self) -> lx_grade::GradeV1 {
-        match self.live {
+        let mut grade = match self.live {
             Some(LiveGrade::V1(params)) => params,
             None => lx_grade::GradeV1::default(),
+        };
+        grade.curve = self.tone_curve;
+        grade
+    }
+
+    pub fn tone_curve(&self) -> &lx_grade::curve::Curves {
+        &self.tone_curve
+    }
+
+    pub fn set_tone_curve(&mut self, curve: lx_grade::curve::Curves) {
+        if self.tone_curve != curve {
+            self.tone_curve = curve;
+            self.version += 1;
         }
     }
 
-    pub fn set_live_grade(&mut self, params: lx_grade::GradeV1) {
+    pub fn set_live_grade(&mut self, mut params: lx_grade::GradeV1) {
+        // The two controls travel together only during rendering.
+        params.curve = Default::default();
         let value = (params != lx_grade::GradeV1::default()).then_some(LiveGrade::V1(params));
         if self.live != value {
             self.live = value;

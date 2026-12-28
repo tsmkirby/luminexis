@@ -78,6 +78,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
   that changes it. A missing entry shows an old picture. [P8-21]
   There are several stores: `MappedKey` and `mask_base` in the app as well as the pipeline's own. Changing a profile went unseen in Fit
   because one of them was forgotten. Test through the panel, and compare pixels, not only the saved edit. [P8-10e]
+- **Keep the sharpened 100 % picture in front of a point-by-point stage** and apply that stage only to the published area.
+  A Tone Curve drag on the CPU went from 57 to 7 ms without a new buffer. [P8-81a]
 - **A small analysis render must not push the visible picture out of its cache.** Give it a short-lived cache that shares only the sensor
   data. On a 45 MP photo the return to Fit took 182 ms without that and 17 ms with it. [P8-80]
 - **Store a checkpoint only where a later edit restarts,** and not where storing costs as much as computing again. The Lab

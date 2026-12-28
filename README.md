@@ -222,7 +222,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- the Develop panels still missing: Tone Curve (its engine is done), a white balance eyedropper, Noise and
+- the Develop panels still missing: Tone Curve (its engine is done and runs on the graphics card), a white balance eyedropper, Noise and
   Colour Calibration;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;

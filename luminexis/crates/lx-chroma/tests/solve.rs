@@ -17,6 +17,7 @@ type Pixel = [f32; 4];
 
 fn native(grade: Grade) -> GradeV1 {
     GradeV1 {
+        curve: Default::default(),
         crossovers: Crossovers::from_controls(grade.blending as f32, grade.balance as f32),
         handles: grade.offsets.map(|[x, y]| Handle {
             hue: y.atan2(x).to_degrees().rem_euclid(360.) as f32,

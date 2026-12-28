@@ -18,6 +18,8 @@ pub(super) struct Document {
     detail_cache: raw_prefix::StockCache,
     detail_recycler: recycle::Recycler,
     detail_sharp: Vec<f32>,
+    // A valid key means detail_sharp still holds the input to the user curve.
+    detail_curve_input: Option<([u32; 4], profiles::Chosen, SemanticState)>,
     detail_input: Vec<f32>,
     detail_masks: crate::masks::WindowCoverage,
     fit_masks: Option<((u32, u32), crate::masks::CoverageCache)>,
@@ -46,7 +48,7 @@ impl Document {
         Ok(Self {
             source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
-            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_input: Vec::new(),
+            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
@@ -80,6 +82,7 @@ impl Document {
     }
 
     pub(super) fn release_spare_frames(&mut self) {
+        self.detail_curve_input = None;
         self.detail_sharp = Vec::new();
         self.detail_input = Vec::new();
         self.detail_masks = Default::default();
@@ -290,6 +293,33 @@ impl Document {
         if base.mask_layers.is_empty() && request.is_current() && let Ok(answer) = result {
             self.auto_result = Some((base, answer));
         }
+        result
+    }
+
+    /// Panel backdrop from a small, independent CPU checkpoint. Exclude
+    /// post-grade overlays and never replace the visible Fit cache.
+    pub(crate) fn tone_curve_histogram(
+        &mut self, state: &SemanticState, bounds: FitBounds,
+    ) -> Result<[[u32; 256]; 3], String> {
+        let mut input = state.clone().with_sharpening_preview(None);
+        input.set_tone_curve(Default::default());
+        input.set_live_grade(Default::default());
+        let fit = std::mem::take(&mut self.stock_cache);
+        self.stock_cache.prepare_detail(&fit, None);
+        let result = (|| {
+            self.apply_edit(&input)?;
+            let masked = self.uses_mask_history(&input)?;
+            let history = Self::render_history(&self.source, &self.history, &input, masked)?.into_owned();
+            let stock = self.render_cached_stock_shared(&history, Some(bounds))?;
+            let edit = sharpen::Edit::new(&input);
+            Ok(if edit.active() {
+                let image = edit.develop(&stock, self.scale(&stock), Default::default());
+                lx_grade::curve::histogram(&image.data)
+            } else {
+                lx_grade::curve::histogram(&stock.data)
+            })
+        })();
+        self.stock_cache = fit;
         result
     }
 
@@ -778,48 +808,67 @@ impl Document {
                 .map_err(|e| log_cpu_fallback("Masked detail", &e)).ok()
         });
         let mut image = if let Some(image) = readback { image } else {
-            self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity && !cpu_haze).then_some(window));
-            self.detail_cache.set_haze_window(cpu_haze.then_some(window));
-            self.detail_cache.set_clarity_window(cpu_clarity.then_some(window));
+            // A point operation can run after cropping away the halo. Keep the
+            // sharpened input in the existing reusable plane during a curve drag.
             let edit = sharpen::Edit::new(state);
             let grade = edit.grade(state);
-            let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
-                gpu.pipe.reset_native_history_controls();
-                self.detail_presence.render_texture_window(
-                    &mut gpu.pipe, &self.source, &self.history, &history, window,
-                    |lab| if !edit.active() { Self::grade_lab(lab, &grade) },
-                ).map(|(image, _)| Arc::new(image))
-            } else if !edit.active() && !grade.is_identity() {
-                raw_prefix::render_window_adjusted(&mut self.detail_cache, &self.source, &history,
-                    |lab| Self::grade_lab(lab, &grade))
-            } else {
-                raw_prefix::render_stock_cached_shared(&mut self.detail_cache, &self.source, &history, None)
-            };
-            self.detail_cache.finish_detail();
-            let stock = result?;
-            // Global Clarity needs the full pyramid. Capture sharpening and
-            // publication need only the aligned window with its support.
-            let stock = if cpu_clarity && [stock.w, stock.h] != [window[2], window[3]] {
-                if [stock.w, stock.h] != [fw, fh] || stock.channels != 4 {
-                    return Err("unexpected global Clarity extent".into());
-                }
-                let [left, top, width, height] = window;
-                let stride = width as usize * 4;
-                let mut data = std::mem::take(&mut self.detail_input);
-                data.resize(stride * height as usize, 0.);
-                lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
-                    for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
-                        let at = ((top as usize + first + dy) * fw as usize + left as usize) * 4;
-                        row.copy_from_slice(&stock.data[at..at + stride]);
-                    }
+            let key = (edit.active() && !grade.curve.is_identity() && state.mask_layers.is_empty()
+                && !lx_semantic::presence::active(state)).then(|| {
+                let mut input = state.clone();
+                input.set_tone_curve(Default::default());
+                (window, profiles::Chosen::new(state), input)
+            });
+            let hit = self.detail_curve_input.take().zip(key.as_ref()).is_some_and(
+                |((rect, chosen, old), (next, profiles, new))| {
+                    rect == *next && chosen == *profiles && crate::controller::same_edit(&old, new)
+                        && old.sharpening_preview() == new.sharpening_preview()
                 });
-                Arc::new(ImageF32 { w: width, h: height, channels: 4, data })
-            } else { stock };
-            let image = if edit.active() {
-                let result = edit.develop_into(&stock, 1.0, grade, std::mem::take(&mut self.detail_sharp));
-                if cpu_clarity && let Ok(input) = Arc::try_unwrap(stock) { self.detail_input = input.data; }
-                Arc::new(result)
-            } else { stock };
+            let image = if hit {
+                Arc::new(ImageF32 { w: window[2], h: window[3], channels: 4,
+                    data: std::mem::take(&mut self.detail_sharp) })
+            } else {
+                let upstream_grade = if key.is_some() { Default::default() } else { grade };
+                self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity && !cpu_haze).then_some(window));
+                self.detail_cache.set_haze_window(cpu_haze.then_some(window));
+                self.detail_cache.set_clarity_window(cpu_clarity.then_some(window));
+                let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
+                    gpu.pipe.reset_native_history_controls();
+                    self.detail_presence.render_texture_window(
+                        &mut gpu.pipe, &self.source, &self.history, &history, window,
+                        |lab| if !edit.active() { Self::grade_lab(lab, &grade) },
+                    ).map(|(image, _)| Arc::new(image))
+                } else if !edit.active() && !grade.is_identity() {
+                    raw_prefix::render_window_adjusted(&mut self.detail_cache, &self.source, &history,
+                        |lab| Self::grade_lab(lab, &grade))
+                } else {
+                    raw_prefix::render_stock_cached_shared(&mut self.detail_cache, &self.source, &history, None)
+                };
+                self.detail_cache.finish_detail();
+                let stock = result?;
+                // Global Clarity needs the full pyramid. Capture sharpening and
+                // publication need only the aligned window with its support.
+                let stock = if cpu_clarity && [stock.w, stock.h] != [window[2], window[3]] {
+                    if [stock.w, stock.h] != [fw, fh] || stock.channels != 4 {
+                        return Err("unexpected global Clarity extent".into());
+                    }
+                    let [left, top, width, height] = window;
+                    let stride = width as usize * 4;
+                    let mut data = std::mem::take(&mut self.detail_input);
+                    data.resize(stride * height as usize, 0.);
+                    lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
+                        for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                            let at = ((top as usize + first + dy) * fw as usize + left as usize) * 4;
+                            row.copy_from_slice(&stock.data[at..at + stride]);
+                        }
+                    });
+                    Arc::new(ImageF32 { w: width, h: height, channels: 4, data })
+                } else { stock };
+                if edit.active() {
+                    let result = edit.develop_into(&stock, 1.0, upstream_grade, std::mem::take(&mut self.detail_sharp));
+                    if cpu_clarity && let Ok(input) = Arc::try_unwrap(stock) { self.detail_input = input.data; }
+                    Arc::new(result)
+                } else { stock }
+            };
             if [image.w, image.h] != [window[2], window[3]] || image.channels != 4 {
                 return Ok((self.develop_full(gpu, state)?, None, None));
             }
@@ -833,7 +882,11 @@ impl Document {
                     row.copy_from_slice(&image.data[offset..offset + stride]);
                 }
             });
+            if key.is_some() {
+                lx_grade::process_in_place(&mut data, &grade);
+            }
             if let Ok(image) = Arc::try_unwrap(image) {
+                self.detail_curve_input = key;
                 self.detail_sharp = image.data;
             }
             ImageF32 { w, h, channels: 4, data }
@@ -1678,6 +1731,10 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
     };
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
 }
+
+#[cfg(test)]
+#[path = "tone_curve_tests.rs"]
+mod tone_curve_tests;
 
 #[cfg(test)]
 mod zoom_tests {

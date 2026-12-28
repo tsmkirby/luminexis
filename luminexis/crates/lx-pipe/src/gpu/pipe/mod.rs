@@ -59,14 +59,25 @@ use lx_op_sigmoid::{rendering_matrices, Data as SigmoidData, Params as SigmoidPa
 
 fn grade_param_buffer(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Buffer {
     let knots = lx_chroma::wheel::wheel_knot_bases();
-    let buffer = param_buffer(device, "grade-params", 72 + std::mem::size_of_val(&knots) as u64);
+    let bytes = 72 + std::mem::size_of_val(&knots) + 4 * lx_grade::curve::MAX_WORDS;
+    let buffer = param_buffer(device, "grade-params", bytes as u64);
     queue.write_buffer(&buffer, 72, bytemuck::cast_slice(&knots));
     buffer
 }
 
+fn upload_curve(queue: &wgpu::Queue, buffer: &wgpu::Buffer, grade: &lx_grade::GradeV1) {
+    if !grade.curve.is_identity() {
+        let tables = grade.curve.bake();
+        queue.write_buffer(buffer, 72 + 1440 * 4, bytemuck::cast_slice(&tables.data));
+    }
+}
+
 fn grade_params(grade: &lx_grade::GradeV1, width: u32, height: u32, stride: u32) -> [u32; 18] {
     let mut packed = [0; 18];
-    packed[..4].copy_from_slice(&[width, height, stride, u32::from(grade.is_identity())]);
+    // Bit zero bypasses the wheels. Upper bits select the user curve mode.
+    let mode = if grade.curve.is_identity() { 0 } else { 1 + grade.curve.handling as u32 };
+    let flags = u32::from(grade.wheels_neutral()) | (mode << 1);
+    packed[..4].copy_from_slice(&[width, height, stride, flags]);
     packed[4..7].copy_from_slice(&grade.crossovers.values().map(f32::to_bits));
     for (index, value) in lx_grade::commit(grade).into_iter().flatten().enumerate() {
         packed[7 + index] = value.to_bits();
@@ -667,6 +678,9 @@ impl GpuPipe {
     /// The mapper output is transient, so changing grade replays the last mapper.
     pub fn set_grade(&mut self, grade: lx_grade::GradeV1) {
         if self.grade != grade {
+            if self.grade.curve != grade.curve {
+                upload_curve(&self.core.queue, &self.grade_buf, &grade);
+            }
             self.grade = grade;
             self.plan.touch(Stage::Agx);
         }
@@ -930,7 +944,9 @@ impl GpuPipe {
                     let tile_times = if self.timestamps.is_some() {
                         self.read_timestamps(&[Stage::Grade], 2, submission)?
                     } else {
-                        self.core.try_wait(Some(submission))?;
+                        if !self.grade.wheels_neutral() {
+                            self.core.try_wait(Some(submission))?;
+                        }
                         Vec::new()
                     };
                     let waited = tile_started.elapsed();

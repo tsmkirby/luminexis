@@ -215,3 +215,11 @@ the same place.
 
 The LCP reader and lens mapping adapt [RawTherapee 5.13 rtengine/lcp.cc](https://github.com/RawTherapee/RawTherapee/blob/5.13/rtengine/lcp.cc),
 Copyright (c) 2012 Oliver Duis, GPL-3.0-or-later. No Adobe profiles are distributed.
+
+## GreyCard tone curves
+
+The parametric regions, split and point helpers, Fritsch-Carlson spline and
+Oklab colour adjustments in `lx-grade/src/curve.rs` adapt GreyCard's
+`greycard-edit/src/curve.rs` by the GreyCard contributors (GPL-3.0-or-later).
+LUMINEXIS changes the channel order, encoding, table resolution and end
+behaviour and adds colour handling, fixed-capacity anchors and GPU processing.

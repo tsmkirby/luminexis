@@ -5,6 +5,7 @@ struct Params {
     pivots: array<f32,3>, offsets: array<f32,9>,
     row_start: u32, row_count: u32,
     knots: array<f32,1440>,
+    curve: array<f32>,
 }
 @group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
@@ -115,8 +116,58 @@ fn wheel_to_oklab(angle: f32) -> f32 {
     return padd(padd(knot_base(lo), pmul(t, psub(knot_base(hi), knot_base(lo)))),
         padd(knot_ramp(lo), pmul(t, psub(knot_ramp(hi), knot_ramp(lo)))));
 }
-fn grade_pixel(px: vec4<f32>) -> vec4<f32> {
-    if p.identity!=0u { return px; }
+// Offsets and encoded tables from lx_grade::curve::Curves::bake.
+fn curve_lookup(base: u32, x: f32) -> f32 {
+    let u = clamp(x, 0.0, 1.0) * 8192.0;
+    let i = min(u32(u), 8191u);
+    let a = p.curve[base+i];
+    return a + (p.curve[base+i+1u]-a)*(u-f32(i));
+}
+fn curve_value(c: u32, x: f32) -> f32 {
+    let k = u32(p.curve[c]);
+    if k == 0u { return x; }
+    let white = p.curve[k+8192u];
+    let slope = white*(white-p.curve[k+8191u])*8192.0;
+    let over = max(x-1.0,0.0)*slope;
+    // Mirrored below zero, except with a lifted black (see lx_grade::curve).
+    if p.curve[k]==0.0 {
+        let v = curve_lookup(k, sqrt(abs(x)));
+        return select(v*v,-v*v,x<=0.0) + over;
+    }
+    let v = curve_lookup(k, sqrt(max(x,0.0)));
+    return v*v + min(x,0.0) + over;
+}
+fn curve_pixel(rgb: vec3<f32>, mode: u32) -> vec3<f32> {
+    var v = rgb;
+    if p.curve[0]!=0.0 {
+        let hi = max(rgb.r,max(rgb.g,rgb.b));
+        if mode==1u {
+            let lo = min(rgb.r,min(rgb.g,rgb.b));
+            let y = curve_value(0u,lo);
+            let scale = (curve_value(0u,hi)-y)/select(hi-lo,1.0,hi<=lo);
+            v = y + (rgb-lo)*scale;
+        } else if mode==2u {
+            v = vec3<f32>(curve_value(0u,rgb.r),curve_value(0u,rgb.g),curve_value(0u,rgb.b));
+        } else {
+            let b = p.curve[u32(p.curve[0])];
+            let gain = select((curve_value(0u,hi)-b*b)/max(hi,1e-12),1.0,hi<=0.0);
+            v = b*b + rgb*gain;
+        }
+    }
+    v = vec3<f32>(curve_value(1u,v.r),curve_value(2u,v.g),curve_value(3u,v.b));
+    if p.curve[4]!=0.0 || p.curve[5]!=0.0 {
+        let lms = to_lms(v);
+        var lab = to_lab(vec3<f32>(cube_root(lms.x),cube_root(lms.y),cube_root(lms.z)));
+        if p.curve[4]!=0.0 { lab.y += curve_lookup(u32(p.curve[4]),lab.x); }
+        if p.curve[5]!=0.0 { lab.z += curve_lookup(u32(p.curve[5]),lab.x); }
+        v = to_rec(lab_lms(lab));
+    }
+    return v;
+}
+fn grade_pixel(input: vec4<f32>) -> vec4<f32> {
+    var px = input;
+    if p.identity>=2u { px = vec4<f32>(curve_pixel(input.rgb,p.identity>>1u),input.a); }
+    if (p.identity & 1u)!=0u { return px; }
     let lms=to_lms(px.rgb);
     var lab=to_lab(vec3<f32>(cube_root(lms.x),cube_root(lms.y),cube_root(lms.z)));
     let l=lab.x;

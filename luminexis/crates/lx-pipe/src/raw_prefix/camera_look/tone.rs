@@ -238,15 +238,8 @@ macro_rules! kernel {
             let y = value(t, lo);
             let z = value(t, hi);
             let span = hi - lo;
-            let scale = (z - y) / pick(le(span, f(0.)), f(1.), span);
-            matrix(
-                &t.output,
-                [
-                    y + (r - lo) * scale,
-                    y + (g - lo) * scale,
-                    y + (b - lo) * scale,
-                ],
-            )
+            let den = pick(le(span, f(0.)), f(1.), span);
+            matrix(&t.output, lx_grade::natural_rgb!(r, g, b, lo, y, z, den))
         }
     };
 }

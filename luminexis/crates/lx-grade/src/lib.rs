@@ -1,6 +1,7 @@
 //! Native display-referred OKLab grading v1.
 pub use lx_par::threads as kernel_threads;
 mod profile;
+pub mod curve;
 use profile::smoothstep;
 pub use profile::{Crossovers, GradeV1, Handle};
 pub const MODULE_VERSION: u32 = 1;
@@ -121,6 +122,29 @@ fn grade_pixel(px: [f32; 4], grade: &GradeV1, offsets: &[[f32; 3]; 3]) -> [f32; 
     [r, g, b, px[3]]
 }
 
+/// Finish an owned sharpened picture without allocating another full plane.
+pub fn process_in_place(image: &mut [f32], grade: &GradeV1) {
+    if grade.is_identity() { return; }
+    let curve = (!grade.curve.is_identity()).then(|| grade.curve.bake());
+    let offsets = commit(grade);
+    lx_par::par_bands_mut(image, 4, 1024, |_, band| {
+        if let Some(t) = &curve {
+            let mut scratch = [0.; 4096];
+            for strip in band.chunks_mut(4096) {
+                let input = &mut scratch[..strip.len()];
+                input.copy_from_slice(strip);
+                t.strip(input, strip);
+            }
+        }
+        if !grade.wheels_neutral() {
+            for dst in band.chunks_exact_mut(4) {
+                let px = grade_pixel((&*dst).try_into().unwrap(), grade, &offsets);
+                dst.copy_from_slice(&px);
+            }
+        }
+    });
+}
+
 pub fn process(input: &[f32], output: &mut [f32], grade: &GradeV1) {
     assert_eq!(input.len(), output.len());
     assert_eq!(input.len() % 4, 0);
@@ -129,7 +153,18 @@ pub fn process(input: &[f32], output: &mut [f32], grade: &GradeV1) {
         return;
     }
     let offsets = commit(grade);
+    let curve = (!grade.curve.is_identity()).then(|| grade.curve.bake());
     lx_par::par_bands_mut(output, 4, 1024, |start, band| {
+        if let Some(t) = &curve {
+            t.strip(&input[start * 4..start * 4 + band.len()], band);
+            if !grade.wheels_neutral() {
+                for dst in band.chunks_exact_mut(4) {
+                    let px = grade_pixel((&*dst).try_into().unwrap(), grade, &offsets);
+                    dst.copy_from_slice(&px);
+                }
+            }
+            return;
+        }
         for (px, dst) in input[start * 4..start * 4 + band.len()]
             .chunks_exact(4)
             .zip(band.chunks_exact_mut(4))
@@ -281,6 +316,7 @@ pub fn process_colorout_lab(input: &[f32], output: &mut [f32], grade: &GradeV1) 
     ]
     .map(|row| row.map(f32::from_bits));
     let offsets = commit(grade);
+    let curve = (!grade.curve.is_identity()).then(|| grade.curve.bake());
     lx_par::par_bands_mut(output, 4, 1024, |start, band| {
         for (lab, dst) in input[start * 4..start * 4 + band.len()]
             .chunks_exact(4)
@@ -299,7 +335,8 @@ pub fn process_colorout_lab(input: &[f32], output: &mut [f32], grade: &GradeV1) 
             });
             let [r, g, b] = transform(to_rgb, xyz);
             let before = [r, g, b, lab[3]];
-            let after = grade_pixel(before, grade, &offsets);
+            let curved = curve.as_ref().map_or(before, |t| t.pixel(before));
+            let after = if grade.wheels_neutral() { curved } else { grade_pixel(curved, grade, &offsets) };
             if before.map(f32::to_bits) == after.map(f32::to_bits) {
                 dst.copy_from_slice(lab);
                 continue;

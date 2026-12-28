@@ -119,3 +119,30 @@ fn grade_fixture_gpu_gate() {
         assert!(maximum <= 1e-5, "max abs: {maximum:e}");
     }
 }
+
+#[test]
+fn tone_curve_gpu() {
+    use lx_grade::curve::Handling;
+    let Ok(mut pipe) = lx_pipe::gpu::GpuPipe::new() else {
+        eprintln!("no GPU adapter");
+        return;
+    };
+    let input: Vec<_> = (0..127*97).flat_map(|i| {
+        let x = i as f32 / 12000.;
+        [x, (x * 71.).fract(), 1.05 - x, 0.75]
+    }).collect();
+    for handling in [Handling::Natural, Handling::PerChannel, Handling::LuminanceOnly] {
+        let mut grade = GradeV1::default();
+        grade.curve.handling = handling;
+        grade.curve.parametric.highlights = -60.;
+        for i in 0..6 {
+            grade.curve.points[i].add([0.5, 0.6]).unwrap();
+        }
+        let mut cpu = vec![0.; input.len()];
+        lx_grade::process(&input, &mut cpu, &grade);
+        let gpu = pipe.eval_grade(&input, 127, 97, &grade).unwrap();
+        let max = cpu.iter().zip(gpu).map(|(a,b)| (a-b).abs()).fold(0f32, f32::max);
+        eprintln!("{handling:?} max {max:e}");
+        assert!(max <= 1e-5);
+    }
+}

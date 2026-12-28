@@ -58,9 +58,7 @@ impl Edit {
     ) -> ImageF32 {
         let mut sharpened = self.controls.render_rec2020_into(image, scale, self.output, spare);
         if !grade.is_identity() {
-            let mut graded = vec![0.0; sharpened.data.len()];
-            lx_grade::process(&sharpened.data, &mut graded, &grade);
-            sharpened.data = graded;
+            lx_grade::process_in_place(&mut sharpened.data, &grade);
         }
         sharpened
     }

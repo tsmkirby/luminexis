@@ -21,10 +21,11 @@ pub enum Group {
     Rendering,
     Masks,
     CropGeometry,
+    ToneCurve,
 }
 
 impl Group {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Light,
         Self::TonePresence,
         Self::Colour,
@@ -34,6 +35,7 @@ impl Group {
         Self::Rendering,
         Self::Masks,
         Self::CropGeometry,
+        Self::ToneCurve,
     ];
 
     pub const fn bit(self) -> u16 {
@@ -42,6 +44,7 @@ impl Group {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::ToneCurve => "Tone Curve",
             Self::Light => "Light",
             Self::TonePresence => "Tone / Presence",
             Self::Colour => "Colour",
@@ -98,6 +101,11 @@ impl SemanticState {
                 continue;
             }
             match d.kind {
+                SettingKind::ToneCurve => {
+                    if before.is_none_or(|old| old.tone_curve != source.tone_curve) {
+                        self.set_tone_curve(source.tone_curve);
+                    }
+                }
                 SettingKind::Look => {
                     if before.is_none_or(|old| old.look!=source.look) { self.look=source.look; }
                 }
@@ -495,6 +503,7 @@ fn stored_edit_round_trips_a_camera_preset() {
 fn transfer_fixture_source() -> SemanticState {
     use mixer::{Band, MixerChannel, MixerId};
     let mut s = SemanticState::default();
+    s.tone_curve.parametric.lights = 42.;
     s.set_look(Some(LookEdit{hash:[2;32],cube:true,amount:Some(141.),base:Some([3;32])}));
     s.set_lens_profile(Some([8;32]));
     s.set_camera_profile(Some([7;32]));
@@ -599,6 +608,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::ToneCurve => format!("{:?}", s.tone_curve),
         SettingKind::Look => format!("{:?}",s.look),
         SettingKind::LensProfile => format!("{:?}", s.lens_profile),
         SettingKind::CameraProfile => format!("{:?}", s.camera_profile),

@@ -647,6 +647,11 @@ impl AnalysisGpu {
         );
         let mut params = Vec::from(grade_params(grade, w, h, source.stride));
         params.extend(self.knots.map(f32::to_bits));
+        if grade.curve.is_identity() {
+            params.push(0);
+        } else {
+            params.extend(grade.curve.bake().data.into_iter().map(f32::to_bits));
+        }
         let params = data_buffer(&self.core, "analysis grade parameters", &params);
         let group = bind_n(
             &self.core.device,

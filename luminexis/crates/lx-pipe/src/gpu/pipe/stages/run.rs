@@ -807,6 +807,7 @@ impl GpuPipe {
             "live_grade", &super::rw(&[0, 1, 2], &[1]), true,
         );
         let params = super::super::grade_param_buffer(&self.core.device, &self.core.queue);
+        super::super::upload_curve(&self.core.queue, &params, grade);
         let mut output = Vec::with_capacity(rgba.len());
         let mut gpu_total = self.timestamps.as_ref().map(|_| Duration::ZERO);
         let mut longest_wait = Duration::ZERO;

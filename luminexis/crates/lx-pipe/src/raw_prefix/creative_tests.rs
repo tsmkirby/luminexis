@@ -296,3 +296,60 @@ fn creative_table_runs_in_the_camera_stage() {
         }
     }
 }
+
+#[test]
+fn user_tone_curve_profiles() {
+    let mut pipe = GpuPipe::new().unwrap();
+    let mut display = NativeGpuDisplay::default();
+    display.grade.curve.parametric.lights = 40.;
+    display.grade.curve.points[1].add([0.4, 0.47]).unwrap();
+    for xt in [false, true] {
+        let mut source = sensor(xt, 384, 288);
+        source.metadata.focal_length = 50.;
+        source.metadata.orientation = lx_op_flip::exif_to_flip_bits(6);
+        let mut h = profiled(&source);
+        creative(&mut h);
+        attach_lcp(&mut h);
+        h.add_module("crop").unwrap();
+        h.set_enabled("crop", true).unwrap();
+        h.set_param("crop", "cx", 0.1).unwrap();
+        h.set_param("crop", "cw", 0.9).unwrap();
+        let mut session = NativeGpuSession::new(&mut pipe, &source);
+        for op in ["sigmoid", "filmicrgb", "agx", "basecurve", "profile"] {
+            let mut edit = h.clone();
+            if op == "profile" {
+                edit.camera_profile_curve = true;
+            } else if op != "sigmoid" {
+                edit.set_enabled("sigmoid", false).unwrap();
+                edit.add_module(op).unwrap();
+                edit.set_enabled(op, true).unwrap();
+            }
+            let fit = Some([145, 193]);
+            let mut cpu = render_stock(&source, &edit, fit).unwrap();
+            lx_grade::process_in_place(&mut cpu.data, &display.grade);
+            let before = session.render_shared_display(&edit, fit, Default::default()).unwrap();
+            let after = session.render_shared_display(&edit, fit, display).unwrap();
+            changed(&before, &after);
+            eprintln!("xt={xt} mapper={op}");
+            compare(&cpu.data, &after.data);
+            same(&before, &session.render_shared_display(&edit, fit, Default::default()).unwrap());
+        }
+    }
+}
+
+#[test]
+fn user_tone_curve_bands() {
+    let mut pipe = GpuPipe::new().unwrap();
+    let mut display = NativeGpuDisplay::default();
+    display.grade.curve.parametric.darks = -30.;
+    for xt in [false, true] {
+        let source = sensor(xt, 192, 1824);
+        let mut history = profiled(&source);
+        history.camera_profile_curve = true;
+        let mut cache = NativeGpuSourceCache::default();
+        let full = cache.render_shared_display(&mut pipe, &source, &history, None, display).unwrap();
+        let bands = cache.render_bands(&mut pipe, &source, &history, display,
+            [192, 1824, 0], false, false, true).unwrap();
+        compare(&full.data, &bands.data);
+    }
+}

@@ -28,7 +28,7 @@
   - **the histogram of the current frame behind the curve**;
   - the variation strip for a region slider.
 - **Ownership** (CONTROLS.md):
-  - the curve owns its own native fields: `rgbcurve` and/or `tonecurve`;
+  - the user curve owns its own native fields, independent of imported curves;
   - the Basic Highlights/Shadows/Whites/Blacks stay on `toneequal`;
   - a curve never writes a Basic control's fields.
 - The engine is native Rust/GPU: `rgbcurve` already has a port and a GPU twin. `tonecurve` would need one if it is used.
@@ -67,10 +67,18 @@ stages.
 - **Widget: BUILD.** Our own Slint curve widget, with Lightroom-like parametric / point / R-G-B tabs, plus the hover
   marker, Shift + vertical drag on the photo, the histogram backdrop and the variation strip. GreyCard's widget is
   coupled to its app.
-- **Engine: the rgbcurve port (and GPU twin).** It supplies the preserve-colour norms, luminance-only operation and
-  independent RGB.
-  - The parametric curve is a **versioned LUMINEXIS stage composed into the curve LUT** before rgbcurve's own nodes.
-  - With the parametric curve at neutral, rgbcurve parity with darktable is unchanged.
+- **Engine (P8-81a).** The user curve runs in display-linear Rec.2020 after the tone mapper
+  or the camera profile's own curve, Shadows/Highlights, Local contrast and capture sharpening.
+  It runs directly before Grade, sharing its CPU and GPU pass. Imported darktable edits keep
+  their original scene-referred rgbcurve and its position.
+  - The tone axis is square-root encoded, with black at 0 and white at 1. Use the same encoding
+    for the histogram and tone strip. Parametric precedes RGB master, then individual R, G, B,
+    then R/G and B/Y offsets to Oklab a and b indexed by Oklab L.
+  - Natural maps the extrema and interpolates the middle in linear RGB. Per channel maps
+    all components independently. Luminance only uses rgbcurve's Max norm to scale RGB
+    together. A saturated primary can have low weighted luminance while its peak is already
+    near white. The peak avoids amplifying that channel as if it were a shadow.
+  - The global edit is saved as tone_curve_v1 and transferred separately from grading.
 - **Desaturation near clip: not part of the tone curve** (owner, 2026-12-15).
   - It stays where darktable has it: filmic rgb's saturation, available when the Filmic character is active.
   - A dedicated home elsewhere in LUMINEXIS is to be decided later (open item).

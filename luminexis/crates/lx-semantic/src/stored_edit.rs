@@ -32,6 +32,8 @@ struct StoredEdit<'a> {
     state_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look: Option<LookEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tone_curve_v1: Option<lx_grade::curve::Curves>,
     #[serde(default)]
     lens_options: LensOptions,
     #[serde(default)]
@@ -145,6 +147,7 @@ impl SemanticState {
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
             look: self.look,
+            tone_curve_v1: (self.tone_curve != Default::default()).then_some(self.tone_curve),
             lens_options: self.lens_options,
             lens_name: self.lens_name.clone(),
             lens_profile: self.lens_profile,
@@ -284,6 +287,7 @@ impl SemanticState {
             values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
+            tone_curve: edit.tone_curve_v1.unwrap_or_default(),
             rendering: BTreeMap::new(),
             version: edit.state_version,
             look: edit.look,
@@ -333,6 +337,7 @@ impl SemanticState {
                     luminance: h.luminance,
                 }),
                 crossovers,
+                curve: Default::default(),
             }));
         }
         Ok(state)
@@ -393,4 +398,27 @@ mod tests {
         state.reset_all();
         assert_eq!(state.sharpening(), expected);
     }
+}
+
+#[test]
+fn tone_curve_roundtrip_sync_and_reset() {
+    use crate::{transfer::Group, transfer_selection::TransferSelection};
+    let mut source = SemanticState::default();
+    let mut curve = *source.tone_curve();
+    curve.parametric.shadows = 37.;
+    curve.parametric.set_split(1, 0.42);
+    curve.handling = lx_grade::curve::Handling::LuminanceOnly;
+    curve.points[4].add([0.3, 0.4]).unwrap();
+    source.set_tone_curve(curve);
+    let bytes = source.encode_edit(None).unwrap();
+    let saved = SemanticState::decode_edit(&bytes, None).unwrap();
+    assert_eq!(saved.tone_curve(), &curve);
+    let selection = TransferSelection::from_group_mask(Group::ToneCurve.bit());
+    let mut target = SemanticState::default();
+    target.transfer_from(&saved, selection, None);
+    assert_eq!(target.tone_curve(), &curve);
+    source.reset_all();
+    target.transfer_from(&source, selection, Some(&saved));
+    assert_eq!(target.tone_curve(), &Default::default());
+    assert!(!String::from_utf8(target.encode_edit(None).unwrap()).unwrap().contains("tone_curve_v1"));
 }

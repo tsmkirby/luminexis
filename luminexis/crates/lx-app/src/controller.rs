@@ -146,6 +146,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.auto_wb == b.auto_wb
         && a.same_rendering(b)
         && a.same_mixer(b)
+        && a.tone_curve() == b.tone_curve()
         && a.same_grading(b)
         && a.look == b.look && a.lens_options == b.lens_options
         && a.lens_profile == b.lens_profile

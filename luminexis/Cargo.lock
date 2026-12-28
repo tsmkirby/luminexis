@@ -3191,6 +3191,8 @@ version = "0.1.0"
 dependencies = [
  "lx-chroma",
  "lx-par",
+ "lx-vmath",
+ "serde",
 ]
 
 [[package]]

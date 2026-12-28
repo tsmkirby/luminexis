@@ -6,5 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+lx-vmath = { path = "../../../ports/lx-vmath" }
 lx-chroma = { path = "../lx-chroma" }
 lx-par = { path = "../../../ports/lx-par" }

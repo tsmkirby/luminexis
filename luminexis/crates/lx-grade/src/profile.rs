@@ -96,12 +96,16 @@ impl Crossovers {
 /// The variant identifies the operator and calibration version in edit history.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GradeV1 {
+    pub curve: crate::curve::Curves,
     pub handles: [Handle; 3],
     pub crossovers: Crossovers,
 }
 
 impl GradeV1 {
-    pub fn is_identity(self) -> bool {
+    pub fn is_identity(&self) -> bool {
+        self.curve.is_identity() && self.wheels_neutral()
+    }
+    pub fn wheels_neutral(&self) -> bool {
         self.handles
             .iter()
             .all(|h| h.radius == 0.0 && h.luminance == 0.0)

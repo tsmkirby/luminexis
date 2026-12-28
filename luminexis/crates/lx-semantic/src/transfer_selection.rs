@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 pub enum SettingKind {
     Control(ControlId),
     Look,
+    ToneCurve,
     LensProfile,
     CameraProfile,
     WhiteBalance,
@@ -124,6 +125,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
             kind: SettingKind::LensProfile,
         });
         out.push(SettingDescriptor {group: Group::Colour,label:"Look".into(),kind:SettingKind::Look});
+        out.push(SettingDescriptor { group: Group::ToneCurve, label: "Tone Curve".into(), kind: SettingKind::ToneCurve });
         out
     })
 }
