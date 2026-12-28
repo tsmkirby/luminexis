@@ -95,7 +95,7 @@ fn noise_panel_pixels() {
     ui.set_profile_open(false);
     ui.set_light_open(false);
     h.repaint();
-    assert_eq!(ui.get_panel_ranks().row_data(8), Some(6));
+    assert_eq!(ui.get_panel_ranks().row_data(8), Some(7));
     assert!(!ui.get_noise_open());
     assert!(ui.get_noise_raw());
     eprintln!("profile {}", ui.get_noise_profile());

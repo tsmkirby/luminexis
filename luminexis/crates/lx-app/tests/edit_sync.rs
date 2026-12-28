@@ -198,6 +198,10 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     let mut curve = *state.tone_curve();
     curve.parametric.lights = 35.0;
     state.set_tone_curve(curve);
+    let mut calibration = lx_semantic::Calibration::default();
+    calibration.0[0] = 40;
+    calibration.0[7] = 25;
+    state.set_calibration(calibration);
     state.set_noise(lx_semantic::Noise {
         mode: lx_semantic::NoiseMode::Profiled,
         luminance: 30,

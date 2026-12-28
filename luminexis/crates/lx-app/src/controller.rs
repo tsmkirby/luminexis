@@ -26,6 +26,7 @@ mod auto_wb;
 mod light_auto;
 mod profiles;
 mod curve;
+mod calibration;
 mod noise;
 
 use crate::edit::History;
@@ -150,6 +151,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.auto_wb == b.auto_wb
         && a.same_rendering(b)
         && a.same_mixer(b)
+        && a.calibration() == b.calibration()
         && a.noise() == b.noise()
         && a.tone_curve() == b.tone_curve()
         && a.same_grading(b)
@@ -495,6 +497,7 @@ impl Controller {
         self.wire_import(ui);
         self.wire_profiles(ui);
         self.wire_curve(ui);
+        self.wire_calibration(ui);
         self.wire_noise(ui);
         #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
@@ -1311,6 +1314,7 @@ impl Controller {
             ui.set_preset_current(st.wb_menu.position(&st.wb_preset).map_or(-1, |i| i as i32));
             ui.set_wb_camera(st.camera_white());
             self.show_curve(&ui, *st.tone_curve());
+            Self::show_calibration(&ui, st.calibration());
             Self::show_noise(&ui, st.noise());
             self.request_curve_input(&st);
             ui.set_basic_changed(changed);

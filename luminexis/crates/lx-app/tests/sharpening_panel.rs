@@ -174,8 +174,16 @@ fn edit(path: &Path, saved: &Path) {
     ui.set_colour_open(false);
     ui.set_rendering_open(false);
     h.repaint().unwrap();
+    // The card starts below the window; bring it into view as a user would.
+    h.dispatch_input(WindowEvent::PointerScrolled {
+        position: position(1820.0, 950.0),
+        delta_x: 0.0,
+        delta_y: -220.0,
+    });
+    h.repaint().unwrap();
     let x = ui.get_panel_handle_xs().row_data(4).unwrap() - 165.0;
     let y = ui.get_panel_handle_ys().row_data(4).unwrap();
+    assert!(y < lx_app::headless::H as f32);
     movement(&h, x, y);
     pointer(&h, x, y, true);
     pointer(&h, x, y, false);

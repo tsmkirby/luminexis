@@ -153,6 +153,8 @@ pub struct AiCamera {
 #[derive(Clone, Debug)]
 pub struct History {
     pub ai_camera: Option<AiCamera>,
+    /// Primary adjustments followed by three output rows in percent.
+    pub calibration: Option<[i16; 15]>,
     pub profiled_noise: Option<[u8; 2]>,
     pub lens_flags: [bool;4], // distortion, fringing, vignetting, manual
     pub look: Option<([u8;32], std::sync::Arc<lx_profiles::PreparedLook>, f32)>,
@@ -240,6 +242,7 @@ impl History {
 
         let mut history = Self {
             ai_camera: None,
+            calibration: None,
             profiled_noise: None,
             lens_flags: [true,true,true,false], look: None,
             lens_profile: None,

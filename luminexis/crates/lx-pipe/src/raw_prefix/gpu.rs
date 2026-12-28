@@ -48,6 +48,13 @@ pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
             break;
         }
         if !state.enabled {
+            if op == "channelmixerrgb" && instance.priority == 0 && history.calibration.is_some() {
+                return GpuHistoryEligibility {
+                    eligible: false,
+                    reason: Some("calibration without camera adaptation requires the CPU path".into()),
+                    stages,
+                };
+            }
             continue;
         }
         match gpu_plan_stage(op) {
@@ -179,6 +186,7 @@ pub struct NativeGpuSourceCache {
 
 #[derive(PartialEq)]
 struct FitKey {
+    calibration: Option<[i16; 15]>,
     lens_profile: Option<([u8; 32],[bool;4])>,
     look: Option<([u8;32],u32)>,
     camera_profile: Option<([u8; 32], bool)>,
@@ -203,6 +211,7 @@ impl FitKey {
             bounds: [0, 0],
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
+            calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
             modules,
@@ -705,6 +714,7 @@ impl NativeGpuSourceCache {
         let key = FitKey {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
+            calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
             order: order.clone(),

@@ -178,6 +178,7 @@ struct ColorCheckpoint {
 
 #[derive(PartialEq, Eq)]
 struct CheckpointKey {
+    calibration: Option<[i16; 15]>,
     ai: Option<([u8; 32], [u16; 2])>,
     source_id: u64,
     window: Option<[u32; 4]>,
@@ -251,6 +252,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            calibration: base.calibration,
             ai: base.ai_camera.as_ref().map(|a| (a.pair.key, a.amounts)),
             source_id: source.cache_id,
             window,
@@ -281,6 +283,7 @@ impl PresencePreview {
                     .all(|(id, (a, b))| id.operation == "exposure" || a == b)
             {
                 entry.color = None;
+                entry.key.calibration = key.calibration;
                 entry.key.modules.clone_from(&key.modules);
             }
         }
@@ -1038,6 +1041,18 @@ fn render(
     {
         let state = history.render_effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
+            // Raster photos normally bypass adaptation. Apply only the creative
+            // matrix at the same boundary, without enabling a camera transform.
+            if history.calibration.is_some() && instance.priority == 0
+                && instance.operation == "channelmixerrgb"
+                && let Some(m) = super::camera_look::calibration(history) {
+                if in_lab {
+                    src = Arc::new(lab_to_working(&src));
+                    in_lab = false;
+                }
+                lx_par::par_bands_mut(Arc::make_mut(&mut src).as_mut_slice(), 4, 1024,
+                    |_, band| m.strip(band));
+            }
             continue;
         }
         crate::cancel::check()?;

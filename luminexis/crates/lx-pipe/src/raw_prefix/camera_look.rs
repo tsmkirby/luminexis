@@ -95,6 +95,7 @@ fn dng(p: &CameraProfile, w: f64, neutral: V) -> Option<M> {
 }
 
 pub(crate) struct Look {
+    pub calibration: Option<lx_op_sigmoid::primaries::Matrix>,
     pub hash: [u8; 32],
     pub profile: Option<Arc<CameraProfile>>,
     /// The table of a chosen look follows the one of the profile.
@@ -108,6 +109,25 @@ pub(crate) fn prepare(source: &RawSource, history: &History, id: &Instance) -> O
     if id.priority != 0 {
         return None;
     }
+    let look = prepare_profile(source, history, id);
+    let Some(matrix) = calibration(history) else { return look };
+    // Share the post-adaptation strip and resident dispatch. With no profile
+    // or scene table there is no ProPhoto round trip or input sanitization.
+    let mut look = look.unwrap_or(Look {
+        calibration: None, hash: [0;32], profile: None, extra: None,
+        input: [0.;9], output: [0.;9], weight: 0., gain: 1.,
+    });
+    look.calibration = Some(matrix);
+    Some(look)
+}
+
+pub(super) fn calibration(history: &History) -> Option<lx_op_sigmoid::primaries::Matrix> {
+    let v = history.calibration?;
+    lx_op_sigmoid::primaries::Matrix::new(
+        v[..6].try_into().unwrap(), std::array::from_fn(|i| std::array::from_fn(|j| v[6+i*3+j])))
+}
+
+fn prepare_profile(source: &RawSource, history: &History, id: &Instance) -> Option<Look> {
     let extra = history.scene_look().map(|(digest, look, amount)| (*digest, look.clone(), amount));
     let Some((hash, p)) = history.camera_profile.as_ref() else {
         let extra = extra?;
@@ -162,6 +182,7 @@ type Extra = (Arc<lx_profiles::PreparedLook>, f32);
 fn bare((digest, table, amount): ([u8; 32], Arc<lx_profiles::PreparedLook>, f32), work: M) -> Option<Look> {
     let input = normalize(mul(inv(PRO_TO_XYZ)?, work));
     Some(Look {
+        calibration: None,
         hash: digest,
         profile: None,
         input: input.map(|x| x as f32),
@@ -184,6 +205,7 @@ fn build(hash: [u8; 32], profile: Arc<CameraProfile>, t: M, work: M, w: f64) -> 
         return None;
     }
     Some(Look {
+        calibration: None,
         hash,
         profile: Some(profile),
         extra: None,
@@ -209,6 +231,12 @@ impl Look {
         lx_par::par_bands_mut(pixels, 4, 1024, |_, band| self.strip(band));
     }
     pub(crate) fn strip(&self, pixels: &mut [f32]) {
+        if self.profile.is_some() || self.extra.is_some() {
+            self.profile_strip(pixels);
+        }
+        if let Some(m) = self.calibration { m.strip(pixels); }
+    }
+    fn profile_strip(&self, pixels: &mut [f32]) {
         #[cfg(target_arch = "x86_64")]
         let n = if lx_vmath::available() {
             unsafe { kernel::wide::run(self, pixels) }

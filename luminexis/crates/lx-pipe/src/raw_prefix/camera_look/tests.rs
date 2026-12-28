@@ -46,6 +46,7 @@ pub(crate) fn fixture() -> Look {
         baseline_exposure_offset: 0.25,
     };
     Look {
+        calibration: None,
         hash: [1; 32],
         profile: Some(Arc::new(p)),
         extra: None,

@@ -264,7 +264,7 @@ struct CameraLook {
     layout: wgpu::BindGroupLayout,
     pipeline: super::LazyPipeline,
     params: wgpu::Buffer,
-    values: Option<[f32;40]>,
+    values: Option<[f32;48]>,
     tables: Option<([u8;32], wgpu::Buffer)>,
 }
 
@@ -408,7 +408,7 @@ impl CmTe {
         Self {
             look: CameraLook {
                 layout, pipeline: pipelines[0].clone(),
-                params: param_buffer(device, "camera-look-params", 160),
+                params: param_buffer(device, "camera-look-params", 192),
                 tables: None, values: None,
             },
             cm_layout,
@@ -929,8 +929,13 @@ impl GpuPipe {
         Ok(())
     }
 
-    fn upload_camera_look(&mut self, look: &Look) -> Result<[f32;40], GpuError> {
-        let mut p = [0.;40];
+    fn upload_camera_look(&mut self, look: &Look) -> Result<[f32;48], GpuError> {
+        let mut p = [0.;48];
+        p[38] = if look.profile.is_some() || look.extra.is_some() { 1. } else { 0. };
+        if let Some(matrix) = look.calibration {
+            p[39..48].copy_from_slice(matrix.0.as_flattened());
+            p[38] += 2.;
+        }
         p[3] = look.gain;
         p[4] = look.weight;
         p[5..14].copy_from_slice(&look.input);
@@ -970,7 +975,7 @@ impl GpuPipe {
         Ok(p)
     }
 
-    fn camera_look_group(&self, dst: &wgpu::Buffer, mut p: [f32;40], dims: [u32;3]) -> wgpu::BindGroup {
+    fn camera_look_group(&self, dst: &wgpu::Buffer, mut p: [f32;48], dims: [u32;3]) -> wgpu::BindGroup {
         let look = &self.cmte.look;
         p[..3].copy_from_slice(&dims.map(|v| v as f32));
         self.core.queue.write_buffer(&look.params, 0, bytemuck::cast_slice(&p));
@@ -1952,6 +1957,25 @@ impl GpuPipe {
         self.pool.recycle(src, bytes, IMAGE);
         self.pool.recycle(dst, bytes, IMAGE);
     }
+}
+
+#[test]
+fn calibration_gpu_preserves_neutrals() {
+    let mut pipe = GpuPipe::new().unwrap();
+    let mut look = crate::raw_prefix::camera_look::tests::fixture();
+    look.profile = None;
+    look.calibration = lx_op_sigmoid::primaries::Matrix::new(
+        [-100,100,100,-100,-100,100], [[70,40,-10],[0,100,0],[-20,15,105]]);
+    let input: Vec<f32> = (0..1031).flat_map(|i| {
+        let v = i as f32 / 247.;
+        [v,v,v,0.75]
+    }).collect();
+    let (src,dst,bytes,stride) = pipe.scratch_pair(&input,1031,1).unwrap();
+    let params = pipe.upload_camera_look(&look).unwrap();
+    let group = pipe.camera_look_group(&src,params,[1031,1,stride]);
+    super::dispatch(&pipe.core,&pipe.cmte.look.pipeline,&group,1031,1);
+    let actual = pipe.take_scratch(dst,src,bytes,1031,1,stride).unwrap();
+    assert_eq!(input,actual);
 }
 
 #[test]

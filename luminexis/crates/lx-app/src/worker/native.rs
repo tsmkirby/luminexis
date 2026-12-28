@@ -1778,6 +1778,9 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
+#[path = "calibration_tests.rs"]
+mod calibration_tests;
+#[cfg(test)]
 #[path = "noise_tests.rs"]
 mod noise_tests;
 #[cfg(test)]

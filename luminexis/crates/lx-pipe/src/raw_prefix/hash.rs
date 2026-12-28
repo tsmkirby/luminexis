@@ -57,6 +57,10 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         && instance.operation == "channelmixerrgb" && instance.priority == 0 {
         hash = mix_bytes(hash, digest);
     }
+    if instance.operation == "channelmixerrgb" && instance.priority == 0
+        && let Some(values) = history.calibration {
+        for value in values { hash = mix_bytes(hash, &value.to_le_bytes()); }
+    }
     if instance.operation == "sigmoid" && history.uses_profile_curve() {
         hash = mix_bytes(hash, b"profile-curve");
     }

@@ -57,10 +57,17 @@ fn cs(@builtin(global_invocation_id) gid:vec3<u32>){
     if gid.x>=u32(p[0]) || gid.y>=u32(p[1]) {return;}
     let i=gid.y*u32(p[2])+gid.x;
     let px=pixels[i];
-    var rgb=transform(5,clean(px.rgb));
-    if p[23]>0. {rgb=table(rgb,23,0,p[31]>0.);}
-    rgb*=p[3];
-    if p[27]>0. {rgb=table(rgb,27,u32(p[23]*p[24]*p[25]*3.*(1.+p[31])),false);}
-    if p[32]>0. {rgb=blend(rgb,table(rgb,32,u32(p[37]),false),p[36]);}
-    pixels[i]=vec4(clean(transform(14,rgb)),px.a);
+    var result=px.rgb;
+    if (u32(p[38]) & 1u) != 0u {
+        var rgb=transform(5,clean(px.rgb));
+        if p[23]>0. {rgb=table(rgb,23,0,p[31]>0.);}
+        rgb*=p[3];
+        if p[27]>0. {rgb=table(rgb,27,u32(p[23]*p[24]*p[25]*3.*(1.+p[31])),false);}
+        if p[32]>0. {rgb=blend(rgb,table(rgb,32,u32(p[37]),false),p[36]);}
+        result=clean(transform(14,rgb));
+    }
+    if p[38]>=2. {
+        result=transform(39,vec3(result.r-result.b,result.g-result.b,result.b));
+    }
+    pixels[i]=vec4(result,px.a);
 }

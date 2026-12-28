@@ -687,3 +687,4 @@ fn eight_pixels_match_one_by_one() {
         lx_vmath::testing::assert_same(&input, &fast, &reference, &format!("{p:?}"));
     }
 }
+pub mod primaries;

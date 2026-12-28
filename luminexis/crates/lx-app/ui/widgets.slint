@@ -293,6 +293,12 @@ export component ParamSlider inherits Rectangle {
         border-radius: 2px;
         background: !root.enabled ? #202020
             : root.gradient == 1 ? @linear-gradient(90deg, #7a8cff 0%, #5ec8e5 25%, #7bd389 50%, #ffd166 75%, #ff9f5a 100%)
+            : root.gradient == 3 ? @linear-gradient(90deg, #dc64a4, #ee5749, #f4ac46)
+            : root.gradient == 4 ? @linear-gradient(90deg, #979797, #fa4c43)
+            : root.gradient == 5 ? @linear-gradient(90deg, #bdd34a, #58c476, #48cebd)
+            : root.gradient == 6 ? @linear-gradient(90deg, #979797, #50d376)
+            : root.gradient == 7 ? @linear-gradient(90deg, #4dc5db, #578aff, #a668ef)
+            : root.gradient == 8 ? @linear-gradient(90deg, #979797, #5285ff)
             : root.gradient == 2 ? @linear-gradient(90deg, #55c46a 0%, #c45ec8 100%)
             : Tokens.bg-input;
     }

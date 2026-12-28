@@ -75,12 +75,81 @@ fn changed(a: &ImageF32, b: &ImageF32) {
 fn same(a: &ImageF32, b: &ImageF32) {
     assert!(bytemuck::cast_slice::<_, u32>(&a.data) == bytemuck::cast_slice::<_, u32>(&b.data));
 }
+const CALIBRATED: Option<[i16;15]> = Some([45,-30,13,20,-70,4,80,20,0,0,100,0,0,10,90]);
+
+#[test]
+fn calibration_hash_boundary() {
+    let source=sensor(false,192,144);
+    let mut h=profiled(&source);
+    let keys=|h:&History| ["colorin","channelmixerrgb","sigmoid"].map(|op|
+        crate::raw_prefix::cache::stage_hash(h,None,&Instance::base(op)).unwrap());
+    let off=keys(&h);
+    h.calibration=CALIBRATED;
+    let on=keys(&h);
+    assert_eq!(off[0],on[0]);
+    assert_ne!(off[1],on[1]);
+    assert_ne!(off[2],on[2]);
+}
+
+#[test]
+fn calibration_mixer_input() {
+    let mut pipe = GpuPipe::new().unwrap();
+    let source = sensor(false, 384, 288);
+    let mut h = source.history(Default::default()).unwrap();
+    let mut capture = |h: &History| {
+        prepare_gpu(&mut pipe, &source, h, Some([193, 145])).unwrap();
+        pipe.capture_native_pre_mixer().unwrap().0
+    };
+    let before = capture(&h);
+    h.calibration = CALIBRATED;
+    changed(&before, &capture(&h));
+    h.calibration = None;
+    same(&before, &capture(&h));
+}
+
+#[test]
+fn calibration_routes() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for kind in 0..3 {
+        let source = if kind==2 {
+            let data = (0..384*288).flat_map(|i| [(i%53) as f32/53.,0.3,0.1,1.]).collect();
+            RawSource::from_ldr_raster(ImageF32::new(384,288,4,data).unwrap(),1,None).unwrap()
+        } else { sensor(kind==1,384,288) };
+        let mut history = source.history(Default::default()).unwrap();
+        let fit=Some([191,145]);
+        let mut cache=StockCache::default();
+        let mut session=NativeGpuSession::new(&mut pipe,&source);
+        let off=render_stock_cached(&mut cache,&source,&history,fit).unwrap();
+        let gpu_off=(kind!=2).then(||session.render(&history,fit,None).unwrap());
+        history.calibration=CALIBRATED;
+        let on=render_stock_cached(&mut cache,&source,&history,fit).unwrap();
+        changed(&off,&on);
+        same(&on,&render_stock(&source,&history,fit).unwrap());
+        if let Some(off)=&gpu_off {
+            let gpu_on=session.render(&history,fit,None).unwrap();
+            changed(off,&gpu_on);
+            compare(&on.data,&gpu_on.data);
+        }
+        history.calibration=None;
+        same(&off,&render_stock_cached(&mut cache,&source,&history,fit).unwrap());
+        if let Some(off)=gpu_off {same(&off,&session.render(&history,fit,None).unwrap());}
+    }
+}
+
 #[test]
 fn profile_curve_routes() {
+    check_profile_curve_routes(None);
+}
+#[test]
+fn calibration_profile_curve_routes() {
+    check_profile_curve_routes(CALIBRATED);
+}
+fn check_profile_curve_routes(calibration: Option<[i16;15]>) {
     let mut pipe = GpuPipe::new().unwrap();
     for xt in [false, true] {
         let source = sensor(xt, 384, 288);
         let mut history = profiled(&source);
+        history.calibration = calibration;
         let mut cache = StockCache::default();
         let fit = Some([192, 144]);
         let mut session = NativeGpuSession::new(&mut pipe, &source);
@@ -205,10 +274,18 @@ fn profile_curve_routes() {
 }
 #[test]
 fn profile_curve_bands() {
+    check_profile_curve_bands(None);
+}
+#[test]
+fn calibration_profile_curve_bands() {
+    check_profile_curve_bands(CALIBRATED);
+}
+fn check_profile_curve_bands(calibration: Option<[i16;15]>) {
     let mut pipe = GpuPipe::new().unwrap();
     for xt in [false, true] {
         let source = sensor(xt, 192, 1824);
         let mut history = profiled(&source);
+        history.calibration = calibration;
         history.camera_profile_curve = true;
         let mut cache = NativeGpuSourceCache::default();
         let full = cache.render_lab(&mut pipe, &source, &history).unwrap();
@@ -230,11 +307,19 @@ fn profile_curve_bands() {
 
 #[test]
 fn profile_curve_rotated_crop() {
+    check_profile_curve_rotated_crop(None);
+}
+#[test]
+fn calibration_profile_curve_rotated_crop() {
+    check_profile_curve_rotated_crop(CALIBRATED);
+}
+fn check_profile_curve_rotated_crop(calibration: Option<[i16;15]>) {
     let mut pipe = GpuPipe::new().unwrap();
     for xt in [false, true] {
         let mut source = sensor(xt, 384, 288);
         source.metadata.orientation = lx_op_flip::exif_to_flip_bits(6);
         let mut h = profiled(&source);
+        h.calibration = calibration;
         h.add_module("crop").unwrap();
         h.set_enabled("crop", true).unwrap();
         h.set_param("crop", "cx", 0.1).unwrap();
@@ -300,6 +385,13 @@ fn profile_curve_keys_exposure_and_analysis() {
 
 #[test]
 fn lcp_routes() {
+    check_lcp_routes(None);
+}
+#[test]
+fn calibration_lcp_routes() {
+    check_lcp_routes(CALIBRATED);
+}
+fn check_lcp_routes(calibration: Option<[i16;15]>) {
     let mut pipe = GpuPipe::new().unwrap();
     for xt in [false, true] {
         let mut source = sensor(xt, 384, 288);
@@ -307,6 +399,7 @@ fn lcp_routes() {
         source.metadata.aperture = 4.;
         source.metadata.exif_crop_factor = 1.5;
         let mut h = source.history(Default::default()).unwrap();
+        h.calibration = calibration;
         let mut cache = StockCache::default();
         let mut session = NativeGpuSession::new(&mut pipe, &source);
         let fit = Some([192, 144]);
