@@ -83,9 +83,11 @@ component PresetRow inherits Rectangle {
 component CtlRow inherits ParamRow {
     in property <int> idx;
     in property <RowData> d;
+    auto-shift: root.idx >= 2 && root.idx <= 9;
     callback c-live(int, float);
     callback c-committed(int, float);
     callback c-reset(int);
+    callback c-auto-one(int);
     callback c-typed(int, string);
     callback c-variation(int);
     label: d.label;
@@ -99,6 +101,7 @@ component CtlRow inherits ParamRow {
     live(v) => { root.c-live(root.idx, v); }
     committed(v) => { root.c-committed(root.idx, v); }
     reset => { root.c-reset(root.idx); }
+    auto-one => { root.c-auto-one(root.idx); }
     typed(t) => { root.c-typed(root.idx, t); }
     variations => { root.c-variation(root.idx); }
 }
@@ -881,6 +884,8 @@ export component MainWindow inherits Window {
     callback mixer-typed(int, string);
     callback mixer-auto-toggle();
     callback mixer-auto-apply();
+    callback light-auto();
+    callback light-auto-one(int);
     callback variation-open(int);
     callback variation-wheel(int);
     callback variation-apply(int);
@@ -914,6 +919,8 @@ export component MainWindow inherits Window {
     callback redo();
     callback before-key(bool);
 
+    out property <length> light-auto-x: light-card.absolute-position.x + light-card.width - 62px;
+    out property <length> light-auto-y: light-card.absolute-position.y + 27px;
     out property <length> exposure-slider-x: r2.slider-x;
     out property <length> exposure-slider-y: r2.slider-y;
     out property <length> exposure-slider-w: r2.slider-w;
@@ -1815,6 +1822,8 @@ export component MainWindow inherits Window {
                             cancel-panel-drag => { root.panel-drag-id = -1; }
                         
                             label: "Light"; summary: root.light-summary; count: root.light-changed; open: root.light-open; reduce-motion: root.reduce-motion;
+                            header-action: "Auto"; header-action-enabled: root.has-image;
+                            header-action-clicked => { root.light-auto(); }
                             activated => { root.light-open = !root.light-open; root.preset-open = false; }
                             wb := PresetRow {
                                 text: root.preset-text; changed: root.preset-changed;
@@ -1824,12 +1833,12 @@ export component MainWindow inherits Window {
                             }
                             r0 := CtlRow { idx: 0; gradient: 1; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r1 := CtlRow { idx: 1; gradient: 2; d: root.rows[1]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r2 := CtlRow { idx: 2; d: root.rows[2]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r3 := CtlRow { idx: 3; d: root.rows[3]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r4 := CtlRow { idx: 4; d: root.rows[4]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r5 := CtlRow { idx: 5; d: root.rows[5]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r6 := CtlRow { idx: 6; d: root.rows[6]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r7 := CtlRow { idx: 7; d: root.rows[7]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             Text { text: "Presence"; color: Tokens.text; font-weight: 600; }
                             r10 := CtlRow { idx: 10; d: root.rows[10]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r11 := CtlRow { idx: 11; d: root.rows[11]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
@@ -1845,8 +1854,8 @@ export component MainWindow inherits Window {
                         
                             label: "Colour"; summary: root.colour-summary; count: root.colour-changed; open: root.colour-open; reduce-motion: root.reduce-motion;
                             activated => { root.colour-open = !root.colour-open; }
-                            r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
-                            r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r8 := CtlRow { idx: 8; d: root.rows[8]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r9 := CtlRow { idx: 9; d: root.rows[9]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-auto-one(i) => { root.light-auto-one(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             Text {
                                 text: "Mixer · drag a band in the colour strip (↕ luminance, ↔ hue, wheel or Shift saturation) or drag on the photo";
                                 wrap: word-wrap; color: Tokens.text-disabled; font-size: 12px;

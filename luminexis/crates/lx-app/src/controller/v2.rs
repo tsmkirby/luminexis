@@ -239,6 +239,21 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
     if before.wb_preset != after.wb_preset {
         return after.wb_preset.label().into();
     }
+    let auto_ids = [
+        lx_semantic::ControlId::Exposure,
+        lx_semantic::ControlId::Contrast,
+        lx_semantic::ControlId::Highlights,
+        lx_semantic::ControlId::Shadows,
+        lx_semantic::ControlId::Whites,
+        lx_semantic::ControlId::Blacks,
+        lx_semantic::ControlId::Vibrance,
+        lx_semantic::ControlId::Saturation,
+    ];
+    let auto_changed = auto_ids.iter().filter(|&&id| before.get(id) != after.get(id)).count();
+    let other_changed = ALL.iter().any(|&id| !auto_ids.contains(&id) && before.get(id) != after.get(id));
+    if auto_changed > 1 && !other_changed {
+        return "Auto".into();
+    }
     if let Some(&id) = ALL.iter().find(|&&id| before.get(id) != after.get(id)) {
         return format!("{} {}", spec(id).label, format_value(id, after.get(id)));
     }

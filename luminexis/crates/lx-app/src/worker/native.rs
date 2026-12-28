@@ -11,6 +11,7 @@ pub(super) struct Document {
     profile: profiles::Resolver,
     applier: Applier,
     pub baseline: SemanticState,
+    auto_result: Option<(SemanticState, LightAuto)>,
     mask_base: Option<(FitBounds, SemanticState, profiles::Chosen, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
@@ -43,7 +44,7 @@ impl Document {
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
-            source, history, applier, baseline, profile: Default::default(), mask_base: None,
+            source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
@@ -165,7 +166,7 @@ impl Document {
             .then(|| self.extent())
     }
 
-    pub(super) fn extent(&self) -> FitBounds {
+    pub(crate) fn extent(&self) -> FitBounds {
         let [left, top, right, bottom] = self.source.input.crop;
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
     }
@@ -261,7 +262,44 @@ impl Document {
         Ok(Arc::unwrap_or_clone(self.render(&global, fit, export)?.linear()))
     }
 
-    pub(super) fn render_linear(
+    // The photo as the user has it, with only the eight Auto sliders at their
+    // loaded neutrals. White balance and tone mapper settings are measured.
+    pub(super) fn auto_base(&self, edit: &SemanticState) -> SemanticState {
+        crate::light_auto::neutral_edit(edit).with_sharpening_preview(None)
+    }
+
+    // Keep the displayed Fit checkpoints intact. Only the immutable sensor
+    // prefix is shared with the short-lived analysis cache.
+    pub(super) fn light_auto(&mut self, request: &LightAutoReq) -> Result<LightAuto, String> {
+        let base = self.auto_base(&request.state);
+        // One answer per open document. Do not retain raster masks or reuse
+        // their answer when local adjustments change. `same_edit` covers the
+        // profiles, look, lens, geometry, white balance and tone mapper.
+        if base.mask_layers.is_empty()
+            && let Some((edit, answer)) = &self.auto_result
+            && crate::controller::same_edit(edit, &base)
+        {
+            return Ok(*answer);
+        }
+        let fit = std::mem::take(&mut self.stock_cache);
+        self.stock_cache.prepare_detail(&fit, None);
+        let result = crate::light_auto::solve(
+            &base, |state| self.auto_image(state), || !request.is_current(),
+        );
+        self.stock_cache = fit;
+        if base.mask_layers.is_empty() && request.is_current() && let Ok(answer) = result {
+            self.auto_result = Some((base, answer));
+        }
+        result
+    }
+
+    pub(super) fn auto_image(&mut self, state: &SemanticState) -> Result<ImageF32, String> {
+        let (w, h) = self.extent();
+        let fit = crate::light_auto::analysis_fit(w, h);
+        Ok(Arc::unwrap_or_clone(self.render_linear(state, Some(fit))?))
+    }
+
+    pub(crate) fn render_linear(
         &mut self, state: &SemanticState, fit: Option<FitBounds>,
     ) -> Result<Arc<ImageF32>, String> {
         Ok(self.render(state, fit, false)?.linear())

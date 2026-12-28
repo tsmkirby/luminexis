@@ -263,6 +263,7 @@ export component ParamSlider inherits Rectangle {
     in property <bool> discrete;
     in property <bool> alt-preview;
     in property <int> gradient;   // 0 plain, 1 Temp (blue to amber), 2 Tint (green to magenta)
+    in property <bool> auto-shift;
     out property <bool> dragging;
     out property <bool> focused: fs.has-focus;
     out property <length> ax: root.absolute-position.x;
@@ -270,10 +271,12 @@ export component ParamSlider inherits Rectangle {
     callback live(float);       // every pointer move (preview)
     callback committed(float);  // pointer release (history entry)
     callback reset();
+    callback auto-one();
     callback variations();
     callback pointer-drag(bool);
     callback preview-modifier(bool);
     property <float> drag-value;
+    property <bool> shift-held;
     public function focus-slider() { fs.focus(); }
     property <bool> moved;   // a plain click must not commit (it would undo a double-click reset)
     property <length> last-x;
@@ -368,6 +371,7 @@ export component ParamSlider inherits Rectangle {
                 fs.focus();
                 root.dragging = true;
                 root.moved = false;
+                root.shift-held = e.modifiers.shift;
                 root.drag-value = root.value;
                 root.last-x = self.mouse-x;
                 if (root.alt-preview) { root.pointer-drag(true); root.preview-modifier(e.modifiers.alt); }
@@ -387,7 +391,9 @@ export component ParamSlider inherits Rectangle {
                 if (root.alt-preview) { root.pointer-drag(false); }
             }
         }
-        double-clicked => { root.reset(); }
+        double-clicked => {
+            if (root.auto-shift && root.shift-held) { root.auto-one(); } else { root.reset(); }
+        }
     }
 }
 
@@ -414,6 +420,7 @@ export component ParamRow inherits Rectangle {
     callback live(float);
     callback committed(float);
     callback reset();
+    callback auto-one();
     callback variations();
     callback pointer-drag(bool);
     callback preview-modifier(bool);
@@ -421,6 +428,7 @@ export component ParamRow inherits Rectangle {
     height: Tokens.row-h;
     public function focus-slider() { sl.focus-slider(); }
     in property <int> gradient;
+    in property <bool> auto-shift;
     // changed-dot sits in the card's left padding (prototype); the label also turns bright, never colour only
     if root.changed: Rectangle {
         x: -9px; y: (root.height - 5px) / 2; width: 5px; height: 5px; border-radius: 2.5px; background: Tokens.focus;
@@ -438,6 +446,7 @@ export component ParamRow inherits Rectangle {
         sl := ParamSlider {
             horizontal-stretch: 1;
             gradient: root.gradient;
+            auto-shift: root.auto-shift;
             step: root.step;
             discrete: root.discrete;
             alt-preview: root.alt-preview;
@@ -451,6 +460,7 @@ export component ParamRow inherits Rectangle {
             preview-modifier(alt) => { root.preview-modifier(alt); }
             committed(v) => { root.committed(v); }
             reset => { root.reset(); }
+            auto-one => { root.auto-one(); }
             variations => { root.variations(); }
         }
         if root.enabled: Rectangle {

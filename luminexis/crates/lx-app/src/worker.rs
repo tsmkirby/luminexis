@@ -8,7 +8,8 @@ use crate::revision::{coalesce, RenderReq};
 use lx_core::ImageF32;
 use lx_semantic::mixer::{has_colour, range_response, sample_ucs};
 use lx_semantic::{ControlId, RenderingCharacter, SemanticState};
-use lx_semantic::masks::{AiKind, Raster};use slint::{Rgba8Pixel, SharedPixelBuffer};
+use lx_semantic::masks::{AiKind, Raster};
+use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,10 +27,25 @@ mod harmony;
 mod mixer;
 pub(crate) mod profiles;
 mod native;
+
+/// Headless comparison using the same document and analysis path as the button.
+#[doc(hidden)]
+pub fn light_auto_pair(
+    path: &std::path::Path, edit: Option<&SemanticState>,
+) -> Result<(LightAuto, ImageF32, ImageF32), String> {
+    let mut doc = native::Document::open(path)?;
+    let mut state = doc.auto_base(edit.unwrap_or(&doc.baseline));
+    let before = doc.auto_image(&state)?;
+    let auto = crate::light_auto::solve(&state, |st| doc.auto_image(st), || false)?;
+    auto.apply(&mut state);
+    Ok((auto, before, doc.auto_image(&state)?))
+}
+
 mod native_gpu;
 mod recycle;
 pub use mixer::Request as MixerAutoReq;
 pub use crate::auto_wb::AutoWbResult;
+pub use crate::light_auto::LightAuto;
 use hybrid::Hybrid;
 pub use hybrid::PhotoFrame;
 pub use mask_thumbnails::{MaskThumbnails, Thumbnail as MaskThumbnail};
@@ -44,6 +60,20 @@ pub struct AutoWbReq {
 }
 
 impl AutoWbReq {
+    fn is_current(&self) -> bool {
+        self.rev == self.current.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone)]
+pub struct LightAutoReq {
+    pub rev: u64,
+    pub photo: u64,
+    pub current: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub state: SemanticState,
+}
+
+impl LightAutoReq {
     fn is_current(&self) -> bool {
         self.rev == self.current.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -294,6 +324,7 @@ pub enum Req {
     Harmony(Box<HarmonySearch>),
     MixerAuto(Box<MixerAutoReq>),
     AutoWb(Box<AutoWbReq>),
+    LightAuto(Box<LightAutoReq>),
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
     ColourMask { rev: u64, frame: Arc<PhotoFrame>, weights: [f64; 8] },
@@ -379,6 +410,7 @@ pub enum Msg {
     Harmony { rev: u64, result: Result<Option<VerifiedHarmony>, String> },
     MixerAuto { rev: u64, result: Result<Option<crate::mixer_auto::MixerAutoResult>, String> },
     AutoWb { rev: u64, photo: u64, result: Result<AutoWbResult, String> },
+    LightAuto { rev: u64, photo: u64, result: Result<LightAuto, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     Cancelled(Vec<u64>),
@@ -1649,6 +1681,21 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         };
                         if request.is_current() {
                             let _ = tx.send(Msg::AutoWb { rev: request.rev, photo: request.photo, result });
+                        }
+                    }
+                }
+                Req::LightAuto(request) => {
+                    if request.is_current() {
+                        let result = match document.as_mut() {
+                            Some(doc) => doc.light_auto(&request),
+                            None => Err("Open a photo first".into()),
+                        };
+                        if request.is_current() {
+                            let _ = tx.send(Msg::LightAuto {
+                                rev: request.rev,
+                                photo: request.photo,
+                                result,
+                            });
                         }
                     }
                 }

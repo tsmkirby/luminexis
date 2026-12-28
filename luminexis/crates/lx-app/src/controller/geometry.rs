@@ -60,6 +60,7 @@ impl Controller {
     }
 
     fn change_geometry(&self, change: impl FnOnce(&mut Edit)) {
+        self.cancel_light_auto();
         self.edit(|state| {
             let mut edit = state.geometry();
             change(&mut edit);

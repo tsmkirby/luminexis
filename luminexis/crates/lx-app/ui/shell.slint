@@ -132,7 +132,10 @@ export component Card inherits Rectangle {
     in property <int> position;
     in property <int> panel-count: 5;
     in property <bool> dragging;
+    in property <string> header-action;
+    in property <bool> header-action-enabled: true;
     callback activated();
+    callback header-action-clicked();
     callback move-panel(int);
     callback drag-panel(int, length);
     callback cancel-panel-drag();
@@ -160,12 +163,12 @@ export component Card inherits Rectangle {
         }
         Text { x: 38px; y: 9px; text: root.label; color: root.enabled ? Tokens.text : Tokens.text-dim; font-weight: 600; font-size: 13.5px; }
         Text {
-            x: 38px; y: 31px; width: parent.width - 84px; text: root.summary;
+            x: 38px; y: 31px; width: parent.width - (root.header-action != "" ? 130px : 84px); text: root.summary;
             color: root.count > 0 ? Tokens.text-dim : Tokens.text-disabled;
             font-family: Tokens.number-font; font-size: 11.5px; overflow: elide;
         }
         if root.count > 0: Text {
-            x: parent.width - self.width - 38px; y: 11px; width: self.preferred-width;
+            x: parent.width - self.width - (root.header-action != "" ? 86px : 38px); y: 11px; width: self.preferred-width;
             text: root.count; font-family: Tokens.number-font; font-size: 11px; color: Tokens.focus;
         }
         header-focus := FocusScope {
@@ -179,8 +182,29 @@ export component Card inherits Rectangle {
             }
         }
         hit := TouchArea {
-            width: parent.width - 32px;
+            x: 0px; width: parent.width - (root.header-action != "" ? 90px : 32px);
             clicked => { header-focus.focus(); if (root.enabled) { root.activated(); } }
+        }
+        if root.header-action != "": Rectangle {
+            x: parent.width - 86px; y: 14px; width: 48px; height: 26px;
+            border-radius: 4px;
+            background: action-hit.has-hover && root.header-action-enabled ? Tokens.bg-raised : Tokens.bg-input;
+            border-width: 1px;
+            border-color: Tokens.border;
+            accessible-role: button;
+            accessible-label: root.header-action;
+            accessible-action-default => { if (root.header-action-enabled) { root.header-action-clicked(); } }
+            Text {
+                text: root.header-action;
+                color: root.header-action-enabled ? Tokens.text : Tokens.text-disabled;
+                font-size: 12px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            action-hit := TouchArea {
+                enabled: root.header-action-enabled;
+                clicked => { root.header-action-clicked(); }
+            }
         }
         grip := Rectangle {
             x: parent.width - 32px; y: 5px; width: 28px; height: 46px;

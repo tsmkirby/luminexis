@@ -215,6 +215,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Dragging a slider while zoomed in is now smooth on the graphics card, also with a colour mixer edit, Clarity or a mask (drawn, path, AI or with a refined edge). At 100% on a 45 MP photo, Clarity takes about 0.05 seconds per step there, and without a graphics card about 0.25 seconds.
   Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.
+- **One Auto button** in the Light panel sets Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation for the cropped
+  photo in one undo step. Bright scenes stay bright, dark ones stay dark, and white balance is left alone. Shift + double-click a slider to set only that one.
 - **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
   relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on). White balance **Auto** estimates
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.

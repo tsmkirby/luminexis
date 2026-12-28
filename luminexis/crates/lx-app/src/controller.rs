@@ -23,6 +23,7 @@ mod geometry;
 mod v2;
 mod edit_sync;
 mod auto_wb;
+mod light_auto;
 mod profiles;
 
 use crate::edit::History;
@@ -101,6 +102,7 @@ pub struct Controller {
     mixer_rows: Rc<VecModel<RowData>>,
     mixer_auto: mixer_auto::Panel,
     auto_wb: auto_wb::Panel,
+    light_auto: light_auto::Panel,
     sharpening_rows: Rc<VecModel<RowData>>,
     defringe_rows: Rc<VecModel<RowData>>,
     sharpening_preview: Cell<Option<lx_semantic::sharpening::Control>>,
@@ -322,6 +324,7 @@ impl Controller {
             mixer_rows: mixer_rows.clone(),
             mixer_auto: Default::default(),
             auto_wb: Default::default(),
+            light_auto: Default::default(),
             grade_handles: grade_handles.clone(),
             band_dots: band_dots.clone(),
             sharpening_rows: Rc::new(VecModel::default()),
@@ -470,6 +473,7 @@ impl Controller {
         self.wire_rendering(ui);
         self.wire_mixer(ui);
         self.wire_mixer_auto(ui);
+        self.wire_light_auto(ui);
         self.wire_shell(ui);
         self.wire_harmony(ui);
         self.wire_color(ui);
@@ -572,6 +576,7 @@ impl Controller {
         if !self.begin_photo_load(raw) { return; }
         self.inner.borrow_mut().deferred_fit = None;
         self.stale_mixer_auto("Loading photo…");
+        self.cancel_light_auto();
         self.reset_masks();
         self.geometry_drag.set(None);
         self.sharpening_preview.set(None);
@@ -954,6 +959,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        self.cancel_light_auto();
         self.close_profile_picker(true);
         if self.batch_history(true, false) { return; }
         if !self.is_loaded() { return; }
@@ -970,6 +976,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        self.cancel_light_auto();
         self.close_profile_picker(true);
         if self.batch_history(false, false) { return; }
         if !self.is_loaded() { return; }
@@ -1516,6 +1523,7 @@ impl Controller {
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
                 Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
                 Msg::AutoWb { rev, photo, result } => self.receive_auto_wb(rev, photo, result),
+                Msg::LightAuto { rev, photo, result } => self.receive_light_auto(rev, photo, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
                         if let Some(ui) = self.ui.upgrade() { ui.set_range_mask(canvas_image(texture, pixels).0); }
