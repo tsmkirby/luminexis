@@ -632,15 +632,35 @@ fn rgb_norm(inp: [f32; 3], norm: i32, profile: Option<&WorkProfile>) -> f32 {
 // per-pixel curve application
 // ---------------------------------------------------------------------------
 
+// Keep the original quantized port for ordinary histories. A following
+// creative LUT can magnify single-bin jumps between the two engines.
+#[inline]
+fn point_sample<const SMOOTH:bool>(d:&Data,x:f32)->f32{
+    let q=x*C65536;
+    let i=clamp_lut(f2i(q));
+    let a=d.table[i];
+    if SMOOTH && i+1<TABLE_LEN && q>0. {a+(d.table[i+1]-a)*(q-i as f32)} else {a}
+}
+
+pub fn process_before_look(d:&Data,input:&[f32],profile:&WorkProfile,out:&mut [f32]){
+    assert_eq!(d.exposure_fusion,0);
+    let n=input.len()/4;
+    if d.preserve_colors==NORM_NONE {
+        apply_legacy_curve::<true>(input,out,n,1.,d);
+    }else{
+        apply_curve::<true>(input,out,n,d.preserve_colors,1.,d,Some(profile));
+    }
+}
+
 /// `apply_legacy_curve` (`basecurve.c:988`, kernel RVA `0x1840`).
-fn apply_legacy_curve(input: &[f32], out: &mut [f32], npixels: usize, mul: f32, d: &Data) {
+fn apply_legacy_curve<const SMOOTH:bool>(input: &[f32], out: &mut [f32], npixels: usize, mul: f32, d: &Data) {
     lx_par::par_bands_mut(&mut out[..npixels * 4], 4, 1_024, |k0, band| {
         for (i, px) in band.chunks_exact_mut(4).enumerate() {
             let o = (k0 + i) * 4;
             for c in 0..3 {
                 let f = input[o + c] * mul;
                 px[c] = if f < 1.0 {
-                    crt::max(d.table[clamp_lut(f2i(f * C65536))], 0.0)
+                    crt::max(point_sample::<SMOOTH>(d,f), 0.0)
                 } else {
                     crt::max(eval_exp(&d.unbounded_coeffs, f), 0.0)
                 };
@@ -651,7 +671,7 @@ fn apply_legacy_curve(input: &[f32], out: &mut [f32], npixels: usize, mul: f32, 
 }
 
 /// `apply_curve` (`basecurve.c:1015`, kernel RVA `0x1a70`).
-fn apply_curve(
+fn apply_curve<const SMOOTH:bool>(
     input: &[f32],
     out: &mut [f32],
     npixels: usize,
@@ -668,7 +688,7 @@ fn apply_curve(
             let mut ratio = 1.0f32;
             if lum > 0.0 {
                 let curve_lum = if lum < 1.0 {
-                    d.table[clamp_lut(f2i(lum * C65536))]
+                    point_sample::<SMOOTH>(d,lum)
                 } else {
                     eval_exp(&d.unbounded_coeffs, lum)
                 };
@@ -933,9 +953,9 @@ pub fn process_fusion_tapped(
     for e in 0..=d.exposure_fusion {
         let mul = exposure_increment(d.exposure_stops, e, d.exposure_fusion, d.exposure_bias);
         if d.preserve_colors == NORM_NONE {
-            apply_legacy_curve(input, &mut col[0], npixels, mul, d);
+            apply_legacy_curve::<false>(input, &mut col[0], npixels, mul, d);
         } else {
-            apply_curve(input, &mut col[0], npixels, d.preserve_colors, mul, d, profile);
+            apply_curve::<false>(input, &mut col[0], npixels, d.preserve_colors, mul, d, profile);
         }
 
         compute_features(&mut col[0], npixels);
@@ -1097,8 +1117,8 @@ pub fn process(
     if d.exposure_fusion != 0 {
         process_fusion(d, input, out, wd, ht, scale, iscale, profile);
     } else if d.preserve_colors == NORM_NONE {
-        apply_legacy_curve(input, out, npixels, 1.0, d);
+        apply_legacy_curve::<false>(input, out, npixels, 1.0, d);
     } else {
-        apply_curve(input, out, npixels, d.preserve_colors, 1.0, d, profile);
+        apply_curve::<false>(input, out, npixels, d.preserve_colors, 1.0, d, profile);
     }
 }

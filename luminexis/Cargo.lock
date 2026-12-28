@@ -3561,7 +3561,10 @@ dependencies = [
  "flate2",
  "lx-camdata",
  "lx-lensfun",
+ "lx-par",
+ "lx-vmath",
  "roxmltree",
+ "sha2",
  "tempfile",
  "walkdir",
 ]

@@ -783,6 +783,11 @@ mod tests {
         };
         let (off, radius) = measure(&baseline);
         let (control_off, control) = measure(&no_lens);
+        let mut shading=baseline.clone();
+        shading.lens_flags[0]=false;
+        let (shading_off,shading_radius)=measure(&shading);
+        assert!(shading_off.iter().zip(control_off).all(|(a,b)|(a-b).abs()<0.2));
+        assert!((shading_radius-control).abs()<0.2);
         eprintln!("masks with a lens profile: off centre {off:?}, radius {radius:.2}; no lens {control_off:?}, {control:.2}");
         assert!(off.iter().all(|v| v.abs() < 1.5));
         assert!((radius / control - 1.0).abs() < 0.03);
@@ -825,6 +830,20 @@ mod tests {
         eprintln!("masks with a lens profile: {moved} of {} values moved by the lens", seen[0].len());
         assert!(moved > seen[0].len() / 10);
         assert!(seen[0] == seen[2]);
+        let bytes=b"LUT_1D_SIZE 2\n0 0 0\n0.9 0.8 1";
+        let mut looked=shading.clone();
+        looked.look=Some((lx_profiles::look_hash(bytes),std::sync::Arc::new(lx_profiles::PreparedLook::parse(bytes,true).unwrap()),1.));
+        let mut less=looked.clone();
+        less.look.as_mut().unwrap().2=0.3;
+        for base in [&looked,&less,&shading,&baseline,&looked] {
+            let mut history=base.clone();
+            append(&source,&mut history,&[shape.clone()]).unwrap();
+            let cpu=render_stock(&source,&history,bounds).unwrap();
+            let gpu=preview.render_gpu_twins(&mut pipe,&source,base,&history,bounds,|_|{}).unwrap().0;
+            let max=cpu.data.iter().zip(&gpu.data).map(|(a,b)|(a-b).abs()).fold(0f32,f32::max);
+            eprintln!("local mask look max {max:e}");
+            assert!(max<=1e-5);
+        }
     }
 
     #[test]

@@ -47,7 +47,8 @@ pub(crate) fn fixture() -> Look {
     };
     Look {
         hash: [1; 32],
-        profile: Arc::new(p),
+        profile: Some(Arc::new(p)),
+        extra: None,
         input: identity_matrix().map(|v| v as f32),
         output: identity_matrix().map(|v| v as f32),
         weight: 0.31,
@@ -127,7 +128,7 @@ fn lanes_and_strips() {
 }
 #[test]
 fn matrix_and_neutrals() {
-    let mut p = (*fixture().profile).clone();
+    let mut p = (*fixture().profile.unwrap()).clone();
     p.huesat = None;
     p.look = None;
     p.baseline_exposure_offset = 0.;
@@ -182,7 +183,7 @@ fn profile_cache_and_region() {
     let mut cache = StockCache::default();
     let fit = Some([360, 240]);
     let original = render_stock_cached(&mut cache, &source, &history, fit).unwrap();
-    history.camera_profile = Some(([1; 32], fixture().profile));
+    history.camera_profile = Some(([1; 32], fixture().profile.unwrap()));
     let mut custom = history.clone();
     let id = Instance::base("channelmixerrgb");
     custom
@@ -220,7 +221,7 @@ fn profile_cache_and_region() {
             .all(|(x, y)| x.to_bits() == y.to_bits())
     );
     assert_eq!(cache.demosaic_renders, 1);
-    history.camera_profile = Some(([1; 32], fixture().profile));
+    history.camera_profile = Some(([1; 32], fixture().profile.unwrap()));
     let full = render_stock(&source, &history, None).unwrap();
     let rect = [128, 96, 352, 224];
     let window = cache.render_window(&source, &history, rect).unwrap();
@@ -242,7 +243,7 @@ fn profile_cache_and_region() {
             .zip(&b.data)
             .any(|(x, y)| (x - y).abs() > 0.001)
     );
-    history.camera_profile = Some(([1; 32], fixture().profile));
+    history.camera_profile = Some(([1; 32], fixture().profile.unwrap()));
     let restored = session.render(&history, fit, None).unwrap();
     assert!(
         a.data
@@ -250,7 +251,7 @@ fn profile_cache_and_region() {
             .zip(&restored.data)
             .all(|(x, y)| x.to_bits() == y.to_bits())
     );
-    let mut changed = (*fixture().profile).clone();
+    let mut changed = (*fixture().profile.unwrap()).clone();
     changed.baseline_exposure_offset = -1.;
     history.camera_profile = Some(([2; 32], Arc::new(changed)));
     let changed = session.render(&history, fit, None).unwrap();
@@ -260,7 +261,7 @@ fn profile_cache_and_region() {
             .zip(&changed.data)
             .any(|(x, y)| (x - y).abs() > 0.001)
     );
-    history.camera_profile = Some(([1; 32], fixture().profile));
+    history.camera_profile = Some(([1; 32], fixture().profile.unwrap()));
     let restored = session.render(&history, fit, None).unwrap();
     assert!(
         a.data
@@ -410,8 +411,8 @@ fn reference(
 #[test]
 fn tables_against_f64() {
     let look = fixture();
-    let map = look.profile.huesat.as_ref().unwrap();
-    let table = look.profile.look.as_ref().unwrap();
+    let map = look.profile.as_ref().unwrap().huesat.as_ref().unwrap();
+    let table = look.profile.as_ref().unwrap().look.as_ref().unwrap();
     let mut input = pixels(1031).split_off(12);
     input.extend_from_slice(&[
         1., 0., 0.0000001, 1., 1., 0.0000001, 0., 1., 0.9999999, 0.2, 0.1, 1., 1.0000001, 0.2, 0.1,

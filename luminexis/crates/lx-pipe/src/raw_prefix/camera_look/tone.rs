@@ -109,7 +109,11 @@ impl Tone {
         }
     }
     pub(crate) fn apply(&self, src: &[f32], dst: &mut [f32]) {
-        lx_par::zip_chunks_mut(src, dst, 4096, |s, d| self.strip(s, d));
+        // Chunk sizes in floats can split RGBA pixels at uneven Fit sizes.
+        lx_par::par_bands_mut(dst, 4, 1024, |first, d| {
+            let start = first * 4;
+            self.strip(&src[start..start + d.len()], d);
+        });
     }
     pub(crate) fn strip(&self, src: &[f32], dst: &mut [f32]) {
         assert_eq!(src.len(), dst.len());

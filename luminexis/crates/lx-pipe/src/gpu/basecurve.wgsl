@@ -6,6 +6,7 @@ struct BaseParams {
     stride: u32,
     preserve: u32,
     legacy: u32,
+    interpolate: u32,
     mul: f32,
     y0: f32,
     y1: f32,
@@ -44,7 +45,11 @@ fn lut_at(x: f32) -> f32 {
     var i = f2i(mul(x, 65536.0));
     if (i < 0) { i = 0; }
     if (i > 65535) { i = 65535; }
-    return table[u32(i)];
+    let a=table[u32(i)];
+    if params.interpolate!=0u && i<65535 && x>0. {
+        return a+(table[u32(i)+1]-a)*(x*65536.-f32(i));
+    }
+    return a;
 }
 
 fn curve_of(x: f32) -> f32 {

@@ -40,6 +40,14 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
     if let Some((digest, _)) = &history.lens_profile
         && instance.operation == "lens" && instance.priority == 0 {
         hash = mix_bytes(hash, digest);
+        hash = mix_bytes(hash,&history.lens_flags.map(u8::from));
+    }
+    if let Some((digest,_,amount))=&history.look && matches!(instance.operation.as_str(),"sigmoid"|"agx"|"filmicrgb"|"basecurve"|"colorout") {
+        hash=mix_bytes(mix_bytes(hash,digest),&amount.to_le_bytes());
+    }
+    if instance.operation == "channelmixerrgb" && instance.priority == 0
+        && let Some((digest, _, amount)) = history.scene_look() {
+        hash = mix_bytes(mix_bytes(hash, digest), &amount.to_le_bytes());
     }
     if let Some((digest, _)) = &history.camera_profile
         && instance.operation == "channelmixerrgb" && instance.priority == 0 {

@@ -16,6 +16,7 @@ pub struct LensGeometry(LensStage);
 impl LensGeometry {
     /// `None` while no lens correction is on. `size` is the picture before it.
     pub fn new(source: &RawSource, history: &History, size: [i32; 2]) -> Result<Option<Self>, String> {
+        if history.lens_profile.is_some() && !history.lens_flags[0] && history.lens_flags[..3].contains(&true) {return Ok(None);}
         let whole = Roi::new(0, 0, size[0], size[1], 1.);
         Ok(LensStage::commit(source, history, size, whole)?.map(Self))
     }
@@ -138,6 +139,8 @@ pub(super) fn calibration(
     let Some((_, profile)) = &history.lens_profile else {
         return Ok(None);
     };
+    let [distortion,fringing,vignetting,_]=history.lens_flags;
+    if !(distortion||fringing||vignetting) {return Ok(None);}
     let image = source.lens_image([0, 0]);
     let model = profile
         .model_at(
@@ -169,8 +172,8 @@ pub(super) fn calibration(
         .or_else(|| model.ca.map(|a| a[1]))
         .map(plane);
     Ok(Some(lens::lcp::Calibration {
-        base,
-        ca: model.ca.filter(|_| !image.monochrome).map(|a| a.map(plane)),
-        vignette: model.vignette.map(plane),
+        base: base.filter(|_|distortion),
+        ca: model.ca.filter(|_| fringing && !image.monochrome).map(|a| a.map(plane)),
+        vignette: model.vignette.filter(|_|vignetting).map(plane),
     }))
 }

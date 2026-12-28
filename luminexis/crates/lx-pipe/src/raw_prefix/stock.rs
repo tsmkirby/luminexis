@@ -185,7 +185,7 @@ struct CheckpointKey {
     modules: Vec<ModuleDefaults>,
     forms: Vec<StoredForm>,
     /// Lens profile, camera profile and its curve. They are no module values.
-    profiles: ([Option<[u8; 32]>; 2], bool),
+    profiles: ([Option<[u8; 32]>; 2], bool, [bool;4], Option<([u8;32],u32)>),
 }
 
 pub(super) struct PresenceReplay<'a> {
@@ -263,7 +263,7 @@ impl PresencePreview {
                     base.lens_profile.as_ref().map(|(digest, _)| *digest),
                     base.camera_profile.as_ref().map(|(digest, _)| *digest),
                 ],
-                base.camera_profile_curve,
+                base.camera_profile_curve, base.lens_flags,base.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             ),
         };
         let checkpoint = if fit.is_some() { &mut self.fit } else { &mut self.full };
@@ -1325,7 +1325,10 @@ fn render(
             }
             "basecurve" => {
                 let params = edit_params::basecurve(&state.params)?;
-                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "basecurve", |pipe| {
+                if history.look.is_some() && params.exposure_fusion==0 {
+                    lx_op_basecurve::process_before_look(&lx_op_basecurve::commit_params(&params),
+                        &src,&lx_op_basecurve::rec2020_profile(),&mut output);
+                } else if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "basecurve", |pipe| {
                     pipe.eval_basecurve_with_scale(
                         src.as_slice(), width as u32, height as u32, &params, roi.scale, 1.0,
                     )
@@ -1418,6 +1421,9 @@ fn render(
                 return Ok(image);
             }
             _ => unreachable!(),
+        }
+        if instance.priority==0 && matches!(operation,"sigmoid"|"agx"|"filmicrgb"|"basecurve") && let Some((_,l,a,table))=history.finishing_look() {
+            lx_par::par_bands_mut(&mut output,4,1024,|_,strip| l.strip(strip,a,table));
         }
         if !texture_blended && let Some(masks) = &mut masks {
             let space = masks.blend_space(instance).map_err(|error| error.to_string())?;
@@ -1641,6 +1647,7 @@ pub fn stock_output(
         match (instance.operation.as_str(), instance.priority) {
             ("sigmoid", 0) if history.uses_profile_curve() => {
                 super::camera_look::tone::prepare(history).unwrap().apply(adapted, &mut output);
+                if let Some((_,l,a,table))=history.finishing_look() {lx_par::par_bands_mut(&mut output,4,1024,|_,strip|l.strip(strip,a,table));}
                 observe("sigmoid", &output);
                 mapped = true;
             }
@@ -1652,6 +1659,7 @@ pub fn stock_output(
                     samples,
                     &mut output,
                 );
+                if let Some((_,l,a,table))=history.finishing_look() {lx_par::par_bands_mut(&mut output,4,1024,|_,strip|l.strip(strip,a,table));}
                 observe("sigmoid", &output);
                 mapped = true;
             }
@@ -1679,7 +1687,7 @@ pub fn stock_output(
     Err("missing stock sigmoid or colorout".into())
 }
 
-fn linear_rec2020_output(lab: &[f32], output: &mut [f32]) -> Result<(), String> {
+pub(super) fn linear_rec2020_output(lab: &[f32], output: &mut [f32]) -> Result<(), String> {
     let piece = colorout::commit(
         colorout::ProfileType::LinRec2020,
         colorout::Intent::RelativeColorimetric,
@@ -1697,9 +1705,13 @@ fn tone_processor(history: &History, params: &[u8])
     let normal = if curve.is_none() {
         Some(sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(params)?)))
     } else { None };
-    Ok(move |src: &[f32], dst: &mut [f32]| match &curve {
-        Some(t) => t.strip(src, dst),
-        None => normal.as_ref().unwrap()(src, dst),
+    let look = history.finishing_look().map(|(_, look, amount, table)| (look.clone(), amount, table));
+    Ok(move |src: &[f32], dst: &mut [f32]| {
+        match &curve {
+            Some(t) => t.strip(src, dst),
+            None => normal.as_ref().unwrap()(src, dst),
+        }
+        if let Some((look, amount, table)) = &look { look.strip(dst, *amount, *table); }
     })
 }
 

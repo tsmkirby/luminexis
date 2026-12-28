@@ -369,3 +369,29 @@ fn installed_camera_raw_tables_all_decode() {
     assert!(tables > 0, "an install should carry at least one look table");
     assert!(failures.is_empty(), "undecoded tables: {failures:?}");
 }
+
+#[test]
+fn xmp_identity_rgb_preserves_channel_order(){
+    let payload=encode_payload(&rgb_body(2,&[[0;3];8],4,0));
+    let fp=table_fingerprint(&payload).unwrap();
+    let xml=format!(r#"<x xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look" crs:RGBTable="{fp}" crs:Table_{fp}="{payload}"/>"#);
+    let look=lx_profiles::PreparedLook::parse(xml.as_bytes(),false).unwrap();
+    let input=[0.8,0.3,0.2];
+    for (x,y) in input.into_iter().zip(look.pixel(input,1., true)){assert!((x-y).abs()<1e-5);}
+}
+
+#[test]
+fn xmp_hsv_gray_lanes(){
+    let deltas: Vec<_>=(0..36).map(|i|[(i as f32-18.)*0.1,0.9,0.95]).collect();
+    let payload=encode_payload(&look_body(6,3,2,ENCODING_SRGB,&deltas));
+    let fp=table_fingerprint(&payload).unwrap();
+    let xml=format!(r#"<x xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look" crs:LookTable="{fp}" crs:Table_{fp}="{payload}" crs:ConvertToGrayscale="True" crs:GrayMixerRed="20" crs:GrayMixerPurple="-30"/>"#);
+    let look=lx_profiles::PreparedLook::parse(xml.as_bytes(),false).unwrap();
+    let mut input:Vec<_>=(0..4004).map(|i|((i*117)%701) as f32/701.).collect();
+    input[0]=f32::NAN;
+    input[1]=-0.;
+    let mut reference=input.clone();
+    for px in reference.chunks_exact_mut(4){look.strip(px,1.3, true);}
+    look.strip(&mut input,1.3, true);
+    assert!(input.iter().zip(reference).all(|(a,b)|(a-b).abs()<1e-5));
+}

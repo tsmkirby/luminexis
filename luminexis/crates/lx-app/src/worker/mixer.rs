@@ -87,8 +87,8 @@ impl Session {
             .map_err(|e| e.to_string())?
             .enabled;
         let (mut applier, _) = Applier::prepare_history(&mut history)?;
-        self.profile.attach(source, &mut history, request.state.camera_profile, request.state.lens_profile);
-        history.camera_profile_curve = request.state.camera_profile_curve;
+        self.profile.attach(source, &mut history, &request.state);
+
         applier.apply_history(&mut history, &request.state)?;
         let (settings, sigmoid) = raw_prefix::mixer_analysis_settings(&history)?;
         if self.gpu.is_none() {

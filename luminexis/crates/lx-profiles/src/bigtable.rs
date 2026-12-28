@@ -272,6 +272,8 @@ fn parse_rgb_table(raw: &[u8]) -> Result<RgbTableData, BigTableError> {
     }
     // Each stored sample is a 16-bit delta from the identity ramp, R slowest and B fastest.
     let nop = |index: usize| -> u16 {
+        // For a two-node table rounding 65535 up would wrap white to zero.
+        if divisions == 2 { return if index == 0 {0} else {u16::MAX}; }
         (((index as u32) * 0xFFFF + (divisions >> 1)) / (divisions - 1)) as u16
     };
     let mut samples = Vec::with_capacity(count);

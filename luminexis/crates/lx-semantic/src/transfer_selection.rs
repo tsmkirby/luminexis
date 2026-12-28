@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingKind {
     Control(ControlId),
+    Look,
     LensProfile,
     CameraProfile,
     WhiteBalance,
@@ -122,6 +123,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
             label: "Lens profile".into(),
             kind: SettingKind::LensProfile,
         });
+        out.push(SettingDescriptor {group: Group::Colour,label:"Look".into(),kind:SettingKind::Look});
         out
     })
 }
@@ -165,7 +167,7 @@ impl TransferSelection {
     pub fn paste_previous() -> Self {
         let mut s = Self::empty();
         for (i, d) in catalog().iter().enumerate() {
-            if matches!(d.group, Group::Masks | Group::CropGeometry | Group::Effects) {
+            if d.kind==SettingKind::Look || matches!(d.group, Group::Masks | Group::CropGeometry | Group::Effects) {
                 continue;
             }
             if d.group.available() {

@@ -185,6 +185,17 @@ pub(super) fn camera_rgb_roi(
         roi_in.y -= dy;
         roi_in.width += dx;
         roi_in.height += dy;
+        // A look can publish a bare region without a sharpening halo. Include
+        // the complete 112-wide RCD tiles covering the requested interior.
+        if history.look.is_some() {
+            let cover=|start:i64,len:i64,bound:u32| {
+                let first=(start-10).max(0)/92*92;
+                let end=((start+len+91)/92*92+20).min(i64::from(bound));
+                (first,end-first)
+            };
+            (roi_in.x,roi_in.width)=cover(requested.x,requested.width,input.width);
+            (roi_in.y,roi_in.height)=cover(requested.y,requested.height,input.height);
+        }
     }
     let size_in = [roi_in.width as u32, roi_in.height as u32];
     if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers, opposed)? {

@@ -40,7 +40,8 @@ impl Document {
 
     fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
-        let (applier, baseline) = Applier::prepare_history(&mut history)?;
+        let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
+        baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
             source, history, applier, baseline, profile: Default::default(), mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
@@ -51,8 +52,7 @@ impl Document {
     }
 
     fn apply_edit(&mut self, state: &SemanticState) -> Result<(), String> {
-        self.profile.attach(&self.source, &mut self.history, state.camera_profile, state.lens_profile);
-        self.history.camera_profile_curve = state.camera_profile_curve;
+        self.profile.attach(&self.source, &mut self.history, state);
         self.applier.apply_history(&mut self.history, state)
     }
 

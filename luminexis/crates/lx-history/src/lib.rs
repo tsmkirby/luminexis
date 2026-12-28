@@ -125,6 +125,8 @@ impl Default for LoadOptions<'_> {
 /// module instances in `order()` and may also need enabled no-history modules.
 #[derive(Clone, Debug)]
 pub struct History {
+    pub lens_flags: [bool;4], // distortion, fringing, vignetting, manual
+    pub look: Option<([u8;32], std::sync::Arc<lx_profiles::PreparedLook>, f32)>,
     pub lens_profile: Option<([u8; 32], std::sync::Arc<lx_profiles::LensProfile>)>,
     pub camera_profile_curve: bool,
     /// Immutable asset for the base channelmixerrgb piece. Never serialized into XMP.
@@ -208,6 +210,7 @@ impl History {
         };
 
         let mut history = Self {
+            lens_flags: [true,true,true,false], look: None,
             lens_profile: None,
             camera_profile: None,
             camera_profile_curve: false,
@@ -470,6 +473,23 @@ impl History {
         self.camera_profile_curve && self.camera_profile.is_some()
     }
 
+    /// The look's hue and saturation table with its strength, when the camera
+    /// stage runs. It belongs there, before the tone curve.
+    pub fn scene_look(&self) -> Option<(&[u8; 32], &std::sync::Arc<lx_profiles::PreparedLook>, f32)> {
+        let (digest, look, amount) = self.look.as_ref()?;
+        (look.table().is_some()
+            && self.effective(&Instance::base("channelmixerrgb")).is_ok_and(|state| state.enabled))
+            .then_some((digest, look, *amount))
+    }
+
+    /// What remains of the look for the finished picture. The flag says that
+    /// the table is part of it, for photos without a camera stage.
+    pub fn finishing_look(&self) -> Option<(&[u8; 32], &std::sync::Arc<lx_profiles::PreparedLook>, f32, bool)> {
+        let (digest, look, amount) = self.look.as_ref()?;
+        let table = look.table().is_some() && self.scene_look().is_none();
+        (table || look.finishes()).then_some((digest, look, *amount, table))
+    }
+
     /// Use one common tone slot. Editing and undo still see the original rows.
     pub fn render_effective(&self, id: &Instance) -> Result<ModuleDefaults> {
         if self.uses_profile_curve() && matches!(id.operation.as_str(),
@@ -499,7 +519,7 @@ impl History {
         if let Some(params) = self.live_writes.get(id) {
             state.params.clone_from(params);
         }
-        if self.lens_profile.is_some() && id.operation == "lens" && id.priority == 0 {
+        if self.lens_profile.is_some() && self.lens_flags[..3].contains(&true) && id.operation == "lens" && id.priority == 0 {
             state.enabled = true;
         }
         Ok(state)

@@ -31,6 +31,12 @@ struct StoredEdit<'a> {
     mapping_version: u32,
     state_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    look: Option<LookEdit>,
+    #[serde(default)]
+    lens_options: LensOptions,
+    #[serde(default)]
+    lens_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     lens_profile: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     camera_profile: Option<[u8; 32]>,
@@ -138,6 +144,9 @@ impl SemanticState {
             format: EditFormat::V2,
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
+            look: self.look,
+            lens_options: self.lens_options,
+            lens_name: self.lens_name.clone(),
             lens_profile: self.lens_profile,
             camera_profile: self.camera_profile,
             camera_profile_curve: self.camera_profile.map(|_| self.camera_profile_curve),
@@ -277,6 +286,9 @@ impl SemanticState {
             live: None,
             rendering: BTreeMap::new(),
             version: edit.state_version,
+            look: edit.look,
+            lens_options: edit.lens_options,
+            lens_name: edit.lens_name.clone(),
             lens_profile: edit.lens_profile,
             camera_profile: edit.camera_profile,
             camera_profile_curve: edit.camera_profile.is_some() && edit.camera_profile_curve.unwrap_or(true),

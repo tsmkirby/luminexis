@@ -168,6 +168,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 12. **Test noisy frames of camera size, through every route.** Small smooth test pictures hide sampling faults. Use Fit at uneven sizes, a 100 %
     region, the Loupe, `StockCache::render_window` over the whole frame, strips, GPU bands, and full and half export. [P8-10b]
     The fine grain of the RCD demosaic depends on where its window starts: odd or even, and which 92-pixel tile. Align the window to the tiles.
+    Fit sizes must include odd widths and heights, at 1 and at 8 workers. For RGBA pixels use `par_bands_mut` with the channel count. The chunk
+    size of `zip_chunks_mut` counts floats, and can cut a pixel in half. [P8-10d]
 13. **Write down what did not help,** with its numbers, and take the code out again.
 
 Assembly check for a kernel crate:

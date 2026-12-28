@@ -393,7 +393,7 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     let timeout = Duration::from_secs(120);
     h.load_and_wait(raw, timeout)?;
     h.repaint()?;
-    // `LX_ZOOM_PROFILE` and `LX_ZOOM_LENS_PROFILE` name a .dcp and a .lcp file.
+    // `LX_ZOOM_PROFILE`, `LX_ZOOM_LENS_PROFILE` and `LX_ZOOM_LOOK` name a .dcp, a .lcp and an .xmp or .cube file.
     // They go through the library's own store. Needs LX_LIBRARY_STORE.
     let put = |name: &str, kind| -> Result<Option<[u8; 32]>, String> {
         let Some(path) = std::env::var_os(name) else { return Ok(None) };
@@ -401,12 +401,19 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
         lx_profiles::ProfileStore::open(Path::new(&root).join("profiles"))
             .and_then(|store| store.put(kind, &bytes)).map_err(|e| e.to_string())?;
-        Ok(Some(lx_profiles::hash_bytes(&bytes)))
+        Ok(Some(if matches!(kind, lx_profiles::ProfileKind::CameraDcp | lx_profiles::ProfileKind::LensLcp) {
+            lx_profiles::hash_bytes(&bytes)
+        } else {
+            lx_profiles::look_hash(&bytes)
+        }))
     };
     let camera = put("LX_ZOOM_PROFILE", lx_profiles::ProfileKind::CameraDcp)?;
     let lens = put("LX_ZOOM_LENS_PROFILE", lx_profiles::ProfileKind::LensLcp)?;
-    if camera.is_some() || lens.is_some() {
-        h.ctrl.set_bench_profiles(camera, lens);
+    let cube = std::env::var("LX_ZOOM_LOOK").is_ok_and(|path| path.to_ascii_lowercase().ends_with(".cube"));
+    let kind = if cube { lx_profiles::ProfileKind::Cube } else { lx_profiles::ProfileKind::LookXmp };
+    let look = put("LX_ZOOM_LOOK", kind)?.map(|hash| lx_semantic::LookEdit { hash, cube, amount: None, base: None });
+    if camera.is_some() || lens.is_some() || look.is_some() {
+        h.ctrl.set_bench_profiles(camera, lens, look);
         h.wait(timeout, |h| h.ctrl.settled())?;
     }
     let drag = std::env::var("LX_ZOOM_DRAG").unwrap_or_else(|_| "exposure".into());
@@ -1585,6 +1592,13 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
             }
             // `vibrance=60`, `saturation=-30`
             other => match other.split_once('=') {
+                Some(("look", value)) => {
+                    let (path,amount)=lx_profiles::bench_look(value);
+                    let bytes=std::fs::read(path)?;
+                    let cube=std::path::Path::new(path).extension().is_some_and(|s|s.eq_ignore_ascii_case("cube"));
+                    lx_profiles::PreparedLook::parse(&bytes,cube)?;
+                    state.set_look(Some(lx_semantic::LookEdit{hash:lx_profiles::look_hash(&bytes),cube,amount,base:None}));
+                }
                 Some(("lens-profile", path)) => {
                     let bytes = std::fs::read(path)?;
                     let profile = lx_profiles::parse_lcp(&bytes)?;

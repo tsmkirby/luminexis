@@ -224,8 +224,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - chromatic aberration correction;
 - a redesigned Print workspace;
 - [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md). The engine for DCP camera profiles, with their
-  contrast curve as an option, and for LCP lens corrections is done on CPU and GPU. Still missing: the panel to choose them, and
-  supported XMP looks such as Adobe Color and Vintage.
+  contrast curve as an option, for LCP lens corrections, and for XMP looks such as Adobe Color and Vintage and `.cube` LUTs, with an
+  Amount from 0 to 200 %, is done on CPU and GPU. Still missing: the panel to choose them.
 
 ## Repository guide
 

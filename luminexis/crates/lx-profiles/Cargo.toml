@@ -7,6 +7,8 @@ publish.workspace = true
 description = "Local discovery and parsing of user-installed camera, lens, and look profiles"
 
 [dependencies]
+lx-vmath = { path = "../../../ports/lx-vmath" }
+sha2 = "0.10.9"
 lx-camdata = { path = "../lx-camdata" }
 blake3 = "1.8.7"
 flate2 = "1.1.11"
@@ -15,4 +17,5 @@ roxmltree = "0.21.3"
 walkdir = "2.5"
 
 [dev-dependencies]
+lx-par = { path = "../../../ports/lx-par" }
 tempfile = "3.27"

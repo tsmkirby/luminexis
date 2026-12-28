@@ -710,7 +710,15 @@ impl GpuPipe {
 
     /// Set base curve using the scaled ROI geometry for the fusion pyramid.
     pub fn set_basecurve_with_scale(&mut self, params: &lx_op_basecurve::Params, scale: f32, iscale: f32) -> Result<(), crate::gpu::GpuError> {
+        self.set_native_basecurve(params,scale,iscale,false)
+    }
+
+    pub(crate) fn set_native_basecurve(&mut self,params:&lx_op_basecurve::Params,scale:f32,iscale:f32,look:bool)->Result<(),crate::gpu::GpuError>{
         self.twins.store_base(params, scale, iscale);
+        if look && params.exposure_fusion==0 {
+            self.twins.base_gpu.interpolate=1;
+            self.twins.keys[4]^=1;
+        }
         self.twins.prepare_base_fusion(&self.core.device);
         self.engage(super::LIVE_BASE, StageKey::BaseCurve);
         self.plan.set_key(StageKey::BaseCurve, self.twins.keys[4]);

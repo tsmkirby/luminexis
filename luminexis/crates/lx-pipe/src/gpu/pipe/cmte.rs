@@ -264,7 +264,7 @@ struct CameraLook {
     layout: wgpu::BindGroupLayout,
     pipeline: super::LazyPipeline,
     params: wgpu::Buffer,
-    values: Option<[f32;32]>,
+    values: Option<[f32;40]>,
     tables: Option<([u8;32], wgpu::Buffer)>,
 }
 
@@ -408,7 +408,7 @@ impl CmTe {
         Self {
             look: CameraLook {
                 layout, pipeline: pipelines[0].clone(),
-                params: param_buffer(device, "camera-look-params", 128),
+                params: param_buffer(device, "camera-look-params", 160),
                 tables: None, values: None,
             },
             cm_layout,
@@ -929,21 +929,28 @@ impl GpuPipe {
         Ok(())
     }
 
-    fn upload_camera_look(&mut self, look: &Look) -> Result<[f32;32], GpuError> {
-        let mut p = [0.;32];
+    fn upload_camera_look(&mut self, look: &Look) -> Result<[f32;40], GpuError> {
+        let mut p = [0.;40];
         p[3] = look.gain;
         p[4] = look.weight;
         p[5..14].copy_from_slice(&look.input);
         p[14..23].copy_from_slice(&look.output);
-        let mut data: [&[f32];3] = [&[];3];
-        if let Some(t) = &look.profile.huesat {
+        let mut data: [&[f32];4] = [&[];4];
+        let profile = look.profile.as_deref();
+        if let Some(t) = profile.and_then(|p| p.huesat.as_ref()) {
             p[23..27].copy_from_slice(&[t.hue_divs as f32,t.sat_divs as f32,t.val_divs as f32,t.encoding as f32]);
             data[0] = &t.data1;
             if let Some(second) = &t.data2 { data[1] = second; p[31] = 1.; }
         }
-        if let Some(t) = &look.profile.look {
+        if let Some(t) = profile.and_then(|p| p.look.as_ref()) {
             p[27..31].copy_from_slice(&[t.hue_divs as f32,t.sat_divs as f32,t.val_divs as f32,t.encoding as f32]);
             data[2] = &t.data;
+        }
+        if let Some((extra, amount)) = &look.extra && let Some(t) = extra.table() {
+            p[32..36].copy_from_slice(&[t.hue_divs as f32,t.sat_divs as f32,t.val_divs as f32,t.encoding as f32]);
+            p[36] = *amount;
+            p[37] = data.iter().map(|s| s.len()).sum::<usize>() as f32;
+            data[3] = &t.data;
         }
         if self.cmte.look.tables.as_ref().map(|t| t.0) != Some(look.hash) {
             let size = data.iter().map(|s| s.len() as u64 * 4).sum::<u64>().max(4);
@@ -963,7 +970,7 @@ impl GpuPipe {
         Ok(p)
     }
 
-    fn camera_look_group(&self, dst: &wgpu::Buffer, mut p: [f32;32], dims: [u32;3]) -> wgpu::BindGroup {
+    fn camera_look_group(&self, dst: &wgpu::Buffer, mut p: [f32;40], dims: [u32;3]) -> wgpu::BindGroup {
         let look = &self.cmte.look;
         p[..3].copy_from_slice(&dims.map(|v| v as f32));
         self.core.queue.write_buffer(&look.params, 0, bytemuck::cast_slice(&p));

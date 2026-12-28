@@ -6,7 +6,7 @@ use crate::look::{parse_cube, parse_look};
 use crate::roots::profile_subdirs;
 use crate::{MAX_FILE_BYTES, ProfileKind, ProfileStatus, hash_bytes};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -108,7 +108,7 @@ pub fn scan_paths(paths: &[PathBuf]) -> ScanReport {
             }),
         }
     }
-    resolve_dependencies(&mut report);
+    // A missing optional base DCP leaves the current camera selection intact.
     report
 }
 
@@ -122,13 +122,14 @@ pub fn classify_path(path: &Path) -> Result<Discovered, String> {
 }
 
 pub fn classify_bytes(path: &Path, bytes: Vec<u8>) -> Discovered {
-    let hash = hash_bytes(&bytes);
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     let group = group_from_path(path);
+    let hash = if matches!(ext.as_str(), "xmp" | "cube") { crate::look_hash(&bytes) } else { hash_bytes(&bytes) };
     match ext.as_str() {
         "dcp" => match parse_dcp(&bytes) {
             Ok(profile) => Discovered {
@@ -184,12 +185,7 @@ pub fn classify_bytes(path: &Path, bytes: Vec<u8>) -> Discovered {
         },
         "xmp" => match parse_look(&bytes) {
             Ok(look) => {
-                let (status, reason) = if look.adaptive {
-                    (
-                        ProfileStatus::Unsupported,
-                        "adaptive looks need tables this build does not apply".into(),
-                    )
-                } else if !look.unresolved_tables.is_empty() {
+                let (status, reason) = if !look.unresolved_tables.is_empty() {
                     (
                         ProfileStatus::Missing,
                         format!(
@@ -198,7 +194,7 @@ pub fn classify_bytes(path: &Path, bytes: Vec<u8>) -> Discovered {
                         ),
                     )
                 } else {
-                    (ProfileStatus::Ready, String::new())
+                    (ProfileStatus::Ready, look.unsupported.join(", "))
                 };
                 Discovered {
                     path: path.to_path_buf(),
@@ -231,6 +227,11 @@ pub fn classify_bytes(path: &Path, bytes: Vec<u8>) -> Discovered {
                 hash,
                 bytes,
             },
+            Err(crate::LookError::Unsupported(reason)) => {
+                let mut item=invalid(path,Some(ProfileKind::LookXmp),hash,bytes,reason.into());
+                item.status=ProfileStatus::Unsupported;
+                item
+            }
             Err(error) => invalid(path, Some(ProfileKind::LookXmp), hash, bytes, error.to_string()),
         },
         "cube" => match parse_cube(&bytes) {
@@ -313,50 +314,4 @@ fn group_from_path(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("Profiles")
         .to_string()
-}
-
-fn resolve_dependencies(report: &mut ScanReport) {
-    let mut cameras: HashMap<String, Vec<String>> = HashMap::new();
-    for entry in &report.entries {
-        if entry.kind == Some(ProfileKind::CameraDcp) && entry.status == ProfileStatus::Ready {
-            if let Some(camera) = &entry.camera {
-                cameras
-                    .entry(camera.to_ascii_lowercase())
-                    .or_default()
-                    .push(entry.display_name.clone());
-            }
-        }
-    }
-    let bases: Vec<(String, Option<String>)> = report
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.kind == Some(ProfileKind::CameraDcp) && entry.status == ProfileStatus::Ready
-        })
-        .map(|entry| (entry.display_name.clone(), entry.uuid.clone()))
-        .collect();
-    for entry in &mut report.entries {
-        if entry.kind != Some(ProfileKind::LookXmp) || entry.status != ProfileStatus::Ready {
-            continue;
-        }
-        if let Ok(look) = parse_look(&entry.bytes) {
-            if let Some(base) = look.camera_profile {
-                let found = bases.iter().any(|(name, uuid)| {
-                    name.eq_ignore_ascii_case(&base)
-                        || uuid
-                            .as_ref()
-                            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&base))
-                });
-                if !found
-                    && !base.is_empty()
-                    && !base.eq_ignore_ascii_case("Adobe Standard")
-                    && !base.eq_ignore_ascii_case("Embedded")
-                {
-                    entry.status = ProfileStatus::Missing;
-                    entry.reason = format!("look needs camera profile {base}");
-                }
-            }
-        }
-    }
-    let _ = cameras;
 }

@@ -42,6 +42,10 @@ pub struct LookProfile {
     /// The embedded RGB table, already resolved from its `crs:Table_*` payload.
     pub rgb_table: Option<RgbTable>,
     pub tone_curve: Option<Vec<(f32, f32)>>,
+    pub channels: [Option<Vec<(f32, f32)>>; 3],
+    pub gray_mixer: [f32; 8],
+    pub supports_amount: bool,
+    pub unsupported: Vec<String>,
     pub monochrome: bool,
     pub adaptive: bool,
     /// Fingerprints of the tables the XMP named but did not carry, so a caller can say why a
@@ -68,9 +72,105 @@ pub fn parse_look(bytes: &[u8]) -> Result<LookProfile, LookError> {
         .map(|v| v.to_ascii_lowercase().contains("adaptive"))
         .unwrap_or(false)
         || doc.descendants().any(|n| {
-            n.tag_name().name().eq_ignore_ascii_case("AdaptiveLookTable")
+            n.tag_name()
+                .name()
+                .eq_ignore_ascii_case("AdaptiveLookTable")
                 || attr(n, "Adaptive").is_some()
         });
+    let mut keys = std::collections::BTreeSet::new();
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().namespace() == Some(CRS) {
+            keys.insert(node.tag_name().name());
+        }
+        for a in node.attributes().filter(|a| a.namespace() == Some(CRS)) {
+            keys.insert(a.name());
+        }
+    }
+    if keys.contains("ProfileGainTableMap") || crs_value(&doc, "ProfileGainTableMap").is_some() {
+        return Err(LookError::Unsupported("ProfileGainTableMap"));
+    }
+    let adaptive = adaptive
+        || keys.contains("Adaptive")
+        || crs_value(&doc, "Name").is_some_and(|s| s.to_ascii_lowercase().starts_with("adaptive"));
+    if adaptive {
+        return Err(LookError::Unsupported("Adaptive look"));
+    }
+    let gray_keys = [
+        "GrayMixerRed",
+        "GrayMixerOrange",
+        "GrayMixerYellow",
+        "GrayMixerGreen",
+        "GrayMixerAqua",
+        "GrayMixerBlue",
+        "GrayMixerPurple",
+        "GrayMixerMagenta",
+    ];
+    let unsupported = keys
+        .into_iter()
+        .filter(|k| {
+            !k.starts_with("Table_")
+                && !gray_keys.contains(k)
+                && !matches!(
+                    *k,
+                    "PresetType"
+                        | "UUID"
+                        | "Version"
+                        | "ProcessVersion"
+                        | "CompatibleVersion"
+                        | "Name"
+                        | "LookName"
+                        | "ShortName"
+                        | "SortName"
+                        | "Description"
+                        | "Copyright"
+                        | "ContactInfo"
+                        | "Group"
+                        | "Cluster"
+                        | "ShowInQuickActions"
+                        | "ShowInPresets"
+                        | "HasSettings"
+                        | "SupportsAmount"
+                        | "SupportsMonochrome"
+                        | "SupportsColor"
+                        | "SupportsHighDynamicRange"
+                        | "SupportsNormalDynamicRange"
+                        | "SupportsSceneReferred"
+                        | "SupportsOutputReferred"
+                        | "RequiresRGBTables"
+                        | "CameraModelRestriction"
+                        | "CameraProfile"
+                        | "Amount"
+                        | "RGBTableAmount"
+                        | "LookAmount"
+                        | "LookTable"
+                        | "RGBTable"
+                        | "ConvertToGrayscale"
+                        | "ToneCurvePV2012"
+                        | "ToneCurvePV2012Red"
+                        | "ToneCurvePV2012Green"
+                        | "ToneCurvePV2012Blue"
+                )
+        })
+        .map(str::to_owned)
+        .collect();
+    let curve = |key| {
+        let values = doc
+            .descendants()
+            .find(|n| n.has_tag_name((CRS, key)))
+            .into_iter()
+            .flat_map(|n| n.descendants())
+            .filter(|n| n.tag_name().name() == "li")
+            .filter_map(|n| n.text())
+            .collect::<Vec<_>>();
+        let raw = if values.is_empty() {
+            crs_value(&doc, key)
+        } else {
+            Some(values.join(" "))
+        };
+        raw.as_deref()
+            .map(|text| parse_curve(Some(text)).ok_or(LookError::InvalidTable))
+            .transpose()
+    };
     // Camera Raw names its tables rather than inlining them: `crs:LookTable` and `crs:RGBTable`
     // hold the MD5 of the table's bytes, and the bytes live in `crs:Table_<md5>`.
     let mut payloads: Vec<(String, String)> = Vec::new();
@@ -129,7 +229,20 @@ pub fn parse_look(bytes: &[u8]) -> Result<LookProfile, LookError> {
             .unwrap_or(1.0),
         look_table,
         rgb_table,
-        tone_curve: parse_curve(crs_value(&doc, "ToneCurvePV2012").as_deref()),
+        tone_curve: curve("ToneCurvePV2012")?,
+        channels: [
+            curve("ToneCurvePV2012Red")?,
+            curve("ToneCurvePV2012Green")?,
+            curve("ToneCurvePV2012Blue")?,
+        ],
+        gray_mixer: gray_keys.map(|k| {
+            crs_value(&doc, k)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.)
+        }),
+        supports_amount: crs_value(&doc, "SupportsAmount")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+        unsupported,
         monochrome: crs_value(&doc, "ConvertToGrayscale")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false),
@@ -159,17 +272,26 @@ fn look_table_from_big(table: &crate::bigtable::LookTableData) -> Result<LookTab
 
 /// Convert a decoded big-table RGB table into the lattice the sampler reads.
 fn rgb_table_from_big(table: &crate::bigtable::RgbTableData) -> Result<RgbTable, LookError> {
-    if table.dimensions != 3 {
-        // A 1D table is a tone curve; it is applied through the curve path, not the lattice.
-        return Err(LookError::Unsupported("1D RGB tables are not applied yet"));
-    }
     let edge = table.divisions as usize;
-    if edge < 2 || edge > MAX_LUT_EDGE || table.samples.len() != edge * edge * edge {
+    if edge < 2
+        || edge > MAX_LUT_EDGE
+        || table.samples.len()
+            != (if table.dimensions == 1 {
+                edge
+            } else {
+                edge * edge * edge
+            })
+    {
         return Err(LookError::InvalidTable);
     }
     let mut samples = Vec::with_capacity(table.samples.len() * 3);
-    for sample in &table.samples {
-        samples.extend_from_slice(sample);
+    for i in 0..table.samples.len() {
+        let j = if table.dimensions == 1 {
+            i
+        } else {
+            (i % edge) * edge * edge + (i / edge % edge) * edge + i / (edge * edge)
+        };
+        samples.extend_from_slice(&table.samples[j]);
     }
     Ok(RgbTable {
         dimensions: table.dimensions,
@@ -202,7 +324,10 @@ fn localized_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
     }
     let mut default = None;
     let mut first = None;
-    for item in child.descendants().filter(|n| n.is_element() && n.tag_name().name() == "li") {
+    for item in child
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "li")
+    {
         let Some(text) = item.text().map(str::trim).filter(|t| !t.is_empty()) else {
             continue;
         };
@@ -248,8 +373,8 @@ fn parse_curve(payload: Option<&str>) -> Option<Vec<(f32, f32)>> {
     let values: Vec<f32> = payload
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse().ok())
-        .collect();
+        .map(|s| s.parse().ok())
+        .collect::<Option<_>>()?;
     if values.len() >= 4 && values.len() % 2 == 0 {
         Some(values.chunks_exact(2).map(|p| (p[0], p[1])).collect())
     } else {
@@ -264,11 +389,12 @@ pub fn parse_cube(bytes: &[u8]) -> Result<CubeLut, LookError> {
     let text = std::str::from_utf8(bytes).map_err(|e| LookError::Cube(e.to_string()))?;
     let mut title = String::from("LUT");
     let mut size = 0usize;
+    let mut one = false;
     let mut domain_min = [0.0f32; 3];
     let mut domain_max = [1.0f32; 3];
     let mut samples = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.split('#').next().unwrap().trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -276,15 +402,19 @@ pub fn parse_cube(bytes: &[u8]) -> Result<CubeLut, LookError> {
             title = rest.trim().trim_matches('"').to_string();
             continue;
         }
-        if let Some(rest) = line.strip_prefix("LUT_3D_SIZE") {
+        if let Some(rest) = line
+            .strip_prefix("LUT_3D_SIZE")
+            .or_else(|| line.strip_prefix("LUT_1D_SIZE"))
+        {
+            if size != 0 {
+                return Err(LookError::InvalidTable);
+            }
+            one = line.starts_with("LUT_1D_SIZE");
             size = rest.trim().parse().unwrap_or(0);
-            if size < 2 || size > MAX_LUT_EDGE {
+            if size < 2 || size > 65 {
                 return Err(LookError::InvalidTable);
             }
             continue;
-        }
-        if line.starts_with("LUT_1D_SIZE") {
-            return Err(LookError::Unsupported("1D cube LUTs are not supported"));
         }
         if let Some(rest) = line.strip_prefix("DOMAIN_MIN") {
             domain_min = parse_triple(rest)?;
@@ -295,11 +425,16 @@ pub fn parse_cube(bytes: &[u8]) -> Result<CubeLut, LookError> {
             continue;
         }
         let parts: Vec<_> = line.split_whitespace().collect();
-        if parts.len() == 3 {
+        if parts.len() == 3 && samples.len() < 65 * 65 * 65 {
             samples.push(parse_triple(line)?);
+        } else {
+            return Err(LookError::InvalidTable);
         }
     }
-    if size == 0 || samples.len() != size * size * size {
+    if size == 0
+        || samples.len() != (if one { size } else { size * size * size })
+        || (0..3).any(|i| domain_min[i] >= domain_max[i])
+    {
         return Err(LookError::InvalidTable);
     }
     Ok(CubeLut {
@@ -314,10 +449,14 @@ pub fn parse_cube(bytes: &[u8]) -> Result<CubeLut, LookError> {
 fn parse_triple(text: &str) -> Result<[f32; 3], LookError> {
     let values: Vec<f32> = text
         .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| LookError::InvalidTable)?;
     if values.len() != 3 {
         return Err(LookError::Cube("expected three floats".into()));
+    }
+    if !values.iter().all(|v| v.is_finite()) {
+        return Err(LookError::InvalidTable);
     }
     Ok([values[0], values[1], values[2]])
 }
@@ -330,38 +469,37 @@ impl CubeLut {
             let span = (self.domain_max[i] - self.domain_min[i]).max(1e-8);
             coord[i] = ((rgb[i] - self.domain_min[i]) / span).clamp(0.0, 1.0) * n;
         }
-        let i0 = coord.map(|v| v.floor() as usize);
-        let i1 = [
-            (i0[0] + 1).min(self.size - 1),
-            (i0[1] + 1).min(self.size - 1),
-            (i0[2] + 1).min(self.size - 1),
-        ];
-        let t = [
-            coord[0] - i0[0] as f32,
-            coord[1] - i0[1] as f32,
-            coord[2] - i0[2] as f32,
-        ];
-        let at = |r: usize, g: usize, b: usize| self.samples[r + g * self.size + b * self.size * self.size];
-        let c000 = at(i0[0], i0[1], i0[2]);
-        let c100 = at(i1[0], i0[1], i0[2]);
-        let c010 = at(i0[0], i1[1], i0[2]);
-        let c110 = at(i1[0], i1[1], i0[2]);
-        let c001 = at(i0[0], i0[1], i1[2]);
-        let c101 = at(i1[0], i0[1], i1[2]);
-        let c011 = at(i0[0], i1[1], i1[2]);
-        let c111 = at(i1[0], i1[1], i1[2]);
-        let mut out = [0.0f32; 3];
-        for k in 0..3 {
-            let c00 = c000[k] * (1.0 - t[0]) + c100[k] * t[0];
-            let c10 = c010[k] * (1.0 - t[0]) + c110[k] * t[0];
-            let c01 = c001[k] * (1.0 - t[0]) + c101[k] * t[0];
-            let c11 = c011[k] * (1.0 - t[0]) + c111[k] * t[0];
-            let c0 = c00 * (1.0 - t[1]) + c10 * t[1];
-            let c1 = c01 * (1.0 - t[1]) + c11 * t[1];
-            out[k] = c0 * (1.0 - t[2]) + c1 * t[2];
+        if self.samples.len() == self.size {
+            return std::array::from_fn(|c| {
+                let i = (coord[c] as usize).min(self.size - 2);
+                let a = self.samples[i][c];
+                a + (self.samples[i + 1][c] - a) * (coord[c] - i as f32)
+            });
         }
-        out
+        tetrahedral(self.size, coord, |i| self.samples[i])
     }
+}
+
+// Both input formats are stored red-fastest after parsing.
+pub(crate) fn tetrahedral(n: usize, q: [f32; 3], at: impl Fn(usize) -> [f32; 3]) -> [f32; 3] {
+    let i = q.map(|v| (v as usize).min(n - 2));
+    let f = [q[0] - i[0] as f32, q[1] - i[1] as f32, q[2] - i[2] as f32];
+    let mut order = [0, 1, 2];
+    for (a, b) in [(0, 1), (1, 2), (0, 1)] {
+        if f[order[a]] < f[order[b]] {
+            order.swap(a, b);
+        }
+    }
+    let [x, y, z] = order;
+    let step = [1, n, n * n];
+    let k = i[0] + n * (i[1] + n * i[2]);
+    let a = at(k);
+    let b = at(k + step[x]);
+    let c = at(k + step[x] + step[y]);
+    let d = at(k + 1 + n + n * n);
+    std::array::from_fn(|j| {
+        a[j] + f[x] * (b[j] - a[j]) + f[y] * (c[j] - b[j]) + f[z] * (d[j] - c[j])
+    })
 }
 
 /// The colour space an RGB lattice was authored in, from the DNG specification's `primaries_enum`
@@ -424,10 +562,27 @@ impl RgbTableSpace {
     /// The 3x3 matrix from this space's linear RGB to linear Rec.2020, which is the working space.
     pub fn to_working(self) -> [[f32; 3]; 3] {
         match self.primaries {
-            0 => [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]],
-            1 => [[0.7150, 0.2494, 0.0356], [0.0647, 0.9363, -0.0010], [0.0145, 0.0725, 0.9130]],
-            2 => [[0.6745, 0.2828, 0.0427], [0.0514, 0.9455, 0.0031], [-0.0053, 0.0218, 0.9835]],
-            3 => [[0.7538, 0.2082, 0.0380], [0.0680, 0.9200, 0.0120], [0.0205, 0.0755, 0.9040]],
+            // Products of the CSS Color 4 matrices in docs/ports/looks.md.
+            0 => [
+                [0.627403896, 0.329283038, 0.043313066],
+                [0.069097289, 0.919540395, 0.011362316],
+                [0.016391439, 0.088013308, 0.895595253],
+            ],
+            1 => [
+                [0.877333842, 0.077493707, 0.045172452],
+                [0.096622591, 0.89152732, 0.011850088],
+                [0.022921063, 0.043036685, 0.934042252],
+            ],
+            2 => [
+                [1.20065933, -0.057568054, -0.143091276],
+                [-0.06994155, 1.080617898, -0.010676348],
+                [0.005541473, -0.040782193, 1.03524072],
+            ],
+            3 => [
+                [0.753833034, 0.198597369, 0.047569597],
+                [0.045743849, 0.94177722, 0.012478931],
+                [-0.00121034, 0.017601717, 0.983608623],
+            ],
             4 => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             _ => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         }
@@ -452,7 +607,11 @@ impl RgbTable {
             for g in 0..edge {
                 for b in 0..edge {
                     let index = (r + g * edge + b * edge * edge) * 3;
-                    let sample = [self.samples[index], self.samples[index + 1], self.samples[index + 2]];
+                    let sample = [
+                        self.samples[index],
+                        self.samples[index + 1],
+                        self.samples[index + 2],
+                    ];
                     let wanted = [ramp(r), ramp(g), ramp(b)];
                     for channel in 0..3 {
                         if (sample[channel] - wanted[channel]).abs() > tolerance {
@@ -466,7 +625,10 @@ impl RgbTable {
     }
 
     pub fn space(&self) -> RgbTableSpace {
-        RgbTableSpace { primaries: self.primaries, gamma: self.gamma }
+        RgbTableSpace {
+            primaries: self.primaries,
+            gamma: self.gamma,
+        }
     }
 
     /// Sample the lattice in the table's own encoded domain, as the DNG SDK does.
@@ -474,43 +636,20 @@ impl RgbTable {
         let edge = self.divisions.max(2) as usize;
         let n = (edge - 1) as f32;
         let coord = encoded.map(|v| v.clamp(0.0, 1.0) * n);
-        let i0 = coord.map(|v| v.floor() as usize);
-        let i1 = [
-            (i0[0] + 1).min(edge - 1),
-            (i0[1] + 1).min(edge - 1),
-            (i0[2] + 1).min(edge - 1),
-        ];
-        let t = [
-            coord[0] - i0[0] as f32,
-            coord[1] - i0[1] as f32,
-            coord[2] - i0[2] as f32,
-        ];
-        let at = |r: usize, g: usize, b: usize| -> [f32; 3] {
-            let index = (r + g * edge + b * edge * edge) * 3;
-            match self.samples.get(index..index + 3) {
-                Some(triple) => [triple[0], triple[1], triple[2]],
-                None => [0.0; 3],
-            }
-        };
-        let c000 = at(i0[0], i0[1], i0[2]);
-        let c100 = at(i1[0], i0[1], i0[2]);
-        let c010 = at(i0[0], i1[1], i0[2]);
-        let c110 = at(i1[0], i1[1], i0[2]);
-        let c001 = at(i0[0], i0[1], i1[2]);
-        let c101 = at(i1[0], i0[1], i1[2]);
-        let c011 = at(i0[0], i1[1], i1[2]);
-        let c111 = at(i1[0], i1[1], i1[2]);
-        let mut out = [0.0f32; 3];
-        for k in 0..3 {
-            let c00 = c000[k] * (1.0 - t[0]) + c100[k] * t[0];
-            let c10 = c010[k] * (1.0 - t[0]) + c110[k] * t[0];
-            let c01 = c001[k] * (1.0 - t[0]) + c101[k] * t[0];
-            let c11 = c011[k] * (1.0 - t[0]) + c111[k] * t[0];
-            let c0 = c00 * (1.0 - t[1]) + c10 * t[1];
-            let c1 = c01 * (1.0 - t[1]) + c11 * t[1];
-            out[k] = c0 * (1.0 - t[2]) + c1 * t[2];
+        if self.dimensions == 1 {
+            return std::array::from_fn(|c| {
+                let i = (coord[c] as usize).min(edge - 2);
+                let a = self.samples[i * 3 + c];
+                a + (self.samples[i * 3 + 3 + c] - a) * (coord[c] - i as f32)
+            });
         }
-        out
+        tetrahedral(edge, coord, |i| {
+            [
+                self.samples[i * 3],
+                self.samples[i * 3 + 1],
+                self.samples[i * 3 + 2],
+            ]
+        })
     }
 
     /// Apply the lattice to a working-space (linear Rec.2020) pixel.
@@ -529,7 +668,7 @@ impl RgbTable {
     }
 }
 
-fn multiply(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn multiply(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|row| m[row][0] * v[0] + m[row][1] * v[1] + m[row][2] * v[2])
 }
 

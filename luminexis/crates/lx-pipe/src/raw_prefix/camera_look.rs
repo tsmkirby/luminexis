@@ -96,17 +96,24 @@ fn dng(p: &CameraProfile, w: f64, neutral: V) -> Option<M> {
 
 pub(crate) struct Look {
     pub hash: [u8; 32],
-    pub profile: Arc<CameraProfile>,
+    pub profile: Option<Arc<CameraProfile>>,
+    /// The table of a chosen look follows the one of the profile.
+    pub extra: Option<Extra>,
     pub input: [f32; 9],
     pub output: [f32; 9],
     pub weight: f32,
     pub gain: f32,
 }
 pub(crate) fn prepare(source: &RawSource, history: &History, id: &Instance) -> Option<Look> {
-    let (hash, p) = history.camera_profile.as_ref()?;
     if id.priority != 0 {
         return None;
     }
+    let extra = history.scene_look().map(|(digest, look, amount)| (*digest, look.clone(), amount));
+    let Some((hash, p)) = history.camera_profile.as_ref() else {
+        let extra = extra?;
+        let (_, _, work) = color::commit_channel_context(source, history, id).ok()?;
+        return bare(extra, rows(work.rgb_to_xyz));
+    };
     let (input, _) = color::commit_colorin(source, history).ok()?;
     let (params, ctx, work) = color::commit_channel_context(source, history, id).ok()?;
     let piece = cat::piece_at_process(&cat::commit_params(&params, &ctx), &ctx);
@@ -146,7 +153,23 @@ pub(crate) fn prepare(source: &RawSource, history: &History, id: &Instance) -> O
     let cam = std::array::from_fn(|i| input.cmatrix[i / 3 * 4 + i % 3] as f64);
     let gains = diag(std::array::from_fn(|i| ctx.chroma.d65_coeffs[i]));
     let t = mul(rows(work.xyz_to_rgb), mul(adapt, mul(cam, gains)));
-    build(*hash, p.clone(), t, rows(work.rgb_to_xyz), w)
+    let mut look = build(*hash, p.clone(), t, rows(work.rgb_to_xyz), w)?;
+    look.add(extra);
+    Some(look)
+}
+type Extra = (Arc<lx_profiles::PreparedLook>, f32);
+/// Only the table of a chosen look, without a camera profile.
+fn bare((digest, table, amount): ([u8; 32], Arc<lx_profiles::PreparedLook>, f32), work: M) -> Option<Look> {
+    let input = normalize(mul(inv(PRO_TO_XYZ)?, work));
+    Some(Look {
+        hash: digest,
+        profile: None,
+        input: input.map(|x| x as f32),
+        output: inv(input)?.map(|x| x as f32),
+        weight: 0.,
+        gain: 1.,
+        extra: Some((table, amount)),
+    })
 }
 fn build(hash: [u8; 32], profile: Arc<CameraProfile>, t: M, work: M, w: f64) -> Option<Look> {
     // The inverse image of working white gives the chosen scene neutral, including custom WB.
@@ -162,7 +185,8 @@ fn build(hash: [u8; 32], profile: Arc<CameraProfile>, t: M, work: M, w: f64) -> 
     }
     Some(Look {
         hash,
-        profile,
+        profile: Some(profile),
+        extra: None,
         input,
         output,
         weight: w as f32,
@@ -175,6 +199,12 @@ pub(crate) mod tone;
 #[cfg(test)]
 pub(crate) mod tests;
 impl Look {
+    pub(crate) fn add(&mut self, extra: Option<([u8; 32], Arc<lx_profiles::PreparedLook>, f32)>) {
+        if let Some((digest, look, amount)) = extra {
+            self.hash = lx_profiles::look_hash(&[self.hash, digest].concat());
+            self.extra = Some((look, amount));
+        }
+    }
     pub(crate) fn apply(&self, pixels: &mut [f32]) {
         lx_par::par_bands_mut(pixels, 4, 1024, |_, band| self.strip(band));
     }

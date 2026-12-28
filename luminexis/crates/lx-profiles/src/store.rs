@@ -39,7 +39,7 @@ impl ProfileStore {
 
     /// Copy bytes into the store. Existing identical files are left unchanged.
     pub fn put(&self, kind: ProfileKind, bytes: &[u8]) -> io::Result<StoredProfile> {
-        let hash = hash_bytes(bytes);
+        let hash = match kind { ProfileKind::LookXmp | ProfileKind::Cube => crate::look_hash(bytes), _ => hash_bytes(bytes) };
         let path = self.path_for(&hash, kind);
         if !path.exists() {
             let tmp = path.with_extension("tmp");

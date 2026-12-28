@@ -143,6 +143,7 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
+        && a.look == b.look && a.lens_options == b.lens_options
         && a.lens_profile == b.lens_profile
         && a.camera_profile == b.camera_profile
         && a.camera_profile_curve == b.camera_profile_curve
@@ -977,11 +978,14 @@ impl Controller {
         self.commit_current();
     }
 
-    pub(crate) fn set_bench_profiles(&self, camera: Option<[u8; 32]>, lens: Option<[u8; 32]>) {
+    pub(crate) fn set_bench_profiles(
+        &self, camera: Option<[u8; 32]>, lens: Option<[u8; 32]>, look: Option<lx_semantic::LookEdit>,
+    ) {
         {
             let state = &mut self.inner.borrow_mut().state;
             state.set_camera_profile(camera);
             state.set_lens_profile(lens);
+            state.set_look(look);
         }
         self.commit_current();
     }

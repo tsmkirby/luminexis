@@ -44,6 +44,24 @@ pub fn camera_matches(make: &str, model: &str, wanted: &str) -> bool {
     })
 }
 
+/// The catalogue keeps "maker model" in one text. Find where the model starts.
+pub fn split_camera(full: &str) -> (String, String) {
+    let data = lx_camdata::CameraData::bundled();
+    let full = full.trim();
+    let cuts = || full.match_indices(' ').map(|(i, _)| (full[..i].trim(), full[i..].trim()));
+    cuts()
+        .find(|(make, model)| !matches!(data.identify(make, model).source, lx_camdata::IdentitySource::Exif))
+        .or_else(|| cuts().next())
+        .map_or_else(|| (String::new(), full.to_string()), |(make, model)| (make.to_string(), model.to_string()))
+}
+
+#[test]
+fn camera_text_splits_at_the_model() {
+    for (make, model) in [("NIKON CORPORATION", "NIKON D750"), ("Canon", "Canon EOS R5"), ("SONY", "ILCE-7RM3"), ("Maker", "Unknown 1")] {
+        assert_eq!(split_camera(&format!("{make} {model}")), (make.to_string(), model.to_string()));
+    }
+}
+
 #[test]
 fn whole_camera_names() {
     assert!(camera_matches(

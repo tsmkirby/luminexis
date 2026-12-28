@@ -128,7 +128,7 @@ macro_rules! kernel {
         #[inline(always)]
         pub(crate) fn pixel(look: &Look, rgb: [F; 3]) -> [F; 3] {
             let mut v = matrix(&look.input, [clean(rgb[0]), clean(rgb[1]), clean(rgb[2])]);
-            if let Some(t) = &look.profile.huesat {
+            if let Some(t) = look.profile.as_ref().and_then(|p| p.huesat.as_ref()) {
                 v = table(
                     v,
                     [t.hue_divs, t.sat_divs, t.val_divs, t.encoding],
@@ -140,7 +140,7 @@ macro_rules! kernel {
             for x in &mut v {
                 *x = *x * look.gain;
             }
-            if let Some(t) = &look.profile.look {
+            if let Some(t) = look.profile.as_ref().and_then(|p| p.look.as_ref()) {
                 v = table(
                     v,
                     [t.hue_divs, t.sat_divs, t.val_divs, t.encoding],
@@ -148,6 +148,20 @@ macro_rules! kernel {
                     None,
                     0.,
                 );
+            }
+            if let Some((l, amount)) = &look.extra
+                && let Some(t) = l.table()
+            {
+                let y = table(
+                    v,
+                    [t.hue_divs, t.sat_divs, t.val_divs, t.encoding],
+                    &t.data,
+                    None,
+                    0.,
+                );
+                for i in 0..3 {
+                    v[i] = lerp(v[i], y[i], f(*amount));
+                }
             }
             let out = matrix(&look.output, v);
             [clean(out[0]), clean(out[1]), clean(out[2])]

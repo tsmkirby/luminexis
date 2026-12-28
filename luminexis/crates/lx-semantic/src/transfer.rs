@@ -98,8 +98,14 @@ impl SemanticState {
                 continue;
             }
             match d.kind {
+                SettingKind::Look => {
+                    if before.is_none_or(|old| old.look!=source.look) { self.look=source.look; }
+                }
                 SettingKind::LensProfile => {
-                    if before.is_none_or(|old| old.lens_profile != source.lens_profile) {
+                    if before.is_none_or(|old| old.lens_profile != source.lens_profile || old.lens_options!=source.lens_options)
+                        && (source.lens_profile.is_none() || !source.lens_options.manual || self.lens_name.trim().is_empty()
+                            || self.lens_name.trim().eq_ignore_ascii_case(source.lens_name.trim())) {
+                        self.lens_options=source.lens_options;
                         self.lens_profile = source.lens_profile;
                     }
                 }
@@ -489,6 +495,7 @@ fn stored_edit_round_trips_a_camera_preset() {
 fn transfer_fixture_source() -> SemanticState {
     use mixer::{Band, MixerChannel, MixerId};
     let mut s = SemanticState::default();
+    s.set_look(Some(LookEdit{hash:[2;32],cube:true,amount:Some(141.),base:Some([3;32])}));
     s.set_lens_profile(Some([8;32]));
     s.set_camera_profile(Some([7;32]));
     s.set(Exposure, 1.1);
@@ -592,6 +599,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::Look => format!("{:?}",s.look),
         SettingKind::LensProfile => format!("{:?}", s.lens_profile),
         SettingKind::CameraProfile => format!("{:?}", s.camera_profile),
         SettingKind::CropGeometry => format!("{:?}", s.geometry),
@@ -671,4 +679,27 @@ fn lens_profile_round_trip_and_sync() {
     assert_eq!(target.lens_profile, Some([42;32]));
     target.reset_all();
     assert_eq!(target.lens_profile, None);
+}
+
+#[test]
+fn look_and_manual_lens_transfer() {
+    let mut s=SemanticState::default();
+    s.lens_name="Lens A".into();
+    s.set_lens_profile(Some([3;32]));
+    s.set_lens_options(LensOptions{manual:true,distortion:false,..Default::default()});
+    s.set_look(Some(LookEdit{hash:[2;32],cube:true,amount:Some(175.),base:Some([3;32])}));
+    let restored=SemanticState::decode_edit(&s.encode_edit(None).unwrap(),None).unwrap();
+    assert_eq!(s.look,restored.look);
+    assert_eq!(s.lens_options,restored.lens_options);
+    let mut target=SemanticState::default();
+    target.lens_name="Lens B".into();
+    target.transfer_from(&restored,TransferSelection::paste_previous(),None);
+    assert_eq!(target.look,None);assert_eq!(target.lens_profile,None);
+    for name in ["","Lens A"]{
+        target.lens_name=name.into();
+        target.transfer_from(&restored,TransferSelection::all_available(),None);
+        assert_eq!(target.look,s.look);assert_eq!(target.lens_options,s.lens_options);
+        assert_eq!(target.lens_profile,s.lens_profile);
+        target.reset_all();assert_eq!(target.look,None);assert_eq!(target.lens_options,LensOptions::default());
+    }
 }

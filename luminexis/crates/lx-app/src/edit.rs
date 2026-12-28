@@ -296,3 +296,17 @@ fn lens_profile_undo_redo() {
     assert_eq!(history.undo().unwrap().lens_profile, None);
     assert_eq!(history.redo().unwrap().lens_profile, Some([5;32]));
 }
+
+#[test]
+fn look_profile_undo_redo() {
+    let mut state=lx_semantic::SemanticState::default();
+    let mut history=History::new(state.clone(),crate::controller::same_edit);
+    state.set_look(Some(lx_semantic::LookEdit{hash:[5;32],cube:true,amount:Some(150.),base:None}));
+    assert!(history.push(state.clone()));
+    state.set_lens_options(lx_semantic::LensOptions{fringing:false,..Default::default()});
+    assert!(history.push(state.clone()));
+    assert!(history.undo().unwrap().lens_options.fringing);
+    assert_eq!(history.undo().unwrap().look,None);
+    assert_eq!(history.redo().unwrap().look,state.look);
+    assert!(!history.redo().unwrap().lens_options.fringing);
+}

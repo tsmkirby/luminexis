@@ -6,6 +6,9 @@ use crate::raw_prefix::{
     render_stock, render_stock_cached,
 };
 
+#[path="creative_tests.rs"]
+mod creative_tests;
+
 fn sensor(xtrans: bool, w: u32, h: u32) -> RawSource {
     let mut source =
         RawSource::from_ldr_raster(ImageF32::new(1, 1, 4, vec![0.; 4]).unwrap(), 1, None).unwrap();
@@ -56,7 +59,7 @@ fn sensor(xtrans: bool, w: u32, h: u32) -> RawSource {
 }
 fn profiled(source: &RawSource) -> History {
     let mut history = source.history(Default::default()).unwrap();
-    let mut p = (*fixture().profile).clone();
+    let mut p = (*fixture().profile.unwrap()).clone();
     p.tone_curve = None;
     history.camera_profile = Some(([77; 32], Arc::new(p)));
     history

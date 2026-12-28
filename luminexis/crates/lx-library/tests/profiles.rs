@@ -88,3 +88,47 @@ fn import_dedupes_and_keeps_originals_read_only() {
     assert_eq!(lx_library::hash_file(&copy).unwrap(), before[1]);
     assert_eq!(lx_library::hash_file(&revision).unwrap(), before[2]);
 }
+
+#[test]
+fn look_revisions_use_sha256() {
+    let temp=test_support::scratch("look-import-");
+    let bytes=b"LUT_1D_SIZE 2\n0 0 0\n1 1 1";
+    let path=temp.path().join("neutral.cube");
+    fs::write(&path,bytes).unwrap();
+    let mut cat=Catalogue::open(temp.path().join("catalogue")).unwrap();
+    let scan=cat.scan_profile_paths(&[path]);
+    assert_eq!(cat.import_discovered_profiles(&scan).unwrap().imported,1);
+    let hash=lx_profiles::look_hash(bytes);
+    assert_eq!(cat.list_imported_profiles().unwrap()[0].hash,hash);
+    let store=lx_profiles::ProfileStore::open(cat.store().join("profiles")).unwrap();
+    assert_eq!(store.read(&hash,lx_profiles::ProfileKind::Cube).unwrap(),bytes);
+}
+
+#[test]
+fn profiles_follow_their_name_to_another_body() {
+    let temp = test_support::scratch("profile-body-");
+    let make = |camera: &str, name: &str, gain: f64| {
+        let mut p = lx_profiles::parse_dcp(&dcp(name)).unwrap();
+        p.unique_camera_model = camera.into();
+        p.color_matrix1[0] = gain;
+        write_synthetic_dcp(&p)
+    };
+    let files = [
+        make("Nikon D750", "Standard", 1.), make("Nikon D850", "Standard", 1.1),
+        make("Nikon D750", "Vivid", 1.2),
+    ];
+    let paths: Vec<_> = files.iter().enumerate().map(|(i, bytes)| {
+        let path = temp.path().join(format!("{i}.dcp"));
+        fs::write(&path, bytes).unwrap();
+        path
+    }).collect();
+    let mut cat = Catalogue::open(temp.path().join("catalogue")).unwrap();
+    let scan = cat.scan_profile_paths(&paths);
+    assert_eq!(cat.import_discovered_profiles(&scan).unwrap().imported, 3);
+    let hash = files.each_ref().map(|bytes| lx_profiles::hash_bytes(bytes));
+    let body = |model: &str| ("NIKON CORPORATION".to_string(), model.to_string());
+    assert_eq!(cat.camera_profile_named(body("NIKON D850"), "standard"), Some(hash[1]));
+    assert_eq!(cat.camera_profile_named(body("NIKON D850"), "Vivid"), None);
+    assert_eq!(cat.camera_profiles_for_body(body("NIKON D850"), &[hash[0], hash[2], [9; 32]]), [Some(hash[1]), None, None]);
+    assert_eq!(cat.camera_profiles_for_body(body("NIKON D750"), &[hash[0], hash[2]]), [Some(hash[0]), Some(hash[2])]);
+}

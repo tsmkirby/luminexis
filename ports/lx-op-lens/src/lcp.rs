@@ -91,7 +91,7 @@ impl Lcp {
                     })
             })
         };
-        if m.warps() && !fits(m) {
+        if m.base.is_some() && !fits(m) {
             let (mut lo, mut hi) = (0., 1.);
             for _ in 0..18 {
                 m.inverse_scale = (lo + hi) * 0.5;

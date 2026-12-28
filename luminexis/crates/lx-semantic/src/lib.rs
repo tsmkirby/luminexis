@@ -321,6 +321,30 @@ impl Default for TemperatureParams {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LookEdit {
+    pub hash: [u8;32],
+    pub cube: bool,
+    /// Percentage. None uses the profile default.
+    pub amount: Option<f32>,
+    /// The camera profile that this look is made for, from the library, for
+    /// the camera of this photo.
+    #[serde(default)]
+    pub base: Option<[u8;32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LensOptions {
+    pub manual: bool,
+    pub distortion: bool,
+    pub fringing: bool,
+    pub vignetting: bool,
+}
+impl Default for LensOptions {
+    fn default()->Self { Self {manual:false,distortion:true,fringing:true,vignetting:true} }
+}
+
 /// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticState {
@@ -358,6 +382,9 @@ pub struct SemanticState {
     pub baseline: Baseline,
     copied_exposure_base: Option<f64>,
     copied_wb_base: Option<(f64, f64)>,
+    pub look: Option<LookEdit>,
+    pub lens_options: LensOptions,
+    pub lens_name: String,
     pub lens_profile: Option<[u8; 32]>,
     pub camera_profile: Option<[u8; 32]>,
     pub camera_profile_curve: bool,
@@ -376,7 +403,7 @@ impl Default for SemanticState {
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850),
             daylight_gains: [1.0; 4], temperature_baseline: TemperatureParams::default(),
             wb_menu: WbMenu::default(), auto_xy: None, auto_wb: AutoWb::NotEstimated,
-            baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, lens_profile: None, camera_profile: None, camera_profile_curve: false, version: 0,
+            baseline: Baseline::default(), copied_exposure_base: None, copied_wb_base: None, look: None, lens_options: Default::default(), lens_name: String::new(), lens_profile: None, camera_profile: None, camera_profile_curve: false, version: 0,
         }
     }
 }
@@ -563,6 +590,13 @@ impl SemanticState {
         self.reset(Tint);
         self.set_preset(WbPreset::AsShot);
     }
+    pub fn set_look(&mut self, mut look: Option<LookEdit>) {
+        if let Some(l)=&mut look {l.amount=l.amount.filter(|v|v.is_finite()).map(|v|v.clamp(0.,200.));}
+        if self.look!=look {self.look=look;self.version+=1;}
+    }
+    pub fn set_lens_options(&mut self, options: LensOptions) {
+        if self.lens_options!=options {self.lens_options=options;self.version+=1;}
+    }
     pub fn set_lens_profile(&mut self, hash: Option<[u8; 32]>) {
         if self.lens_profile != hash {
             self.lens_profile = hash;
@@ -584,6 +618,8 @@ impl SemanticState {
         }
     }
     pub fn reset_all(&mut self) {
+        self.set_look(None);
+        self.set_lens_options(Default::default());
         self.set_lens_profile(None);
         self.set_camera_profile(None);
         self.set_geometry(geometry::Edit::default());
@@ -604,7 +640,7 @@ impl SemanticState {
         }
     }
     pub fn is_neutral(&self) -> bool {
-        self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
+        self.look.is_none() && self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
             && self.sharpening.is_default()
             && self.defringe.is_default()
             && self.geometry.is_default()

@@ -173,6 +173,28 @@ impl Catalogue {
         out
     }
 
+    /// The newest camera profile of this name for this body. A look names the
+    /// profile it is made for this way.
+    pub fn camera_profile_named(&self, camera: (String, String), name: &str) -> Option<[u8; 32]> {
+        named(&self.imported_profiles_for_camera(camera), name)
+    }
+
+    /// The same camera profiles for another body, by name. `None` where that
+    /// body has no profile of the name.
+    pub fn camera_profiles_for_body(
+        &self, camera: (String, String), profiles: &[[u8; 32]],
+    ) -> Vec<Option<[u8; 32]>> {
+        let all = self.list_imported_profiles().unwrap_or_default();
+        let fitting = self.imported_profiles_for_camera(camera);
+        profiles.iter().map(|hash| {
+            if fitting.iter().any(|p| p.hash == *hash) {
+                return Some(*hash);
+            }
+            let known = all.iter().find(|p| p.hash == *hash)?;
+            named(&fitting, &known.display_name)
+        }).collect()
+    }
+
     /// Ready lens profiles whose lens identity matches this EXIF lens name.
     pub fn imported_profiles_for_lens(&self, lens: String) -> Vec<ImportedProfile> {
         let mut out: Vec<_> = self
@@ -247,4 +269,9 @@ fn next_revision(tx: &rusqlite::Transaction<'_>, entry: &Discovered) -> Result<i
         return Ok(current + 1);
     }
     Ok(1)
+}
+
+fn named(profiles: &[ImportedProfile], name: &str) -> Option<[u8; 32]> {
+    profiles.iter().filter(|p| p.display_name.eq_ignore_ascii_case(name))
+        .max_by_key(|p| (p.revision, p.id)).map(|p| p.hash)
 }

@@ -117,6 +117,12 @@ impl CameraProfile {
     }
 }
 
+pub(crate) fn matches_base(bytes:&[u8],make:&str,model:&str,name:&str)->bool{
+    let Ok(tiff)=Tiff::parse(bytes) else{return false};
+    tiff.ascii(TAG_UNIQUE_CAMERA_MODEL).is_some_and(|camera|crate::camera_matches(make,model,&camera))
+        && tiff.ascii(TAG_PROFILE_NAME).is_some_and(|profile|profile.eq_ignore_ascii_case(name))
+}
+
 pub fn parse_dcp(bytes: &[u8]) -> Result<CameraProfile, DcpError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(DcpError::TooLarge);
@@ -404,7 +410,7 @@ fn sample_hsv(
 }
 
 /// `DNG_RGBtoHSV`: `h` in 0..6, `s` and `v` in 0..1.
-fn rgb_to_hsv(rgb: [f32; 3]) -> (f32, f32, f32) {
+pub(crate) fn rgb_to_hsv(rgb: [f32; 3]) -> (f32, f32, f32) {
     let v = rgb[0].max(rgb[1]).max(rgb[2]);
     let min = rgb[0].min(rgb[1]).min(rgb[2]);
     let gap = v - min;

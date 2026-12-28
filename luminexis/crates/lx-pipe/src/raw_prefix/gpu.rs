@@ -179,7 +179,8 @@ pub struct NativeGpuSourceCache {
 
 #[derive(PartialEq)]
 struct FitKey {
-    lens_profile: Option<[u8; 32]>,
+    lens_profile: Option<([u8; 32],[bool;4])>,
+    look: Option<([u8;32],u32)>,
     camera_profile: Option<([u8; 32], bool)>,
     bounds: [u32; 2],
     order: IopOrder,
@@ -200,7 +201,8 @@ impl FitKey {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             bounds: [0, 0],
-            lens_profile: history.lens_profile.as_ref().map(|p| p.0),
+            lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
+            look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
             modules,
@@ -647,7 +649,8 @@ impl NativeGpuSourceCache {
             .map(|instance| history.render_effective(instance).map_err(|error| error.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let key = FitKey {
-            lens_profile: history.lens_profile.as_ref().map(|p| p.0),
+            lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
+            look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
             order: order.clone(),
@@ -1207,6 +1210,7 @@ fn prepare_gpu_with_mosaic(
         return Err("native GPU Filmic requires an exclusive tone mapper".into());
     }
     pipe.set_native_history_sigmoid(sigmoid);
+    pipe.set_creative(history);
     pipe.set_profile_curve(super::camera_look::tone::prepare(history).as_deref());
     pipe.set_colorin_rec2020(&colorin, correction)
         .map_err(map_error)?;
@@ -1371,7 +1375,7 @@ fn prepare_gpu_with_mosaic(
                 pipe.set_colorbalance_with(&params, &lx_op_colorbalancergb::WorkProfile::linear_rec2020(), controls);
             }
             "basecurve" => pipe
-                .set_basecurve_with_scale(&edit_params::basecurve(&state.params)?, scale, 1.0)
+                .set_native_basecurve(&edit_params::basecurve(&state.params)?, scale, 1.0, history.look.is_some())
                 .map_err(map_error)?,
             "rgbcurve" => {
                 pipe.set_rgbcurve(&edit_params::rgbcurve(&state.params)?, &Default::default())

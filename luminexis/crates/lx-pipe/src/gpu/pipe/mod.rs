@@ -257,6 +257,8 @@ pub struct GpuPipe {
     plan: Plan,
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
+    creative_pipe: StagePipe,
+    creative: Option<([u8;32],f32,wgpu::Buffer,wgpu::Buffer)>,
     curve_pipe: StagePipe,
     curve: Option<([u8;32], wgpu::Buffer)>,
     display_pipe: StagePipe,
@@ -384,6 +386,9 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let creative_pipe = build_stage_cached(device,"creative-look",
+            concat!(include_str!("../camera_look.wgsl"),"\n",include_str!("../creative.wgsl")),
+            "creative",&[(0,false),(1,true),(2,true),(3,true)],true,core.pipeline_cache.clone());
         let curve_pipe = build_stage_cached(device, "profile-curve", include_str!("../profile_curve.wgsl"),
             "cs", &[(0,true),(1,false),(2,true),(3,true)], true, core.pipeline_cache.clone());
         let sigmoid_pipe = build_stage_cached(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
@@ -457,6 +462,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
+            creative_pipe,creative:None,
             curve_pipe, curve: None,
             display_pipe,
             grade_pipe,
@@ -976,6 +982,15 @@ impl GpuPipe {
                 (None, None)
             };
             self.encode(&mut encoder, *stage, begin, end);
+            if self.native_running && *stage==if self.filmic.is_some(){Stage::Filmic}else{Stage::Agx}
+                && let Some((_,_,params,cells))=&self.creative {
+                let dst=self.images.as_ref().unwrap().ping.as_ref().unwrap();
+                let group=bind_n(&self.core.device,&self.creative_pipe.layout,&[dst,params,cells,&self.copy_buf]);
+                let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("creative-look"),timestamp_writes:None});
+                pass.set_pipeline(&self.creative_pipe.pipeline);
+                pass.set_bind_group(0,&group,&[]);
+                pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);
+            }
         }
         if let Some(ts) = self.timestamps.as_ref() {
             if query_index > 0 {
@@ -1370,6 +1385,30 @@ impl GpuPipe {
         dispatch(&self.core, &self.exposure_pipe.pipeline, &group, width, height);
         let out = self.take_scratch(src, dst, bytes, width, height, stride)?;
         Ok(out)
+    }
+
+    pub(crate) fn set_creative(&mut self,history:&lx_history::History) {
+        let Some((hash,look,a,table))=history.finishing_look() else {
+            if self.creative.take().is_some(){self.plan.touch(Stage::Sigmoid);}
+            return;
+        };
+        // Without the table the same file packs differently.
+        let mut hash=*hash;
+        hash[0]^=u8::from(table);
+        if let Some((key,old,params,_))=&mut self.creative && *key==hash {
+            if *old==a{return;}
+            self.core.queue.write_buffer(params,0,bytemuck::bytes_of(&a));
+            *old=a;
+        }else{
+            let (p,c)=look.pack(a,table);
+            let upload=|v:&[f32]|{
+                let buf=param_buffer(&self.core.device,"creative-look",v.len() as u64*4);
+                self.core.queue.write_buffer(&buf,0,bytemuck::cast_slice(v));
+                buf
+            };
+            self.creative=Some((hash,a,upload(&p),upload(&c)));
+        }
+        self.plan.touch(Stage::Sigmoid);
     }
 
     pub(crate) fn set_profile_curve(&mut self, tone: Option<&crate::raw_prefix::camera_look::tone::Tone>) {

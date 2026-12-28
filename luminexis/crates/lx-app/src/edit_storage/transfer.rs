@@ -183,13 +183,23 @@ pub(super) fn run(
                     before,
                     active_edit,
                 } => {
-                    if let Some(state) = active_edit.as_ref().filter(|_| active.is_some()) {
+                    let mut state = if let Some(state) = active_edit.as_ref().filter(|_| active.is_some()) {
                         state.clone()
                     } else {
                         let mut state = history.current();
+                        // Edits saved before lens switches have no recorded lens name.
+                        if source.lens_options.manual
+                            && state.lens_name.is_empty()
+                            && let Some(id) = photo
+                            && let Some(record) = catalogue.photo(id)?
+                        {
+                            state.lens_name = record.file.metadata.lens;
+                        }
                         state.transfer_from(source, *selection, before.as_ref());
                         state
-                    }
+                    };
+                    rebase(catalogue, photo, &mut state)?;
+                    state
                 }
                 BatchAction::Reset => root.clone(),
                 _ => unreachable!(),
@@ -274,6 +284,27 @@ pub(super) fn run(
         });
     }
     Ok(result)
+}
+
+/// A camera profile fits one body. Copied settings use the profile of the same
+/// name for the body of this photo.
+fn rebase(catalogue: &Catalogue, photo: Option<PhotoId>, state: &mut SemanticState) -> Result<()> {
+    let base = state.look.and_then(|look| look.base);
+    if state.camera_profile.is_none() && base.is_none() {
+        return Ok(());
+    }
+    let Some(record) = photo.map(|id| catalogue.photo(id)).transpose()?.flatten() else { return Ok(()) };
+    let body = lx_profiles::split_camera(&record.file.metadata.camera);
+    let wanted: Vec<_> = state.camera_profile.into_iter().chain(base).collect();
+    let found = catalogue.camera_profiles_for_body(body, &wanted);
+    if let Some(Some(profile)) = state.camera_profile.and(found.first()) {
+        state.camera_profile = Some(*profile);
+    }
+    if let (Some(look), Some(_)) = (&mut state.look, base) {
+        // Without a fitting profile the look runs on the one of the photo.
+        look.base = found.last().copied().flatten();
+    }
+    Ok(())
 }
 
 fn encode_owned(step: Step, root: Option<&SemanticState>) -> Result<EditStep<Vec<u8>>> {

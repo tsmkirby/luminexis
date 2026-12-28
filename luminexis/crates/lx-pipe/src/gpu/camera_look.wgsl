@@ -61,5 +61,6 @@ fn cs(@builtin(global_invocation_id) gid:vec3<u32>){
     if p[23]>0. {rgb=table(rgb,23,0,p[31]>0.);}
     rgb*=p[3];
     if p[27]>0. {rgb=table(rgb,27,u32(p[23]*p[24]*p[25]*3.*(1.+p[31])),false);}
+    if p[32]>0. {rgb=blend(rgb,table(rgb,32,u32(p[37]),false),p[36]);}
     pixels[i]=vec4(clean(transform(14,rgb)),px.a);
 }
