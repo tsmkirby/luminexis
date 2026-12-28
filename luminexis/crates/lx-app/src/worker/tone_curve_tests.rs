@@ -44,7 +44,8 @@ fn tone_curve_auto() {
     assert!(!crate::controller::same_edit(&base, &edited));
     let bins = doc.tone_curve_histogram(&edited, (321, 215)).unwrap();
     let before = doc.render_linear(&base, Some((321, 215))).unwrap();
-    assert_eq!(bins, lx_grade::curve::histogram(&before.data));
+    assert_eq!(bins.bins, lx_grade::curve::histogram(&before.data));
+    compare(&bins.image, &before);
     let req = |state| LightAutoReq {
         rev: 0,
         photo: 1,
@@ -368,4 +369,25 @@ fn tone_curve_masked_fit() {
         previous = Some(pixels);
     }
     assert_eq!(hash, lx_library::hash_file(&path).unwrap());
+}
+
+#[test]
+#[ignore = "timing of the panel's small input picture"]
+fn tone_curve_input_benchmark() {
+    let path = std::env::var_os("LX_CURVE_RAW").map_or_else(fixture, Into::into);
+    if !path.is_file() {
+        return;
+    }
+    if crate::test_support::run_isolated_with(|_| {}) {
+        return;
+    }
+    let mut doc = Document::open(&path).unwrap();
+    let mut state = doc.baseline.clone();
+    doc.render_linear(&state, Some((1536, 1024))).unwrap();
+    for i in 0..5 {
+        state.set(lx_semantic::ControlId::Exposure, 0.1 * f64::from(i));
+        let start = Instant::now();
+        doc.tone_curve_histogram(&state, (512, 512)).unwrap();
+        eprintln!("input {i}: {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
 }

@@ -16,6 +16,8 @@ pub(super) struct Document {
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
     detail_cache: raw_prefix::StockCache,
+    // Small stages behind the Tone Curve panel's picture. No sensor data.
+    curve_cache: raw_prefix::StockCache,
     detail_recycler: recycle::Recycler,
     detail_sharp: Vec<f32>,
     // A valid key means detail_sharp still holds the input to the user curve.
@@ -48,7 +50,7 @@ impl Document {
         Ok(Self {
             source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
-            detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
+            detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
@@ -300,11 +302,13 @@ impl Document {
     /// post-grade overlays and never replace the visible Fit cache.
     pub(crate) fn tone_curve_histogram(
         &mut self, state: &SemanticState, bounds: FitBounds,
-    ) -> Result<[[u32; 256]; 3], String> {
+    ) -> Result<Box<CurveInput>, String> {
         let mut input = state.clone().with_sharpening_preview(None);
         input.set_tone_curve(Default::default());
         input.set_live_grade(Default::default());
-        let fit = std::mem::take(&mut self.stock_cache);
+        // Keep this size's own stages between requests. Without them every
+        // edit repeats the reduction of the whole sensor.
+        let fit = std::mem::replace(&mut self.stock_cache, std::mem::take(&mut self.curve_cache));
         self.stock_cache.prepare_detail(&fit, None);
         let result = (|| {
             self.apply_edit(&input)?;
@@ -312,14 +316,16 @@ impl Document {
             let history = Self::render_history(&self.source, &self.history, &input, masked)?.into_owned();
             let stock = self.render_cached_stock_shared(&history, Some(bounds))?;
             let edit = sharpen::Edit::new(&input);
-            Ok(if edit.active() {
-                let image = edit.develop(&stock, self.scale(&stock), Default::default());
-                lx_grade::curve::histogram(&image.data)
+            let image = if edit.active() {
+                Arc::new(edit.develop(&stock, self.scale(&stock), Default::default()))
             } else {
-                lx_grade::curve::histogram(&stock.data)
-            })
+                stock
+            };
+            Ok(Box::new(CurveInput::new(image)))
         })();
-        self.stock_cache = fit;
+        self.curve_cache = std::mem::replace(&mut self.stock_cache, fit);
+        // Let go of the shared sensor picture, so it is not kept twice.
+        self.curve_cache.prepare_detail(&Default::default(), None);
         result
     }
 

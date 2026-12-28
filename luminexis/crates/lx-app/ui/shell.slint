@@ -11,6 +11,7 @@ export struct RollPhoto { title: string, image: image, current: bool, selected: 
 
 export component Pill inherits Rectangle {
     in property <string> label;
+    in property <bool> center-label;
     in property <string> key-label;
     in property <string> tooltip;
     in property <bool> selected;
@@ -27,7 +28,7 @@ export component Pill inherits Rectangle {
     HorizontalLayout {
         padding-left: root.compact ? 4px : 9px; padding-right: root.compact ? 4px : 9px;
         spacing: root.key-label == "" ? 0px : root.compact ? 3px : 7px;
-        title := Text { text: root.label; font-size: root.compact ? 11px : 12px; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; }
+        title := Text { horizontal-stretch: root.center-label ? 1 : 0; horizontal-alignment: root.center-label ? center : left; text: root.label; font-size: root.compact ? 11px : 12px; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; }
         hint := Text { text: root.key-label; font-size: 10px; font-family: Tokens.number-font; color: Tokens.text-disabled; vertical-alignment: center; }
     }
     button-focus := FocusScope {
@@ -168,11 +169,14 @@ export component Card inherits Rectangle {
             font-family: Tokens.number-font; font-size: 11.5px; overflow: elide;
         }
         if root.count > 0: Text {
-            x: parent.width - self.width - (root.header-action != "" ? 86px : 38px); y: 11px; width: self.preferred-width;
+            x: parent.width - self.width - (root.header-action != "" ? 96px : 38px); y: 11px; width: self.preferred-width;
             text: root.count; font-family: Tokens.number-font; font-size: 11px; color: Tokens.focus;
         }
         header-focus := FocusScope {
             key-pressed(e) => {
+                if root.header-action == "Reset" && e.text == Key.Delete {
+                    root.header-action-clicked(); return accept;
+                }
                 if (e.modifiers.alt && (e.text == Key.UpArrow || e.text == Key.DownArrow)) {
                     root.move-panel(e.text == Key.UpArrow ? -1 : 1); return accept;
                 }

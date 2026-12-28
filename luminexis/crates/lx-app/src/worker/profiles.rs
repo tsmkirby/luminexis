@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Arc};
 /// The profiles of an edit, for the key of any picture kept behind them. An
 /// import can change what Automatic resolves to.
 #[derive(Clone, PartialEq)]
-pub(super) struct Chosen {
+pub(crate) struct Chosen {
     camera: Option<([u8; 32], bool)>,
     look: Option<lx_semantic::LookEdit>,
     lens: Option<[u8; 32]>,

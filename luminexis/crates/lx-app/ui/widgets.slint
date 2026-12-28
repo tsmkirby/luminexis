@@ -273,6 +273,8 @@ export component ParamSlider inherits Rectangle {
     callback reset();
     callback auto-one();
     callback variations();
+    callback cancel-drag();
+    in property <bool> cancellable;
     callback pointer-drag(bool);
     callback preview-modifier(bool);
     property <float> drag-value;
@@ -333,6 +335,11 @@ export component ParamSlider inherits Rectangle {
     fs := FocusScope {
         enabled: root.enabled;
         key-pressed(e) => {
+            if root.cancellable && root.dragging && e.text == Key.Escape {
+                root.dragging = false;
+                root.cancel-drag();
+                return accept;
+            }
             if (root.alt-preview && root.dragging && e.text == Key.Alt) {
                 root.preview-modifier(true); return accept;
             }
@@ -422,6 +429,8 @@ export component ParamRow inherits Rectangle {
     callback reset();
     callback auto-one();
     callback variations();
+    callback cancel-drag();
+    in property <bool> cancellable;
     callback pointer-drag(bool);
     callback preview-modifier(bool);
     callback typed(string);
@@ -456,6 +465,8 @@ export component ParamRow inherits Rectangle {
             neutral: root.neutral;
             enabled: root.enabled;
             live(v) => { root.live(v); }
+            cancellable: root.cancellable;
+            cancel-drag => { root.cancel-drag(); }
             pointer-drag(active) => { root.pointer-drag(active); }
             preview-modifier(alt) => { root.preview-modifier(alt); }
             committed(v) => { root.committed(v); }

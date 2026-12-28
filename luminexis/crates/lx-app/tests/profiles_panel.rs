@@ -235,7 +235,7 @@ fn profiles_panel_offscreen() {
     h.ui.set_profile_open(false);
     h.ui.set_lens_open(true);
     h.ui.set_panel_ranks(slint::ModelRc::new(slint::VecModel::from(vec![
-        1, 2, 3, 4, 5, 0, 6,
+        1, 2, 4, 5, 6, 0, 7, 3,
     ])));
     shot_panel(&mut h, "lens-off");
     h.ui.invoke_lens_mode_changed(1);
@@ -328,7 +328,7 @@ fn profiles_panel_offscreen() {
     h.ui.set_profile_open(true);
     h.ui.set_lens_open(false);
     h.ui.set_panel_ranks(slint::ModelRc::new(slint::VecModel::from(vec![
-        0, 1, 2, 3, 4, 5, 6,
+        0, 1, 3, 4, 5, 6, 7, 2,
     ])));
     settled(&mut h);
     shot_panel(&mut h, "profile-partial");

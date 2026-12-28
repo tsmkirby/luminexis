@@ -25,6 +25,7 @@ mod edit_sync;
 mod auto_wb;
 mod light_auto;
 mod profiles;
+mod curve;
 
 use crate::edit::History;
 use crate::edit_storage::{EditStorage, Event as EditEvent};
@@ -127,6 +128,7 @@ pub struct Controller {
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
     profiles: RefCell<profiles::ProfilesPanel>,
+    curve: RefCell<curve::Panel>,
     masks: RefCell<masks::Panel>,
     geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
@@ -350,6 +352,7 @@ impl Controller {
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
             profiles: RefCell::default(),
+            curve: RefCell::default(),
             masks: RefCell::default(),
             geometry_drag: Cell::new(None),
             color: RefCell::default(),
@@ -406,7 +409,9 @@ impl Controller {
         c.wire_masks(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
+        let panel = c.clone();
         ui.on_panel_save_open(move || {
+            panel.request_curve_input(&panel.state());
             if let Some(ui) = weak.upgrade() {
                 if let Err(error) = settings::PanelSettings::from_ui(&ui).save(&path) {
                     ui.set_settings_message(format!("Panel settings: {error}").into());
@@ -481,6 +486,7 @@ impl Controller {
         self.wire_library(ui);
         self.wire_import(ui);
         self.wire_profiles(ui);
+        self.wire_curve(ui);
         #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
         #[cfg(not(feature = "map-workspace"))]
@@ -596,6 +602,7 @@ impl Controller {
         }
         let key = self.edit_key.get() + 1;
         self.edit_key.set(key);
+        self.clear_curve_input();
         let saved_history = match self.library_store.borrow().as_ref() {
             Some(store) => self.edit_storage.borrow().open(key, store.clone(), raw),
             None => {
@@ -1292,10 +1299,12 @@ impl Controller {
                 st.wb_menu.labels().into_iter().map(SharedString::from).collect::<Vec<_>>(),
             )));
             ui.set_preset_current(st.wb_menu.position(&st.wb_preset).unwrap_or(0) as i32);
+            self.show_curve(&ui, *st.tone_curve());
+            self.request_curve_input(&st);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
             ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed
-                + self.profile_changed_count(&st) + self.lens_changed_count(&st));
+                + self.profile_changed_count(&st) + self.lens_changed_count(&st) + ui.global::<crate::CurveState>().get_count());
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
@@ -1524,6 +1533,7 @@ impl Controller {
                 Msg::Harmony { rev, result } => self.receive_harmony(rev, result),
                 Msg::MixerAuto { rev, result } => self.receive_mixer_auto(rev, result),
                 Msg::AutoWb { rev, photo, result } => self.receive_auto_wb(rev, photo, result),
+                Msg::CurveInput { rev, photo, result } => self.receive_curve(rev, photo, result),
                 Msg::LightAuto { rev, photo, result } => self.receive_light_auto(rev, photo, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {

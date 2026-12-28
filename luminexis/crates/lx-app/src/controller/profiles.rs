@@ -666,6 +666,7 @@ impl Controller {
                             crate::worker::profiles::LIBRARY_GENERATION
                                 .fetch_add(1, Ordering::Relaxed);
                             self.reload_catalogue_list();
+                            self.request_curve_input(&self.state());
                             if self.inner.borrow().state.lens_options.automatic {
                                 let mut inner = self.inner.borrow_mut();
                                 inner.shown_state = None;

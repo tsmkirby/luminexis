@@ -18,6 +18,7 @@ const NO_COLOUR: &str = "No colour here — try a more saturated spot";
 pub(super) struct PhotoControls {
     pub probe: Option<(f32, f32)>,
     pub hover: Option<(f32, f32)>,
+    pub curve_position: Option<(f32, f32)>,
     gesture: Option<Gesture>,
     strip: Option<Variation>,
 }
@@ -39,6 +40,7 @@ struct Gesture {
     lock: Lock,
     ctrl: bool,
     shift: bool,
+    curve: Option<super::curve::PhotoDrag>,
     neutral: bool,
     weights: [f64; 8],
     mixer_start: [f64; 24],
@@ -48,6 +50,7 @@ struct Gesture {
 
 enum Lock {
     Pending,
+    Curve,
     Tone { control: ControlId, last_y: f32, value: f64 },
     Colour { channel: MixerChannel, last_x: f32, values: [f64; 24] },
     Rejected,
@@ -132,8 +135,10 @@ impl Controller {
         let c = self.clone();
         ui.on_probe_leave(move || {
             c.inner.borrow_mut().photo.hover = None;
+            c.inner.borrow_mut().photo.curve_position = None;
             if let Some(ui) = c.ui.upgrade() {
                 ui.set_probe_visible(false);
+                c.curve_marker(&ui);
             }
         });
         let c = self.clone();
@@ -170,6 +175,13 @@ impl Controller {
         ui.on_variation_apply(move |tile| c.apply_variation(tile as usize));
         let c = self.clone();
         ui.on_variation_close(move || c.close_variation(true));
+    }
+
+    /// Display-linear colour of the photo as shown.
+    pub(super) fn shown_rgb(&self, x: f32, y: f32) -> Option<[f32; 3]> {
+        let frame = self.probe_frame()?;
+        let (x, y) = fitted_point(&frame, x, y);
+        Some(frame.rgb((x.min(frame.w - 1), y.min(frame.h - 1))))
     }
 
     fn probe_frame(&self) -> Option<Arc<PhotoFrame>> {
@@ -216,6 +228,7 @@ impl Controller {
             return;
         }
         if let Some(frame) = self.probe_frame() {
+            let curve_position = Some((x, y));
             let (x, y) = fitted_point(&frame, x, y);
             let at = Some(((x.min(frame.w - 1) as f32 + 0.5) / frame.w as f32, (y.min(frame.h - 1) as f32 + 0.5) / frame.h as f32));
             let inspector = self.ui.upgrade().is_some_and(|ui| ui.get_photo_mode() == 1);
@@ -224,7 +237,9 @@ impl Controller {
                 return;
             }
             let targets_probe = !hover || inspector;
-            if i.photo.hover == at && (!targets_probe || i.photo.probe == at) {
+            let same_position = i.photo.curve_position == curve_position;
+            i.photo.curve_position = curve_position;
+            if same_position && i.photo.hover == at && (!targets_probe || i.photo.probe == at) {
                 return;
             }
             i.photo.hover = at;
@@ -249,6 +264,7 @@ impl Controller {
 
     pub(super) fn refresh_probe(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
+        self.curve_marker(&ui);
         if ui.get_sharpening_dragging() {
             return;
         }
@@ -333,9 +349,11 @@ impl Controller {
             return;
         };
         let SampleReading { probe, colour } = self.read_sample(&frame);
+        let curve = if shift && !ctrl { self.photo_curve(x, y, sy) } else { None };
         let mut i = self.inner.borrow_mut();
         let mixer_start = std::array::from_fn(|n| i.state.mixer(mixer::IDS[n]));
         i.photo.gesture = Some(Gesture {
+            curve,
             press_x: sx,
             press_y: sy,
             lock: Lock::Pending,
@@ -381,7 +399,10 @@ impl Controller {
                     Some(3) => true,
                     _ => g.ctrl || g.shift || dx.abs() >= dy.abs(),
                 };
-                if colour {
+                if g.shift && !g.ctrl && dy.abs() > dx.abs()
+                    && self.ui.upgrade().is_some_and(|ui| ui.get_photo_mode() == 0) {
+                    g.lock = Lock::Curve;
+                } else if colour {
                     if g.neutral {
                         g.lock = Lock::Rejected;
                     } else {
@@ -403,6 +424,23 @@ impl Controller {
             let fine = if alt { DRAG_FINE } else { 1.0 };
             match &mut g.lock {
                 Lock::Pending => return,
+                Lock::Curve => {
+                    let Some(drag) = &mut g.curve else {
+                        if let Some(ui) = self.ui.upgrade() {
+                            ui.set_gesture_note(true);
+                            ui.set_tone_text("Curve input unavailable".into());
+                        }
+                        return;
+                    };
+                    let (edit, selected, text) = drag.step(y, fine as f32);
+                    drop(i);
+                    self.apply_photo_curve(edit, selected);
+                    if let Some(ui) = self.ui.upgrade() {
+                        ui.set_tone_dragging(true);
+                        ui.set_tone_text(text.into());
+                    }
+                    return;
+                }
                 Lock::Rejected => Step {
                     kind: Kind::Rejected,
                     tone: None,
@@ -472,7 +510,7 @@ impl Controller {
         let gesture = self.inner.borrow_mut().photo.gesture.take();
         self.clear_gesture_chrome();
         let Some(gesture) = gesture else { return };
-        let edited = matches!(gesture.lock, Lock::Tone { .. } | Lock::Colour { .. });
+        let edited = matches!(gesture.lock, Lock::Curve | Lock::Tone { .. } | Lock::Colour { .. });
         if !commit || !edited {
             if !commit && edited {
                 let committed = self.inner.borrow().history.as_ref().map(|h| h.current());
@@ -483,6 +521,7 @@ impl Controller {
             return;
         }
         match gesture.lock {
+            Lock::Curve => self.commit_current(),
             Lock::Tone { control, value, .. } => self.control_commit(control_index(control), value),
             Lock::Colour { values, .. } => {
                 {

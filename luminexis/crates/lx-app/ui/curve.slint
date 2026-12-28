@@ -1,0 +1,224 @@
+﻿import { Tokens } from "tokens.slint";
+import { Pill } from "shell.slint";
+import { ParamRow } from "widgets.slint";
+
+export struct CurveAnchor { x: float, y: float, label: string }
+export global CurveState {
+    in-out property <string> summary;
+    in-out property <int> count;
+    in-out property <int> view: -1;
+    in-out property <int> handling;
+    in-out property <[bool]> dots;
+    in-out property <[float]> amounts;
+    in-out property <[float]> splits;
+    in-out property <[CurveAnchor]> points;
+    in-out property <int> selected;
+    in-out property <int> region: -1;
+    in-out property <int> revision;
+    in-out property <int> histogram;
+    in-out property <float> marker: -1;
+    in-out property <float> output;
+    in-out property <[float]> rgb;
+    pure callback plot(int, int, float, int, int) -> image;
+    callback switch-view(int);
+    callback action(int);
+    callback pointer(int, float, float, bool);
+    callback adjust(int, float, bool);
+    callback typed(int, string);
+    callback key(int, int, bool);
+}
+
+component CurveTab inherits Pill {
+    in property <int> channel;
+    selected: CurveState.view == channel;
+    compact: channel >= 0; center-label: true;
+    accessible-role: button;
+    accessible-label: self.label + (CurveState.dots[channel + 1] ? ", edited" : "");
+    activated => { CurveState.switch-view(channel); }
+    accessible-action-default => { root.activated(); }
+    if CurveState.dots[channel + 1]: Rectangle {
+        x: (parent.width - 5px) / 2; y: parent.height - 3px;
+        width: 5px; height: 5px; border-radius: 3px; background: Tokens.focus;
+    }
+}
+
+export component CurveEditor inherits VerticalLayout {
+    in property <float> scale;
+    in property <bool> active;
+    property <bool> point: CurveState.view >= 0;
+    property <bool> menu;
+    changed active => { if !root.active { root.menu = false; } }
+    out property <length> graph-x: graph.absolute-position.x;
+    out property <length> graph-y: graph.absolute-position.y;
+    out property <length> graph-size: graph.width;
+    padding-top: 5px; spacing: 7px;
+    HorizontalLayout {
+        spacing: 6px;
+        CurveTab { label: "Parametric"; channel: -1; }
+        Pill {
+            center-label: true; label: "Point"; selected: root.point;
+            accessible-role: button; accessible-label: "Point";
+            accessible-action-default => { self.activated(); }
+            activated => { if !root.point { CurveState.switch-view(0); } }
+            if !root.point && (CurveState.dots[1] || CurveState.dots[2] || CurveState.dots[3] || CurveState.dots[4] || CurveState.dots[5] || CurveState.dots[6]): Rectangle {
+                x: (parent.width - 5px) / 2; y: parent.height - 3px;
+                width: 5px; height: 5px; border-radius: 3px; background: Tokens.focus;
+            }
+        }
+        Pill {
+            label: "•••"; width: 40px; selected: root.menu; center-label: true;
+            accessible-role: button; accessible-label: "Curve options";
+            accessible-action-default => { self.activated(); }
+            activated => { root.menu = !root.menu; }
+        }
+    }
+    if root.menu: VerticalLayout {
+        spacing: 3px;
+        Text { text: "Colour handling"; color: Tokens.text-dim; font-size: Tokens.fs; }
+        for title[i] in ["Natural", "Per channel", "Luminance only", "Reset this curve", "Reset all curves"]: Pill {
+            center-label: true; label: title; selected: i == CurveState.handling;
+            accessible-role: button; accessible-label: title;
+            accessible-action-default => { self.activated(); }
+            activated => { root.menu = false; CurveState.action(i); }
+        }
+    }
+    if root.point: HorizontalLayout {
+        spacing: 2px;
+        for name[i] in ["RGB", "Red", "Green", "Blue", "R/G", "B/Y"]: CurveTab { label: name; channel: i; }
+    }
+    Rectangle {
+        height: self.width + (root.point ? 0px : 14px);
+        graph := Rectangle {
+            x: 5px; y: 5px; width: parent.width - 10px; height: self.width;
+            background: Tokens.bg-bar;
+            border-width: 1px; border-color: keys.has-focus ? Tokens.focus : Tokens.border-strong;
+            if CurveState.view >= 4: Rectangle {
+                background: CurveState.view == 4 ? @linear-gradient(180deg, #fd56652b, transparent, #45d5972b)
+                                                 : @linear-gradient(180deg, #fcdc502b, transparent, #548fff2b);
+            }
+            Image {
+                visible: root.active; source: CurveState.plot(CurveState.revision, round(graph.width / 1px * root.scale), root.scale, CurveState.region, CurveState.histogram);
+                width: parent.width; height: parent.height; image-fit: fill;
+            }
+            for i in 3: Rectangle {
+                x: parent.width * (i + 1) / 4; width: 1px; background: #ffffff25;
+            }
+            for i in 3: Rectangle {
+                y: parent.height * (i + 1) / 4; height: 1px; background: #ffffff25;
+            }
+            if CurveState.marker >= 0: Rectangle {
+                x: parent.width * CurveState.marker; width: 1px; background: Tokens.focus;
+                Rectangle { x: -4px; y: parent.height * (1 - CurveState.output) - 4px; width: 9px; height: 9px; border-radius: 5px; background: Tokens.focus; }
+            }
+            if CurveState.marker >= 0 && CurveState.view == 0: Rectangle {
+                for value[i] in CurveState.rgb: Rectangle {
+                    x: parent.width * value; y: parent.height - 14px; height: 14px; width: 2px;
+                    background: [#ff8080, #80e6a2, #82afff][i];
+                }
+            }
+            if root.point: Rectangle {
+                for p[i] in CurveState.points: Rectangle {
+                    accessible-role: button; accessible-label: p.label;
+                    accessible-action-default => { CurveState.key(2, i, false); }
+                    width: 10px; height: 10px; x: p.x * parent.width - 5px; y: (1 - p.y) * parent.height - 5px;
+                    border-radius: 5px; border-width: 2px; border-color: Tokens.text;
+                    background: CurveState.selected == i ? Tokens.focus : Tokens.bg-bar;
+                }
+            }
+            keys := FocusScope {
+                enabled: root.active;
+                accessible-role: slider;
+                accessible-label: root.point ? CurveState.points[CurveState.selected].label + ". Page up or down selects a point. Insert adds a point." : "Tone regions";
+                key-pressed(e) => {
+                    if e.text == Key.Escape { CurveState.pointer(5, 0, 0, false); return accept; }
+                    if !root.point { return reject; }
+                    if e.text == Key.Delete || e.text == Key.Backspace { CurveState.key(3, 0, false); return accept; }
+                    if e.text == Key.Insert { CurveState.key(4, 0, false); return accept; }
+                    if e.text == Key.PageUp || e.text == Key.PageDown { CurveState.key(2, CurveState.selected + (e.text == Key.PageUp ? 1 : -1), false); return accept; }
+                    if e.text == Key.UpArrow || e.text == Key.DownArrow { CurveState.key(1, e.text == Key.UpArrow ? 1 : -1, e.modifiers.shift); return accept; }
+                    if e.text == Key.LeftArrow || e.text == Key.RightArrow { CurveState.key(0, e.text == Key.RightArrow ? 1 : -1, e.modifiers.shift); return accept; }
+                    reject
+                }
+            }
+            hit := TouchArea {
+                x: -5px; y: -5px; width: parent.width + 10px; height: parent.height + 10px;
+                enabled: root.active;
+                property <float> u: (self.mouse-x - 5px) / graph.width;
+                property <float> v: 1 - (self.mouse-y - 5px) / graph.height;
+                changed has-hover => { if !self.has-hover { CurveState.pointer(6, 0, 0, false); } }
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down {
+                        keys.focus();
+                        CurveState.pointer(e.button == PointerEventButton.right ? 4 : 0, self.u, self.v, e.modifiers.alt);
+                    }
+                    if e.kind == PointerEventKind.move { CurveState.pointer(self.pressed ? 1 : 3, self.u, self.v, e.modifiers.alt); }
+                    if e.kind == PointerEventKind.up { CurveState.pointer(2, self.u, self.v, false); }
+                    if e.kind == PointerEventKind.cancel { CurveState.pointer(5, 0, 0, false); }
+                }
+                double-clicked => { CurveState.pointer(4, self.u, self.v, false); }
+            }
+        }
+        if !root.point: Rectangle {
+            x: 5px; width: graph.width; y: graph.height + 10px; height: 14px;
+            for split[i] in CurveState.splits: Rectangle {
+                x: parent.width * split - 8px; width: 16px;
+                accessible-role: slider; accessible-label: "Split " + (i + 1); accessible-value: round(split * 100);
+                accessible-action-increment => { CurveState.adjust(i + 4, split + 0.01, true); }
+                accessible-action-decrement => { CurveState.adjust(i + 4, split - 0.01, true); }
+                Path { x: 2px; width: 12px; height: 11px; commands: "M0 6 L6 0 L12 6 V11 H0 Z"; fill: sk.has-focus || sh.has-hover ? Tokens.focus : Tokens.text-dim; }
+                sk := FocusScope {
+                    key-pressed(e) => {
+                        if e.text == Key.Escape { CurveState.pointer(5, 0, 0, false); return accept; }
+                        if e.text == Key.LeftArrow || e.text == Key.RightArrow { CurveState.adjust(i + 4, split + (e.text == Key.LeftArrow ? -0.01 : 0.01), true); return accept; }
+                        if e.text == Key.Delete { CurveState.action(5); return accept; }
+                        reject
+                    }
+                }
+                sh := TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down { sk.focus(); CurveState.pointer(7 + i, split, 0, false); }
+                        if e.kind == PointerEventKind.move && self.pressed { CurveState.pointer(1, (self.absolute-position.x + self.mouse-x - root.graph-x) / graph.width, 0, false); }
+                        if e.kind == PointerEventKind.up { CurveState.pointer(2, 0, 0, false); }
+                        if e.kind == PointerEventKind.cancel { CurveState.pointer(5, 0, 0, false); }
+                    }
+                    double-clicked => { CurveState.action(5); }
+                }
+            }
+        }
+    }
+    if !root.point: VerticalLayout {
+        for name[i] in ["Highlights", "Lights", "Darks", "Shadows"]: ParamRow {
+            cancellable: true; cancel-drag => { CurveState.pointer(5, 0, 0, false); }
+            accessible-role: slider; accessible-label: name; accessible-value: self.value;
+            accessible-action-increment => { CurveState.adjust(3 - i, self.value + 1, true); }
+            accessible-action-decrement => { CurveState.adjust(3 - i, self.value - 1, true); }
+            label: name; minimum: -100; maximum: 100; step: 1; discrete: true;
+            value: CurveState.amounts[3 - i]; changed: self.value != 0;
+            text: (self.value > 0 ? "+" : "") + round(self.value);
+            live(v) => { CurveState.adjust(3 - i, v, false); }
+            committed(v) => { CurveState.adjust(3 - i, v, true); }
+            typed(t) => { CurveState.typed(3 - i, t); self.focus-slider(); }
+            reset => { CurveState.adjust(3 - i, 0, true); }
+        }
+    }
+    if root.point: HorizontalLayout {
+        spacing: 8px; height: 28px;
+        for name[i] in ["In", "Out"]: HorizontalLayout {
+            spacing: 6px;
+            Text { text: name; color: Tokens.text-dim; font-size: Tokens.fs; vertical-alignment: center; }
+            Rectangle {
+                border-radius: Tokens.radius; background: Tokens.bg-bar;
+                border-width: 1px; border-color: field.has-focus ? Tokens.focus : transparent;
+                property <CurveAnchor> p: CurveState.points[CurveState.selected];
+                property <string> shown: round(255 * (i == 0 ? p.x : p.y));
+                changed shown => { field.text = self.shown; }
+                field := TextInput {
+                    x: 5px; width: parent.width - 10px; text: parent.shown;
+                    accessible-label: name + ", 0 to 255"; color: Tokens.text; single-line: true;
+                    horizontal-alignment: right; vertical-alignment: center; font-family: Tokens.number-font;
+                    accepted => { CurveState.typed(i + 4, self.text); self.text = parent.shown; keys.focus(); }
+                }
+            }
+        }
+    }
+}

@@ -303,7 +303,27 @@ impl DetailView {
     }
 }
 
+/// The picture as it enters the Tone Curve, for the panel.
+pub struct CurveInput {
+    pub bins: [[u32; 256]; 3],
+    /// Oklab lightness, the axis of the two colour curves.
+    pub light: [u32; 256],
+    pub image: Arc<ImageF32>,
+}
+
+impl CurveInput {
+    pub fn new(image: Arc<ImageF32>) -> Self {
+        let mut light = [0; 256];
+        for px in image.data.chunks_exact(4) {
+            let l = lx_chroma::colour::linear_rec2020_to_oklab([px[0], px[1], px[2]])[0];
+            light[(l.clamp(0., 1.) * 255.).round() as usize] += 1;
+        }
+        Self { bins: lx_grade::curve::histogram(&image.data), light, image }
+    }
+}
+
 pub enum Req {
+    CurveInput(Box<LightAutoReq>),
     PrepareGrade(PreparedGrade),
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
     LibraryThumbnail { path: PathBuf, edge: u32, reply: Sender<lx_library::Result<image::DynamicImage>> },
@@ -396,6 +416,7 @@ pub struct FrameInfo {
 }
 
 pub enum Msg {
+    CurveInput { rev: u64, photo: u64, result: Result<Box<CurveInput>, String> },
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
     Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
@@ -1264,7 +1285,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         while let Ok(r) = rx.try_recv() {
             pending.push(r);
         }
-        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)));
+        let advice_only = pending.iter().all(|r| matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_)));
         if advice_only && last_edit.elapsed() < ADVICE_IDLE {
             match rx.recv_timeout(ADVICE_IDLE.saturating_sub(last_edit.elapsed())) {
                 Ok(r) => pending.push(r),
@@ -1296,7 +1317,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         if !renders.is_empty() || export_waiting {
             let mut kept = Vec::with_capacity(batch.len());
             for r in batch {
-                if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_)) {
+                if matches!(r, Req::Harmony(_) | Req::Amount(_) | Req::MixerAuto(_) | Req::CurveInput(_)) {
                     pending.push(r);
                 } else {
                     kept.push(r);
@@ -1681,6 +1702,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         };
                         if request.is_current() {
                             let _ = tx.send(Msg::AutoWb { rev: request.rev, photo: request.photo, result });
+                        }
+                    }
+                }
+                Req::CurveInput(request) => {
+                    if request.is_current() && let Some(doc) = document.as_mut() {
+                        let result = doc.tone_curve_histogram(&request.state, (512, 512));
+                        if request.is_current() {
+                            let _ = tx.send(Msg::CurveInput { rev: request.rev, photo: request.photo, result });
                         }
                     }
                 }

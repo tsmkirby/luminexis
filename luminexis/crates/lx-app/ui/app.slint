@@ -22,6 +22,8 @@ export { ColorState, ColorFrame, ColorSwatch, ColorFit, ColorDelta, ColorSeriesR
 import "fonts/InstrumentSans.ttf";
 import "fonts/GeistMono.ttf";
 import { Tokens } from "tokens.slint";
+import { CurveState, CurveEditor, CurveAnchor } from "curve.slint";
+export { CurveState, CurveAnchor }
 import { ParamRow, WorkspaceTabs, WorkspaceTabLayout } from "widgets.slint";
 export { WorkspaceTabLayout }
 import { ScrollView, Palette } from "std-widgets.slint";
@@ -470,7 +472,7 @@ export component MainWindow inherits Window {
     out property <length> hue-plot-h: colour.plot-h;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     // Stable card IDs are independent of the semantic control and pipeline order.
-    in property <[int]> panel-ranks: [0, 1, 2, 3, 4, 5, 6];
+    in property <[int]> panel-ranks: [0, 1, 3, 4, 5, 6, 7, 2];
     callback panel-move(int, int);
     callback panel-save-open();
     callback reset-panel-order();
@@ -502,6 +504,11 @@ export component MainWindow inherits Window {
     callback defringe-reset(int);
     callback defringe-typed(int, string);
     changed profile-open => { root.panel-save-open(); }
+    in-out property <bool> curve-open;
+    changed curve-open => { root.panel-save-open(); }
+    out property <length> curve-x: editor.graph-x;
+    out property <length> curve-y: editor.graph-y;
+    out property <length> curve-size: editor.graph-size;
     changed light-open => { root.panel-save-open(); }
     changed colour-open => { root.panel-save-open(); }
     changed rendering-open => { root.panel-save-open(); }
@@ -516,8 +523,8 @@ export component MainWindow inherits Window {
     out property <int> panel-drop-rank: root.panel-target();
     out property <length> live-wheel-top: live-wheel.absolute-position.y;
     out property <length> live-wheel-bottom: live-wheel.absolute-position.y + live-wheel.height;
-    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px];
-    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px];
+    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px, curve-card.handle-x / 1px];
+    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px, curve-card.handle-y / 1px];
     // Cache committed geometry independently of pointer position. Preview
     // bindings only read these values, even while neighboring cards animate.
     property <length> profile-top: root.committed-panel-top(0);
@@ -535,6 +542,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[4] < root.panel-ranks[id] ? detail-card.height + 8px : 0px)
         + (root.panel-ranks[5] < root.panel-ranks[id] ? lens-card.height + 8px : 0px)
         + (root.panel-ranks[6] < root.panel-ranks[id] ? optics-card.height + 8px : 0px)
+        + (root.panel-ranks[7] < root.panel-ranks[id] ? curve-card.height + 8px : 0px)
     }
     function panel-top(id: int) -> length {
         if (id == 0) { return root.profile-top; }
@@ -543,6 +551,7 @@ export component MainWindow inherits Window {
         if (id == 3) { return root.rendering-top; }
         if (id == 4) { return root.detail-top; }
         if (id == 5) { return root.lens-top; }
+        if (id == 7) { return root.committed-panel-top(7); }
         root.optics-top
     }
     function panel-height(id: int) -> length {
@@ -552,6 +561,7 @@ export component MainWindow inherits Window {
         if (id == 3) { return rendering-header.height; }
         if (id == 4) { return detail-card.height; }
         if (id == 5) { return lens-card.height; }
+        if (id == 7) { return curve-card.height; }
         optics-card.height
     }
     // Keep the original header geometry as the hit-test reference while the
@@ -575,6 +585,7 @@ export component MainWindow inherits Window {
         + (root.panel-drag-id != 4 && y > root.panel-top(4) + 28px ? 1 : 0)
         + (root.panel-drag-id != 5 && y > root.panel-top(5) + 28px ? 1 : 0)
         + (root.panel-drag-id != 6 && y > root.panel-top(6) + 28px ? 1 : 0)
+        + (root.panel-drag-id != 7 && y > root.panel-top(7) + 28px ? 1 : 0)
     }
     function panel-insertion() -> length {
         let rank = root.panel-drop-rank;
@@ -588,6 +599,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[4] < slot ? detail-card.height + 8px : 0px)
         + (root.panel-ranks[5] < slot ? lens-card.height + 8px : 0px)
         + (root.panel-ranks[6] < slot ? optics-card.height + 8px : 0px)
+        + (root.panel-ranks[7] < slot ? curve-card.height + 8px : 0px)
         - (rank > source ? root.panel-height(root.panel-drag-id) + 8px : 0px) - 4px
     }
     function panel-key-move(id: int, delta: int) {
@@ -1784,7 +1796,7 @@ export component MainWindow inherits Window {
                         value-entered(n, field, t) => { root.grade-value(n, field, t); }
                     }
                     panel-stack := Rectangle {
-                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + 48px;
+                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + curve-card.height + 56px;
                         profile-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(0);
                             animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
@@ -1843,6 +1855,21 @@ export component MainWindow inherits Window {
                             r10 := CtlRow { idx: 10; d: root.rows[10]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r11 := CtlRow { idx: 11; d: root.rows[11]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r12 := CtlRow { idx: 12; d: root.rows[12]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                        }
+                        curve-card := Card {
+                            x: 0px; width: panel-stack.width; y: root.panel-preview-top(7);
+                            animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
+                            panel-count: root.panel-ranks.length; position: root.panel-ranks[7]; dragging: root.panel-dragging && root.panel-drag-id == 7;
+                            move-panel(delta) => { root.panel-key-move(7, delta); }
+                            drag-panel(phase, y) => { root.panel-drag(7, phase, y); }
+                            cancel-panel-drag => { root.panel-drag-id = -1; }
+                        
+                            label: "Tone Curve"; summary: CurveState.summary; count: CurveState.count;
+                            open: root.curve-open; reduce-motion: root.reduce-motion;
+                            header-action: CurveState.count > 0 ? "Reset" : "";
+                            header-action-clicked => { CurveState.action(4); }
+                            activated => { root.curve-open = !root.curve-open; }
+                            editor := CurveEditor { scale: root.device-scale; active: root.curve-open && root.has-image; }
                         }
                         colour-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(2);
@@ -2140,7 +2167,7 @@ export component MainWindow inherits Window {
                             width: parent.width - 16px; height: 40px; z: 3;
                             background: Tokens.bg-raised; border-color: Tokens.focus; border-width: 1px; border-radius: 8px;
                             Text {
-                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
+                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics", "Tone Curve"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
                                 color: Tokens.text; vertical-alignment: center; font-weight: 600;
                             }
                         }

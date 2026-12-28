@@ -573,6 +573,10 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
     let root = SemanticState::default();
     let mut state = root.clone();
     state.set(ControlId::Exposure, 0.8);
+    let mut curve = *state.tone_curve();
+    curve.parametric.darks = 22.;
+    curve.points[4].add([0.45, 0.55]).unwrap();
+    state.set_tone_curve(curve);
     seed(&mut catalogue, ids[0], &records[0].path, &root, &state);
     let mut scene = Headless::new().unwrap();
     let ui = scene.ui.clone_strong();
@@ -612,6 +616,7 @@ fn library_batch_auto_sync_export_and_navigator_restart() {
         let h = history(&catalogue, id);
         assert_eq!(h.steps.len(), 2);
         assert_eq!(h.steps[1].state.get(ControlId::Exposure), 0.8);
+        assert_eq!(h.steps[1].state.tone_curve(), &curve);
         assert_eq!(h.cursor, 1);
     }
     command(&scene, "Undo");

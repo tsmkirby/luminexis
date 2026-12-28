@@ -82,6 +82,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
   A Tone Curve drag on the CPU went from 57 to 7 ms without a new buffer. [P8-81a]
 - **A small analysis render must not push the visible picture out of its cache.** Give it a short-lived cache that shares only the sensor
   data. On a 45 MP photo the return to Fit took 182 ms without that and 17 ms with it. [P8-80]
+  If the same analysis runs after every edit, keep its small stages between runs and drop only the sensor data: 230 → 14 ms. Do not run
+  it at all while the panel that shows it is closed. [P8-81b]
 - **Store a checkpoint only where a later edit restarts,** and not where storing costs as much as computing again. The Lab
   plane before the Mixer was dropped for exposure drags. [P8-57 Opus]
 - **Cache what depends only on the photo or the profile:** gamut tables, highlight chrominance, colour tables.
