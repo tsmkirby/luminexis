@@ -521,6 +521,23 @@ export component MainWindow inherits Window {
     in property <bool> noise-raw;
     in property <string> noise-profile;
     in property <int> noise-mode;
+    in property <int> ai-luma-summary;
+    in property <int> ai-color-summary;
+    in property <int> ai-tier: 1;
+    in property <int> ai-default: 10000;
+    in property <bool> ai-xtrans;
+    in property <string> ai-note;
+    in property <string> ai-size;
+    in property <string> ai-license;
+    in property <string> ai-license-name;
+    private property <int> ai-choice: root.ai-pending >= 0 ? root.ai-pending : root.ai-tier;
+    private property <string> ai-name: root.ai-choice == 0 ? "Fast" : root.ai-choice == 1 ? "Balanced" : "Best";
+    in property <bool> ai-running;
+    in property <int> ai-pending: -1;
+    in property <int> ai-cache: 10;
+    callback ai-cache-selected(int);
+    callback ai-action(int);
+    property <int> noise-shown: root.ai-pending >= 0 ? 2 : root.noise-mode;
     in property <int> noise-count;
     in property <int> noise-luminance: 50;
     in property <int> noise-color: 50;
@@ -2188,24 +2205,34 @@ export component MainWindow inherits Window {
                             drag-panel(phase, y) => { root.panel-drag(8, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
                             label: "Noise"; count: root.noise-raw ? root.noise-count : 0;
-                            summary: !root.noise-raw ? "RAW only" : root.noise-mode == 0 ? "Off" : "Profiled  " + root.noise-luminance + " / " + root.noise-color;
+                            summary: !root.noise-raw ? "RAW only" : root.noise-shown == 0 ? "Off"
+                                : root.noise-shown == 2 ? "AI  " + root.ai-name + "  " + root.ai-luma-summary + " / " + root.ai-color-summary
+                                : "Profiled  " + root.noise-luminance + " / " + root.noise-color;
                             open: root.noise-open; reduce-motion: root.reduce-motion;
                             header-action: root.noise-count > 0 && root.noise-raw ? "Reset" : "";
                             header-action-clicked => { root.noise-select(-1); }
                             activated => { root.noise-open = !root.noise-open; }
                             if root.noise-raw: HorizontalLayout {
-                                spacing: 4px; height: 28px;
-                                for mode[i] in ["Off", "Profiled"]: Pill {
+                                spacing: 4px; height: 34px; padding-top: 3px; padding-bottom: 3px;
+                                for mode[i] in ["Off", "Profiled", "AI"]: Pill {
                                     center-label: true;
-                                    label: mode; selected: root.noise-mode == i;
+                                    label: mode; selected: root.noise-shown == i;
                                     activated => { root.noise-select(i); }
                                 }
                             }
-                            if root.noise-raw && root.noise-mode == 1: VerticalLayout {
+                            if root.noise-raw && root.noise-shown == 2: HorizontalLayout {
+                                spacing: 4px; height: 34px; padding-top: 3px; padding-bottom: 3px;
+                                for tier[i] in ["Fast", "Balanced", "Best"]: Pill {
+                                    center-label: true; label: tier;
+                                    selected: (root.ai-pending >= 0 ? root.ai-pending : root.ai-tier) == i;
+                                    activated => { root.ai-action(i); }
+                                }
+                            }
+                            if root.noise-raw && root.ai-pending < 0 && root.noise-mode != 0: VerticalLayout {
                                 for name[i] in ["Luminance", "Color"]: ParamRow {
-                                    label: name; minimum: 0; maximum: 100; neutral: 50; step: 1; discrete: true;
+                                    label: name; minimum: 0; maximum: 100; neutral: root.noise-mode == 1 ? 50 : i == 0 ? round(root.ai-default / 100) : 100; step: 1; discrete: true;
                                     value: i == 0 ? root.noise-luminance : root.noise-color;
-                                    changed: self.value != 50; text: "" + round(self.value);
+                                    changed: self.value != self.neutral; text: "" + round(self.value);
                                     accessible-role: slider; accessible-label: name; accessible-value: self.value;
                                     accessible-action-increment => { root.noise-adjust(i, self.value + 1, true); }
                                     accessible-action-decrement => { root.noise-adjust(i, self.value - 1, true); }
@@ -2213,10 +2240,40 @@ export component MainWindow inherits Window {
                                     live(v) => { root.noise-adjust(i, v, false); }
                                     committed(v) => { root.noise-adjust(i, v, true); }
                                     typed(t) => { root.noise-typed(i, t); self.focus-slider(); }
-                                    reset => { root.noise-adjust(i, 50, true); }
+                                    reset => { root.noise-adjust(i, self.neutral, true); }
                                 }
                             }
-                            if !root.noise-raw || root.noise-mode == 1: Text {
+                            if root.ai-license != "": VerticalLayout {
+                                spacing: 5px;
+                                Text {
+                                    text: root.ai-name + " needs a one-time download of " + root.ai-size + ". Your photos stay on this computer.";
+                                    color: Tokens.text; wrap: word-wrap;
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px; height: 28px;
+                                    Text { text: root.ai-license-name; color: Tokens.text; vertical-alignment: center; }
+                                    fold := Pill {
+                                        property <bool> expanded: false;
+                                        center-label: true; label: self.expanded ? "Hide licence" : "Show licence";
+                                        activated => { self.expanded = !self.expanded; }
+                                    }
+                                }
+                                if fold.expanded: ScrollView {
+                                    height: 160px;
+                                    Text { width: parent.width; text: root.ai-license; color: Tokens.text; wrap: word-wrap; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Pill { center-label: true; label: "Not now"; activated => { root.ai-action(-1); } }
+                                    Pill { center-label: true; label: "Download"; activated => { root.ai-action(3); } }
+                                }
+                            }
+                            if root.ai-note != "": HorizontalLayout {
+                                spacing: 4px; height: 26px;
+                                Text { text: root.ai-note; color: Tokens.text-dim; font-size: 11px; overflow: elide; vertical-alignment: center; }
+                                if root.ai-running: Pill { center-label: true; label: "Cancel"; activated => { root.ai-action(-1); } }
+                            }
+                            if !root.noise-raw || root.noise-shown == 1: Text {
                                 text: root.noise-profile + (root.noise-raw && root.zoom-level == 0 ? "  ·  Zoom to 100% to judge noise" : "");
                                 color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
                             }
@@ -2472,6 +2529,14 @@ export component MainWindow inherits Window {
                     for size in [152, 188, 224, 260]: Pill {
                         label: "" + size; selected: root.navigator-size == size;
                         activated => { root.navigator-size-selected(size); }
+                    }
+                }
+                Text { text: "AI denoise cache (GB)"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    for size in [0, 5, 10, 25, 50]: Pill {
+                        label: size == 0 ? "Off" : "" + size; selected: root.ai-cache == size;
+                        activated => { root.ai-cache-selected(size); }
                     }
                 }
                 Pill { label: "Reset panel order"; activated => { root.reset-panel-order(); } }

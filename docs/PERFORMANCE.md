@@ -76,6 +76,9 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 - **A filter that needs numbers from the whole photo can still work on the visible region.** Compute those numbers once per photo, keep them,
   and filter only the region plus its reach. First check that they do not depend on the sliders. Profiled denoise at 100 % on 45 MP: GPU 440 → 20 ms and
   5 GB less graphics memory; CPU, together with AVX2 and a kept decomposition, 2,920 → 65 ms. [P8-83a]
+- **For an amount that blends two pictures, keep both reduced pictures and blend after the resampler**, if that is linear. AI denoise at 45 MP:
+  Fit 149 → 61 ms on the CPU. Keep both on the graphics card and blend there: 100 % 51 → 9 ms. [P8-84]
+- **Give the old checkpoint's buffer back before the next blend.** While the cache still held it, reuse never happened: 68 → 51 ms. [P8-84]
 - **Check a different summation order against the reference first.** Summing the same terms per row in f64 is more accurate and still moved a
   pixel by 2.6e-5, because the reference loses small terms. [P8-83a]
 - **Give each stage a hash** of everything that affects its result: parameters, blend, profile, size, region, and earlier

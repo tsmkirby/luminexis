@@ -13,6 +13,7 @@ use std::sync::{
 
 enum Event {
     Progress(usize),
+    PreviewFailed(String),
     Imported(Result<String, String>),
     Thumbnail(Thumbnail, Option<Arc<Vec<u8>>>, Vec<(PhotoId, u64)>),
     EditedThumbnail { id: PhotoId, epoch: u64, hash: blake3::Hash, key: PathBuf, size: [u32; 2],
@@ -48,7 +49,7 @@ fn thumbnail_workers() -> usize {
 
 fn edited_thumbnail(
     catalogue: &Catalogue, id: PhotoId,
-    epoch: u64, request: &ThumbnailRequest,
+    epoch: u64, request: &ThumbnailRequest, cancel: &Arc<AtomicBool>,
 ) -> lx_library::Result<Option<Event>> {
     if !catalogue.is_edited(id)? {
         return Ok(None);
@@ -65,7 +66,7 @@ fn edited_thumbnail(
         let _ = crate::auto_wb::persist_current(catalogue.store(), id, &state);
     }
     let image = crate::worker::edited_thumbnail(
-        &request.file.path, request.size.edge(), &state,
+        &request.file.path, request.size.edge(), &state, cancel,
     )?;
     let size = [image.width(), image.height()];
     let pixels = crate::library_viewport::thumbnail_pixels(image::DynamicImage::ImageRgba8(image.clone()));
@@ -297,9 +298,13 @@ impl LibraryController {
             show(plain);
             let mut unrendered = Vec::new();
             for (id, epoch, request) in edited.into_iter().take_while(|_| !stop()) {
-                match catalogue.as_ref().and_then(|cat| edited_thumbnail(cat, id, epoch, &request).ok().flatten()) {
-                    Some(event) => { let _ = tx.send(event); }
-                    None => unrendered.push((id, epoch, request)),
+                match catalogue.as_ref().map_or(Ok(None), |cat| edited_thumbnail(cat, id, epoch, &request, &cancel)) {
+                    Ok(Some(event)) => { let _ = tx.send(event); }
+                    Ok(None) => unrendered.push((id, epoch, request)),
+                    Err(error) if !stop() => {
+                        let _ = tx.send(Event::PreviewFailed(format!("{}: {error}", request.file.path.display())));
+                    }
+                    Err(_) => break,
                 }
             }
             show(unrendered);
@@ -1559,6 +1564,7 @@ impl Controller {
         }
         while let Ok(event) = lib.rx.try_recv() {
             match event {
+                Event::PreviewFailed(message) => state.set_message(message.into()),
                 Event::Progress(n) => {
                     state.set_message(format!("Scanning folder · {n} files").into())
                 }

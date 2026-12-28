@@ -202,6 +202,7 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
         mode: lx_semantic::NoiseMode::Profiled,
         luminance: 30,
         color: 70,
+        ..Default::default()
     });
     seed(&mut catalogue, ids[0], &records[0].path, &root, &state);
     let mut scene = Headless::new().unwrap();

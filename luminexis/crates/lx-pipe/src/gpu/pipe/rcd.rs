@@ -67,6 +67,7 @@ impl GpuPipe {
             .chain(self.cmte.bayer_pipelines().into_iter().cloned())
             .chain(self.twins.colorequal_pipelines()).collect();
         if drawn_masks {
+            stages.push(self.ai_blend.pipeline.clone());
             stages.extend(self.clarity_pipelines());
             stages.extend(self.texture_pipelines().map(|stage| stage.pipeline));
             stages.push(self.export_lab_pipeline().pipeline);

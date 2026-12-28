@@ -37,6 +37,10 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         hash = mix_bytes(hash, &state.params);
         hash = mix_bytes(hash, &state.blend);
     }
+    if instance.operation == "demosaic" && let Some(ai) = &history.ai_camera {
+        hash = mix_bytes(hash, &ai.pair.key);
+        for amount in ai.amounts { hash = mix_bytes(hash, &amount.to_le_bytes()); }
+    }
     if let Some((digest, _)) = &history.lens_profile
         && instance.operation == "lens" && instance.priority == 0 {
         hash = mix_bytes(hash, digest);

@@ -183,6 +183,25 @@ impl Controller {
         });
     }
 
+    // A pending AI edit and its completed picture have the same semantic state.
+    // Retire detail frames and tokens without disturbing the chosen zoom or pan.
+    pub(super) fn invalidate_ai_detail(&self, ui: &MainWindow) {
+        self.worker.detail.bump();
+        let mut l = self.loupe.borrow_mut();
+        l.serial += 1;
+        l.pending = None;
+        l.source = None;
+        l.baseline = None;
+        l.failed = None;
+        l.draw = None;
+        l.zoom_draw = None;
+        l.before_draw = None;
+        drop(l);
+        ui.set_loupe_ready(false);
+        ui.set_zoom_ready(false);
+        ui.set_zoom_before_ready(false);
+    }
+
     pub(super) fn reset_loupe(&self, raw: &std::path::Path) {
         self.worker.detail.bump();
         if let Some(ui) = self.ui.upgrade() {

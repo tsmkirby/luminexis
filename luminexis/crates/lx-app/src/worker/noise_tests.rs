@@ -7,6 +7,7 @@ fn profiled(base: &SemanticState, luminance: u8, color: u8) -> SemanticState {
         mode: NoiseMode::Profiled,
         luminance,
         color,
+        ..Noise::default()
     });
     state
 }
@@ -340,6 +341,16 @@ fn noise_local_and_global() {
 
 #[test]
 fn noise_detail_matches_whole() {
+    compare_noise_detail(false)
+}
+
+#[test]
+#[ignore = "offline model, LX_MASK_MODELS"]
+fn ai_noise_detail_matches_whole() {
+    compare_noise_detail(true)
+}
+
+fn compare_noise_detail(ai: bool) {
     if crate::test_support::run_isolated_with(|cmd| {
         cmd.env("LX_GPU", "off");
     }) {
@@ -348,12 +359,14 @@ fn noise_detail_matches_whole() {
     let path = fixture();
     let hash = lx_library::hash_file(&path).unwrap();
     let mut doc = Document::open(&path).unwrap();
-    let on = profiled(&doc.baseline, 50, 50);
+    let on = if ai {learned(&doc.baseline,1,None,100)} else {profiled(&doc.baseline, 50, 50)};
+    doc.require_ai(&on, &Default::default()).unwrap();
     let whole = doc.render_linear(&on, None).unwrap();
     let settings = crate::export::Settings {
         profile: crate::export::OutputProfile::Rec2020,
         ..Default::default()
     };
+    if ai { crate::ai_denoise::wait_for_cache(); crate::ai_denoise::forget_pair(); }
     let (export, _) = Document::export(&path, Some(&on), &settings).unwrap();
     assert_eq!((export.w, export.h), (whole.w, whole.h));
     let error = export
@@ -397,4 +410,355 @@ fn noise_detail_matches_whole() {
         assert!(max <= 1e-5);
     }
     assert_eq!(hash, lx_library::hash_file(&path).unwrap());
+}
+
+#[test]
+#[ignore = "full-resolution offscreen crops, LX_NOISE_PHOTO and LX_PANEL_SHOTS"]
+fn ai_noise_crops() {
+    if crate::test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    let folder =
+        std::path::PathBuf::from(std::env::var_os("LX_PANEL_SHOTS").expect("set LX_PANEL_SHOTS"));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = fixture();
+    let hash = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let base = doc.baseline.clone();
+    eprintln!("{}", doc.source.metadata.noise_description());
+    let mut pair = image::RgbImage::new(1152, 384);
+    for (i, state) in [
+        base.clone(),
+        profiled(&base, 50, 50),
+        learned(&base, 1, None, 100),
+    ]
+    .iter()
+    .enumerate()
+    {
+        doc.require_ai(state, &Default::default()).unwrap();
+        let frame = doc.render_linear(state, None).unwrap();
+        for y in 0..384 {
+            for x in 0..384 {
+                let index =
+                    (((frame.h / 2 - 192 + y) * frame.w + frame.w / 2 - 192 + x) * 4) as usize;
+                pair.put_pixel(
+                    x + i as u32 * 384,
+                    y,
+                    image::Rgb([0, 1, 2].map(|c| {
+                        let v = frame.data[index + c].clamp(0., 1.);
+                        let s = if v <= 0.0031308 {
+                            12.92 * v
+                        } else {
+                            1.055 * v.powf(1. / 2.4) - 0.055
+                        };
+                        (255. * s).round() as u8
+                    })),
+                );
+            }
+        }
+    }
+    pair.save(folder.join(format!(
+        "{}-ai.png",
+        path.file_stem().unwrap().to_string_lossy()
+    )))
+    .unwrap();
+    assert_eq!(hash, lx_library::hash_file(&path).unwrap());
+}
+
+fn learned(base: &SemanticState, tier: u8, ai_luma: Option<u16>, ai_color: u8) -> SemanticState {
+    let mut s = base.clone();
+    s.set_noise(Noise {
+        mode: NoiseMode::Ai,
+        tier,
+        ai_luma,
+        ai_color,
+        ..Default::default()
+    });
+    s
+}
+
+#[test]
+#[ignore = "offline model timings, LX_NOISE_PHOTO, LX_MASK_MODELS, optional LX_NOISE_GPU_ONLY"]
+fn ai_noise_drag_benchmark() {
+    let shared = std::env::var_os("LX_NOISE_GPU_ONLY").is_some();
+    if crate::test_support::run_isolated_with(|cmd| {
+        if !shared {
+            cmd.env("LX_GPU", "off");
+        }
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
+    }) {
+        return;
+    }
+    assert!(std::env::var_os("LX_MASK_MODELS").is_some());
+    let path = fixture();
+    let hash = lx_library::hash_file(&path).unwrap();
+    let device = shared.then(|| crate::library_viewport::offscreen_core().unwrap());
+    let mut gpu = device
+        .as_ref()
+        .map(|(_, core)| native_gpu::PreparedGpu::rebuild(core.clone()).unwrap());
+    let mut hybrid = Hybrid::new();
+    let lut = EncodeLut::new();
+    let mut doc = Document::open(&path).unwrap();
+    let base = doc.baseline.clone();
+    let fit = (2880, 1620);
+    for tier in [0, 2, 1] {
+        let start = Instant::now();
+        let state = learned(&base, tier, None, 100);
+        doc.require_ai(&state, &Default::default()).unwrap();
+        let rendering = Instant::now();
+        doc.render_linear(&state, Some(fit)).unwrap();
+        eprintln!("first Fit rendering {:?}", rendering.elapsed());
+        eprintln!(
+            "{} first Fit {:?}",
+            crate::ai_denoise::tier(tier),
+            start.elapsed()
+        );
+    }
+    let on = learned(&base, 1, None, 100);
+    let fresh = doc.render_linear(&on, Some(fit)).unwrap();
+    drop(doc);
+    crate::ai_denoise::wait_for_cache();
+    crate::ai_denoise::forget_pair();
+    let mut doc = Document::open(&path).unwrap();
+    let start = Instant::now();
+    doc.require_ai(&on, &Default::default()).unwrap();
+    let cached = doc.render_linear(&on, Some(fit)).unwrap();
+    eprintln!("disk to Fit {:?}", start.elapsed());
+    assert!(fresh.data == cached.data);
+    for zoom in [false, true] {
+        for axis in ["Off Exposure", "AI Exposure", "Luminance", "Color"] {
+            let mut times = Vec::new();
+            for i in 0..9u8 {
+                let mut state = match axis {
+                    "Off Exposure" => base.clone(),
+                    "Luminance" => learned(&base, 1, Some(4000 + 100 * u16::from(i)), 100),
+                    "Color" => learned(&base, 1, None, 50 + i),
+                    _ => on.clone(),
+                };
+                if axis.ends_with("Exposure") {
+                    state.set(ControlId::Exposure, f64::from(i) * 0.05)
+                }
+                let start = Instant::now();
+                if zoom {
+                    let view = DetailView {
+                        scale: 1.,
+                        stage: [2880., 1620.],
+                        center: [0.5; 2],
+                        loupe: None,
+                        zooming: false,
+                    };
+                    let (_, _, texture) = doc
+                        .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)
+                        .unwrap();
+                    assert_eq!(texture.is_some(), shared);
+                } else {
+                    let req = RenderReq {
+                        rev: 0,
+                        full: false,
+                    };
+                    if shared {
+                        assert!(
+                            doc.canvas(&mut hybrid, gpu.as_mut(), &state, req, &lut, fit)
+                                .unwrap()
+                                .texture
+                                .is_some()
+                        );
+                    } else {
+                        doc.frame(&state, req, &lut, fit).unwrap();
+                    }
+                }
+                if let Some((_, core)) = &device {
+                    core.wait();
+                }
+                if i >= 2 {
+                    times.push(start.elapsed())
+                }
+            }
+            times.sort();
+            eprintln!(
+                "gpu={shared} zoom={zoom} {axis} median {:?}, range {:?}..{:?}, pool peak {:?}",
+                times[3],
+                times[0],
+                times[6],
+                gpu.as_ref().map(|g| g.pipe.memory().peak_pool_bytes)
+            );
+        }
+    }
+    assert_eq!(hash, lx_library::hash_file(&path).unwrap());
+}
+
+/// The window with the busiest edge between blown and unblown areas, Off beside each AI tier.
+#[test]
+#[ignore = "set LX_NOISE_PHOTO, LX_MASK_MODELS and LX_PANEL_SHOTS"]
+fn ai_noise_blown_areas() {
+    if crate::test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    const N: usize = 384;
+    let folder = std::path::PathBuf::from(std::env::var_os("LX_PANEL_SHOTS").expect("set LX_PANEL_SHOTS"));
+    let path = fixture();
+    let mut doc = Document::open(&path).unwrap();
+    let mut base = doc.baseline.clone();
+    base.set(ControlId::Exposure, -1.5);
+    let states = [base.clone(), learned(&base, 0, Some(10000), 100), learned(&base, 1, Some(10000), 100), learned(&base, 2, Some(10000), 100)];
+    let raw = lx_pipe::raw_prefix::process(&doc.source, &doc.source.history(Default::default()).unwrap(), |_, _| {}).unwrap();
+    let frames: Vec<_> = states.iter().map(|s| { doc.require_ai(s, &Default::default()).unwrap(); doc.render_linear(s, None).unwrap() }).collect();
+    let (w, h) = (frames[0].w as usize, frames[0].h as usize);
+    // Unturned photos only: the sensor and the picture then share coordinates.
+    assert_eq!((w, h), (raw.width as usize, raw.height as usize));
+    let white = raw.pixels.iter().fold(0f32, |a, &v| a.max(v));
+    let low = raw.temperature.map_or(1., |t| t.coeffs[..3].iter().fold(f32::MAX, |a, &v| a.min(v)));
+    let blown = |x: usize, y: usize| raw.pixels[y * w + x] >= 0.98 * low;
+    let mut best = (0, 0, 0);
+    for y in (0..h - N).step_by(N / 2) {
+        for x in (0..w - N).step_by(N / 2) {
+            let n = (0..N * N / 16).filter(|i| blown(x + i % (N / 4) * 4, y + i / (N / 4) * 4)).count();
+            best = best.max((n * (N * N / 16 - n), x, y));
+        }
+    }
+    let (_, x0, y0) = best;
+    let mut sheet = image::RgbImage::new((N * frames.len()) as u32, N as u32);
+    for (k, f) in frames.iter().enumerate() {
+        let (mut shift, mut worst, mut count) = (0f64, 0f64, 0usize);
+        for y in 0..N {
+            for x in 0..N {
+                let at = ((y0 + y) * w + x0 + x) * 4;
+                let p = &f.data[at..at + 3];
+                if blown(x0 + x, y0 + y) {
+                    let q = &frames[0].data[at..at + 3];
+                    let c = |v: &[f32]| { let s = f64::from(v[0] + v[1] + v[2]).max(1e-6); [f64::from(v[0]) / s, f64::from(v[1]) / s] };
+                    let (a, b) = (c(p), c(q));
+                    let d = (a[0] - b[0]).hypot(a[1] - b[1]);
+                    shift += d; worst = worst.max(d); count += 1;
+                }
+                sheet.put_pixel((k * N + x) as u32, y as u32, image::Rgb([0, 1, 2].map(|c| (255. * p[c].clamp(0., 1.).powf(1. / 2.2)).round() as u8)));
+            }
+        }
+        eprintln!("blown window {x0},{y0} white {white:.2} picture {k}: {count} blown, chromaticity shift mean {:.4} worst {worst:.4}", shift / count.max(1) as f64);
+    }
+    sheet.save(folder.join(format!("blown-{}.png", path.file_stem().unwrap().to_string_lossy()))).unwrap();
+}
+
+#[test]
+#[ignore = "real offline denoiser, LX_MASK_MODELS"]
+fn ai_noise_transfer_runs() {
+    use crate::ai_denoise as ai;
+    if crate::test_support::run_isolated_with(|cmd| { cmd.env("LX_GPU","off"); }) { return; }
+    let path = fixture();
+    let hash = lx_library::hash_file(&path).unwrap();
+    let second = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/fullcorpus/rawspeed/fujifilm/Fujifilm_-_X100T_-_14bit_14bit_uncompressed_(3_2).RAF");
+    let second_hash = lx_library::hash_file(&second).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let saved = learned(&doc.baseline, 0, None, 100);
+    let mut pasted = doc.baseline.clone();
+    let selection = lx_semantic::TransferSelection::from_group_mask(lx_semantic::transfer::Group::Noise.bit());
+    pasted.transfer_from(&saved, selection, None);
+    assert_eq!(pasted.noise(), saved.noise());
+    let (tx,rx) = std::sync::mpsc::channel();
+    doc.notify_ai = Some(tx);
+    let dir = ai::folder();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("limit-gb"), "0").unwrap();
+    for expected in 1..=2 {
+        // Sync the Bayer edit to a different X-Trans photo.
+        if expected == 2 {
+            let mut other = Document::open(&second).unwrap();
+            other.notify_ai = doc.notify_ai.take();
+            doc = other;
+            pasted = doc.baseline.clone();
+            pasted.transfer_from(&saved, selection, None);
+        }
+        ai::release_previous(&Arc::downgrade(&doc.source));
+        doc.apply_edit(&pasted).unwrap();
+        assert!(doc.history.ai_camera.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Msg::AiMissing(_, 0))));
+        assert_eq!(ai::network_runs(),expected-1);
+        let pair = ai::prepare(&doc.source,0,None,&Default::default(),&|_|{}).unwrap();
+        ai::publish(&doc.source,0,pair);
+        doc.apply_edit(&pasted).unwrap();
+        assert!(doc.history.ai_camera.is_some());
+        assert_eq!(ai::network_runs(),expected);
+    }
+    assert_eq!(hash,lx_library::hash_file(&path).unwrap());
+    assert_eq!(second_hash,lx_library::hash_file(&second).unwrap());
+}
+
+#[test]
+#[ignore = "empty offline model store and LX_NOISE_PHOTO"]
+fn ai_noise_missing_output() {
+    if crate::test_support::run_isolated_with(|cmd| {
+        cmd.env_remove("LX_MASK_MODELS").env("LX_GPU","off");
+    }) { return; }
+    lx_ai::store::choose_user_folder(Some(crate::data_dir().join("empty-models")));
+    let path = fixture();
+    let hash = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let state = learned(&doc.baseline,1,None,100);
+    let settings = crate::export::Settings {
+        size: crate::export::Size::Fit(451,321), ..Default::default()
+    };
+    let error = doc.export_opened(Some(&state),&settings,None).err().expect("missing model");
+    assert!(error.to_string().contains("not installed"),"{error}");
+    assert!(doc.export_opened(None,&settings,None).is_ok());
+    assert_eq!(crate::ai_denoise::network_runs(),0);
+    assert_eq!(hash,lx_library::hash_file(&path).unwrap());
+}
+
+#[test]
+#[ignore = "offline model and offscreen Vulkan"]
+fn ai_noise_route_matrix() {
+    use crate::export::{OutputProfile,Settings,Size};
+    use lx_semantic::masks::{Component,Layer,Source};
+    if crate::test_support::run_isolated_with(|cmd| {
+        cmd.env_remove("LX_GPU").env("LX_TEST_RENDER_ENGINE","native-vulkan");
+    }) { return; }
+    let path = fixture();
+    let hash = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let base = learned(&doc.baseline,0,Some(6800),73);
+    doc.require_ai(&base,&Default::default()).unwrap();
+    crate::ai_denoise::wait_for_cache();
+    let mut turned = base.clone();
+    let mut geometry = turned.geometry();
+    geometry.crop = [0.11,0.13,0.85,0.91];
+    geometry.turn(true);
+    turned.set_geometry(geometry);
+    let mut masked = base.clone();
+    let mut layer = Layer::new(1);
+    layer.components.push(Component::new(Source::Circle {
+        center:[0.5;2],radius:0.25,feather:0.08,
+    }));
+    layer.adjustments.set_local_value("basic.contrast",35.);
+    masked.mask_layers.push(layer);
+    let mut presence = base.clone();
+    presence.set(ControlId::Texture,30.);
+    for (name,state) in [("plain",base),("rotated crop",turned),("masked",masked),("presence",presence)] {
+        let fit = Some((957,639));
+        let a = doc.render_linear(&state,fit).unwrap();
+        let mut changed = state.clone();
+        changed.set_noise(Noise {ai_color:21,..state.noise()});
+        let b = doc.render_linear(&changed,fit).unwrap();
+        assert!(a.data!=b.data,"{name} ignored amount");
+        assert!(a.data==doc.render_linear(&state,fit).unwrap().data,"{name} stale Fit");
+        let settings = Settings {profile:OutputProfile::Rec2020,size:Size::Percent(50.),..Default::default()};
+        let actual = doc.export_opened(Some(&state),&settings,None).unwrap().0;
+        let full = doc.render(&state,None,true).unwrap().linear();
+        let expected = crate::export::finish_linear_rec2020(Arc::unwrap_or_clone(full),&settings,None,&Default::default()).unwrap().0;
+        assert_eq!((actual.w,actual.h,actual.channels),(expected.w,expected.h,expected.channels));
+        let mut max = 0f32;
+        let mut codes = 0;
+        for (&x,&y) in actual.data.iter().zip(&expected.data) {
+            assert!(x.is_finite() && y.is_finite());
+            max=max.max((x-y).abs());
+            let code = |v:f32| (v.clamp(0.,1.)*65535.).round() as i32;
+            codes=codes.max((code(x)-code(y)).abs());
+        }
+        eprintln!("{name} half {}x{} max={max:e} codes={codes}",actual.w,actual.h);
+        assert!(max<=1e-5 || codes<=1,"{name}");
+    }
+    assert_eq!(hash,lx_library::hash_file(&path).unwrap());
 }

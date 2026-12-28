@@ -245,6 +245,17 @@ fn noise_panel_reopen() {
 
 #[test]
 fn noise_gpu_loupe_reopen() {
+    check_noise_gpu_loupe(false)
+}
+
+#[test]
+#[ignore = "offscreen Vulkan and real offline denoiser, LX_MASK_MODELS"]
+fn ai_noise_gpu_loupe_reopen() {
+    assert!(std::env::var_os("LX_MASK_MODELS").is_some());
+    check_noise_gpu_loupe(true)
+}
+
+fn check_noise_gpu_loupe(ai: bool) {
     if test_support::run_isolated_with(|cmd| {
         cmd.env("LX_TEST_RENDER_ENGINE", "native-vulkan");
     }) {
@@ -272,7 +283,7 @@ fn noise_gpu_loupe_reopen() {
         assert!(ui.get_loupe_active());
     };
     let sample = || {
-        h.wait(timeout, |h| h.ctrl.settled() && h.ui.get_loupe_ready())
+        h.wait(timeout, |h| !h.ui.get_ai_running() && h.ctrl.settled() && h.ui.get_loupe_ready())
             .unwrap();
         let pixels = h.capture_rgb().unwrap();
         let scale = ui.get_device_scale();
@@ -294,6 +305,11 @@ fn noise_gpu_loupe_reopen() {
     let mut prev = original.clone();
     for step in 0..3 {
         match step {
+            0 if ai => {
+                ui.invoke_noise_select(2);
+                h.wait(timeout, |h| !h.ui.get_ai_running()).unwrap();
+                assert_eq!(ui.get_noise_mode(), 2, "{}", ui.get_ai_note());
+            }
             0 => ui.invoke_noise_select(1),
             1 => ui.invoke_noise_adjust(0, 0., true),
             _ => ui.invoke_noise_select(0),
@@ -316,4 +332,165 @@ fn noise_gpu_loupe_reopen() {
         assert!(sample() == live, "Fresh Loupe {step}");
         prev = live;
     }
+}
+
+#[test]
+#[ignore = "real offline tiers, LX_MASK_MODELS and LUMINEXIS_ORT_DYLIB"]
+fn ai_noise_panel_pixels() {
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    assert!(std::env::var_os("LX_MASK_MODELS").is_some());
+    let raw = std::env::var_os("LX_NOISE_PHOTO")
+        .map(common::CopiedRaw::new)
+        .unwrap_or_else(sony);
+    let mut h = Headless::new().unwrap();
+    let ui = h.ui.clone_strong();
+    let ctrl = h.ctrl.clone();
+    h.load_and_wait(raw.path(), test_support::COMPLETION)
+        .unwrap();
+    ui.set_reduce_motion(true);
+    ui.set_profile_open(false);
+    ui.set_light_open(false);
+    ui.set_noise_open(true);
+    let pixels = || {
+        wait(&ctrl, || !ui.get_ai_running() && ctrl.settled());
+        ctrl.last_hash()
+    };
+    let off = pixels();
+    ui.invoke_noise_select(2);
+    assert!(ui.get_ai_running(), "{}", ui.get_ai_note());
+    ui.invoke_ai_action(-1);
+    assert!(!ui.get_ai_running());
+    assert_eq!(off, pixels());
+    ui.invoke_noise_select(2);
+    wait(&ctrl, || {
+        ui.get_ai_note().contains('%') || !ui.get_ai_running()
+    });
+    shot(&mut h, "ai-running");
+    let finish = || {
+        let start = Instant::now();
+        while ui.get_ai_running() {
+            ctrl.pump();
+            assert!(
+                start.elapsed() < test_support::COMPLETION,
+                "{}",
+                ui.get_ai_note()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("AI {:?} {}", start.elapsed(), ui.get_ai_note());
+        assert_eq!(ui.get_noise_mode(), 2, "{}", ui.get_ai_note());
+        pixels()
+    };
+    let balanced = finish();
+    assert_ne!(balanced, off);
+    shot(&mut h, "ai-finished");
+    let runs = lx_app::ai_denoise::network_runs;
+    let first = runs();
+    for control in [lx_semantic::ControlId::Temp, lx_semantic::ControlId::Exposure] {
+        ui.invoke_control_committed(lx_app::controller::control_index(control) as i32, 1.);
+        pixels();
+        assert_eq!(runs(), first);
+        ctrl.undo();
+        assert_eq!(pixels(), balanced);
+        assert_eq!(runs(), first);
+    }
+    ui.invoke_noise_adjust(0, 0., true);
+    let color = pixels();
+    assert_ne!(color, balanced);
+    ui.invoke_noise_adjust(1, 0., true);
+    assert_eq!(pixels(), off);
+    ctrl.undo();
+    assert_eq!(pixels(), color);
+    ctrl.undo();
+    assert_eq!(pixels(), balanced);
+    ui.invoke_ai_action(0);
+    assert_eq!(ctrl.state().noise().tier, 1, "pending tier changed the export snapshot");
+    let fast = finish();
+    assert_eq!(runs(), first + 1);
+    ctrl.undo();
+    assert_eq!(pixels(), balanced);
+    ctrl.redo();
+    assert_eq!(pixels(), fast);
+    assert_eq!(runs(), first + 1);
+    assert_eq!(ui.get_ai_tier(), 0);
+    assert_ne!(fast, balanced);
+    ui.invoke_noise_select(0);
+    assert_eq!(pixels(), off);
+    ctrl.undo();
+    assert_eq!(pixels(), fast);
+    ctrl.flush_history().unwrap();
+    let other = raw.path().with_extension("jpg");
+    image::RgbImage::new(512, 384).save(&other).unwrap();
+    ui.invoke_ai_action(2);
+    h.load_and_wait(&other, test_support::COMPLETION).unwrap();
+    assert!(!ui.get_ai_running());
+    assert!(!ui.get_noise_raw());
+    ui.set_noise_open(true);
+    shot(&mut h, "ai-unavailable");
+    let before_reopen = runs();
+    h.load_and_wait(raw.path(), test_support::COMPLETION)
+        .unwrap();
+    assert_eq!(pixels(), fast);
+    assert_eq!(runs(), before_reopen);
+    h.load_and_wait(&other, test_support::COMPLETION).unwrap();
+    let dir = lx_app::default_paths().cache.join("ai-denoise");
+    // Entries are written behind the picture and get their name when complete.
+    let saved = Instant::now();
+    while std::fs::read_dir(&dir).unwrap().flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "lxai")).count() < 2
+    {
+        assert!(saved.elapsed() < test_support::COMPLETION, "AI results were not saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut entries = 0;
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "lxai") {
+            std::fs::write(path, b"partial").unwrap();
+            entries += 1;
+        }
+    }
+    assert!(entries >= 2);
+    h.load_and_wait(raw.path(), test_support::COMPLETION)
+        .unwrap();
+    assert!(ui.get_ai_running());
+    assert_eq!(finish(), fast);
+}
+
+#[test]
+fn ai_noise_requires_consent() {
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env_remove("LX_MASK_MODELS");
+    }) {
+        return;
+    }
+    lx_ai::store::choose_user_folder(Some(lx_app::data_dir().join("empty-models")));
+    let raw = sony();
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(raw.path(), test_support::COMPLETION)
+        .unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    ui.set_profile_open(false);
+    ui.set_light_open(false);
+    ui.set_noise_open(true);
+    let off = h.ctrl.last_hash();
+    ui.invoke_noise_select(2);
+    assert!(
+        !ui.get_ai_license().is_empty() && ui.get_ai_size().contains("MB"),
+        "{}",
+        ui.get_ai_note()
+    );
+    assert!(!ui.get_ai_running());
+    shot(&mut h, "ai-licence");
+    ui.invoke_ai_action(-1);
+    assert!(ui.get_ai_license().is_empty());
+    assert_eq!(ui.get_noise_mode(), 0);
+    assert_eq!(h.ctrl.last_hash(), off);
 }

@@ -583,6 +583,13 @@ impl Store {
         accept: impl FnOnce(&str) -> bool,
         progress: impl FnMut(Progress),
     ) -> Result<()> {
+        self.install_model_until(id, accept, progress, &Default::default())
+    }
+
+    pub fn install_model_until(
+        &self, id: &str, accept: impl FnOnce(&str) -> bool,
+        progress: impl FnMut(Progress), stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
         let model = crate::registry::model(id).ok_or_else(|| Error::UnknownModel(id.into()))?;
         let note = model.license_note();
         if self.have(model)
@@ -603,7 +610,7 @@ impl Store {
                 self.verify_file(model, file)?;
             }
         }
-        self.fetch(model, progress)
+        self.fetch_until(model, progress, stop)
     }
 
     /// Fetch a platform-specific Core ML model after showing the same sheet.
@@ -651,7 +658,13 @@ impl Store {
     /// and write the license note beside them. `progress` hears about
     /// every chunk. A download that fails partway is resumed from where
     /// it stopped, in this fetch or the next ([`fetch_to`]).
-    fn fetch(&self, model: &Model, mut progress: impl FnMut(Progress)) -> Result<()> {
+    #[cfg(test)]
+    fn fetch(&self, model: &Model, progress: impl FnMut(Progress)) -> Result<()> {
+        self.fetch_until(model, progress, &Default::default())
+    }
+
+    fn fetch_until(&self, model: &Model, mut progress: impl FnMut(Progress),
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<()> {
         self.ready()?;
         let dir = self.dir(model);
         std::fs::create_dir_all(&dir)?;
@@ -666,7 +679,7 @@ impl Store {
             if std::fs::metadata(&path).is_ok_and(|m| m.len() == file.bytes) {
                 continue;
             }
-            fetch_to(file, &part, &mut progress)?;
+            fetch_stoppable(file, &part, &mut progress, stop)?;
             hold.verify(&part, file)?;
             std::fs::rename(&part, &path)?;
         }

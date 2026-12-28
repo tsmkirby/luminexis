@@ -14,6 +14,8 @@ use std::{
 
 pub enum Source {
     Photo(PathBuf),
+    /// Snapshot when Develop queues a photo, before any pending tier can commit.
+    Develop(PathBuf, Box<SemanticState>),
     /// A file with an edit that is not in a catalogue. Used by the export bench.
     Edited(PathBuf, Box<SemanticState>),
     Library(PhotoId),
@@ -108,7 +110,7 @@ fn run(
             check_cancelled(&job.cancelled)?;
             let catalogue = catalogue.as_ref().map_err(|err| err.to_string())?.as_ref();
             let (path, id) = match &job.source {
-                Source::Photo(path) => {
+                Source::Photo(path) | Source::Develop(path, _) => {
                     let id = if let Some(catalogue) = catalogue {
                         match catalogue.photo_id_at(path)? {
                             Some(id) => Some(id),
@@ -137,15 +139,17 @@ fn run(
                     if photo.file.hash != lx_library::hash_file(&path)? {
                         return Err("Photo changed on disk".into());
                     }
-                    let history = catalogue.load_edit_history(id, SemanticState::decode_edit)?;
-                    let mut state = history
-                        .steps
-                        .into_iter()
-                        .find(|step| step.id == history.cursor && step.id > 0)
-                        .map(|step| step.state);
+                    let mut state = if let Source::Develop(_, state) = &job.source {
+                        Some((**state).clone())
+                    } else {
+                        let history = catalogue.load_edit_history(id, SemanticState::decode_edit)?;
+                        history.steps.into_iter()
+                            .find(|step| step.id == history.cursor && step.id > 0)
+                            .map(|step| step.state)
+                    };
                     if let Some(state) = state.as_mut() {
                         if crate::auto_wb::resolve_path(&path, state).unwrap_or(false) {
-                            if let Some(store) = batch.store.as_ref() {
+                            if !matches!(job.source, Source::Develop(..)) && let Some(store) = batch.store.as_ref() {
                                 let _ = crate::auto_wb::persist_current(store, id, state);
                             }
                         }
@@ -158,7 +162,7 @@ fn run(
                 }
                 None => (
                     match &job.source {
-                        Source::Edited(_, state) => Some(state.clone()),
+                        Source::Edited(_, state) | Source::Develop(_, state) => Some(state.clone()),
                         _ => None,
                     },
                     Metadata {
@@ -174,6 +178,7 @@ fn run(
             let (reply, receive) = mpsc::channel();
             render
                 .send(Req::ExportFile {
+                    cancel: job.cancelled.clone(),
                     path: path.clone(),
                     state,
                     settings: Box::new(batch.settings.clone()),

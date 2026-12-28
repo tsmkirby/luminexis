@@ -63,12 +63,18 @@ pub(super) struct NativeInput {
     pub(super) lens: Option<super::native_lens::NativeLens>,
     haze: Option<lx_op_hazeremoval::Params>,
     denoiseprofile: Option<NativeDenoiseProfile>,
+    ai_camera: Option<lx_history::AiCamera>,
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
     rotate_plan: Option<(Roi, Roi)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
     demosaic_key: Option<u64>,
     grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
+}
+
+pub(super) struct AiInputs {
+    key: ([u8;32], [u32;6]),
+    planes: [wgpu::Buffer;2],
 }
 
 pub(super) struct GroupedCamera {
@@ -370,6 +376,7 @@ impl GpuPipe {
             lens: None,
             haze: None,
             denoiseprofile: None,
+            ai_camera: None,
             ai_denoised: None,
             rotatepixels: None,
             rotate_plan: None,
@@ -1853,12 +1860,75 @@ impl GpuPipe {
         Ok(())
     }
 
+    pub(crate) fn attach_ai_camera(&mut self, ai: Option<lx_history::AiCamera>) {
+        if let Some(native) = self.native.as_mut() { native.ai_camera = ai; }
+    }
+
+    fn recycle_ai_inputs(&mut self, slot: usize) {
+        if let Some(old) = self.ai_inputs[slot].take() {
+            for plane in old.planes {
+                let bytes = plane.size();
+                self.pool.recycle(plane, bytes, IMAGE);
+            }
+        }
+    }
+
+    pub fn clear_ai_inputs(&mut self) {
+        self.recycle_ai_inputs(0);
+        self.recycle_ai_inputs(1);
+    }
+
+    fn blend_ai_region(&mut self, ai: &lx_history::AiCamera, roi: lx_op_demosaic_rcd::Roi)
+        -> Result<wgpu::Buffer, GpuError> {
+        let filter = Interpolator::FRESH_CONFIG;
+        let (w,h) = (roi.width as u32, roi.height as u32);
+        let key = (ai.pair.key, [roi.x as u32,roi.y as u32,w,h,roi.scale.to_bits(),filter as u32]);
+        let slot = usize::from(roi.scale == 1.);
+        let bytes = roi.samples() as u64 * 16;
+        if self.ai_inputs[slot].as_ref().is_none_or(|v| v.key != key) {
+            self.recycle_ai_inputs(slot);
+            let inputs = crate::raw_prefix::ai_planes(ai, roi, filter).map_err(GpuError::Message)?;
+            let planes = inputs.map(|pixels| {
+                let buffer = self.pooled("AI camera half",bytes);
+                self.core.queue.write_buffer(&buffer,0,bytemuck::cast_slice(pixels.as_slice()));
+                buffer
+            });
+            self.ai_inputs[slot] = Some(AiInputs { key, planes });
+        }
+        let out = self.pooled("AI camera region",bytes);
+        let [plain,model] = &self.ai_inputs[slot].as_ref().unwrap().planes;
+        let [s,c] = ai.amounts.map(|v| (f32::from(v.min(10000))/10000.).to_bits());
+        self.core.queue.write_buffer(&self.ai_params,0,bytemuck::cast_slice(&[w,h,s,c]));
+        let group = bind_n(&self.core.device, &self.ai_blend.layout, &[plain,model,&out,&self.ai_params]);
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        self.record(&mut encoder,&self.ai_blend.pipeline,&group,w.div_ceil(16),h.div_ceil(16),None,None);
+        self.core.queue.submit([encoder.finish()]);
+        Ok(out)
+    }
+
     fn native_camera_input(
         &mut self,
         native: &NativeInput,
         demosaic_roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
+        if let Some(ai) = &native.ai_camera {
+            let r = demosaic_roi.unwrap_or(Roi::new(0, 0, native.width as i32, native.height as i32, 1.));
+            let mut roi = lx_op_demosaic_rcd::Roi::new(r.x.into(), r.y.into(), r.width.into(), r.height.into());
+            roi.scale = r.scale;
+            // Cap residency per view. Large unbanded exports retain the single-plane route.
+            if roi.scale <= 1. && roi.samples() <= 10_000_000
+                && roi.samples() as u64 * 16 <= self.core.device.limits().max_storage_buffer_binding_size as u64 {
+                let work = self.blend_ai_region(ai, roi)?;
+                return Ok((work, r.width as u32, r.height as u32, r.scale));
+            }
+            let camera = crate::raw_prefix::ai_camera(ai, roi, lx_op_finalscale::Interpolator::FRESH_CONFIG)
+                .map_err(GpuError::Message)?;
+            let bytes = bytemuck::cast_slice(camera.pixels.as_slice());
+            let work = self.pooled("AI camera region", bytes.len() as u64);
+            self.core.queue.write_buffer(&work, 0, bytes);
+            return Ok((work, r.width as u32, r.height as u32, r.scale));
+        }
         if let Some(ai) = &native.ai_denoised {
             // Downstream stages take ownership of their input and recycle it.
             // Keep the inference result for replays of this RAW source.
@@ -2279,4 +2349,46 @@ fn bayer_input_roi(output: Roi) -> Roi {
     roi.scale = output.scale;
     let input = lx_op_demosaic_rcd::modify_roi_in(&roi);
     Roi::new(input.x as i32, input.y as i32, input.width as i32, input.height as i32, 1.0)
+}
+
+#[test]
+fn ai_gpu_region_blend() {
+    use lx_op_demosaic_rcd::Roi as CameraRoi;
+    use std::sync::Arc;
+    let mut pipe = GpuPipe::new().unwrap();
+    let plane = |a| (0..521*349*3).map(|i| ((i*179+a)%1531) as f32/1024.-0.1).collect();
+    let pair = Arc::new(lx_history::DenoisePair {
+        key: [9;32], size: [521,349], maximum: [1.;4],
+        plain: Arc::new(plane(11)), network: plane(133),
+        fit: Default::default(), blends: Default::default(),
+    });
+    let mut fit = CameraRoi::new(0,0,251,167);
+    fit.scale = 0.49;
+    let mut worst = 0f32;
+    for roi in [fit, CameraRoi::new(17,31,291,173), CameraRoi::new(38,33,291,173),
+                CameraRoi::new(0,0,521,349), CameraRoi::new(0,124,521,33), fit] {
+        let mut first = None;
+        for amounts in [[10000,10000],[6750,10000],[10000,0],[0,10000],[0,0]] {
+            let ai = lx_history::AiCamera { pair: pair.clone(), amounts };
+            let cpu = crate::raw_prefix::ai_camera(&ai,roi,Interpolator::FRESH_CONFIG).unwrap();
+            let gpu = pipe.blend_ai_region(&ai,roi).unwrap();
+            let inputs = &pipe.ai_inputs[usize::from(roi.scale==1.)].as_ref().unwrap().planes;
+            assert_eq!(first.get_or_insert_with(|| inputs.clone()),inputs);
+            let bytes = gpu.size();
+            let staging = super::readback_buffer(&pipe.core,bytes);
+            super::copy_readback(&pipe.core,&gpu,&staging,bytes,|data| {
+                let values: &[f32] = bytemuck::cast_slice(data);
+                assert_eq!(values.len(),cpu.pixels.len());
+                for (a,b) in values.iter().zip(cpu.pixels.iter()) {
+                    let err = (a-b).abs();
+                    assert!(err <= 1e-5, "{a} vs {b}");
+                    worst = worst.max(err);
+                }
+            }).unwrap();
+            pipe.pool.recycle(gpu, bytes, IMAGE);
+        }
+    }
+    eprintln!("AI region max {worst:e}");
+    pipe.clear_presence_inputs();
+    assert!(pipe.ai_inputs.iter().all(Option::is_none));
 }

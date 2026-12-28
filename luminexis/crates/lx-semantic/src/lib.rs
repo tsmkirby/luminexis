@@ -897,10 +897,17 @@ pub enum NoiseMode {
     #[default]
     Off,
     Profiled,
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Noise {
+    /// Fast, Balanced, Best.
+    pub tier: u8,
+    /// Percentage points in hundredths, so the ISO seed survives a round trip.
+    pub ai_luma: Option<u16>,
+    pub ai_color: u8,
     pub mode: NoiseMode,
     pub luminance: u8,
     pub color: u8,
@@ -908,7 +915,7 @@ pub struct Noise {
 
 impl Default for Noise {
     fn default() -> Self {
-        Self { mode: NoiseMode::Off, luminance: 50, color: 50 }
+        Self { mode: NoiseMode::Off, tier: 1, ai_luma: None, ai_color: 100, luminance: 50, color: 50 }
     }
 }
 
@@ -916,6 +923,9 @@ impl SemanticState {
     pub fn noise(&self) -> Noise { self.noise }
 
     pub fn set_noise(&mut self, mut noise: Noise) {
+        noise.tier = noise.tier.min(2);
+        noise.ai_luma = noise.ai_luma.map(|s| s.min(10000));
+        noise.ai_color = noise.ai_color.min(100);
         noise.luminance = noise.luminance.min(100);
         noise.color = noise.color.min(100);
         if self.noise != noise {

@@ -278,6 +278,9 @@ pub struct GpuPipe {
     grade_submitted: std::cell::Cell<bool>,
     grade_buf: wgpu::Buffer,
     grade: lx_grade::GradeV1,
+    ai_blend: StagePipe,
+    ai_params: wgpu::Buffer,
+    ai_inputs: [Option<native::AiInputs>; 2],
     copy_pipe: StagePipe,
     copy_buf: wgpu::Buffer,
     exp_buf: wgpu::Buffer,
@@ -407,6 +410,9 @@ impl GpuPipe {
         let display_pipe = build_stage_cached(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)], false, core.pipeline_cache.clone());
         let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
         let grade_buf = grade_param_buffer(device, &core.queue);
+        let ai_blend = build_stage_cached(device, "AI camera blend", include_str!("ai_blend.wgsl"),
+            "cs", &[(0,true), (1,true), (2,false), (3,true)], true, core.pipeline_cache.clone());
+        let ai_params = param_buffer(device, "AI amounts", 16);
         let copy_pipe = build_stage_cached(device, "copy", COPY_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let twins = stages::Twins::new(&core);
         let raw = rawside::RawTwins::new(device, core.pipeline_cache.as_ref());
@@ -481,6 +487,9 @@ impl GpuPipe {
             grade_submitted: std::cell::Cell::new(false),
             grade_buf,
             grade: Default::default(),
+            ai_blend,
+            ai_params,
+            ai_inputs: [None, None],
             copy_pipe,
             copy_buf,
             exp_buf,
@@ -1316,6 +1325,7 @@ impl GpuPipe {
 
     /// Destroy idle buffers and wait until the device has released them.
     pub fn reclaim_idle(&mut self) {
+        self.clear_ai_inputs();
         self.capture_sharpen.release();
         self.linear_readback.clear();
         self.pool.drop_idle();

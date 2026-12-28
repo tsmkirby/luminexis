@@ -219,6 +219,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   photo in one undo step. Bright scenes stay bright, dark ones stay dark, and white balance is left alone. Shift + double-click a slider to set only that one.
 - **Noise** panel for RAW photos with darktable's profiled denoiser: it knows how your camera's noise looks at each ISO. Luminance smooths grain,
   Color removes coloured speckles. Judge it at 100% zoom.
+- **AI denoise** in the same panel, for Bayer and X-Trans RAWs: pick AI, then Fast, Balanced or Best. The first use of each needs a small download,
+  after a licence question. Your photos stay on your computer. It runs in the background, so you can keep editing, and the result is kept for the
+  next time you open the photo (up to 10 GB, changeable in Settings). Luminance starts stronger at high ISO.
 - **White balance in one row:** As Shot, Auto, a preset menu and an eyedropper. Press W and click something that should be grey. As Shot is a
   switch: press it to see the camera's white balance, press it again to return to yours. The eyedropper does not work on JPEG and reduced-size RAW photos yet.
 - **Tone Curve** panel below Light. Adjust Shadows, Darks, Lights and Highlights, or edit points on the RGB, Red, Green, Blue, R/G and B/Y curves.
@@ -229,7 +232,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- the Develop panels still missing: Colour Calibration, and AI denoise in the Noise panel;
+- the Develop panels still missing: Colour Calibration;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;

@@ -1242,6 +1242,7 @@ fn prepare_gpu_with_mosaic(
         )
         .map_err(map_error)?;
     }
+    pipe.attach_ai_camera(history.ai_camera.clone());
     pipe.set_sensor_key(sensor_key);
     pipe.set_native_cache_keys(camera_key, prefix_key);
     pipe.set_native_demosaic_key(demosaic_key);

@@ -1,5 +1,6 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
+pub(crate) use bayer::{ai_camera, ai_planes};
 mod cache;
 mod hash;
 pub(crate) mod camera_look;

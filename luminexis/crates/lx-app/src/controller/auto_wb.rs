@@ -12,7 +12,7 @@ use super::Controller;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    sensor: std::cell::RefCell<std::sync::Weak<lx_pipe::raw_input::RawSource>>,
+    pub(super) sensor: std::cell::RefCell<std::sync::Weak<lx_pipe::raw_input::RawSource>>,
     remembered: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, lx_semantic::WhiteSetting>>,
     current: Arc<AtomicU64>,
     photo: std::cell::Cell<u64>,

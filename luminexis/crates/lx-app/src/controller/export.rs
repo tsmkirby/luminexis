@@ -241,7 +241,7 @@ impl Controller {
                 .filter(|_| self.is_loaded())
                 .map(|path| {
                     (
-                        Source::Photo(path.clone()),
+                        Source::Develop(path.clone(), Box::new(self.state())),
                         path.clone(),
                         Metadata::default(),
                     )
@@ -689,4 +689,39 @@ fn display_settings(view: &ExportState<'_>, settings: &Settings) {
     view.set_destination(settings.destination.to_string_lossy().as_ref().into());
     view.set_filename(settings.filename.as_str().into());
     view.set_subfolder(settings.subfolder.as_str().into());
+}
+
+#[test]
+#[ignore = "offline denoiser and LX_NOISE_PHOTO"]
+fn ai_noise_pending_export() {
+    use crate::test_support::{COMPLETION,run_isolated_with};
+    if run_isolated_with(|cmd| {cmd.env("LX_GPU","off").env("LX_TEST_RENDER_ENGINE","native-cpu");}) {return;}
+    let original = PathBuf::from(std::env::var_os("LX_NOISE_PHOTO").unwrap());
+    let hash = lx_library::hash_file(&original).unwrap();
+    let temp = crate::test_support::scratch("ai-export-");
+    let path = temp.path().join(original.file_name().unwrap());
+    std::fs::copy(&original,&path).unwrap();
+    let mut h = crate::headless::Headless::new().unwrap();
+    h.load_and_wait(&path,COMPLETION).unwrap();
+    h.ui.invoke_noise_select(2);
+    h.wait(COMPLETION, |h| !h.ui.get_ai_running() && h.ctrl.settled()).unwrap();
+    let committed = h.ctrl.state();
+    assert!(crate::ai_denoise::wanted(committed.noise()));
+    let export = |edit: Box<lx_semantic::SemanticState>| {
+        let (reply,done) = mpsc::channel();
+        h.ctrl.worker.tx.send(crate::worker::Req::ExportFrame {
+            path:path.clone(), state:Some(edit),
+            settings:Box::new(Settings { size:Size::Fit(511,337),profile:OutputProfile::Rec2020,..Default::default() }),reply
+        }).unwrap();
+        done.recv_timeout(COMPLETION).unwrap().unwrap().0.data
+    };
+    let expected = export(Box::new(committed));
+    h.ui.invoke_ai_action(0);
+    assert!(h.ui.get_ai_running());
+    let (Source::Develop(_, snapshot),_,_) = h.ctrl.export_photos(0,1).pop().unwrap() else {panic!("missing snapshot")};
+    assert_eq!(snapshot.noise().tier,1);
+    assert!(expected==export(snapshot));
+    h.ui.invoke_ai_action(-1);
+    assert_eq!(hash,lx_library::hash_file(&original).unwrap());
+    assert_eq!(hash,lx_library::hash_file(&path).unwrap());
 }

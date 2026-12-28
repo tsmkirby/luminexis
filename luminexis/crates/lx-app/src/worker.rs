@@ -149,10 +149,20 @@ pub(crate) fn open_source(path: &std::path::Path) -> Result<lx_pipe::raw_input::
     native::open_source(path)
 }
 
+/// Called on the print thread. The sheet consumes full-size linear Rec.2020.
+pub(crate) fn ai_print_frame(path: &std::path::Path, state: &SemanticState)
+    -> crate::export::Result<ImageF32> {
+    let settings = crate::export::Settings {
+        profile: crate::export::OutputProfile::Rec2020, ..Default::default()
+    };
+    native::Document::export(path, Some(state), &settings).map(|(frame,_)| frame)
+}
+
 pub(crate) fn edited_thumbnail(
-    path: &std::path::Path, edge: u32, state: &SemanticState,
+    path: &std::path::Path, edge: u32, state: &SemanticState, cancel: &Arc<std::sync::atomic::AtomicBool>,
 ) -> lx_library::Result<image::RgbaImage> {
     let mut doc = native::Document::open(path)?;
+    doc.require_ai(state, cancel)?;
     let mut resolved = state.clone();
     crate::auto_wb::resolve(&doc.source, &mut resolved);
     let lut = EncodeLut::new();
@@ -335,6 +345,7 @@ impl CurveInput {
 }
 
 pub enum Req {
+    ReleaseAiSpare(Sender<()>),
     CurveInput(Box<LightAutoReq>),
     PrepareGrade(PreparedGrade),
     Load { raw: PathBuf, initial_harmony: Option<(u64, usize)>, saved_history: Receiver<crate::edit_storage::Opened>, requested: Instant },
@@ -342,7 +353,7 @@ pub enum Req {
     EditedThumbnail { path: PathBuf, edge: u32, state: Box<SemanticState>, reply: Sender<lx_library::Result<image::RgbaImage>> },
     ExportFrame { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(ImageF32, Vec<u8>)>> },
     /// `ExportFrame` for the encoder, which can take 8-bit rows for a JPEG.
-    ExportFile { path: PathBuf, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(crate::export::Picture, Vec<u8>)>> },
+    ExportFile { path: PathBuf, cancel: Arc<std::sync::atomic::AtomicBool>, state: Option<Box<SemanticState>>, settings: Box<crate::export::Settings>, reply: Sender<crate::export::Result<(crate::export::Picture, Vec<u8>)>> },
     /// The batch has no more frames to render, only files to encode.
     ReleaseExport,
     SlideshowFrame(Box<crate::slideshow::RenderRequest>),
@@ -428,10 +439,11 @@ pub struct FrameInfo {
 }
 
 pub enum Msg {
+    AiMissing(std::sync::Weak<lx_pipe::raw_input::RawSource>, u8),
     CurveInput { rev: u64, photo: u64, result: Result<Box<CurveInput>, String> },
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { sensor: std::sync::Weak<lx_pipe::raw_input::RawSource>, state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
+    Loaded { ai_pending: bool, sensor: std::sync::Weak<lx_pipe::raw_input::RawSource>, state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -1283,6 +1295,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 Some(doc) => match rx.recv_timeout(SPARE_IDLE) {
                     Err(RecvTimeoutError::Timeout) => {
                         doc.release_spare_frames();
+                        if let Some(gpu) = gpu.as_mut() { gpu.pipe.clear_ai_inputs(); }
                         continue;
                     }
                     other => other.ok(),
@@ -1360,6 +1373,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 Req::MaskThumbnails { revision, frame, layers } => {
                     thumbnail_request = Some((revision, frame, layers));
                 }
+                Req::ReleaseAiSpare(ready) => {
+                    if let Some(doc) = document.as_mut() { doc.release_spare_frames(); }
+                    if let Some(gpu) = gpu.as_mut() { gpu.pipe.reclaim_idle(); }
+                    let _ = ready.send(());
+                }
                 Req::PrepareGrade(task) => hybrid.adopt_grade(task),
                 Req::Quit => {
                     if let Some(job) = gpu_start.take() { let _ = job.join(); }
@@ -1370,9 +1388,26 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _ = reply.send(library_thumbnail(&path, edge));
                 }
                 Req::EditedThumbnail { path, edge, state, reply } => {
-                    let _ = reply.send(edited_thumbnail(&path, edge, &state));
+                    thread::spawn(move || {
+                        let _ = reply.send(edited_thumbnail(&path, edge, &state, &Default::default()));
+                    });
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
+                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise())) {
+                        let source = document.as_ref().filter(|_| loaded_path.as_ref() == Some(&path))
+                            .map(|doc| doc.source.clone());
+                        thread::spawn(move || {
+                            let result = (|| {
+                                let mut doc = match source {
+                                    Some(source) => native::Document::from_source(source)?,
+                                    None => native::Document::open(&path)?,
+                                };
+                                doc.export_opened(state.as_deref(), &settings, None)
+                            })();
+                            let _ = reply.send(result);
+                        });
+                        continue;
+                    }
                     let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         if loaded_path.as_ref() == Some(&path) {
                             if let Some(doc) = document.as_mut() {
@@ -1390,7 +1425,23 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     });
                     let _ = reply.send(result);
                 }
-                Req::ExportFile { path, state, settings, reply } => {
+                Req::ExportFile { path, state, settings, cancel, reply } => {
+                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise())) {
+                        let source = document.as_ref().filter(|_| loaded_path.as_ref() == Some(&path))
+                            .map(|doc| doc.source.clone());
+                        thread::spawn(move || {
+                            let result = (|| {
+                                let mut doc = match source {
+                                    Some(source) => native::Document::from_source(source)?,
+                                    None => native::Document::open(&path)?,
+                                };
+                                doc.require_ai(state.as_deref().unwrap(), &cancel)?;
+                                doc.export_file(state.as_deref(), &settings, None)
+                            })();
+                            let _ = reply.send(result);
+                        });
+                        continue;
+                    }
                     let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
                         match document.as_mut().filter(|_| loaded_path.as_ref() == Some(&path)) {
                             Some(doc) => doc.export_file(
@@ -1404,12 +1455,14 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                 }
                 Req::ReleaseExport => crate::export::release_export_frame(),
                 Req::SlideshowFrame(request) => {
-                    let result = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
-                        request.render(|path, state, settings| {
-                            native::Document::export(&path, state, settings)
-                        })
+                    thread::spawn(move || {
+                        let result = request.render(|path, state, settings| {
+                            let mut doc = native::Document::open(&path)?;
+                            if let Some(st) = state { doc.require_ai(st, &request.cancelled)?; }
+                            doc.export_opened(state, settings, None)
+                        });
+                        let _ = request.reply.send(result);
                     });
-                    let _ = request.reply.send(result);
                 }
                 Req::ToneMask { rev, frame, control } if rev == range_rev.load(Ordering::Relaxed) => {
                     let pixels = tone_mask(&frame.linear(), control);
@@ -1561,12 +1614,21 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         crate::auto_wb::resolve(&doc.source, &mut selected);
                         let before = saved_history.history.as_ref().map_or_else(|| doc.baseline.clone(), |h| h.initial());
                         let frame_is_before = crate::controller::same_edit(&selected, &before);
+                        // A missing model must never prevent opening a photo. Display the
+                        // other saved edits while the panel obtains consent or runs the tier.
+                        let noise = selected.noise();
+                        let ai_pending = crate::ai_denoise::wanted(noise);
+                        let mut initial = selected.clone();
+                        if ai_pending {
+                            initial.set_noise(lx_semantic::Noise { mode: lx_semantic::NoiseMode::Off, ..noise });
+                        }
                         let mut loading = Some(doc);
                         let frame = gpu_job!(recovery, picture, gpu, hybrid, loading, mask_thumbnails, {
-                            loading.as_mut().unwrap().canvas(&mut hybrid, gpu.as_mut(), &selected,
+                            loading.as_mut().unwrap().canvas(&mut hybrid, gpu.as_mut(), &initial,
                                 RenderReq { rev: 0, full: true }, &lut, bounds)
                         })?;
-                        let doc = loading.unwrap();
+                        let mut doc = loading.unwrap();
+                        doc.notify_ai = Some(tx.clone());
                         let early_harmony = initial_harmony
                             .filter(|(rev, _)| harmony_rev.load(Ordering::Relaxed) == *rev)
                             .and_then(|(rev, selection)| {
@@ -1596,7 +1658,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         baseline_state = before;
                         before_fit = frame_is_before.then_some(bounds);
                         Ok(Msg::Loaded {
-                            sensor, state: Box::new(selected), frame_is_before, fit: bounds, frame,
+                            ai_pending, sensor, state: Box::new(selected), frame_is_before, fit: bounds, frame,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
                             metadata, format, menu: Box::new(wb_menu_for(&menu)),

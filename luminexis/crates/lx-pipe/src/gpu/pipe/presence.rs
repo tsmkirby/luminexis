@@ -317,6 +317,7 @@ impl GpuPipe {
 
     /// Release the resident document inputs when the worker changes images.
     pub fn clear_presence_inputs(&mut self) {
+        self.clear_ai_inputs();
         for inputs in [
             std::mem::take(&mut self.presence.inputs),
             std::mem::take(&mut self.presence.alternate),

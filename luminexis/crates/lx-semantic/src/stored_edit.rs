@@ -431,7 +431,7 @@ fn tone_curve_roundtrip_sync_and_reset() {
 fn noise_roundtrip_sync_and_reset() {
     use crate::{transfer::Group, transfer_selection::TransferSelection};
     let mut source = SemanticState::default();
-    let mut n = Noise { mode: NoiseMode::Profiled, luminance: 12, color: 87 };
+    let mut n = Noise { mode: NoiseMode::Profiled, luminance: 12, color: 87, ..Noise::default() };
     source.set_noise(n);
     let saved = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
     let selection = TransferSelection::from_group_mask(Group::Noise.bit());
@@ -448,4 +448,31 @@ fn noise_roundtrip_sync_and_reset() {
     assert_eq!(target.noise(), Noise::default());
     let reset: serde_json::Value = serde_json::from_slice(&target.encode_edit(None).unwrap()).unwrap();
     assert!(reset.get("noise").is_none());
+}
+
+#[test]
+fn ai_noise_roundtrip_sync_and_legacy_defaults() {
+    use crate::{transfer::Group, transfer_selection::TransferSelection};
+    let old: Noise =
+        serde_json::from_str(r#"{"mode":"Profiled","luminance":12,"color":87}"#).unwrap();
+    assert_eq!(old.tier, 1);
+    let n = Noise {
+        mode: NoiseMode::Ai,
+        tier: 2,
+        ai_luma: Some(6750),
+        ai_color: 88,
+        ..old
+    };
+    let mut source = SemanticState::default();
+    source.set_noise(n);
+    let saved = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
+    let mut target = SemanticState::default();
+    target.transfer_from(
+        &saved,
+        TransferSelection::from_group_mask(Group::Noise.bit()),
+        None,
+    );
+    assert_eq!(target.noise(), n);
+    target.reset_all();
+    assert_eq!(target.noise(), Noise::default());
 }

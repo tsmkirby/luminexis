@@ -8,6 +8,8 @@ use std::time::Instant;
 pub(super) struct Document {
     pub source: Arc<RawSource>,
     history: History,
+    ai: crate::ai_denoise::Kept,
+    pub(super) notify_ai: Option<Sender<Msg>>,
     profile: profiles::Resolver,
     applier: Applier,
     pub baseline: SemanticState,
@@ -43,12 +45,12 @@ impl Document {
         Self::from_source(source)
     }
 
-    fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
+    pub(super) fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
-            source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
+            notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
@@ -58,7 +60,26 @@ impl Document {
 
     fn apply_edit(&mut self, state: &SemanticState) -> Result<(), String> {
         self.profile.attach(&self.source, &mut self.history, state);
-        self.applier.apply_history(&mut self.history, state)
+        self.applier.apply_history(&mut self.history, state)?;
+        let noise = state.noise();
+        let paired = self.ai.resolve(&self.source, noise);
+        if self.history.ai_camera.is_some() != paired.is_some() {
+            self.detail_curve_input = None;
+            self.mask_base = None;
+            self.auto_result = None;
+        }
+        self.history.ai_camera = paired;
+        if self.history.ai_camera.is_none() && crate::ai_denoise::wanted(noise)
+            && let Some(tx) = &self.notify_ai {
+            let _ = tx.send(Msg::AiMissing(Arc::downgrade(&self.source), noise.tier));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_ai(&mut self, state: &SemanticState,
+        cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        self.ai.require(&self.source, state.noise(), cancel)?;
+        Ok(())
     }
 
     pub fn cache_counts(&self) -> (u64, u64, u64) {
@@ -439,6 +460,12 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        // The overlay cache is consulted before apply_edit. Its semantic key
+        // cannot distinguish a pending pair from the completed camera input.
+        if self.mask_base.is_some() && crate::ai_denoise::wanted(state.noise())
+            && self.history.ai_camera.is_none() {
+            self.mask_base = None;
+        }
         if super::cpu_replay() {
             return self.frame(state, q, lut, fit);
         }
@@ -718,14 +745,14 @@ impl Document {
                 window[axis + 2] = end.min(n) - window[axis];
             }
         }
-        if gpu.is_none() && (extra >= 64 || history.profiled_noise.is_some() || state.get(lx_semantic::ControlId::Dehaze) != 0.)
+        if gpu.is_none() && (extra >= 64 || history.ai_camera.is_some() || history.profiled_noise.is_some() || state.get(lx_semantic::ControlId::Dehaze) != 0.)
             && self.source.input.filters != 9
         {
             // Leave the published margin alone. Only the demosaic needs the
             // 92-pixel RCD phase, while sharpening needs a multiple of 32.
             for axis in 0..2 {
                 let origin = mask_rect[axis].saturating_sub(48 + extra) / 32 * 32;
-                if history.profiled_noise.is_some() {
+                if history.ai_camera.is_some() || history.profiled_noise.is_some() {
                     window[axis+2]=(mask_rect[axis]+mask_rect[axis+2]+48+extra).min([fw,fh][axis])-origin;
                 } else {
                     window[axis + 2] -= origin - window[axis];
@@ -1452,6 +1479,7 @@ impl Document {
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         mut gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(crate::export::Picture, Vec<u8>)> {
+        if let Some(state) = state { self.require_ai(state, &Default::default())?; }
         if let Some(packed) = self.try_gpu_export_rgb8(state, settings, gpu.as_deref_mut())? {
             return Ok(packed);
         }
@@ -1527,6 +1555,7 @@ impl Document {
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         mut gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
+        if let Some(state) = state { self.require_ai(state, &Default::default())?; }
         if gpu.is_some() && crate::library_viewport::check_shared_device().is_err() {
             gpu = None;
         }

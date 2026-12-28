@@ -121,10 +121,38 @@ impl Default for LoadOptions<'_> {
     }
 }
 
+/// Shared sensor-scale camera RGB. Both sensor planes are packed RGB.
+#[derive(Debug)]
+pub struct DenoisePair {
+    pub key: [u8; 32],
+    pub size: [u32; 2],
+    pub plain: std::sync::Arc<Vec<f32>>,
+    pub network: Vec<f32>,
+    /// One Fit size. Both halves are RGBA, keyed by output ROI, scale and filter.
+    pub fit: std::sync::Mutex<Option<DenoiseFit>>,
+    /// One reusable blend allocation per view, only when the last reader has finished.
+    pub blends: [std::sync::Mutex<Option<std::sync::Arc<Vec<f32>>>>; 2],
+    pub maximum: [f32; 4],
+}
+
+#[derive(Debug)]
+pub struct DenoiseFit {
+    pub key: [u32; 6],
+    pub plain: std::sync::Arc<Vec<f32>>,
+    pub network: std::sync::Arc<Vec<f32>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AiCamera {
+    pub pair: std::sync::Arc<DenoisePair>,
+    pub amounts: [u16; 2],
+}
+
 /// History rows remain in editing chronology. The pipeline consumes effective
 /// module instances in `order()` and may also need enabled no-history modules.
 #[derive(Clone, Debug)]
 pub struct History {
+    pub ai_camera: Option<AiCamera>,
     pub profiled_noise: Option<[u8; 2]>,
     pub lens_flags: [bool;4], // distortion, fringing, vignetting, manual
     pub look: Option<([u8;32], std::sync::Arc<lx_profiles::PreparedLook>, f32)>,
@@ -211,6 +239,7 @@ impl History {
         };
 
         let mut history = Self {
+            ai_camera: None,
             profiled_noise: None,
             lens_flags: [true,true,true,false], look: None,
             lens_profile: None,

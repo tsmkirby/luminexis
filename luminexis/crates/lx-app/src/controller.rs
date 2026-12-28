@@ -128,6 +128,7 @@ pub struct Controller {
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
+    ai_noise: RefCell<noise::Panel>,
     profiles: RefCell<profiles::ProfilesPanel>,
     curve: RefCell<curve::Panel>,
     masks: RefCell<masks::Panel>,
@@ -353,6 +354,7 @@ impl Controller {
             slideshow: RefCell::default(),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
+            ai_noise: RefCell::default(),
             profiles: RefCell::default(),
             curve: RefCell::default(),
             masks: RefCell::default(),
@@ -1145,6 +1147,7 @@ impl Controller {
     fn sync_render_inner(&self, full: bool, origin: Instant, defer: bool) {
         let mut st = self.profiles.borrow().preview_state.clone().unwrap_or_else(|| self.inner.borrow().state.clone()).with_sharpening_preview(self.sharpening_preview.get());
         self.geometry_preview(&mut st);
+        self.check_ai_state(st.noise());
         let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
             (
@@ -1406,6 +1409,7 @@ impl Controller {
         if self.ui.upgrade().is_some_and(|ui| ui.get_library_mode() || ui.get_export_mode() || ui.get_color_mode() || ui.get_print_mode()) {
             self.close_profile_picker(true);
         }
+        self.pump_ai_noise();
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_import();
@@ -1435,7 +1439,13 @@ impl Controller {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
-                Msg::Loaded { sensor, state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, metadata, format, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
+                Msg::AiMissing(sensor, tier) => {
+                    if sensor.ptr_eq(&self.auto_wb.sensor.borrow())
+                        && sensor.upgrade().is_some_and(|s| crate::ai_denoise::lookup(&s,tier).is_none()) {
+                        self.restore_ai_noise(tier);
+                    }
+                }
+                Msg::Loaded { ai_pending, sensor, state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, metadata, format, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
                     self.set_loupe_prefetch(prefetch_full, detail_extent);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -1510,6 +1520,10 @@ impl Controller {
                     self.settle_loaded_auto_wb();
                     {
                         self.on_photo_identity(*metadata, format);
+                        if ai_pending {
+                            let tier = self.inner.borrow().state.noise().tier;
+                            self.restore_ai_noise(tier);
+                        }
                     }
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(

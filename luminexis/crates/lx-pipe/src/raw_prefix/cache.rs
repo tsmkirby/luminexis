@@ -232,6 +232,17 @@ impl StockCache {
             .map(|(_, frame)| Arc::clone(frame)))
     }
 
+    // A miss replaces this camera. Hand the allocation back before blending
+    // so the old checkpoint does not force a fresh plane on each amount step.
+    pub(super) fn recycle_ai_camera(&mut self, ai: &lx_history::AiCamera) {
+        if let Some((_, image)) = self.camera.take()
+            && let Some(image) = Arc::into_inner(image)
+            && image.pixels.len() <= 40_000_000 {
+            let slot = usize::from(image.roi.scale == 1.);
+            *ai.pair.blends[slot].lock().unwrap_or_else(|e| e.into_inner()) = Some(image.pixels);
+        }
+    }
+
     pub fn cached_camera(
         &self,
         history: &History,

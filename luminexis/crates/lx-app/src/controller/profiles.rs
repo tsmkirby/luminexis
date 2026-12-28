@@ -347,8 +347,15 @@ impl Controller {
             panel.automatic_lens = None;
         }
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_noise_raw(metadata.raw);
-            ui.set_noise_profile(metadata.noise_description().into());
+            self.stop_ai_noise(&ui, "");
+            crate::ai_denoise::release_previous(&self.auto_wb.sensor.borrow());
+            ui.set_ai_default(crate::ai_denoise::seed(metadata.iso).into());
+            Self::show_noise(&ui, self.inner.borrow().state.noise());
+            ui.set_ai_xtrans(metadata.filters == 9);
+            ui.set_noise_raw(metadata.raw && metadata.filters != 0 && !metadata.four_bayer);
+            ui.set_noise_profile(if metadata.raw && !ui.get_noise_raw() {
+                "Noise needs a Bayer or X-Trans RAW".into()
+            } else { metadata.noise_description().into() });
         }
         self.profiles.borrow_mut().identity = Some(PhotoIdentity {
             make: metadata.make.clone(),

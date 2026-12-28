@@ -230,6 +230,7 @@ impl Controller {
                 .history
                 .as_ref()
                 .is_some_and(|history| history.cursor() > 0)
+                && !crate::ai_denoise::wanted(self.state().noise())
                 && selection.iter().any(|(_, path, _)| path == current)
             {
                 return Err(format!(
@@ -247,20 +248,39 @@ impl Controller {
         } else {
             self.library_store.borrow().clone()
         };
-        let paths: Vec<_> = selection.into_iter().map(|(_, path, _)| path).collect();
+
         let fence = self.edit_storage.borrow().fence()?;
         let (send, done) = mpsc::channel();
         std::thread::Builder::new().name("lx-print".into()).spawn(move || {
             let result = (|| -> Result<Finished> {
                 fence.recv()?;
                 let catalogue = store.map(lx_library::Catalogue::open).transpose()?;
-                let frames = paths.iter().map(|path| {
+                let frames = selection.iter().map(|(source, path, _)| {
+                    use crate::export::queue::Source;
+                    let snapshot = match source {
+                        Source::Develop(_, state) => Some(state.as_ref()),
+                        _ => None,
+                    };
                     if let Some(catalogue) = &catalogue {
-                        if let Some(id) = catalogue.photo_id_at(path)? {
-                            if catalogue.is_edited(id)? {
-                                return Err(format!("{} needs the native saved-edit print pipeline. Use an unedited raster or a rendered edit.", path.display()).into());
+                        let id = match source {
+                            Source::Library(id) => Some(*id),
+                            _ => catalogue.photo_id_at(path)?,
+                        };
+                        if let Some(id) = id && catalogue.is_edited(id)? {
+                            let photo = catalogue.photo(id)?.ok_or("Print photo was removed")?;
+                            if lx_library::hash_file(path)? != photo.file.hash {
+                                return Err("Print photo changed on disk".into());
                             }
+                            let history = catalogue.load_edit_history(id, lx_semantic::SemanticState::decode_edit)?;
+                            let saved = history.steps.iter().find(|step| step.id == history.cursor).map(|step| &step.state);
+                            if let Some(edit) = snapshot.or(saved).filter(|s| crate::ai_denoise::wanted(s.noise())) {
+                                return crate::worker::ai_print_frame(path, edit);
+                            }
+                            return Err(format!("{} needs the native saved-edit print pipeline. Use an unedited raster or a rendered edit.", path.display()).into());
                         }
+                    }
+                    if let Some(edit) = snapshot.filter(|s| crate::ai_denoise::wanted(s.noise())) {
+                        return crate::worker::ai_print_frame(path, edit);
                     }
                     print::open_raster(path)
                 });

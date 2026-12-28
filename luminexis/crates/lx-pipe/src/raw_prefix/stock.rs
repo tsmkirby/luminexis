@@ -178,6 +178,7 @@ struct ColorCheckpoint {
 
 #[derive(PartialEq, Eq)]
 struct CheckpointKey {
+    ai: Option<([u8; 32], [u16; 2])>,
     source_id: u64,
     window: Option<[u32; 4]>,
     bounds: Option<[u32; 2]>,
@@ -250,6 +251,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            ai: base.ai_camera.as_ref().map(|a| (a.pair.key, a.amounts)),
             source_id: source.cache_id,
             window,
             bounds: fit,
@@ -274,7 +276,7 @@ impl PresencePreview {
             let old = &entry.key;
             if old != &key && old.source_id == key.source_id && old.bounds == key.bounds
                 && old.window == key.window && old.order == key.order && old.forms == key.forms
-                && old.profiles == key.profiles
+                && old.ai == key.ai && old.profiles == key.profiles
                 && order.entries().iter().zip(old.modules.iter().zip(&key.modules))
                     .all(|(id, (a, b))| id.operation == "exposure" || a == b)
             {
@@ -554,6 +556,9 @@ fn render(
         if let Some(cached) = cached_camera {
             (*cached).clone()
         } else {
+            if let Some(ai) = &history.ai_camera && let Some(cache) = cache.as_deref_mut() {
+                cache.recycle_ai_camera(ai);
+            }
             let raw = input.expect("uncached camera input");
             let requested = lens.as_ref()
                 .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));

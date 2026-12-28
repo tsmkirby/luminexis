@@ -152,6 +152,9 @@ pub(super) fn camera_rgb_roi(
         .map_err(|error| error.to_string())?;
     let params =
         demosaic::Params::from_bytes(&state.params).ok_or("invalid demosaic v6 parameter size")?;
+    if let Some(ai) = &history.ai_camera {
+        return ai_camera(ai, roi_out, interpolation);
+    }
     let requested = demosaic::modify_roi_in(&roi_out);
     let mut roi_in = requested;
     // The CPU Markesteijn tile step differs from the GPU band grid. Preserve
@@ -275,6 +278,208 @@ pub(super) fn camera_rgb_roi(
     let pixels = Arc::new(pixels);
     observe_unscaled(&roi_in, &pixels);
     resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum)
+}
+
+pub(crate) fn ai_planes(
+    ai: &lx_history::AiCamera,
+    output: demosaic::Roi,
+    interpolation: Interpolator,
+) -> Result<[Arc<Vec<f32>>; 2], String> {
+    let roi = demosaic::modify_roi_in(&output);
+    let pair = &ai.pair;
+    let [w, h] = pair.size;
+    if roi.x < 0
+        || roi.y < 0
+        || roi.width <= 0
+        || roi.height <= 0
+        || roi.x + roi.width > i64::from(w)
+        || roi.y + roi.height > i64::from(h)
+        || pair.plain.len() != w as usize * h as usize * 3
+        || pair.network.len() != w as usize * h as usize * 3
+    {
+        return Err("Invalid AI camera region".into());
+    }
+    // Both the RGB resize and GreyCard's blend are linear. Keep the two
+    // reduced halves across amount edits, never a second sensor-size pair.
+    if output.scale < 1. {
+        let key = [
+            output.x as u32,
+            output.y as u32,
+            output.width as u32,
+            output.height as u32,
+            output.scale.to_bits(),
+            interpolation as u32,
+        ];
+        let mut fit = pair.fit.lock().unwrap_or_else(|e| e.into_inner());
+        if fit.as_ref().is_none_or(|f| f.key != key) {
+            *fit = None;
+            let started = std::time::Instant::now();
+            let reduce = |model: bool| -> Result<Arc<Vec<f32>>, String> {
+                let mut region = vec![0.; roi.samples() * 4];
+                let stride = roi.width as usize * 4;
+                lx_par::par_bands_mut(&mut region, stride, 1, |first, band| {
+                    for (row, line) in band.chunks_exact_mut(stride).enumerate() {
+                        let start = (roi.y as usize + first + row) * w as usize + roi.x as usize;
+                        let src = if model { &pair.network } else { pair.plain.as_ref() };
+                        for (out, rgb) in line.chunks_exact_mut(4).zip(src[3 * start..].chunks_exact(3)) {
+                            out[..3].copy_from_slice(rgb);
+                        }
+                    }
+                });
+                Ok(
+                    resize_camera_rgb(Arc::new(region), roi, output, interpolation, pair.maximum)?
+                        .pixels,
+                )
+            };
+            *fit = Some(lx_history::DenoiseFit {
+                key,
+                plain: reduce(false)?,
+                network: reduce(true)?,
+            });
+            if std::env::var_os("LX_NOISE_PROFILE").is_some() { eprintln!("AI reduction {:?}", started.elapsed()); }
+        }
+        let f = fit.as_ref().unwrap();
+        return Ok([f.plain.clone(), f.network.clone()]);
+    }
+    if output.scale != 1. || roi.samples() != output.samples() {
+        return Err("Unsupported AI input scale".into());
+    }
+    let stride = roi.width as usize * 4;
+    Ok([pair.plain.as_slice(), pair.network.as_slice()].map(|src| {
+        let mut plane = vec![0.; roi.samples()*4];
+        lx_par::par_bands_mut(&mut plane, stride, 1, |first, band| {
+            for (row, line) in band.chunks_exact_mut(stride).enumerate() {
+                let start = ((roi.y as usize + first + row) * w as usize + roi.x as usize)*3;
+                for (out,rgb) in line.chunks_exact_mut(4).zip(src[start..].chunks_exact(3)) {
+                    out[..3].copy_from_slice(rgb);
+                }
+            }
+        });
+        Arc::new(plane)
+    }))
+}
+
+pub(crate) fn ai_camera(
+    ai: &lx_history::AiCamera,
+    output: demosaic::Roi,
+    interpolation: Interpolator,
+) -> Result<CameraRgb, String> {
+    let roi = demosaic::modify_roi_in(&output);
+    let pair = &ai.pair;
+    let [w, h] = pair.size;
+    if roi.x < 0
+        || roi.y < 0
+        || roi.width <= 0
+        || roi.height <= 0
+        || roi.x + roi.width > i64::from(w)
+        || roi.y + roi.height > i64::from(h)
+        || pair.plain.len() != w as usize * h as usize * 3
+        || pair.network.len() != w as usize * h as usize * 3
+    {
+        return Err("Invalid AI camera region".into());
+    }
+    if output.scale < 1. && output.samples() <= 6_000_000 {
+        let [plain, network] = ai_planes(ai, output, interpolation)?;
+        let pixels = blend_pair::<4>(
+            pair,
+            &plain,
+            &network,
+            output.width as usize,
+            0,
+            0,
+            output.width as usize,
+            output.height as usize,
+            ai.amounts,
+        );
+        return Ok(CameraRgb {
+            pixels,
+            roi: output,
+            processed_maximum: pair.maximum,
+            lens_done: false,
+        });
+    }
+    let pixels = blend_pair::<3>(
+        pair,
+        &pair.plain,
+        &pair.network,
+        w as usize,
+        roi.x as usize,
+        roi.y as usize,
+        roi.width as usize,
+        roi.height as usize,
+        ai.amounts,
+    );
+    resize_camera_rgb(pixels, roi, output, interpolation, pair.maximum)
+}
+
+fn blend_pair<const C: usize>(
+    pair: &lx_history::DenoisePair,
+    plain: &[f32],
+    model: &[f32],
+    w: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    amounts: [u16; 2],
+) -> Arc<Vec<f32>> {
+    let [s, c] = amounts.map(|v| f32::from(v.min(10000)) / 10000.);
+    let reuse = &pair.blends[usize::from(C==3)];
+    let mut pixels = reuse.lock().unwrap_or_else(|e| e.into_inner()).take()
+        .and_then(Arc::into_inner).unwrap_or_default();
+    pixels.resize(width * height * 4, 0.);
+    let stride = width * 4;
+    lx_par::par_bands_mut(&mut pixels, stride, 1, |first, band| {
+        for (row, line) in band.chunks_exact_mut(stride).enumerate() {
+            let offset = (y + first + row) * w + x;
+            #[cfg(target_arch="x86_64")]
+            let done = if lx_vmath::available() {
+                // SAFETY: available checks AVX2 and FMA.
+                unsafe { blend_lanes::<C>(&plain[C*offset..], &model[C*offset..], line, s, c) }
+            } else { 0 };
+            #[cfg(not(target_arch="x86_64"))]
+            let done = 0;
+            for (i, out) in line.chunks_exact_mut(4).enumerate().skip(done) {
+                let p = &plain[C * (offset + i)..][..C];
+                let m = &model[C * (offset + i)..][..3];
+                let d = [m[0] - p[0], m[1] - p[1], m[2] - p[2]];
+                let y = (s - c) * (0.2627 * d[0] + 0.6780 * d[1] + 0.0593 * d[2]);
+                for j in 0..3 {
+                    out[j] = if s == c && s == 1. {
+                        m[j]
+                    } else {
+                        p[j] + (c * d[j] + y)
+                    };
+                }
+                out[3] = if C==4 {p[3]} else {0.};
+            }
+        }
+    });
+    Arc::new(pixels)
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2,fma")]
+fn blend_lanes<const C: usize>(plain: &[f32], model: &[f32], dst: &mut [f32], s:f32,c:f32) -> usize {
+    use lx_vmath::lanes::{F,each3,f,load,store};
+    #[inline(always)]
+    fn unpack<const N: usize>(src:&[f32]) -> [F;4] {
+        if N==4 { return load(src[..32].try_into().unwrap()); }
+        let a = &src[..24];
+        let [r,g,b] = each3!(j => F(unsafe { std::arch::x86_64::_mm256_setr_ps(
+            a[j],a[j+3],a[j+6],a[j+9],a[j+12],a[j+15],a[j+18],a[j+21]) }));
+        [r,g,b,f(0.)]
+    }
+    let (groups,_) = dst.as_chunks_mut::<32>();
+    for (i,out) in groups.iter_mut().enumerate() {
+        let p = unpack::<C>(&plain[i*8*C..]);
+        let m = unpack::<C>(&model[i*8*C..]);
+        let d = each3!(j => m[j]-p[j]);
+        let y = (s-c)*(0.2627*d[0]+0.6780*d[1]+0.0593*d[2]);
+        let [r,g,b] = each3!(j => if s==1. && c==1. {m[j]} else { p[j]+(c*d[j]+y) });
+        store([r,g,b,p[3]],out);
+    }
+    groups.len()*8
 }
 
 fn resize_camera_rgb(
@@ -412,4 +617,93 @@ fn linear_camera_rgb(
         interpolation,
         input.processed_maximum,
     )
+}
+
+#[test]
+fn ai_fit_pair_matches_full_blend_before_reduction() {
+    let [w, h] = [517usize, 347];
+    let plane = |n: usize| {
+        (0..n)
+            .map(|i| ((i * 179) % 1531) as f32 / 1024. - 0.1)
+            .collect::<Vec<_>>()
+    };
+    let pair = Arc::new(lx_history::DenoisePair {
+        key: [0; 32],
+        size: [w as u32, h as u32],
+        plain: Arc::new(plane(w * h * 4).chunks_exact(4).flat_map(|p| p[..3].iter().copied()).collect()),
+        network: plane(w * h * 3),
+        maximum: [1.; 4],
+        fit: Default::default(),
+        blends: Default::default(),
+    });
+    let output = fit_roi([w as u32, h as u32], Some([241, 157])).unwrap();
+    let roi = demosaic::modify_roi_in(&output);
+    for amounts in [
+        [0, 0],
+        [10000, 10000],
+        [6750, 10000],
+        [10000, 0],
+        [0, 10000],
+    ] {
+        let ai = lx_history::AiCamera {
+            pair: pair.clone(),
+            amounts,
+        };
+        let it = Interpolator::FRESH_CONFIG;
+        let fit = ai_camera(&ai, output, it).unwrap();
+        let full = blend_pair::<3>(
+            &pair,
+            &pair.plain,
+            &pair.network,
+            w,
+            0,
+            0,
+            roi.width as usize,
+            roi.height as usize,
+            amounts,
+        );
+        let expected = resize_camera_rgb(full, roi, output, it, pair.maximum).unwrap();
+        let err = fit
+            .pixels
+            .iter()
+            .zip(expected.pixels.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!("AI Fit {amounts:?} max {err:e}");
+        assert!(err <= 1e-5);
+    }
+}
+
+#[cfg(target_arch="x86_64")]
+#[test]
+fn ai_blend_lanes_match_scalar() {
+    if !lx_vmath::available() { return; }
+    fn check<const C:usize>() {
+        let mut p = [0f32;32];
+        let mut m = [0f32;32];
+        for i in 0..32 {
+            p[i] = i as f32 / 17. - 0.4;
+            m[i] = (31-i) as f32 / 21.;
+        }
+        p[0] = -0.;
+        m[0] = -0.;
+        m[C+2] = f32::NAN;
+        for (s,c) in [(0.,1.),(1.,1.),(0.67,0.44),(1.,0.)] {
+            let mut out = [0.;32];
+            assert_eq!(unsafe { blend_lanes::<C>(&p,&m,&mut out,s,c) },8);
+            for i in 0..8 {
+                let k = i*C;
+                let d = [m[k]-p[k],m[k+1]-p[k+1],m[k+2]-p[k+2]];
+                let y = (s-c)*(0.2627*d[0]+0.6780*d[1]+0.0593*d[2]);
+                for j in 0..3 {
+                    let expected = if s==1. && c==1. {m[k+j]} else {p[k+j]+(c*d[j]+y)};
+                    let got = out[4*i+j];
+                    assert!(expected.to_bits()==got.to_bits() || (expected.is_nan() && got.is_nan()));
+                }
+                assert_eq!(out[4*i+3],if C==4 {p[k+3]} else {0.});
+            }
+        }
+    }
+    check::<3>();
+    check::<4>();
 }
