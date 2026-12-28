@@ -31,6 +31,20 @@ pub struct RawSource {
 }
 
 impl RawSource {
+    /// Stable through reopen, rename and metadata changes. Sample the decoded
+    /// sensor, before edits. The per-process cache id is unsuitable here.
+    pub fn grain_seed(&self)->u32 {
+        fn fold<T>(data:&[T],word:impl Fn(&T)->u32)->u32{
+            data.iter().step_by((data.len()/251).max(1)).fold(2166136261,|a,x|(a^word(x)).wrapping_mul(16777619))
+        }
+        match &self.input.pixels {
+            RawPixels::MosaicU16(v)=>fold(v,|x|*x as u32),
+            RawPixels::LinearRgba(v)|RawPixels::MosaicF32(v)=>fold(v,|x|x.to_bits()),
+            RawPixels::FoveonRgbU16(v)=>fold(v,|x|x[1] as u32),
+            RawPixels::Unavailable(_)=>0,
+        }
+    }
+
     /// Pack an LDR RGB decoder's normalized samples and import profile. Color
     /// Input applies the transfer curve after the source-side operations.
     pub fn from_ldr_raster(

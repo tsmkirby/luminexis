@@ -64,7 +64,7 @@ impl Group {
     }
 
     pub fn available(self) -> bool {
-        !matches!(self, Self::Effects)
+        true
     }
 }
 
@@ -107,6 +107,11 @@ impl SemanticState {
                 continue;
             }
             match d.kind {
+                SettingKind::Effect(i) => {
+                    if before.is_none_or(|old| old.effects.group(i) != source.effects.group(i)) {
+                        self.effects.copy_group(source.effects, i);
+                    }
+                }
                 SettingKind::Calibration(i) => {
                     let mut edit = self.calibration();
                     if before.is_none_or(|old| old.calibration.0[i] != source.calibration.0[i]) {
@@ -579,6 +584,7 @@ fn stored_edit_round_trips_a_camera_preset() {
 fn transfer_fixture_source() -> SemanticState {
     use mixer::{Band, MixerChannel, MixerId};
     let mut s = SemanticState::default();
+    s.effects.vignette_amount=-50.; s.effects.grain_amount=35.; s.effects.glow[0].amount=45.;
     s.calibration.0 = [37; 15];
     s.noise.mode = NoiseMode::Profiled;
     s.tone_curve.parametric.lights = 42.;
@@ -694,6 +700,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::Effect(i) => format!("{:?}",s.effects.group(i)),
         SettingKind::Calibration(i) => s.calibration.0[i].to_string(),
         SettingKind::Noise => format!("{:?}", s.noise),
         SettingKind::ToneCurve => format!("{:?}", s.tone_curve),

@@ -202,6 +202,7 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     calibration.0[0] = 40;
     calibration.0[7] = 25;
     state.set_calibration(calibration);
+    state.set_effects(lx_semantic::effects::Values{grain_amount:35.,..Default::default()});
     state.set_noise(lx_semantic::Noise {
         mode: lx_semantic::NoiseMode::Profiled,
         luminance: 30,

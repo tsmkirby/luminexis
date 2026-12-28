@@ -524,6 +524,19 @@ impl GpuPipe {
         result
     }
 
+    // A nested analysis must neither consume the requested Clarity crop
+    // nor replace the exposure checkpoint for the visible frame.
+    pub(crate) fn with_glow_camera<T>(&mut self, render: impl FnOnce(&mut Self)->T)->T {
+        let haze=self.haze_window.take();
+        let clarity=self.clarity_window.take();
+        std::mem::swap(&mut self.grouped_camera,&mut self.glow_camera);
+        let result=render(self);
+        std::mem::swap(&mut self.grouped_camera,&mut self.glow_camera);
+        self.haze_window=haze;
+        self.clarity_window=clarity;
+        result
+    }
+
     pub fn native_haze_runs(&self) -> u64 { self.haze_runs }
 
     pub(crate) fn native_demosaic_key(&self) -> Option<u64> {
@@ -681,7 +694,7 @@ impl GpuPipe {
     pub fn snapshot_native_linear(&mut self)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
-        self.snapshot_linear(false)
+        self.snapshot_linear(false,None)
     }
 
     /// Encode the very same immutable linear pixels used for later sampling.
@@ -690,15 +703,62 @@ impl GpuPipe {
     pub fn snapshot_native_for_display(&mut self)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
-        self.snapshot_linear(true)
+        self.snapshot_linear(true,None)
     }
 
-    fn snapshot_linear(&mut self, display: bool)
+    pub fn snapshot_grained(&mut self, plan:lx_gc_effects::grain::Plan)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    { self.snapshot_linear(true,Some(plan)) }
+
+    /// The hybrid sharpener rebuilds ping on every call. Its mapped source
+    /// remains untouched for the next drag.
+    pub fn grain_mapped(&mut self,plan:lx_gc_effects::grain::Plan)->Result<(),GpuError>{
+        let rgb=self.images.as_ref().and_then(|images|images.ping.clone())
+            .ok_or_else(||GpuError::Message("missing mapped frame".into()))?;
+        self.grain_strided(&rgb,plan,self.width,self.height,self.stride);
+        self.submit(&[Stage::Display],&[])?;
+        Ok(())
+    }
+
+    /// The caller owns this packed, writable copy, never a shared checkpoint.
+    pub fn grain_snapshot(&mut self,rgb:&wgpu::Buffer,plan:lx_gc_effects::grain::Plan,w:u32,h:u32) {
+        self.grain_strided(rgb, plan, w, h, w)
+    }
+
+    pub(super) fn grain_strided(&mut self,rgb:&wgpu::Buffer,plan:lx_gc_effects::grain::Plan,w:u32,h:u32,stride:u32) {
+        let mut key=plan.pack(w,h);
+        let amount=key[0][0];
+        key[0][0]=1.;
+        let bytes=u64::from(w)*u64::from(h)*16;
+        if self.grain_field.as_ref().is_some_and(|(_,b,_)| b.size()!=bytes) {
+            let (_,buf,_)=self.grain_field.take().unwrap();
+            let size=buf.size(); self.pool.recycle(buf,size,IMAGE);
+        }
+        if self.grain_field.is_none() {
+            let buf=self.pooled("unit grain",bytes);
+            let params=param_buffer(&self.core.device,"grain parameters",std::mem::size_of_val(&key) as u64);
+            self.grain_field=Some(([[0.;4];7],buf,params));
+        }
+        let (old,field,params)=self.grain_field.as_ref().unwrap();
+        let mut p=key;
+        p[0][0]=amount;
+        p[6][2]=if *old==key {0.} else {1.};
+        p[6][3]=stride as f32;
+        self.core.queue.write_buffer(params,0,bytemuck::cast_slice(&p));
+        let group=bind_n(&self.core.device,&self.grain_pipe.layout,&[rgb,params,field]);
+        let mut encoder=self.core.device.create_command_encoder(&Default::default());
+        self.record(&mut encoder,&self.grain_pipe.pipeline,&group,w.div_ceil(16),h.div_ceil(16),None,None);
+        self.core.queue.submit([encoder.finish()]);
+        self.grain_field.as_mut().unwrap().0=key;
+    }
+
+    fn snapshot_linear(&mut self, display: bool,grain:Option<lx_gc_effects::grain::Plan>)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
         let (rgb, w, h) = self.native_linear_buffer(true)?;
+        if let Some(plan)=grain {self.grain_snapshot(&rgb,plan,w,h);}
         if display {
-            if self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
+            if grain.is_some() || self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
                 let gamma = self.native.as_ref().map(|native| native.options.gamma).unwrap_or_default();
                 let linear = NativeDisplay { buf: rgb.clone(), width: w, height: h, lab: false };
                 self.finish_native_display(&linear, &gamma, &mut Vec::new())?;
@@ -715,7 +775,7 @@ impl GpuPipe {
 
     /// Only the cropped linear result escapes the graph. The texture
     /// belongs to the UI and has no dependency on a mutable Fit slot.
-    pub(crate) fn detail_snapshot(&mut self, [x, y, w, h]: [u32; 4])
+    pub(crate) fn detail_snapshot(&mut self, [x, y, w, h]: [u32; 4],grain:Option<lx_gc_effects::grain::Plan>)
         -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>), GpuError>
     {
         let (width, height) = self.native_frame_size()?;
@@ -742,6 +802,7 @@ impl GpuPipe {
         self.native_lab_convert(&lab, &cropped, [w, h, w], true, true);
         self.pool.recycle(lab, bytes, IMAGE);
         self.pool.transfer_out(bytes);
+        if let Some(plan)=grain {self.grain_snapshot(&cropped,plan,w,h);}
         let packed = self.pooled("detail display", bytes / 4);
         let params = pack_display(w, h, w);
         let uniform = param_buffer(&self.core.device, "detail display params", std::mem::size_of_val(&params) as u64);
@@ -2456,4 +2517,48 @@ fn ai_gpu_region_blend() {
     eprintln!("AI region max {worst:e}");
     pipe.clear_presence_inputs();
     assert!(pipe.ai_inputs.iter().all(Option::is_none));
+}
+
+#[test]
+fn effects_grain_snapshot() {
+    use wgpu::util::DeviceExt;
+    let mut pipe = GpuPipe::new().unwrap();
+    let (w, h) = (317, 199);
+    for (full, origin, size) in [
+        ([1919, 1279], [31, 9], 25.),
+        ([8288, 5520], [3711, 2345], 85.),
+    ] {
+        let plan = lx_gc_effects::grain::Plan::new(
+            lx_gc_effects::Values {
+                grain_amount: 75.,
+                grain_size: size,
+                roughness: 64.,
+                ..Default::default()
+            },
+            0x172234ab,
+            full,
+            origin,
+        );
+        let mut cpu: Vec<f32> = (0..w * h * 4)
+            .map(|i| ((i * 617) % 1031) as f32 / 1031.)
+            .collect();
+        let buf = pipe
+            .core
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("grain test"),
+                contents: bytemuck::cast_slice(&cpu),
+                usage: IMAGE,
+            });
+        pipe.grain_snapshot(&buf, plan, w, h);
+        let gpu = read_packed_once(&pipe.core, &buf, w, h).unwrap();
+        plan.apply(&mut cpu, w as usize, true);
+        let max = cpu
+            .iter()
+            .zip(gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        eprintln!("grain max {max:e}");
+        assert!(max <= 1e-5);
+    }
 }

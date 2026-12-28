@@ -616,16 +616,25 @@ impl Rgb8Rows {
     }
 
     /// Linear Rec.2020 RGBA to packed output RGB. Each pixel stands alone.
-    pub fn convert(&self, pixels: &[f32], out: &mut [u8]) {
+    pub fn convert(&self, pixels: &[f32], out: &mut [u8], grain: Option<lx_semantic::effects::grain::Plan>, width: usize) {
         assert_eq!(pixels.len() / 4, out.len() / 3);
         const BLOCK: usize = 1024;
         lx_par::par_bands_mut(out, 3, BLOCK, |start, band| {
             let mut block = [0.0; 4 * BLOCK];
+            let mut offset = start;
             for (rgb, src) in band.chunks_mut(3 * BLOCK).zip(pixels[start * 4..].chunks(4 * BLOCK)) {
                 let block = &mut block[..rgb.len() / 3 * 4];
                 block.copy_from_slice(&src[..block.len()]);
                 if let Some(transform) = &self.0 {
                     transform.apply_in_place_serial(block).expect("whole RGBA pixels");
+                }
+                if let Some(plan) = grain {
+                    for px in block.chunks_exact_mut(4) {
+                        let noise = plan.noise(offset % width, offset / width);
+                        let out = lx_semantic::effects::grain::Grain::apply(noise, [px[0],px[1],px[2]]);
+                        px[..3].copy_from_slice(&out);
+                        offset += 1;
+                    }
                 }
                 super::encode::pack_pixels(block, rgb, super::encode::u8_sample);
             }

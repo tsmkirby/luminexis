@@ -64,6 +64,14 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         && let Some(values) = history.calibration {
         for value in values { hash = mix_bytes(hash, &value.to_le_bytes()); }
     }
+    if history.effects.selected_glow().amount>0. && state.enabled && matches!(instance.operation.as_str(),"sigmoid"|"agx"|"filmicrgb"|"basecurve"|"colorout") {
+        let g=history.effects.selected_glow();
+        for x in [g.amount,g.size,g.highlights,history.effects.glow_style as u32 as f32] {hash=mix_bytes(hash,&x.to_le_bytes());}
+    }
+    if history.effects.vignette_amount != 0. && state.enabled && matches!(instance.operation.as_str(),"sigmoid"|"agx"|"filmicrgb"|"basecurve"|"colorout") {
+        let v=history.effects;
+        for x in [v.vignette_amount,v.midpoint,v.roundness,v.feather,v.vignette_highlights,v.vignette_style as u32 as f32] {hash=mix_bytes(hash,&x.to_le_bytes());}
+    }
     if instance.operation == "sigmoid" && history.uses_profile_curve() {
         hash = mix_bytes(hash, b"profile-curve");
     }

@@ -4,6 +4,14 @@
 
 mod command;
 mod stored_edit;
+pub use lx_gc_effects as effects;
+impl SemanticState {
+    pub fn effects(&self) -> effects::Values { self.effects }
+    pub fn set_effects(&mut self, value: effects::Values) {
+        let value=value.normalized();
+        if self.effects!=value { self.effects=value; self.version+=1; }
+    }
+}
 mod calibration;
 pub use calibration::Calibration;
 pub mod transfer;
@@ -371,6 +379,7 @@ pub struct SemanticState {
     grades: [Option<Grade>; 3],
     wheel: Option<wheel_map::WheelEdit>,
     live: Option<grading::LiveGrade>,
+    effects: effects::Values,
     calibration: Calibration,
     noise: Noise,
     tone_curve: lx_grade::curve::Curves,
@@ -415,7 +424,7 @@ impl Default for SemanticState {
             defringe: defringe::Values::default(),
             geometry: geometry::Edit::default(),
             guides: Vec::new(),
-            values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, calibration: Calibration::default(), noise: Noise::default(), tone_curve: Default::default(), character: RenderingCharacter::default(),
+            values: [0.0; ALL.len()], mixer: [0.0; mixer::COUNT], grades: [None; 3], wheel: None, live: None, effects: Default::default(), calibration: Calibration::default(), noise: Noise::default(), tone_curve: Default::default(), character: RenderingCharacter::default(),
             loaded_character: RenderingCharacter::default(), rendering: BTreeMap::new(),
             wb_preset: WbPreset::AsShot, as_shot_xy: (0.34567, 0.35850),
             daylight_gains: [1.0; 4], temperature_baseline: TemperatureParams::default(),
@@ -654,6 +663,7 @@ impl SemanticState {
         }
     }
     pub fn reset_all(&mut self) {
+        self.set_effects(Default::default());
         self.set_calibration(Calibration::default());
         self.set_noise(Noise::default());
         self.set_tone_curve(Default::default());
@@ -680,7 +690,7 @@ impl SemanticState {
         }
     }
     pub fn is_neutral(&self) -> bool {
-        self.calibration == Calibration::default() && self.noise == Noise::default() && self.tone_curve == Default::default() && self.look.is_none() && self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
+        self.effects.is_default() && self.calibration == Calibration::default() && self.noise == Noise::default() && self.tone_curve == Default::default() && self.look.is_none() && self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
             && self.sharpening.is_default()
             && self.defringe.is_default()
             && self.geometry.is_default() && self.guides.is_empty()

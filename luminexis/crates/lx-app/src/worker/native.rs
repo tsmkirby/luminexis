@@ -22,6 +22,7 @@ pub(super) struct Document {
     // Small stages behind the Tone Curve panel's picture. No sensor data.
     curve_cache: raw_prefix::StockCache,
     detail_recycler: recycle::Recycler,
+    grain_fields:[lx_semantic::effects::grain::Field;2],
     detail_sharp: Vec<f32>,
     // A valid key means detail_sharp still holds the input to the user curve.
     detail_curve_input: Option<([u32; 4], profiles::Chosen, SemanticState)>,
@@ -51,6 +52,7 @@ impl Document {
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
+            grain_fields:Default::default(),
             notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
@@ -100,6 +102,8 @@ impl Document {
     pub fn wb_menu(&self) -> lx_pipe::wb_menu::WbMenuData {
         lx_pipe::wb_menu::menu(&self.source)
     }
+
+    pub(super) fn grain_seed(&self) -> u32 { self.source.grain_seed() }
 
     pub(super) fn holds_spare_frames(&self) -> bool {
         !self.recycler.is_empty() || !self.detail_recycler.is_empty()
@@ -210,7 +214,30 @@ impl Document {
         raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), extent)
     }
 
-    fn render(
+    fn render(&mut self,state:&SemanticState,fit:Option<FitBounds>,export:bool)->Result<PhotoFrame,String> {
+        let photo=self.render_base(state,fit,export)?;
+        if state.effects().grain_amount==0. { self.grain_fields=Default::default(); }
+        if export || state.effects().grain_amount==0. {return Ok(photo);}
+        let linear=photo.linear();
+        drop(photo);
+        Ok(self.grain_linear(state,linear))
+    }
+
+    fn grain_photo(&mut self,state:&SemanticState,photo:Arc<PhotoFrame>)->Arc<PhotoFrame> {
+        if state.effects().grain_amount==0. {return photo;}
+        let linear=photo.linear();
+        drop(photo);
+        Arc::new(self.grain_linear(state,linear))
+    }
+
+    fn grain_linear(&mut self,state:&SemanticState,linear:Arc<ImageF32>)->PhotoFrame {
+        let mut image=Arc::unwrap_or_clone(linear);
+        lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),[image.w,image.h],[0,0])
+            .preview(&mut image.data,image.w as usize,&mut self.grain_fields[0]);
+        PhotoFrame::native(image,None)
+    }
+
+    fn render_base(
         &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
     ) -> Result<PhotoFrame, String> {
         let mut sharpen = sharpen::Edit::new(state);
@@ -461,6 +488,7 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+
         let start = Instant::now();
         if lx_semantic::presence::active(state) {
             if let Some(frame) = self.presence_gpu_frame(gpu.as_mut().map(|gpu| &mut gpu.pipe), state, q, lut, fit)? {
@@ -478,8 +506,14 @@ impl Document {
             // The GPU history alone omits raster-only overlays on advice tiles.
             return self.frame(state, q, lut, fit);
         }
+        if state.effects().grain_amount > 0. && !crate::masks::has_defringe(state)
+            && let Some(device) = gpu.as_deref_mut()
+            && let Some(photo) = self.vulkan_resident(device,state,Some(fit))?
+        {
+            return Ok(self.stamp_cache(Self::encode_vulkan(photo,q,lut,start)));
+        }
         if let Some(photo) = self.vulkan(gpu, state, Some(fit))? {
-            let frame = Self::encode_vulkan(photo, q, lut, start);
+            let frame = Self::encode_vulkan(self.grain_photo(state,photo), q, lut, start);
             return Ok(self.stamp_cache(frame));
         }
         // Preview and committed pixels must agree when capture sharpening is active.
@@ -489,7 +523,7 @@ impl Document {
             && !crate::masks::active(&state.mask_layers)
             && !crate::masks::has_brush(&state.mask_layers)
         {
-            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), false, &mut Default::default(), || {
+            match hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), self.grain_seed(), false, &mut Default::default(), || {
                 self.ungraded_shared(state, Some(fit))
             }) {
                 Ok(frame) => return Ok(self.stamp_cache(frame)),
@@ -573,11 +607,14 @@ impl Document {
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
         if lx_semantic::presence::active(state) {
-            if !q.full && Self::resident_presence(state) && crate::library_viewport::has_shared_device()
+            if ((!q.full && crate::library_viewport::has_shared_device()) || state.effects().grain_amount>0.) && Self::resident_presence(state)
                 && let Some(gpu) = gpu.as_deref_mut()
             {
                 let start = Instant::now();
                 if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
+                    if !crate::library_viewport::has_shared_device() {
+                        return Ok(self.stamp_cache(Self::encode_vulkan(photo,q,lut,start)));
+                    }
                     match Self::present_native_resident(gpu, photo, q, start) {
                         Ok(frame) => return Ok(self.stamp_cache(frame)),
                         Err(error) => log_cpu_fallback("Fit Presence presentation", &error),
@@ -610,7 +647,7 @@ impl Document {
                 _ => {
                     let source = match self.vulkan(gpu, &global, Some(fit))? {
                         Some(photo) => photo.linear(),
-                        None => self.render(&global, Some(fit), false)?.linear(),
+                        None => self.render_base(&global, Some(fit), false)?.linear(),
                     };
                     let chosen = profiles::Chosen::new(&global);
                     self.mask_base = Some((fit, global, chosen, source.clone()));
@@ -618,21 +655,24 @@ impl Document {
                 }
             };
             let projected=super::geometry::projected(&self.source,state,&source)?;
-            match hybrid.native_mask_frame(source.clone(), &projected, q, lut, start) {
+            match hybrid.native_mask_frame(source.clone(), &projected, q, lut, start, self.grain_seed()) {
                 Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
                 Ok(None) => {}
                 Err(error) => log_cpu_fallback("Fit masks", &error),
             }
             let photo = Arc::new(self.fit_overlay(source, state)?);
+            let photo = self.grain_photo(state,photo);
             return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
         }
         let start = Instant::now();
         if let Some(gpu) = gpu.as_mut() {
-            let resident_live = !q.full
-                && crate::library_viewport::has_shared_device()
+            let resident_live = ((!q.full && crate::library_viewport::has_shared_device()) || state.effects().grain_amount>0.)
                 && !crate::masks::has_defringe(state);
             if resident_live {
                 if let Some(photo) = self.vulkan_resident(gpu, state, Some(fit))? {
+                    if !crate::library_viewport::has_shared_device() {
+                        return Ok(self.stamp_cache(Self::encode_vulkan(photo,q,lut,start)));
+                    }
                     match Self::present_native_resident(gpu, photo, q, start) {
                         Ok(frame) => return Ok(self.stamp_cache(frame)),
                         Err(error) => log_cpu_fallback("Fit resident presentation", &error),
@@ -641,17 +681,19 @@ impl Document {
             }
             crate::library_viewport::check_shared_device()?;
             if let Some(photo) = self.vulkan(Some(gpu), state, Some(fit))? {
-                if !crate::masks::has_defringe(state) && crate::library_viewport::has_shared_device() {
+                if state.effects().grain_amount==0. && !crate::masks::has_defringe(state) && crate::library_viewport::has_shared_device() {
                     match Self::present_native_resident(gpu, photo.clone(), q, start) {
                         Ok(frame) => return Ok(self.stamp_cache(frame)),
                         Err(error) => log_cpu_fallback("Fit resident presentation", &error),
                     }
                 }
+                let photo=self.grain_photo(state,photo);
                 let frame = self.present_vulkan(hybrid, photo, q, lut, start);
                 return Ok(self.stamp_cache(frame));
             }
         } else if let Some(photo) = self.vulkan(None, state, Some(fit))? {
-            let frame = self.present_vulkan(hybrid, photo, q, lut, start);
+            let photo=self.grain_photo(state,photo);
+                let frame = self.present_vulkan(hybrid, photo, q, lut, start);
             return Ok(self.stamp_cache(frame));
         }
         if sharpen::Edit::new(state).active()
@@ -661,7 +703,7 @@ impl Document {
             crate::library_viewport::check_shared_device()?;
             self.lend_frame();
             let mut recycler = std::mem::take(&mut self.recycler);
-            let result = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), true, &mut recycler, || {
+            let result = hybrid.native_sharpened_fit(state, q, lut, fit, self.extent(), self.grain_seed(), true, &mut recycler, || {
                 self.ungraded_shared(state, Some(fit))
             });
             self.recycler = recycler;
@@ -758,12 +800,12 @@ impl Document {
                 let image = crate::masks::apply_cached(
                     &source, &state.mask_layers, 1.0, &mut Default::default(),
                 )?;
-                return Ok(Arc::new(PhotoFrame::native(image, Some(source))));
+                return Ok(self.grain_photo(state,Arc::new(PhotoFrame::native(image, Some(source)))));
             }
             return self.full(state);
         }
         match self.vulkan(gpu, state, None)? {
-            Some(photo) => Ok(photo),
+            Some(photo) => Ok(self.grain_photo(state,photo)),
             None => self.full(state),
         }
     }
@@ -1053,6 +1095,10 @@ impl Document {
                 image.h = inner[3];
             }
         }
+        if state.effects().grain_amount>0. {
+            lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),extent,[inner[0],inner[1]])
+                .preview(&mut image.data,image.w as usize,&mut self.grain_fields[1]);
+        }
         let photo = Arc::new(PhotoFrame::native(image, None));
         self.detail_recycler.keep_window(photo.clone());
         Ok((photo, region, None))
@@ -1191,7 +1237,7 @@ impl Document {
         let Some((photo, readback)) = self.presence_photo(pipe, state, Some(fit))? else {
             return self.frame(state, q, lut, fit);
         };
-        let mut frame = Self::encode(photo, q, lut, start);
+        let mut frame = Self::encode(self.grain_photo(state,photo), q, lut, start);
         frame.info.gpu = readback != 0;
         frame.info.readback_bytes = readback;
         Ok(self.stamp_cache(frame))
@@ -1205,7 +1251,7 @@ impl Document {
         let Some((photo, readback)) = self.presence_photo(pipe, state, Some(fit))? else {
             return Ok(None);
         };
-        let mut frame = Self::encode(photo, q, lut, start);
+        let mut frame = Self::encode(self.grain_photo(state,photo), q, lut, start);
         frame.info.gpu = readback != 0;
         frame.info.readback_bytes = readback;
         Ok(Some(frame))
@@ -1215,7 +1261,7 @@ impl Document {
         &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
     ) -> Result<Arc<PhotoFrame>, String> {
         match self.presence_photo(pipe, state, None)? {
-            Some((photo, _)) => Ok(photo),
+            Some((photo, _)) => Ok(self.grain_photo(state,photo)),
             None => self.full(state),
         }
     }
@@ -1294,7 +1340,7 @@ impl Document {
         let start = Instant::now();
         match self.local_photo(pipe, state, Some(fit)) {
             Ok(Some((photo, readback))) => {
-                let mut frame = Self::encode(photo, q, lut, start);
+                let mut frame = Self::encode(self.grain_photo(state,photo), q, lut, start);
                 frame.info.gpu = readback != 0;
                 frame.info.readback_bytes = readback;
                 Ok(Some(frame))
@@ -1311,7 +1357,7 @@ impl Document {
         &mut self, pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
     ) -> Result<Arc<PhotoFrame>, String> {
         match self.local_photo(pipe, state, None) {
-            Ok(Some((photo, _))) => Ok(photo),
+            Ok(Some((photo, _))) => Ok(self.grain_photo(state,photo)),
             Ok(None) => self.full(state),
             Err(error) => {
                 log_cpu_fallback("Develop local masks", &crate::errors::readable_gpu(&error));
@@ -1432,7 +1478,11 @@ impl Document {
             &mut gpu.pipe, &self.source, &history, bounds, masked, display,
         ) {
             Ok((w, h)) => {
-                let read = gpu.pipe.snapshot_native_for_display().map_err(|error| error.to_string())?;
+                let grain=state.effects().grain_amount>0.;
+                let read:Box<dyn FnOnce()->Result<ImageF32,lx_pipe::gpu::GpuError>+Send+Sync>=if grain {
+                    let plan=lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),[w,h],[0,0]);
+                    Box::new(gpu.pipe.snapshot_grained(plan).map_err(|e|e.to_string())?)
+                } else {Box::new(gpu.pipe.snapshot_native_for_display().map_err(|e|e.to_string())?)};
                 let source = self.source.clone();
                 let state = state.clone();
                 Ok(Some(Arc::new(PhotoFrame::native_resident(w, h, move || {
@@ -1639,7 +1689,9 @@ impl Document {
                     data = vec![0; packed(size)];
                 }
                 let start = row * size[0] as usize * 3;
-                rows.convert(pixels, &mut data[start..start + pixels.len() / 4 * 3]);
+                let grain = (history.effects.grain_amount > 0.).then(||
+                    lx_semantic::effects::grain::Plan::new(history.effects,source.grain_seed(),size,[0,row as u32]));
+                rows.convert(pixels, &mut data[start..start + pixels.len() / 4 * 3], grain, size[0] as usize);
             })
         };
         let rendered = match gpu {
@@ -1659,7 +1711,16 @@ impl Document {
         }
     }
 
-    pub(super) fn export_opened(
+    pub(super) fn export_opened(&mut self,state:Option<&SemanticState>,settings:&crate::export::Settings,
+        gpu:Option<&mut lx_pipe::gpu::GpuPipe>)->crate::export::Result<(ImageF32,Vec<u8>)> {
+        let (mut image,icc)=self.export_base(state,settings,gpu)?;
+        if let Some(state)=state.filter(|s|s.effects().grain_amount>0.) {
+            lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),[image.w,image.h],[0,0])
+                .apply(&mut image.data,image.w as usize,false);
+        }
+        Ok((image,icc))
+    }
+    fn export_base(
         &mut self, state: Option<&SemanticState>, settings: &crate::export::Settings,
         mut gpu: Option<&mut lx_pipe::gpu::GpuPipe>,
     ) -> crate::export::Result<(ImageF32, Vec<u8>)> {
@@ -1890,6 +1951,10 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
 #[cfg(test)]
 #[path = "ashift_tests.rs"]
 mod ashift_tests;
+
+#[cfg(test)]
+#[path = "effects_tests.rs"]
+mod effects_tests;
 
 #[cfg(test)]
 #[path = "calibration_tests.rs"]

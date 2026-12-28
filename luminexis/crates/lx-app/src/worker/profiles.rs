@@ -9,6 +9,7 @@ use std::{path::PathBuf, sync::Arc};
 #[derive(Clone, PartialEq)]
 pub(crate) struct Chosen {
     calibration: lx_semantic::Calibration,
+    effects: lx_semantic::effects::Values,
     noise: lx_semantic::Noise,
     camera: Option<([u8; 32], bool)>,
     look: Option<lx_semantic::LookEdit>,
@@ -20,6 +21,7 @@ pub(crate) struct Chosen {
 impl Chosen {
     pub fn new(state: &lx_semantic::SemanticState) -> Self {
         Self {
+            effects: state.effects(),
             calibration: state.calibration(),
             noise: state.noise(),
             camera: state.camera_profile.map(|hash| (hash, state.camera_profile_curve)),
@@ -55,6 +57,7 @@ impl Resolver {
         state: &lx_semantic::SemanticState,
     ) {
         let noise = state.noise();
+        history.effects = state.effects();
         history.calibration = state.calibration().active();
         history.profiled_noise = (source.metadata.raw && noise.mode == lx_semantic::NoiseMode::Profiled
             && (noise.luminance != 0 || noise.color != 0)).then_some([noise.luminance, noise.color]);

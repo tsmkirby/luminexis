@@ -204,6 +204,10 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   Queue it with the advice searches. Auto perspective on an X-Trans 40 MP file, GPU: 427 → 72 ms. [P8-86b]
 - Do not prepare the 100 % view while a panel forces the whole photo on screen. It held the worker for about 0.3 s exactly when Auto was
   pressed. [P8-86b]
+- **Measure other sliders with the new effect switched on.** Glow Amount took 6 ms at 100 %, but Exposure with Glow on rendered the whole photo
+  again at every step and needed 5.5 GB. A picture of 2048 px for the spread: 3 GB and 25 ms. [P8-88]
+- A last pass such as grain must work on whatever GPU frame comes out. Returning to the CPU for "special" cases (masks, Clarity, full
+  quality) hides behind a fast benchmark of the plain case. [P8-88]
 
 ## 9. Checklist for each new module
 

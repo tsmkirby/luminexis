@@ -486,7 +486,7 @@ export component MainWindow inherits Window {
     out property <length> hue-plot-h: colour.plot-h;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     // Stable card IDs are independent of the semantic control and pipeline order.
-    in property <[int]> panel-ranks: [0, 1, 3, 5, 6, 8, 9, 2, 7, 4];
+    in property <[int]> panel-ranks: [0, 1, 3, 5, 6, 9, 10, 2, 7, 4, 8];
     callback panel-move(int, int);
     callback panel-save-open();
     callback reset-panel-order();
@@ -529,6 +529,19 @@ export component MainWindow inherits Window {
     callback defringe-reset(int);
     callback defringe-typed(int, string);
     changed profile-open => { root.panel-save-open(); }
+    in-out property <bool> effects-open;
+    changed effects-open => { root.panel-save-open(); }
+    in-out property <bool> vignette-more;
+    in-out property <bool> glow-more;
+    in property <int> vignette-style;
+    in property <int> glow-style;
+    in property <int> effects-count;
+    in property <[int]> effects-values: [0,50,0,50,0,0,25,50,0,50,100];
+    callback effects-adjust(int,float,bool);
+    callback effects-cancel();
+    callback effects-typed(int,string);
+    callback effects-reset();
+    callback effects-style(bool,int);
     in-out property <bool> calibration-open;
     changed calibration-open => { root.panel-save-open(); }
     in-out property <bool> channel-open;
@@ -592,8 +605,8 @@ export component MainWindow inherits Window {
     out property <int> panel-drop-rank: root.panel-target();
     out property <length> live-wheel-top: live-wheel.absolute-position.y;
     out property <length> live-wheel-bottom: live-wheel.absolute-position.y + live-wheel.height;
-    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px, curve-card.handle-x / 1px, noise-card.handle-x / 1px, calibration-card.handle-x / 1px];
-    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px, curve-card.handle-y / 1px, noise-card.handle-y / 1px, calibration-card.handle-y / 1px];
+    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px, curve-card.handle-x / 1px, noise-card.handle-x / 1px, calibration-card.handle-x / 1px, effects-card.handle-x / 1px];
+    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px, curve-card.handle-y / 1px, noise-card.handle-y / 1px, calibration-card.handle-y / 1px, effects-card.handle-y / 1px];
     // Cache committed geometry independently of pointer position. Preview
     // bindings only read these values, even while neighboring cards animate.
     property <length> profile-top: root.committed-panel-top(0);
@@ -614,6 +627,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[7] < root.panel-ranks[id] ? curve-card.height + 8px : 0px)
         + (root.panel-ranks[8] < root.panel-ranks[id] ? noise-card.height + 8px : 0px)
         + (root.panel-ranks[9] < root.panel-ranks[id] ? calibration-card.height + 8px : 0px)
+        + (root.panel-ranks[10] < root.panel-ranks[id] ? effects-card.height + 8px : 0px)
     }
     function panel-top(id: int) -> length {
         if (id == 0) { return root.profile-top; }
@@ -625,6 +639,7 @@ export component MainWindow inherits Window {
         if (id == 7) { return root.committed-panel-top(7); }
         if (id == 8) { return root.committed-panel-top(8); }
         if (id == 9) { return root.committed-panel-top(9); }
+        if (id == 10) { return root.committed-panel-top(10); }
         root.optics-top
     }
     function panel-height(id: int) -> length {
@@ -637,6 +652,7 @@ export component MainWindow inherits Window {
         if (id == 7) { return curve-card.height; }
         if (id == 8) { return noise-card.height; }
         if (id == 9) { return calibration-card.height; }
+        if (id == 10) { return effects-card.height; }
         optics-card.height
     }
     // Keep the original header geometry as the hit-test reference while the
@@ -663,6 +679,7 @@ export component MainWindow inherits Window {
         + (root.panel-drag-id != 7 && y > root.panel-top(7) + 28px ? 1 : 0)
         + (root.panel-drag-id != 8 && y > root.panel-top(8) + 28px ? 1 : 0)
         + (root.panel-drag-id != 9 && y > root.panel-top(9) + 28px ? 1 : 0)
+        + (root.panel-drag-id != 10 && y > root.panel-top(10) + 28px ? 1 : 0)
     }
     function panel-insertion() -> length {
         let rank = root.panel-drop-rank;
@@ -679,6 +696,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[7] < slot ? curve-card.height + 8px : 0px)
         + (root.panel-ranks[8] < slot ? noise-card.height + 8px : 0px)
         + (root.panel-ranks[9] < slot ? calibration-card.height + 8px : 0px)
+        + (root.panel-ranks[10] < slot ? effects-card.height + 8px : 0px)
         - (rank > source ? root.panel-height(root.panel-drag-id) + 8px : 0px) - 4px
     }
     function panel-key-move(id: int, delta: int) {
@@ -1956,7 +1974,7 @@ export component MainWindow inherits Window {
                         value-entered(n, field, t) => { root.grade-value(n, field, t); }
                     }
                     panel-stack := Rectangle {
-                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + curve-card.height + noise-card.height + calibration-card.height + 72px;
+                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + curve-card.height + noise-card.height + calibration-card.height + effects-card.height + 80px;
                         profile-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(0);
                             animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
@@ -2249,6 +2267,147 @@ export component MainWindow inherits Window {
                                 preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
                             }
                         }
+                        effects-card := Card {
+                            x: 0px; width: panel-stack.width; y: root.panel-preview-top(10);
+                            animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
+                            panel-count: root.panel-ranks.length; position: root.panel-ranks[10]; dragging: root.panel-dragging && root.panel-drag-id == 10;
+                            move-panel(delta) => { root.panel-key-move(10, delta); }
+                            drag-panel(phase, y) => { root.panel-drag(10, phase, y); }
+                            cancel-panel-drag => { root.panel-drag-id = -1; }
+                            label: "Effects"; count: root.effects-count;
+                            summary: "Vignette, Grain, Glow"; open: root.effects-open;
+                            reduce-motion: root.reduce-motion;
+                            header-action: root.effects-count > 0 ? "Reset" : "";
+                            header-action-clicked => { root.effects-reset(); }
+                            activated => { root.effects-open = !root.effects-open; }
+                            Text { text: "Vignette"; color: Tokens.text; font-size: Tokens.fs; font-weight: 600; height: 28px; vertical-alignment: center; }
+                            for name[i] in ["Amount", "Midpoint"]: ParamRow {
+                                property <int> idx: i + 0;
+                                label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                value: root.effects-values[self.idx];
+                                changed: self.value != self.neutral; text: "" + round(self.value);
+                                accessible-role: slider; accessible-label: "Vignette " + name; accessible-value: self.value;
+                                accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                live(v) => { root.effects-adjust(self.idx, v, false); }
+                                committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                            }
+                            Disclosure {
+                                label: "More"; open: root.vignette-more; reduce-motion: root.reduce-motion;
+                                accessible-role: button; accessible-label: "More vignette controls";
+                                activated => { root.vignette-more = !root.vignette-more; }
+                            }
+                            if root.vignette-more: VerticalLayout {
+                                for name[i] in ["Roundness", "Feather"]: ParamRow {
+                                    property <int> idx: i + 2;
+                                    label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                    neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                    value: root.effects-values[self.idx];
+                                    changed: self.value != self.neutral; text: "" + round(self.value);
+                                    accessible-role: slider; accessible-label: "Vignette " + name; accessible-value: self.value;
+                                    accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                    accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                    cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                    live(v) => { root.effects-adjust(self.idx, v, false); }
+                                    committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                    typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                    reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                                }
+                                if root.effects-values[0] < 0 && root.vignette-style != 2: VerticalLayout {
+                                    for name[i] in ["Highlights"]: ParamRow {
+                                        property <int> idx: i + 4;
+                                        label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                        neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                        value: root.effects-values[self.idx];
+                                        changed: self.value != self.neutral; text: "" + round(self.value);
+                                        accessible-role: slider; accessible-label: "Vignette " + name; accessible-value: self.value;
+                                        accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                        accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                        cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                        live(v) => { root.effects-adjust(self.idx, v, false); }
+                                        committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                        typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                        reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px; height: 28px;
+                                    for style[i] in ["Highlight priority", "Colour priority", "Paint overlay"]: Pill {
+                                        label: ["Highlight", "Colour", "Paint"][i];
+                                        compact: true; center-label: true; tooltip: style;
+                                        selected: root.vignette-style == i;
+                                        accessible-role: button; accessible-label: "Vignette style " + style;
+                                        activated => { root.effects-style(false, i); }
+                                    }
+                                }
+                            }
+                            Text { text: "Grain"; color: Tokens.text; font-size: Tokens.fs; font-weight: 600; height: 28px; vertical-alignment: center; }
+                            for name[i] in ["Amount", "Size", "Roughness"]: ParamRow {
+                                property <int> idx: i + 5;
+                                label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                value: root.effects-values[self.idx];
+                                changed: self.value != self.neutral; text: "" + round(self.value);
+                                accessible-role: slider; accessible-label: "Grain " + name; accessible-value: self.value;
+                                accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                live(v) => { root.effects-adjust(self.idx, v, false); }
+                                committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                            }
+                            Text { text: "Glow"; color: Tokens.text; font-size: Tokens.fs; font-weight: 600; height: 28px; vertical-alignment: center; }
+                            HorizontalLayout {
+                                spacing: 4px; height: 32px;
+                                for style[i] in ["Diffusion","Bloom","Halation"]: Pill {
+                                    label: style; center-label: true; selected: root.glow-style == i;
+                                    accessible-role: button; accessible-label: "Glow style " + style;
+                                    activated => { root.effects-style(true, i); }
+                                }
+                            }
+                            for name[i] in ["Amount"]: ParamRow {
+                                property <int> idx: i + 8;
+                                label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                value: root.effects-values[self.idx];
+                                changed: self.value != self.neutral; text: "" + round(self.value);
+                                accessible-role: slider; accessible-label: "Glow " + name; accessible-value: self.value;
+                                accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                live(v) => { root.effects-adjust(self.idx, v, false); }
+                                committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                            }
+                            Disclosure {
+                                label: "More"; open: root.glow-more; reduce-motion: root.reduce-motion;
+                                accessible-role: button; accessible-label: "More glow controls";
+                                activated => { root.glow-more = !root.glow-more; }
+                            }
+                            if root.glow-more: VerticalLayout {
+                                for name[i] in ["Size", "Highlights"]: ParamRow {
+                                    property <int> idx: i + 9;
+                                    label: name; minimum: self.idx == 0 || self.idx == 2 ? -100 : 0; maximum: 100; step: 1; discrete: true;
+                                    neutral: self.idx == 10 && root.glow-style != 0 ? 50 : [0,50,0,50,0,0,25,50,0,50,100][self.idx];
+                                    value: root.effects-values[self.idx];
+                                    changed: self.value != self.neutral; text: "" + round(self.value);
+                                    accessible-role: slider; accessible-label: "Glow " + name; accessible-value: self.value;
+                                    accessible-action-increment => { root.effects-adjust(self.idx, self.value + 1, true); }
+                                    accessible-action-decrement => { root.effects-adjust(self.idx, self.value - 1, true); }
+                                    cancellable: true; cancel-drag => { root.effects-cancel(); }
+                                    live(v) => { root.effects-adjust(self.idx, v, false); }
+                                    committed(v) => { root.effects-adjust(self.idx, v, true); }
+                                    typed(t) => { root.effects-typed(self.idx, t); self.focus-slider(); }
+                                    reset => { root.effects-adjust(self.idx, self.neutral, true); }
+                                }
+                            }
+                        }
                         calibration-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(9);
                             animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
@@ -2479,7 +2638,7 @@ export component MainWindow inherits Window {
                             width: parent.width - 16px; height: 40px; z: 3;
                             background: Tokens.bg-raised; border-color: Tokens.focus; border-width: 1px; border-radius: 8px;
                             Text {
-                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics", "Tone Curve", "Noise", "Colour Calibration"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
+                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics", "Tone Curve", "Noise", "Colour Calibration", "Effects"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
                                 color: Tokens.text; vertical-alignment: center; font-weight: 600;
                             }
                         }

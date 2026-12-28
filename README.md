@@ -222,6 +222,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Color removes coloured speckles. Judge it at 100% zoom.
 - **Colour Calibration** panel: shift the hue and saturation of the red, green and blue primaries without changing greys. A folded
   channel mixer sets how much of each input goes into red, green and blue, and can bring a mix back to neutral greys.
+- **Effects** panel: a vignette that follows the crop, film grain that belongs to the photo (the same at every zoom level and in the export),
+  and three kinds of glow: Diffusion, Bloom and Halation. They work on every photo and copy to others separately.
 - **Straighten and perspective** in the Crop tool: turn the photo with Angle, or draw a line along something that should be level or
   upright. Vertical, Horizontal and Shear correct perspective, and Keep inside photo leaves no empty corners. Masks stay on their subject
   when you crop, turn or straighten afterwards.
@@ -243,7 +245,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 **Next, for the first test build:**
 - perspective guides drawn on the photo, and automatic levelling and perspective;
 - heal, clone, and AI Remove and AI Heal;
-- Effects: post-crop vignette, grain and glow;
 - chromatic aberration correction;
 - a redesigned Print workspace;
 - first runs of the [profile import](docs/design/ADOBE-PROFILE-IMPORT.md) with complete Lightroom installations on other computers.

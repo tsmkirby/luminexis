@@ -17,6 +17,7 @@ mod gamma;
 mod finalscale;
 mod bayer;
 mod rcd;
+mod glow;
 mod lmmse;
 mod amaze;
 pub use bayer::{BayerDualOptions, BayerMode};
@@ -268,6 +269,12 @@ pub struct GpuPipe {
     plan: Plan,
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
+    glow_pipe: StagePipe,
+    glow:Option<glow::Glow>,
+    grain_pipe: StagePipe,
+    grain_field: Option<([[f32;4];7], wgpu::Buffer, wgpu::Buffer)>,
+    vignette_pipe: StagePipe,
+    vignette: Option<(lx_gc_effects::vignette::Plan,wgpu::Buffer)>,
     creative_pipe: StagePipe,
     creative: Option<([u8;32],f32,wgpu::Buffer,wgpu::Buffer)>,
     curve_pipe: StagePipe,
@@ -336,6 +343,7 @@ pub struct GpuPipe {
     noise_kernel: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::DenoiseProfile>>>,
     grouped_camera: Option<native::GroupedCamera>,
     detail_camera: Option<native::GroupedCamera>,
+    glow_camera: Option<native::GroupedCamera>,
     native_prefix: Option<native::NativePrefix>,
     native_camera_key: u64,
     resident_display: bool,
@@ -403,6 +411,9 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let glow_pipe=build_stage_cached(device,"glow",include_str!("../glow.wgsl"),"cs",&[(0,false),(1,true),(2,false),(3,false),(4,true)],false,core.pipeline_cache.clone());
+        let grain_pipe=build_stage_cached(device,"grain",include_str!("../grain.wgsl"),"cs",&[(0,false),(1,true),(2,false)],true,core.pipeline_cache.clone());
+        let vignette_pipe=build_stage_cached(device,"vignette",include_str!("../vignette.wgsl"),"cs",&[(0,false),(1,true),(2,true)],false,core.pipeline_cache.clone());
         let creative_pipe = build_stage_cached(device,"creative-look",
             concat!(include_str!("../camera_look.wgsl"),"\n",include_str!("../creative.wgsl")),
             "creative",&[(0,false),(1,true),(2,true),(3,true)],true,core.pipeline_cache.clone());
@@ -482,6 +493,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
+            glow_pipe,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,
             curve_pipe, curve: None,
             display_pipe,
@@ -544,6 +556,7 @@ impl GpuPipe {
             noise_kernel: Default::default(),
             grouped_camera: None,
             detail_camera: None,
+            glow_camera: None,
             native_prefix: None,
             native_camera_key: 0,
             resident_display: false,
@@ -1012,7 +1025,17 @@ impl GpuPipe {
             } else {
                 (None, None)
             };
-            self.encode(&mut encoder, *stage, begin, end);
+            // Preserve the RGB curve checkpoint. Ping is free between RGB curve
+            // and AgX and can hold a scene-adjusted input to a live base curve.
+            let before_base = self.native_running && *stage == Stage::BaseCurve
+                && self.twins.live[stages::LIVE_BASE]
+                && (self.glow.is_some() || self.vignette.as_ref().is_some_and(|(p,_)|p.scene()));
+            if before_base {
+                let images=self.images.as_ref().unwrap();
+                self.encode_copy(&mut encoder,&images.exposure,images.ping.as_ref().unwrap(),None,None);
+            } else {
+                self.encode(&mut encoder, *stage, begin, end);
+            }
             if self.native_running && *stage==if self.filmic.is_some(){Stage::Filmic}else{Stage::Agx}
                 && let Some((_,_,params,cells))=&self.creative {
                 let dst=self.images.as_ref().unwrap().ping.as_ref().unwrap();
@@ -1021,6 +1044,32 @@ impl GpuPipe {
                 pass.set_pipeline(&self.creative_pipe.pipeline);
                 pass.set_bind_group(0,&group,&[]);
                 pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);
+            }
+            if self.native_running && *stage==Stage::BaseCurve && self.glow.is_some() {
+                let images=self.images.as_ref().unwrap();
+                self.encode_glow(&mut encoder,if before_base {&images.ping}else{&images.base}.as_ref().unwrap());
+            }
+            if self.native_running && let Some((plan,params))=&self.vignette {
+                let when=if plan.scene(){Stage::BaseCurve}else if self.filmic.is_some(){Stage::Filmic}else{Stage::Agx};
+                if *stage==when {
+                    let images=self.images.as_ref().unwrap();
+                    let dst=if plan.scene() && !before_base {&images.base}else{&images.ping};
+                    let group=bind_n(&self.core.device,&self.vignette_pipe.layout,&[dst.as_ref().unwrap(),params,&self.copy_buf]);
+                    let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor{label:Some("vignette"),timestamp_writes:None});
+                    pass.set_pipeline(&self.vignette_pipe.pipeline);
+                    pass.set_bind_group(0,&group,&[]);
+                    pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);
+                }
+            }
+            if before_base {
+                let images=self.images.as_ref().unwrap();
+                let src=images.ping.as_ref().unwrap();
+                let dst=images.base.as_ref().unwrap();
+                if !self.twins.encode_base_fusion(&self.core.device,&mut encoder,src,dst,self.width,self.height,self.stride,
+                    begin.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i)),end.zip(self.timestamps.as_ref()).map(|(i,t)|(&t.set,i))) {
+                    let group=bind_n(&self.core.device,&self.twins.base.layout,&[src,dst,&self.twins.base_lut,&self.twins.base_params]);
+                    self.record(&mut encoder,&self.twins.base.pipeline,&group,self.width.div_ceil(16),self.height.div_ceil(16),begin,end);
+                }
             }
         }
         if let Some(ts) = self.timestamps.as_ref() {
@@ -1425,6 +1474,18 @@ impl GpuPipe {
         dispatch(&self.core, &self.exposure_pipe.pipeline, &group, width, height);
         let out = self.take_scratch(src, dst, bytes, width, height, stride)?;
         Ok(out)
+    }
+
+    pub(crate) fn set_vignette(&mut self,plan:Option<lx_gc_effects::vignette::Plan>){
+        if self.vignette.as_ref().map(|v|v.0)==plan {return;}
+        let old=self.vignette.take();
+        let scene=old.as_ref().is_some_and(|v|v.0.scene()) || plan.is_some_and(|v|v.scene());
+        self.vignette=plan.map(|v|{
+            let buf=old.map(|o|o.1).unwrap_or_else(||param_buffer(&self.core.device,"vignette",48));
+            self.core.queue.write_buffer(&buf,0,bytemuck::cast_slice(&v.0));
+            (v,buf)
+        });
+        self.plan.touch(if scene {Stage::BaseCurve} else {Stage::Agx});
     }
 
     pub(crate) fn set_creative(&mut self,history:&lx_history::History) {

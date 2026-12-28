@@ -176,8 +176,9 @@ struct ColorCheckpoint {
     pixels: Arc<Vec<f32>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq)]
 struct CheckpointKey {
+    effects: lx_gc_effects::Values,
     calibration: Option<[i16; 15]>,
     ai: Option<([u8; 32], [u16; 2])>,
     source_id: u64,
@@ -252,6 +253,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            effects: base.effects,
             calibration: base.calibration,
             ai: base.ai_camera.as_ref().map(|a| (a.pair.key, a.amounts)),
             source_id: source.cache_id,
@@ -484,7 +486,37 @@ fn render(
     if geometry.warp.is_some() {
         super::geometry::check_warp_plane(output.width as u32,output.height as u32)?;
     }
+    let glow=history.effects.selected_glow().amount>0.;
+    let glow_full=[geometry.after_flip.width as u32,geometry.after_flip.height as u32];
+    if !glow && let Some(c)=cache.as_deref_mut() { c.glow=None; c.glow_analysis=None; }
+    let glow_subframe=glow && (window.is_some() || extent!=glow_full || (fit.is_none() && glow_full.into_iter().max().unwrap()>2048));
+    let glow_long=(geometry.after_flip.width.max(geometry.after_flip.height) as f32 * output.scale).round() as usize;
+    let effect_origin=window.map_or([0,0],|[x,y,_,_]| [x,y]);
+    let effect_extent=if window.is_some(){extent}else{[output.width as u32,output.height as u32]};
+    let vignette=lx_gc_effects::vignette::Plan::new(history.effects,effect_extent,effect_origin);
     let (mut geometry, mut camera_roi) = geometry.plan(output);
+    let mut outside=None;
+    if glow_subframe {
+        let key=glow_key(history,fit,glow_full[0] as usize,glow_full[1] as usize,glow_long)?;
+        let warm=cache.as_deref().and_then(|c|c.glow.as_ref()).filter(|g|g.0==key).cloned();
+        let (_,grid,dims)=if let Some(entry)=warm {entry} else {
+            let mut whole=history.clone();
+            if extent!=glow_full {whole.set_enabled("crop",false).map_err(|e|e.to_string())?;}
+            // A drag changes the scene but generally leaves its camera input
+            // intact. Keep the scaled stages apart from the publication window.
+            let mut analysis=cache.as_deref_mut().and_then(|c|c.glow_analysis.take()).unwrap_or_default();
+            if let Some(c)=cache.as_deref() { analysis.prepare_detail(c,None); }
+            render_stock_cached_shared(&mut analysis,source,&whole,Some([2048,2048]))?;
+            analysis.finish_detail();
+            let (_,grid,dims)=analysis.glow.clone().ok_or("missing whole Glow model")?;
+            if let Some(c)=cache.as_deref_mut(){
+                c.glow=Some((key,grid.clone(),dims));
+                c.glow_analysis=Some(analysis);
+            }
+            (key,grid,dims)
+        };
+        outside=Some((grid,dims,[geometry.after_flip.x.max(0) as usize,geometry.after_flip.y.max(0) as usize]));
+    }
     if history.geometry_drag && export.is_none() && cache.is_some() {
         camera_roi=geometry.preview_input(camera_roi,cache.as_deref().and_then(|c|c.prior_input()));
     }
@@ -943,7 +975,8 @@ fn render(
         if !raster && !needs_masks && export.is_none() && presence.is_none()
             && adjust_colorout.is_none() && let Some(cache) = cache.as_deref_mut()
             && let Some(exposure) = strips::single_exposure(source, pre_history, false, camera.lens_done)?
-            && let Some(image) = strips::render_default(
+            && !glow
+            && let Some(image) = strips::render_default(vignette,
                 source, history, fit_key, &camera, cache, &mut spare, Some(&exposure),
             )?
         {
@@ -988,7 +1021,8 @@ fn render(
         } else {
             if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
                 && let Some(cache) = cache.as_deref_mut()
-                && let Some(image) = strips::render_default(
+                && !glow
+            && let Some(image) = strips::render_default(vignette,
                     source, history, fit_key, &camera, cache, &mut spare, None,
                 )?
             {
@@ -1062,7 +1096,14 @@ fn render(
         .or(points.map(|points| points.last));
     if let Some((last, frame)) = resume_stage {
         if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
+            && !glow && let Some(plan) = vignette && let Some(cache) = cache.as_deref_mut()
+            && let Some(image) = strips::render_vignette(history, fit_key, &last, &frame, cache, &mut spare, plan)?
+        {
+            return Ok(image);
+        }
+        if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
             && let Some(cache) = cache.as_deref_mut()
+            && vignette.is_none() && !glow
             && let Some(image) = strips::render_balance(history, fit_key, &last, &frame, cache, &mut spare)?
         {
             return Ok(image);
@@ -1076,6 +1117,8 @@ fn render(
     // Only a render that starts at the Mixer is a step of a Mixer drag. An
     // edit further up brings a new picture each time, with nothing to share.
     let checkpoint = (from_checkpoint && resume_last.is_some()).then(|| Arc::as_ptr(&src));
+    let raster_without_tone = raster && (vignette.is_some() || glow) && !history.order().entries().iter().any(|id|
+        matches!(id.operation.as_str(),"sigmoid"|"agx"|"filmicrgb"|"basecurve") && history.render_effective(id).is_ok_and(|s|s.enabled));
     let mut output = Vec::new();
     let first = if raster { "channelmixerrgb" } else { "colorin" };
     for instance in history
@@ -1122,6 +1165,14 @@ fn render(
                 ));
             }
         };
+        if raster_without_tone && operation=="colorout" {
+            if in_lab {src=Arc::new(lab_to_working(&src));in_lab=false;}
+            if glow {apply_glow(&mut src,width,height,glow_long,history,cache.as_deref_mut(),fit_key,outside.as_ref())?;}
+            let frame = if window.is_some() { extent } else { [width as u32,height as u32] };
+            if let Some(plan)=lx_gc_effects::vignette::Plan::new(history.effects,frame,effect_origin) {
+                plan.apply(Arc::make_mut(&mut src).as_mut_slice(),width);
+            }
+        }
         if needs_lab != in_lab {
             let convert_started = Instant::now();
             let mut converted = super::overwrite_buffer(&mut spare, src.len());
@@ -1146,6 +1197,11 @@ fn render(
                 );
             }
             in_lab = needs_lab;
+        }
+        let tone_stage=instance.priority==0 && matches!(operation,"sigmoid"|"agx"|"filmicrgb"|"basecurve");
+        if tone_stage && glow {apply_glow(&mut src,width,height,glow_long,history,cache.as_deref_mut(),fit_key,outside.as_ref())?;}
+        if tone_stage && let Some(plan)=vignette.filter(|v|v.scene()) {
+            plan.apply(Arc::make_mut(&mut src).as_mut_slice(),width);
         }
         if !resume && Some(instance) == color_target.as_ref()
             && let Some(checkpoint) = presence.as_mut().and_then(|replay| replay.checkpoint.as_mut())
@@ -1597,6 +1653,7 @@ fn render(
         if instance.priority==0 && matches!(operation,"sigmoid"|"agx"|"filmicrgb"|"basecurve") && let Some((_,l,a,table))=history.finishing_look() {
             lx_par::par_bands_mut(&mut output,4,1024,|_,strip| l.strip(strip,a,table));
         }
+        if tone_stage && let Some(plan)=vignette.filter(|v|!v.scene()) { plan.apply(&mut output,width); }
         if !texture_blended && let Some(masks) = &mut masks {
             let space = masks.blend_space(instance).map_err(|error| error.to_string())?;
             if let Some(space) = space {
@@ -1647,6 +1704,30 @@ fn render(
         }
     }
     Err("missing native colorout".into())
+}
+
+fn apply_glow(src:&mut Arc<Vec<f32>>,w:usize,h:usize,long:usize,history:&History,cache:Option<&mut super::StockCache>,fit:Option<[u32;2]>,outside:Option<&(Arc<Vec<f32>>,[usize;3],[usize;2])>)->Result<(),String>{
+    if let Some((grid,[fw,fh,l],origin))=outside {
+        let plan=lx_gc_effects::glow::Plan::commit(history.effects,*fw,*fh,*l);
+        plan.apply_scaled(Arc::make_mut(src).as_mut_slice(),grid,w,*origin,*l as f32 / long.max(1) as f32);
+        return Ok(());
+    }
+    let plan=lx_gc_effects::glow::Plan::commit(history.effects,w,h,long);
+    let mut local=None;
+    let slot=cache.map_or(&mut local,|c|&mut c.glow);
+    let key=glow_key(history,fit,w,h,long)?;
+    if slot.as_ref().is_none_or(|(k,_,_)|*k!=key) {
+        *slot=Some((key,Arc::new(plan.spread_rgba(src)),[w,h,long]));
+    }
+    plan.apply_rgba(Arc::make_mut(src).as_mut_slice(),&slot.as_ref().unwrap().1,w,[0,0]);
+    Ok(())
+}
+
+pub(super) fn glow_key(history:&History,fit:Option<[u32;2]>,w:usize,h:usize,long:usize)->Result<u64,String>{
+    let mut key=super::cache_hash(history,fit,|op|!matches!(op,"sigmoid"|"agx"|"basecurve"|"filmicrgb"|"colorout"|"finalscale"))?;
+    let v=history.effects;
+    for x in [w,h,long,v.glow_style as usize,v.selected_glow().size.to_bits() as usize,v.selected_glow().highlights.to_bits() as usize] {key=super::hash::mix_u64(key,x as u64);}
+    Ok(key)
 }
 
 fn presence_output(

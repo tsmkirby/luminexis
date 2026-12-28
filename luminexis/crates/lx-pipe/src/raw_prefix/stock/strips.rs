@@ -96,6 +96,7 @@ pub(super) fn run_points(
     for id in history.order().entries().iter().skip_while(|id| **id != points.last).skip(1) {
         let state = history.render_effective(id).map_err(|e| e.to_string())?;
         if !state.enabled { continue; }
+        if id.operation=="sigmoid" && (history.effects.vignette_amount!=0. || history.effects.needs_scene()) {spatial=true;break;}
         // An export at the picture's own size leaves finalscale without work.
         let point = matches!(id.operation.as_str(), "channelmixerrgb" | "colorbalancergb" | "sigmoid")
             || (own_size && id.operation == "finalscale");
@@ -216,6 +217,7 @@ pub(super) fn run_points(
 }
 
 pub(super) fn render_default(
+    vignette: Option<lx_gc_effects::vignette::Plan>,
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
@@ -294,10 +296,10 @@ pub(super) fn render_default(
     let error = std::sync::OnceLock::new();
     let timings = StripTimes::enabled();
     let cancelled = crate::cancel::strip_cancelled();
-    lx_par::par_bands_mut(&mut strips, 1, 1, |_, batch| {
+    lx_par::par_bands_mut(&mut strips, 1, 1, |first, batch| {
         let mut scratch = [0.0; LANES];
         let mut local = vec![0.0; 4 * LANES];
-        for (src, dst, saved) in batch {
+        for (offset,(src, dst, saved)) in batch.iter_mut().enumerate() {
             // A stage without a checkpoint writes to the worker's own strip.
             let mut own = local.chunks_exact_mut(LANES);
             let [lab, rgb, graded, tone] = saved.each_mut().map(|plane| match plane {
@@ -335,7 +337,16 @@ pub(super) fn render_default(
             } else {
                 &*rgb
             };
-            map_tone(toned, tone);
+            let start = (first + offset) * (LANES / 4);
+            let width = camera.roi.width as usize;
+            if let Some(plan) = vignette.filter(|v| v.scene()) {
+                temp.copy_from_slice(toned);
+                plan.strip(temp, start, width);
+                map_tone(temp, tone);
+            } else {
+                map_tone(toned, tone);
+                if let Some(plan) = vignette { plan.strip(tone, start, width); }
+            }
             mark(&mut stamp, &timings, 5);
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, temp);
             mark(&mut stamp, &timings, 6);
@@ -448,5 +459,88 @@ pub(super) fn render_balance(
         eprintln!("lx-pipe stage colorbalancergb-through-colorout {w}x{h} {:.2} ms",
             started.elapsed().as_secs_f64() * 1e3);
     }
+    Ok(Some(image))
+}
+
+/// Resume at the immutable scene checkpoint. Keep the vignette and tone
+/// intermediate in worker scratch so neither needs a full-frame copy.
+pub(super) fn render_vignette(
+    history: &History,
+    fit: Option<[u32; 2]>,
+    last: &Instance,
+    frame: &super::super::cache::StageFrame,
+    cache: &mut super::super::StockCache,
+    spare: &mut Vec<Vec<f32>>,
+    plan: lx_gc_effects::vignette::Plan,
+) -> Result<Option<Arc<ImageF32>>, String> {
+    if frame.in_lab
+        || !matches!(
+            last.operation.as_str(),
+            "channelmixerrgb" | "colorbalancergb"
+        )
+    {
+        return Ok(None);
+    }
+    let mut params = None;
+    for id in history
+        .order()
+        .entries()
+        .iter()
+        .skip_while(|id| *id != last)
+        .skip(1)
+    {
+        let state = history.render_effective(id).map_err(|e| e.to_string())?;
+        if !state.enabled || id.operation == "finalscale" {
+            continue;
+        }
+        match id.operation.as_str() {
+            "sigmoid" if params.is_none() => params = Some(state.params),
+            "colorout" => break,
+            _ => return Ok(None),
+        }
+    }
+    let Some(params) = params else {
+        return Ok(None);
+    };
+    let map_tone = tone_processor(history, &params)?;
+    let out = colorout::commit(
+        colorout::ProfileType::LinRec2020,
+        colorout::Intent::RelativeColorimetric,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut output = super::super::overwrite_buffer(spare, frame.pixels.len());
+    let error = std::sync::OnceLock::new();
+    let cancelled = crate::cancel::strip_cancelled();
+    lx_par::par_bands_mut(&mut output, 4, LANES / 4, |first, band| {
+        let mut a = [0.; LANES];
+        let mut b = [0.; LANES];
+        for (i, dst) in band.chunks_mut(LANES).enumerate() {
+            if cancelled() {
+                return;
+            }
+            let start = first + i * (LANES / 4);
+            let src = &frame.pixels[start * 4..start * 4 + dst.len()];
+            let (tmp, tone) = (&mut a[..dst.len()], &mut b[..dst.len()]);
+            if plan.scene() {
+                tmp.copy_from_slice(src);
+                plan.strip(tmp, start, frame.w as usize);
+                map_tone(tmp, tone);
+            } else {
+                map_tone(src, tone);
+                plan.strip(tone, start, frame.w as usize);
+            }
+            lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, tone, tmp);
+            if let Err(e) = colorout::process(&out, tmp, dst, 4, dst.len() / 4) {
+                let _ = error.set(e.to_string());
+                return;
+            }
+        }
+    });
+    crate::cancel::check()?;
+    if let Some(e) = error.into_inner() {
+        return Err(e);
+    }
+    let image = Arc::new(ImageF32::new(frame.w, frame.h, 4, output).map_err(|e| e.to_string())?);
+    cache.store_stock_shared(history, fit, Arc::clone(&image))?;
     Ok(Some(image))
 }

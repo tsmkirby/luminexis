@@ -189,6 +189,7 @@ pub struct NativeGpuSourceCache {
 #[derive(PartialEq)]
 struct FitKey {
     geometry_drag: bool,
+    effects: lx_gc_effects::Values,
     calibration: Option<[i16; 15]>,
     lens_profile: Option<([u8; 32],[bool;4])>,
     look: Option<([u8;32],u32)>,
@@ -215,6 +216,7 @@ impl FitKey {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
+            effects:history.effects,
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
@@ -456,7 +458,11 @@ impl NativeGpuSourceCache {
         if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
             return Err("unexpected detail bounds".into());
         }
-        pipe.detail_snapshot([x - left, y - top, w, h])
+        let grain=if history.effects.grain_amount>0. {
+            let full=super::detail_extent(source,history,[source.input.width-l-r,source.input.height-t-b])?;
+            Some(lx_gc_effects::grain::Plan::new(history.effects,source.grain_seed(),full,[x,y]))
+        }else{None};
+        pipe.detail_snapshot([x - left, y - top, w, h],grain)
             .map_err(|e| e.to_string())
     }
 
@@ -722,6 +728,7 @@ impl NativeGpuSourceCache {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
+            effects:history.effects,
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
@@ -1066,7 +1073,7 @@ fn prepare_gpu_with_mosaic(
     source: &RawSource,
     history: &History,
     fit: Option<[u32; 2]>,
-    mosaic: Option<&mut Option<wgpu::Buffer>>,
+    mut mosaic: Option<&mut Option<wgpu::Buffer>>,
     gpu_masks: bool,
     window: Option<[u32; 4]>,
 ) -> Result<(u32, u32), String> {
@@ -1143,6 +1150,9 @@ fn prepare_gpu_with_mosaic(
     }
 
     let mut geometry = Geometry::commit(source, history, [call.width as u32, call.height as u32], false)?;
+    let glow_full=[geometry.after_flip.width as u32,geometry.after_flip.height as u32];
+    let effect_long=geometry.after_flip.width.max(geometry.after_flip.height);
+    let effect_extent=[geometry.after_crop.width as u32,geometry.after_crop.height as u32];
     let planned_crop = geometry.crop.is_some()
         && (geometry.after_crop.width != geometry.after_flip.width
             || geometry.after_crop.height != geometry.after_flip.height);
@@ -1168,6 +1178,18 @@ fn prepare_gpu_with_mosaic(
     };
     if warped {
         geometry::check_warp_plane(output.width as u32,output.height as u32)?;
+    }
+    let mut glow_window_key=None;
+    if history.effects.selected_glow().amount>0. && (window.is_some() || planned_crop || (fit.is_none() && effect_long>2048)) {
+        let long=(effect_long as f32*output.scale).round() as usize;
+        let key=super::hash::mix_u64(stock::glow_key(history,fit,glow_full[0] as usize,glow_full[1] as usize,long)?,source.cache_id);
+        if !pipe.has_glow(key) {
+            let mut whole=history.clone();
+            if planned_crop {whole.set_enabled("crop",false).map_err(|e|e.to_string())?;}
+            let bounds=Some([2048,2048]);
+            pipe.with_glow_camera(|pipe|run_gpu_with_mosaic(pipe,source,&whole,bounds,mosaic.as_deref_mut(),gpu_masks,NativeGpuDisplay::default()))?;
+        }
+        glow_window_key=Some(key);
     }
     let planned_camera = if planned_crop || window.is_some() || rotate_on || warped {
         let output_roi = lx_op_finalscale::Roi::new(
@@ -1313,6 +1335,17 @@ fn prepare_gpu_with_mosaic(
         return Err("native GPU Filmic requires an exclusive tone mapper".into());
     }
     pipe.set_native_history_sigmoid(sigmoid);
+    let effect_size=if window.is_some(){effect_extent}else if orientation&4!=0 && planned_camera.is_none(){[height as u32,width as u32]}else{[output.width as u32,output.height as u32]};
+    let glow=history.effects.selected_glow();
+    if let Some(key)=glow_window_key {
+        pipe.glow_window(key,glow.amount/100.,(effect_long as f32*output.scale).round().max(1.),[geometry.after_flip.x.max(0) as u32,geometry.after_flip.y.max(0) as u32])?;
+    } else if glow.amount>0. {
+        let [w,h]=effect_size.map(|x|x as usize);
+        let long=(effect_long as f32*scale).round() as usize;
+        let key=super::hash::mix_u64(stock::glow_key(history,fit,w,h,long)?,source.cache_id);
+        pipe.set_glow(Some((key,lx_gc_effects::glow::Plan::commit(history.effects,w,h,long),glow.amount/100.)));
+    } else {pipe.set_glow(None);}
+    pipe.set_vignette(lx_gc_effects::vignette::Plan::new(history.effects,effect_size,window.map_or([0,0],|[x,y,_,_]|[x,y])));
     pipe.set_creative(history);
     pipe.set_profile_curve(super::camera_look::tone::prepare(history).as_deref());
     pipe.set_colorin_rec2020(&colorin, correction)

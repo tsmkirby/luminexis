@@ -155,6 +155,7 @@ pub struct History {
     pub ai_camera: Option<AiCamera>,
     /// Primary adjustments followed by three output rows in percent.
     pub calibration: Option<[i16; 15]>,
+    pub effects: lx_gc_effects::Values,
     /// Transient Develop request. Never persisted or used by export.
     pub geometry_drag: bool,
     pub profiled_noise: Option<[u8; 2]>,
@@ -245,6 +246,7 @@ impl History {
         let mut history = Self {
             ai_camera: None,
             calibration: None,
+            effects: Default::default(),
             geometry_drag: false,
             profiled_noise: None,
             lens_flags: [true,true,true,false], look: None,

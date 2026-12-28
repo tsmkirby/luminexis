@@ -26,6 +26,8 @@ pub struct StageFrame {
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
+    pub(super) glow_analysis: Option<Box<StockCache>>,
+    pub(super) glow: Option<(u64,Arc<Vec<f32>>,[usize;3])>,
     source_id: u64,
     raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
@@ -92,6 +94,10 @@ impl StockCache {
                 next.warp_spare=self.warped.take().and_then(|(_,f)|Arc::into_inner(f.pixels)).unwrap_or_default();
                 next.recycled=self.stock.take().and_then(|(_,f)|Arc::into_inner(f)).map(|f|f.data).unwrap_or_default();
                 next.carried=self.camera.take().map(|(_,frame)|frame).or_else(||self.carried.take());
+            }
+            if next.source_id==self.source_id {
+                next.glow=self.glow.take();
+                next.glow_analysis=self.glow_analysis.take();
             }
             *self=next;
         }

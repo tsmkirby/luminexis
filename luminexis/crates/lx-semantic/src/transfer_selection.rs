@@ -14,6 +14,7 @@ pub enum SettingKind {
     ToneCurve,
     Noise,
     Calibration(usize),
+    Effect(usize),
     LensProfile,
     CameraProfile,
     WhiteBalance,
@@ -149,6 +150,9 @@ pub fn catalog() -> &'static [SettingDescriptor] {
             ("Perspective guides", SettingKind::PerspectiveGuides),
         ] {
             out.push(SettingDescriptor { group: Group::CropGeometry, label: label.into(), kind });
+        }
+        for (i,label) in ["Vignette","Grain","Glow"].into_iter().enumerate() {
+            out.push(SettingDescriptor { group: Group::Effects, label: label.into(), kind: SettingKind::Effect(i) });
         }
         out
     })

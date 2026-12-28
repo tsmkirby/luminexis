@@ -34,6 +34,7 @@ pub(super) struct MaskFit {
     lut: wgpu::Buffer,
     base: Option<(Arc<ImageF32>, wgpu::Buffer)>,
     layers: Vec<CachedLayer>,
+    grained: Option<wgpu::Buffer>,
     grouped: bool,
     coverage: CoverageCache,
 }
@@ -112,6 +113,7 @@ impl MaskFit {
             core,
             base: None,
             layers: Vec::new(),
+            grained: None,
             grouped: false,
             coverage: CoverageCache::default(),
         }
@@ -122,6 +124,13 @@ impl MaskFit {
         source: Arc<ImageF32>,
         layers: &[Layer],
     ) -> Result<RenderedMask, String> {
+        self.render_with_grain(source,layers,None)
+    }
+
+    pub(super) fn render_with_grain(
+        &mut self, source:Arc<ImageF32>, layers:&[Layer],
+        grain:Option<(lx_semantic::effects::grain::Plan,&mut lx_pipe::gpu::GpuPipe)>,
+    )->Result<RenderedMask,String>{
         let device = &self.core.device;
         let size = [source.w, source.h];
         let started = Instant::now();
@@ -333,6 +342,22 @@ impl MaskFit {
         }
         self.layers = next;
         cpu.retain(layers, &mut self.coverage);
+        if let Some((plan,pipe))=grain {
+            // Never modify a reusable layer output or the guide.
+            let bytes=u64::from(size[0])*u64::from(size[1])*16;
+            if self.grained.as_ref().is_none_or(|b|b.size()!=bytes) {
+                self.grained=Some(device.checked_buffer(&wgpu::BufferDescriptor{
+                    label:Some("Grain after masks"),size:bytes,
+                    usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false,
+                }));
+            }
+            let dst=self.grained.as_ref().unwrap();
+            encoder.copy_buffer_to_buffer(&input,0,dst,0,bytes);
+            self.core.queue.submit([encoder.finish()]);
+            pipe.grain_snapshot(dst,plan,size[0],size[1]);
+            input=dst.clone();
+            encoder=device.create_command_encoder(&Default::default());
+        }
         let display = texture(device, size);
         dispatch(
             device,
@@ -419,7 +444,7 @@ fn upload(device: &wgpu::Device, contents: &[u8]) -> wgpu::Buffer {
     device.checked_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Fit layer data"),
         contents,
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
     })
 }
 

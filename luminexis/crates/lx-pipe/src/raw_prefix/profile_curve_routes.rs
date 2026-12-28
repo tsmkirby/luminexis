@@ -732,3 +732,255 @@ fn lcp_cached_drag_equals_cold_render() {
         }
     }
 }
+
+#[test]
+fn effects_vignette_routes() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for style in lx_gc_effects::VignetteStyle::ALL {
+        for kind in 0..3 {
+            let source = if kind == 2 {
+                let data = (0..384 * 288)
+                    .flat_map(|i| [(i % 53) as f32 / 53., 0.3, 0.1, 1.])
+                    .collect();
+                RawSource::from_ldr_raster(ImageF32::new(384, 288, 4, data).unwrap(), 1, None)
+                    .unwrap()
+            } else {
+                sensor(kind == 1, 384, 288)
+            };
+            let mut history = source.history(Default::default()).unwrap();
+            let fit = Some([191, 145]);
+            let mut cache = StockCache::default();
+            let mut session = NativeGpuSession::new(&mut pipe, &source);
+            let off = render_stock_cached(&mut cache, &source, &history, fit).unwrap();
+            let gpu_off = (kind != 2).then(|| session.render(&history, fit, None).unwrap());
+            history.effects.vignette_style = style;
+            history.effects.vignette_amount = -60.;
+            let on = render_stock_cached(&mut cache, &source, &history, fit).unwrap();
+            changed(&off, &on);
+            same(&on, &render_stock(&source, &history, fit).unwrap());
+            if let Some(off) = &gpu_off {
+                let gpu_on = session.render(&history, fit, None).unwrap();
+                changed(off, &gpu_on);
+                compare(&on.data, &gpu_on.data);
+            }
+            history.effects = Default::default();
+            same(
+                &off,
+                &render_stock_cached(&mut cache, &source, &history, fit).unwrap(),
+            );
+            if let Some(off) = gpu_off {
+                same(&off, &session.render(&history, fit, None).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn effects_glow_routes() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for style in lx_gc_effects::GlowStyle::ALL {
+        for kind in 0..3 {
+            let source = if kind == 2 {
+                let data = (0..384 * 288)
+                    .flat_map(|i| [(i % 53) as f32 / 53., 0.3, 0.1, 1.])
+                    .collect();
+                RawSource::from_ldr_raster(ImageF32::new(384, 288, 4, data).unwrap(), 1, None)
+                    .unwrap()
+            } else {
+                sensor(kind == 1, 384, 288)
+            };
+            let mut history = source.history(Default::default()).unwrap();
+            let fit = Some([191, 145]);
+            let mut cache = StockCache::default();
+            let mut session = NativeGpuSession::new(&mut pipe, &source);
+            let off = render_stock_cached(&mut cache, &source, &history, fit).unwrap();
+            let gpu_off = (kind != 2).then(|| session.render(&history, fit, None).unwrap());
+            history.effects.glow_style = style;
+            history.effects.glow[style as usize].amount = 70.;
+            history.effects.glow[style as usize].highlights = 95.;
+            let on = render_stock_cached(&mut cache, &source, &history, fit).unwrap();
+            changed(&off, &on);
+            same(&on, &render_stock(&source, &history, fit).unwrap());
+            if let Some(off) = &gpu_off {
+                let gpu_on = session.render(&history, fit, None).unwrap();
+                changed(off, &gpu_on);
+                compare(&on.data, &gpu_on.data);
+            }
+            history.effects = Default::default();
+            same(
+                &off,
+                &render_stock_cached(&mut cache, &source, &history, fit).unwrap(),
+            );
+            if let Some(off) = gpu_off {
+                same(&off, &session.render(&history, fit, None).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn effects_bands() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xt in [false, true] {
+        let source = sensor(xt, 192, 1824);
+        let mut history = profiled(&source);
+        history.effects.glow[0].amount = 55.;
+        history.effects.vignette_amount = -40.;
+        history.camera_profile_curve = true;
+        let mut cache = NativeGpuSourceCache::default();
+        let full = cache.render_lab(&mut pipe, &source, &history).unwrap();
+        let bands = cache
+            .render_bands(
+                &mut pipe,
+                &source,
+                &history,
+                Default::default(),
+                [192, 1824, 0],
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+        compare(&full.data, &bands.data);
+    }
+}
+
+#[test]
+fn effects_rotated_crop() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xt in [false, true] {
+        let mut source = sensor(xt, 384, 288);
+        source.metadata.orientation = lx_op_flip::exif_to_flip_bits(6);
+        let mut h = profiled(&source);
+        h.effects.glow[0].amount = 55.;
+        h.effects.vignette_amount = -40.;
+        h.add_module("crop").unwrap();
+        h.set_enabled("crop", true).unwrap();
+        h.set_param("crop", "cx", 0.1).unwrap();
+        h.set_param("crop", "cw", 0.9).unwrap();
+        h.set_param("exposure", "exposure", 0.35).unwrap();
+        h.add_module("colorbalancergb").unwrap();
+        h.set_enabled("colorbalancergb", true).unwrap();
+        h.set_param("colorbalancergb", "contrast", 0.1).unwrap();
+        let mut session = NativeGpuSession::new(&mut pipe, &source);
+        let cpu = render_stock(&source, &h, None).unwrap();
+        assert!(cpu.w < 288 && cpu.h == 384);
+        let gpu = session.render(&h, None, None).unwrap();
+        compare(&cpu.data, &gpu.data);
+        h.camera_profile_curve = true;
+        changed(&cpu, &render_stock(&source, &h, None).unwrap());
+        changed(&gpu, &session.render(&h, None, None).unwrap());
+        h.camera_profile_curve = false;
+        same(&cpu, &render_stock(&source, &h, None).unwrap());
+        same(&gpu, &session.render(&h, None, None).unwrap());
+    }
+}
+
+#[test]
+fn effects_detail_window() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xt in [false, true] {
+        for (width,height) in [(768,576),(3072,2112)] {
+        let source = sensor(xt, width, height);
+        let mut history = source.history(Default::default()).unwrap();
+        history.effects.glow[0].amount = 65.;
+        history.effects.vignette_amount = -65.;
+        let rect = [96, 72, 480, 384];
+        let whole = render_stock(&source, &history, None).unwrap();
+        let cpu = StockCache::default()
+            .render_window(&source, &history, rect)
+            .unwrap();
+        let gpu = NativeGpuSourceCache::default()
+            .render_window(&mut pipe, &source, &history, rect, Default::default())
+            .unwrap();
+        let inner = |image: &ImageF32, ox: usize, oy: usize| {
+            let mut pixels = Vec::new();
+            for y in 64..320 {
+                let start = ((y + oy) * image.w as usize + ox + 64) * 4;
+                pixels.extend_from_slice(&image.data[start..start + 352 * 4]);
+            }
+            pixels
+        };
+        let reference = inner(&whole, 96, 72);
+        compare(&reference, &inner(&cpu, 0, 0));
+        compare(&reference, &inner(&gpu, 0, 0));
+        }
+    }
+}
+
+#[test]
+fn effects_noisy_camera_fit() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xt in [false, true] {
+        let mut source = sensor(xt, 4096, 3072);
+        let RawPixels::MosaicU16(raw) = &mut source.input.pixels else {
+            unreachable!()
+        };
+        let mut seed = 17u32;
+        for value in raw.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *value += (seed >> 24) as u16;
+        }
+        source.metadata.orientation = lx_op_flip::exif_to_flip_bits(6);
+        let mut h = source.history(Default::default()).unwrap();
+        h.add_module("ashift").unwrap();
+        h.set_param("ashift", "rotation", 3.25).unwrap();
+        h.set_enabled("ashift", true).unwrap();
+        h.add_module("crop").unwrap();
+        h.set_param("crop", "cx", 0.09).unwrap();
+        h.set_param("crop", "cw", 0.91).unwrap();
+        h.set_enabled("crop", true).unwrap();
+        h.effects.glow[0].amount = 60.;
+        h.effects.vignette_amount = -45.;
+        let fit = Some([1919, 1277]);
+        let cpu = render_stock(&source, &h, fit).unwrap();
+        let gpu = NativeGpuSession::new(&mut pipe, &source)
+            .render(&h, fit, None)
+            .unwrap();
+        compare(&cpu.data, &gpu.data);
+    }
+}
+
+#[test]
+fn effects_raster_window() {
+    let data = (0..384 * 288)
+        .flat_map(|i| [(i % 53) as f32 / 53., 0.3, 0.1, 1.])
+        .collect();
+    let source = RawSource::from_ldr_raster(
+        ImageF32::new(384, 288, 4, data).unwrap(), 1, None,
+    ).unwrap();
+    let mut history = source.history(Default::default()).unwrap();
+    history.effects.vignette_amount = -60.;
+    history.effects.glow[0].amount = 55.;
+    let whole = render_stock(&source, &history, None).unwrap();
+    let window = StockCache::default()
+        .render_window(&source, &history, [17, 19, 161, 133]).unwrap();
+    let expected: Vec<_> = (19..152).flat_map(|y| {
+        let start = (y * 384 + 17) * 4;
+        whole.data[start..start + 161 * 4].iter().copied()
+    }).collect();
+    compare(&expected, &window.data);
+}
+
+#[test]
+fn effects_before_live_base_curve() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xtrans in [false,true] {
+        let source=sensor(xtrans,512,384);
+        let mut history=profiled(&source);
+        history.camera_profile_curve=false;
+        creative_tests::creative(&mut history);
+        history.set_enabled("sigmoid",false).unwrap();
+        history.add_module("basecurve").unwrap();
+        history.set_enabled("basecurve",true).unwrap();
+        let mut session=NativeGpuSession::new(&mut pipe,&source);
+        for amount in [0.,55.,85.,0.] {
+            history.effects.glow[0].amount=amount;
+            history.effects.vignette_amount=-amount;
+            history.effects.vignette_style=lx_gc_effects::VignetteStyle::ALL[0];
+            let fit=Some([321,241]);
+            let cpu=render_stock(&source,&history,fit).unwrap();
+            compare(&cpu.data,&session.render(&history,fit,None).unwrap().data);
+        }
+    }
+}

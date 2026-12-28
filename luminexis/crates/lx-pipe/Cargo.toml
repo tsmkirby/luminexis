@@ -10,6 +10,7 @@ description = "Native GPU editing pipe, RAW input, and prefix rendering"
 ai-denoise = ["dep:lx-ai"]
 
 [dependencies]
+lx-gc-effects = { path = "../../../ports/lx-gc-effects" }
 lx-op-ashift = { path = "../../../ports/lx-op-ashift" }
 lx-vmath = { path = "../../../ports/lx-vmath" }
 lx-profiles = { path = "../lx-profiles" }

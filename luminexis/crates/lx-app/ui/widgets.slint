@@ -400,7 +400,8 @@ export component ParamSlider inherits Rectangle {
                 root.live(root.discrete ? round(root.drag-value) : root.drag-value);
             } else if ((e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) && root.dragging) {
                 root.dragging = false;
-                if (root.moved) { root.committed(root.discrete ? round(root.drag-value) : root.drag-value); }
+                if (e.kind == PointerEventKind.cancel && root.cancellable) { root.cancel-drag(); }
+                else if (root.moved) { root.committed(root.discrete ? round(root.drag-value) : root.drag-value); }
                 if (root.alt-preview) { root.pointer-drag(false); }
             }
         }

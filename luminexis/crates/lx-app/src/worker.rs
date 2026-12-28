@@ -1731,7 +1731,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             && !crate::masks::has_defringe(&state)
                             && !native_adjustments(&state)
                         {
-                            match hybrid.native_sharpened_full(&state, core.clone(), doc.extent(), || doc.ungraded_shared(&state, None)) {
+                            match hybrid.native_sharpened_full(&state, core.clone(), doc.extent(), doc.grain_seed(), || doc.ungraded_shared(&state, None)) {
                                 Ok((texture, photo)) => return Ok((texture, photo, None)),
                                 Err(error) => native::log_cpu_fallback("Loupe sharpening", &error),
                             }

@@ -266,6 +266,7 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
     {
         return format!("{} {}", id.band.label(), id.channel.short());
     }
+    if before.effects()!=after.effects() {return "Effects".into();}
     if before.calibration() != after.calibration() { return "Colour Calibration".into(); }
     if before.noise() != after.noise() { return "Noise".into(); }
     if before.tone_curve() != after.tone_curve() {

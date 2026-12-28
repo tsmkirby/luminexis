@@ -135,7 +135,8 @@ fn exercise(
     ui.window().dispatch_event(WindowEvent::PointerScrolled {
         position: LogicalPosition::new(ui.get_curve_x() + 40., ui.get_curve_y() - 50.),
         delta_x: 0.,
-        delta_y: -440.,
+        // Leave the tabs in view however long the panel stack is.
+        delta_y: 243. - ui.get_curve_y(),
     });
     paint("");
     let pos = |u: f32, v: f32| {

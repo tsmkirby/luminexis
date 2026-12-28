@@ -110,6 +110,15 @@ impl PhotoFrame {
         }
     }
 
+    fn with_grain(photo: Arc<Self>, plan:Option<lx_semantic::effects::grain::Plan>)->Arc<Self> {
+        let Some(plan)=plan else {return photo};
+        Arc::new(Self::native_resident(photo.w,photo.h,move||{
+            let mut image=Arc::unwrap_or_clone(photo.linear());
+            plan.apply(&mut image.data,image.w as usize,true);
+            Arc::new(image)
+        }))
+    }
+
     /// The pictures of a finished frame that nobody else reads any more.
     pub(super) fn into_planes(self) -> impl Iterator<Item = Vec<f32>> {
         let source = self.source.map(|(image, ..)| image);
@@ -520,7 +529,7 @@ impl Hybrid {
                 }
             };
             if let Some(core) = mask_core.filter(|core| !defringe && MaskFit::supports(core, &guide, &state.mask_layers)) {
-                return self.render_mask_texture(core, guide, state, q, lut, start);
+                return self.render_mask_texture(core, guide, state, q, lut, start, None);
             }
             if self.present_texture {
                 self.mask_gpu = None;
@@ -698,12 +707,13 @@ impl Hybrid {
 
     pub(super) fn native_mask_frame(
         &mut self, guide: Arc<ImageF32>, state: &SemanticState, q: RenderReq,
-        lut: &EncodeLut, start: Instant,
+        lut: &EncodeLut, start: Instant, seed:u32,
     ) -> Result<Option<Frame>, String> {
         let core = (self.enabled && crate::library_viewport::has_shared_device())
             .then(crate::library_viewport::engine_core).flatten();
         if let Some(core) = core.filter(|core| MaskFit::supports(core, &guide, &state.mask_layers)) {
-            let mut frame = self.render_mask_texture(core, guide, state, q, lut, start)?;
+            let grain=(state.effects().grain_amount>0.).then(||lx_semantic::effects::grain::Plan::new(state.effects(),seed,[guide.w,guide.h],[0,0]));
+            let mut frame = self.render_mask_texture(core, guide, state, q, lut, start,grain)?;
             frame.info.path = RenderPath::Native;
             return Ok(Some(frame));
         }
@@ -713,10 +723,11 @@ impl Hybrid {
 
     fn render_mask_texture(
         &mut self, core: lx_pipe::gpu::Core, guide: Arc<ImageF32>, state: &SemanticState, q: RenderReq,
-        lut: &EncodeLut, start: Instant,
+        lut: &EncodeLut, start: Instant, grain:Option<lx_semantic::effects::grain::Plan>,
     ) -> Result<Frame, String> {
+        if grain.is_some() && !self.ensure_pipe()? {return Err("mask grain device unavailable".into());}
         let gpu = self.mask_gpu.get_or_insert_with(|| MaskFit::new(core, lut.codes()));
-        let rendered = gpu.render(guide.clone(), &state.mask_layers)?;
+        let rendered = gpu.render_with_grain(guide.clone(), &state.mask_layers,grain.zip(self.pipe.as_mut()))?;
         crate::library_viewport::check_shared_device()?;
         let photo = PhotoFrame {
             w: guide.w, h: guide.h, linear: OnceLock::new(), gpu_fill: None, source: None, sharpening: None,
@@ -726,7 +737,7 @@ impl Hybrid {
         Ok(Frame {
             rev: q.rev, full: q.full, px: (photo.w, photo.h),
             pixels: SharedPixelBuffer::new(0, 0), texture: Some(rendered.texture),
-            render_ms, hash: 0, photo: Arc::new(photo),
+            render_ms, hash: 0, photo: PhotoFrame::with_grain(Arc::new(photo),grain),
             info: FrameInfo {
                 render_ms, mask_upload_bytes: rendered.uploaded, mask_dirty_pixels: rendered.dirty_pixels,
                 mask_layers_rendered: rendered.rerendered, gpu: true, ..self.info(RenderPath::Native, 0)
@@ -779,7 +790,7 @@ impl Hybrid {
                 (full.w, full.h)
             }
         };
-        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), &mut Default::default(), || render_at_fit(engine, id, fit).map(Arc::new))
+        self.render_sharpened_fit_from(state, q, lut, fit, start, (w, h), 0, &mut Default::default(), || render_at_fit(engine, id, fit).map(Arc::new))
     }
 
     /// Present an already finished Native GPU Fit frame on the shared device.
@@ -809,11 +820,11 @@ impl Hybrid {
 
     pub(super) fn native_sharpened_fit(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        extent: (u32, u32), present_texture: bool, recycler: &mut Recycler,
+        extent: (u32, u32), seed:u32, present_texture: bool, recycler: &mut Recycler,
         input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         self.present_texture = present_texture && crate::library_viewport::has_shared_device();
-        let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, recycler, input);
+        let mut result = self.render_sharpened_fit_from(state, q, lut, fit, Instant::now(), extent, seed, recycler, input);
         self.present_texture = false;
         if let Ok(frame) = &mut result {
             frame.info.path = RenderPath::Native;
@@ -823,7 +834,7 @@ impl Hybrid {
 
     fn render_sharpened_fit_from(
         &mut self, state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
-        start: Instant, (w, h): (u32, u32), recycler: &mut Recycler,
+        start: Instant, (w, h): (u32, u32), seed:u32, recycler: &mut Recycler,
         input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<Frame, String> {
         let edit = sharpen::Edit::new(state);
@@ -836,6 +847,7 @@ impl Hybrid {
             None => input()?,
         };
         let scale = lx_pipe::raw_prefix::NativeGpuDisplay::photo_scale((source.w, source.h), (w, h));
+        let grain=(state.effects().grain_amount>0.).then(||lx_semantic::effects::grain::Plan::new(state.effects(),seed,[source.w,source.h],[0,0]));
         let mut frame = if self.ensure_pipe()? {
             let pipe = self.pipe.as_mut().unwrap();
             if !uploaded {
@@ -847,12 +859,13 @@ impl Hybrid {
                 self.mapped = Some((key, source.clone()));
             }
             pipe.set_grade(grade);
-            self.finish_gpu_frame(q, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)), Some((edit, scale)))?
+            self.finish_gpu_frame(q, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)), Some((edit, scale, grain)))?
         } else {
             let sharpen_started = Instant::now();
             // The window has taken the previous frame while the pipeline ran.
             recycler.reclaim();
-            let image = edit.develop_into(&source, scale, grade, recycler.plane());
+            let mut image = edit.develop_into(&source, scale, grade, recycler.plane());
+            if let Some(plan)=grain {plan.apply(&mut image.data,image.w as usize,true);}
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
                 eprintln!(
                     "lx-app gap sharpen {}x{} {:.2} ms",
@@ -881,11 +894,11 @@ impl Hybrid {
         &mut self, engine: &Engine, id: ImageId, state: &SemanticState, core: lx_pipe::gpu::Core,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let source = self.full_source(engine, id, state)?;
-        self.render_sharpened_full_from(source, state, core, 1.0)
+        self.render_sharpened_full_from(source, state, core, 1.0,0)
     }
 
     pub(super) fn native_sharpened_full(
-        &mut self, state: &SemanticState, core: lx_pipe::gpu::Core, extent: FitBounds,
+        &mut self, state: &SemanticState, core: lx_pipe::gpu::Core, extent: FitBounds, seed:u32,
         input: impl FnOnce() -> Result<Arc<ImageF32>, String>,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let key = MappedKey::new(state, (0, 0));
@@ -897,11 +910,11 @@ impl Hybrid {
             image
         };
         let scale = lx_pipe::raw_prefix::NativeGpuDisplay::photo_scale((source.w, source.h), extent);
-        self.render_sharpened_full_from(source, state, core, scale)
+        self.render_sharpened_full_from(source, state, core, scale,seed)
     }
 
     fn render_sharpened_full_from(
-        &mut self, source: Arc<ImageF32>, state: &SemanticState, core: lx_pipe::gpu::Core, scale: f32,
+        &mut self, source: Arc<ImageF32>, state: &SemanticState, core: lx_pipe::gpu::Core, scale: f32, seed:u32,
     ) -> Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>), String> {
         let edit = sharpen::Edit::new(state);
         let grade = edit.grade(state);
@@ -915,8 +928,10 @@ impl Hybrid {
         }
         pipe.set_grade(grade);
         pipe.run_mapped_sharpening(edit.controls, scale, edit.output).map_err(|e| e.to_string())?;
+        let grain=(state.effects().grain_amount>0.).then(||lx_semantic::effects::grain::Plan::new(state.effects(),seed,[source.w,source.h],[0,0]));
+        if let Some(plan)=grain {pipe.grain_mapped(plan).map_err(|e|e.to_string())?;}
         let texture = pipe.display_texture().map_err(|e| e.to_string())?;
-        Ok((texture, Arc::new(PhotoFrame::sharpened(source, grade, edit, scale))))
+        Ok((texture, PhotoFrame::with_grain(Arc::new(PhotoFrame::sharpened(source, grade, edit, scale)),grain)))
     }
 
     pub(super) fn start_grade() -> Option<super::PreparedGrade> {
@@ -1058,14 +1073,17 @@ impl Hybrid {
         self.finish_gpu_frame(q, Arc::new(PhotoFrame::gpu(source, exposure, sigmoid, grade)), None).map(Some)
     }
 
-    fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>, sharpening: Option<(sharpen::Edit, f32)>) -> Result<Frame, String> {
+    fn finish_gpu_frame(&mut self, q: RenderReq, photo: Arc<PhotoFrame>, sharpening: Option<(sharpen::Edit, f32,Option<lx_semantic::effects::grain::Plan>)>) -> Result<Frame, String> {
         crate::library_viewport::check_shared_device()?;
         let pipe = self.pipe.as_mut().expect("GPU initialized");
         let gpu_start = Instant::now();
         let report = match sharpening {
-            Some((edit, scale)) => pipe.run_mapped_sharpening(edit.controls, scale, edit.output),
+            Some((edit, scale,_)) => pipe.run_mapped_sharpening(edit.controls, scale, edit.output),
             None => pipe.run(),
         }.map_err(|e| e.to_string())?;
+        let grain=sharpening.and_then(|(_,_,g)|g);
+        if let Some(plan)=grain {pipe.grain_mapped(plan).map_err(|e|e.to_string())?;}
+        let photo=PhotoFrame::with_grain(photo,grain);
         let gpu_ms = gpu_start.elapsed().as_secs_f64() * 1e3;
         let mut texture_submit_ms = 0.0;
         let (pixels, texture, hash, readback_ms, hash_ms) = if self.present_texture {

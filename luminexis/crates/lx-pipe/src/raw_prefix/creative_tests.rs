@@ -1,6 +1,6 @@
 use super::*;
 
-fn creative(h: &mut History) {
+pub(super) fn creative(h: &mut History) {
     let bytes = b"LUT_3D_SIZE 2
 0 0 0
 0.8 0.1 0

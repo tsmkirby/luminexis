@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Semantic control registry and composition into darktable native params"
 
 [dependencies]
+lx-gc-effects = { path = "../../../ports/lx-gc-effects" }
 lx-core = { path = "../lx-core" }
 lx-chroma = { path = "../lx-chroma" }
 lx-grade = { path = "../lx-grade" }

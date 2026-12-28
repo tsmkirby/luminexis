@@ -3187,6 +3187,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-gc-effects"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+ "lx-vmath",
+ "serde",
+]
+
+[[package]]
 name = "lx-grade"
 version = "0.1.0"
 dependencies = [
@@ -3203,6 +3212,7 @@ dependencies = [
  "base64",
  "flate2",
  "lx-camdata",
+ "lx-gc-effects",
  "lx-op-channelmixerrgb",
  "lx-op-crop",
  "lx-op-demosaic-rcd",
@@ -3518,6 +3528,7 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-gc-defringe",
+ "lx-gc-effects",
  "lx-grade",
  "lx-history",
  "lx-lensfun",
@@ -3600,6 +3611,7 @@ dependencies = [
  "lx-chroma",
  "lx-core",
  "lx-dtbridge",
+ "lx-gc-effects",
  "lx-grade",
  "lx-mask",
  "serde",
