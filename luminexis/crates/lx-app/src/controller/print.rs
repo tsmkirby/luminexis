@@ -223,23 +223,12 @@ impl Controller {
         if selection.is_empty() || selection.len() > settings.capacity()? {
             return Err("Select photos and choose a grid with enough cells".into());
         }
-        if let Some(current) = self.export.borrow().develop.as_ref() {
-            if self
-                .inner
-                .borrow()
-                .history
-                .as_ref()
-                .is_some_and(|history| history.cursor() > 0)
-                && !crate::ai_denoise::wanted(self.state().noise())
-                && selection.iter().any(|(_, path, _)| path == current)
-            {
-                return Err(format!(
-                    "{} needs the native saved-edit print pipeline. Use a rendered edit.",
-                    current.display()
-                )
-                .into());
-            }
-        }
+        let develop_edited = self
+            .inner
+            .borrow()
+            .history
+            .as_ref()
+            .is_some_and(|history| history.cursor() > 0);
         let store = if scope {
             self.library
                 .borrow()
@@ -273,14 +262,14 @@ impl Controller {
                             }
                             let history = catalogue.load_edit_history(id, lx_semantic::SemanticState::decode_edit)?;
                             let saved = history.steps.iter().find(|step| step.id == history.cursor).map(|step| &step.state);
-                            if let Some(edit) = snapshot.or(saved).filter(|s| crate::ai_denoise::wanted(s.noise())) {
-                                return crate::worker::ai_print_frame(path, edit);
-                            }
-                            return Err(format!("{} needs the native saved-edit print pipeline. Use an unedited raster or a rendered edit.", path.display()).into());
+                            // Never print the unedited picture in place of an edit.
+                            let edit = snapshot.or(saved).ok_or("The saved edit of this photo could not be read")?;
+                            return crate::worker::print_frame(path, Some(edit));
                         }
                     }
-                    if let Some(edit) = snapshot.filter(|s| crate::ai_denoise::wanted(s.noise())) {
-                        return crate::worker::ai_print_frame(path, edit);
+                    let edit = snapshot.filter(|_| develop_edited);
+                    if edit.is_some() || !print::is_raster(path) {
+                        return crate::worker::print_frame(path, edit);
                     }
                     print::open_raster(path)
                 });

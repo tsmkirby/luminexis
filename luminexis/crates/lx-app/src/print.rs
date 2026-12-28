@@ -164,17 +164,22 @@ fn working_profile() -> Result<Profile> {
     )?)
 }
 
-/// Read a raster source into the linear Rec.2020 pipeline, including its
-/// embedded profile and orientation. Composite transparency on paper white.
-pub fn open_raster(path: &Path) -> Result<ImageF32> {
+/// Files `open_raster` reads. Everything else is developed first.
+pub fn is_raster(path: &Path) -> bool {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
-    if !matches!(
+    matches!(
         extension.as_deref(),
         Some("jpg" | "jpeg" | "png" | "tif" | "tiff")
-    ) {
+    )
+}
+
+/// Read a raster source into the linear Rec.2020 pipeline, including its
+/// embedded profile and orientation. Composite transparency on paper white.
+pub fn open_raster(path: &Path) -> Result<ImageF32> {
+    if !is_raster(path) {
         return Err(format!(
             "{} needs the native edited/RAW print pipeline. Choose a JPEG, PNG, or TIFF raster.",
             path.display()

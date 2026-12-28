@@ -228,3 +228,61 @@ fn tiff_and_pdf_preserve_page_raster_and_protect_existing_files() {
     assert_eq!(decoded, page.pixels);
     assert!(pdf.windows(page.icc.len()).any(|chunk| chunk == page.icc));
 }
+
+/// RAWs and edits print the picture that Export writes, from Develop and from
+/// the saved edit in the Library.
+#[test]
+fn raw_and_edited_photos_print() {
+    if test_support::run_isolated() {
+        return;
+    }
+    let source = std::env::var_os("LX_PRINT_RAW").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/leica.dng"),
+        PathBuf::from,
+    );
+    let original = hash_file(&source).unwrap();
+    let temp = tempfile::tempdir_in(review()).unwrap();
+    let path = temp.path().join(source.file_name().unwrap());
+    fs::copy(&source, &path).unwrap();
+    let page = |scene: &mut Headless, library: bool, name: &str| {
+        let file = temp.path().join(name);
+        let view = scene.ui.global::<PrintState>();
+        view.invoke_open(library);
+        wait(scene);
+        let view = scene.ui.global::<PrintState>();
+        assert!(view.get_preview_ready(), "{name}: {}", view.get_message());
+        view.set_destination(file.to_string_lossy().as_ref().into());
+        view.invoke_render(1);
+        wait(scene);
+        let view = scene.ui.global::<PrintState>();
+        assert!(view.get_message().starts_with("Saved "), "{name}: {}", view.get_message());
+        view.invoke_close(0);
+        let mut file = Decoder::new(BufReader::new(fs::File::open(file).unwrap())).unwrap();
+        match file.read_image().unwrap() {
+            DecodingResult::U8(v) => v.iter().map(|&x| f64::from(x) / 255.).collect::<Vec<_>>(),
+            DecodingResult::U16(v) => v.iter().map(|&x| f64::from(x) / 65535.).collect(),
+            _ => panic!("unexpected page samples"),
+        }
+    };
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let mut scene = Headless::new().unwrap();
+    scene.load_and_wait(&path, test_support::COMPLETION).unwrap();
+    let plain = page(&mut scene, false, "plain.tif");
+    let exposure = lx_app::controller::control_index(lx_semantic::ControlId::Exposure);
+    scene.ui.invoke_control_committed(exposure as i32, -2.0);
+    scene.ui.invoke_geometry_adjust(0, 6.0, true);
+    scene.wait(test_support::COMPLETION, |s| s.ctrl.settled()).unwrap();
+    scene.ctrl.flush_history().unwrap();
+    let edited = page(&mut scene, false, "edited.tif");
+    assert_eq!(plain.len(), edited.len());
+    assert!(mean(&edited) < mean(&plain) - 0.02, "{} {}", mean(&plain), mean(&edited));
+
+    // A Library selection carries no edit. It is read from the catalogue.
+    scene.ctrl.install_library(Catalogue::open_default().unwrap()).unwrap();
+    scene.ui.global::<LibraryState>().invoke_key("select-all".into());
+    let saved = page(&mut scene, true, "saved.tif");
+    let worst = saved.iter().zip(&edited).map(|(a, b)| (a - b).abs()).fold(0., f64::max);
+    assert!(worst <= 1.5 / 255., "saved edit differs by {worst}");
+    assert_eq!(hash_file(&path).unwrap(), original);
+    assert_eq!(hash_file(&source).unwrap(), original);
+}

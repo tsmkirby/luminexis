@@ -150,12 +150,12 @@ pub(crate) fn open_source(path: &std::path::Path) -> Result<lx_pipe::raw_input::
 }
 
 /// Called on the print thread. The sheet consumes full-size linear Rec.2020.
-pub(crate) fn ai_print_frame(path: &std::path::Path, state: &SemanticState)
+pub(crate) fn print_frame(path: &std::path::Path, state: Option<&SemanticState>)
     -> crate::export::Result<ImageF32> {
     let settings = crate::export::Settings {
         profile: crate::export::OutputProfile::Rec2020, ..Default::default()
     };
-    native::Document::export(path, Some(state), &settings).map(|(frame,_)| frame)
+    native::Document::export(path, state, &settings).map(|(frame,_)| frame)
 }
 
 pub(crate) fn edited_thumbnail(

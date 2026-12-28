@@ -596,7 +596,7 @@ fn ashift_transfer_thumbnail_print_and_jpeg() {
         dpi: 72,
         ..Default::default()
     };
-    let frame = crate::worker::ai_print_frame(&second, &copied).unwrap();
+    let frame = crate::worker::print_frame(&second, Some(&copied)).unwrap();
     assert_eq!((frame.w, frame.h), (after.w, after.h));
     let page = print::render_sheet(&sheet, std::iter::once(Ok(frame)), true, None).unwrap();
     assert!(

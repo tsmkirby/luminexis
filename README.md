@@ -100,7 +100,8 @@ omits camera and catalogue metadata.
 - **Map (later):** a map view built on darktable's map module is planned after the first test build. An early globe
   prototype exists but is hidden.
 - **Print:** colour-managed printing with page layouts, margins, borders and presets, a soft proof of how the print
-  will look, and output to your printer or to a TIFF or PDF at printer resolution.
+  will look, and output to your printer or to a TIFF or PDF at printer resolution. RAWs and edited photos print the same
+  picture as Export writes.
 - **Slideshow:** play a selection or collection full screen with your edits, in order or shuffled, with smooth
   cross-fades, captions and keyboard control.
 
