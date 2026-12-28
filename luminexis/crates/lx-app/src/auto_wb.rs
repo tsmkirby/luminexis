@@ -339,10 +339,208 @@ fn bradford_lms_to_xyz(lms: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+
+/// Only the open worker owns the mosaic. A picker never keeps the previous photo alive.
+pub(crate) fn unavailable(source: &RawSource) -> &'static str {
+    let raw = &source.input;
+    if source.metadata.monochrome {
+        "Not available for monochrome photos"
+    } else if source.metadata.four_bayer {
+        "Not available for this four-color sensor"
+    } else if raw.fuji_rotation_pos != 0 {
+        "Not available for this sensor"
+    } else if raw.filters == 0
+        || !matches!(
+            raw.pixels,
+            RawPixels::MosaicU16(_) | RawPixels::MosaicF32(_)
+        )
+    {
+        "Not available for JPEG and reduced-size RAW photos"
+    } else if camera_xyz_to_cam(source).and_then(invert3).is_none() {
+        "No color data for this camera"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn pick(
+    source: &RawSource,
+    state: &lx_semantic::SemanticState,
+    at: [f32; 2],
+    display: [f32; 2],
+) -> Result<lx_semantic::WbPreset, &'static str> {
+    let reason = unavailable(source);
+    if !reason.is_empty() {
+        return Err(reason);
+    }
+    let map =
+        crate::worker::pick_registration(source, state).map_err(|_| "Cannot map this photo")?;
+    let raw = &source.input;
+    let sensor = |p| {
+        let [x, y] = map.point(p);
+        [x * raw.width as f32, y * raw.height as f32]
+    };
+    let [x, y] = sensor(at);
+    // Local axes after distortion need not be perpendicular. Use both
+    // directions so a shear cannot cancel one side of the footprint.
+    let [ax, ay] = sensor([at[0] + 5.0 / display[0], at[1]]);
+    let [bx, by] = sensor([at[0], at[1] + 5.0 / display[1]]);
+    let dx = (ax - x).hypot(bx - x);
+    let dy = (ay - y).hypot(by - y);
+    let [l, t, r, b] = raw.crop;
+    let side = if raw.filters == 9 { 6 } else { 4 };
+    let extent = |v: f32, d: f32, low: u32, high: u32| {
+        if !v.is_finite()
+            || !d.is_finite()
+            || v < low as f32
+            || v >= high as f32
+            || high - low < side
+        {
+            return Err("Pick inside the photo");
+        }
+        let n = (d.abs().round() as u32).clamp(side, high - low);
+        let start = ((v - n as f32 * 0.5).round() as u32).clamp(low, high - n);
+        Ok(start..start + n)
+    };
+    let xs = extent(x, dx, l, raw.width - r)?;
+    let ys = extent(y, dy, t, raw.height - b)?;
+    let bayer = lx_op_rawprepare_fc(raw.filters);
+    // Average neighbouring Bayer phases with a separable [1,2,1]/4
+    // filter on the box. Otherwise a sharp edge can contribute to red
+    // but miss blue entirely. X-Trans already covers a 6x6 period.
+    let halo = u32::from(raw.filters != 9);
+    let support = |a: &std::ops::Range<u32>, lo: u32, hi: u32| {
+        a.start.saturating_sub(halo).max(lo)..(a.end + halo).min(hi)
+    };
+    let weight = |a: &std::ops::Range<u32>, i: u32| {
+        if halo == 0 { 1.0 }
+        else if !a.contains(&i) { 0.25 }
+        else if i == a.start || i + 1 == a.end { 0.75 }
+        else { 1.0 }
+    };
+    let mut stats = Patch::default();
+    for yy in support(&ys,t,raw.height-b) {
+        for xx in support(&xs,l,raw.width-r) {
+            let i = (yy * raw.width + xx) as usize;
+            let sample = match &raw.pixels {
+                RawPixels::MosaicU16(p) => p[i] as f32,
+                RawPixels::MosaicF32(p) => p[i],
+                _ => return Err("Requires a color RAW mosaic"),
+            };
+            let c = if raw.filters == 9 {
+                raw.xtrans.as_ref().ok_or("Missing X-Trans pattern")?[(yy % 6) as usize]
+                    [(xx % 6) as usize] as usize
+            } else {
+                bayer(yy as usize, xx as usize)
+            };
+            let c = if c == 3 { 1 } else { c };
+            stats.add(c, normalise(source, sample, xx, yy, c), weight(&xs,xx)*weight(&ys,yy))?;
+        }
+    }
+    let light = stats.light(raw.white.saturating_sub(raw.black as u32))?;
+    let xy = camera_xyz_to_cam(source)
+        .and_then(invert3)
+        .and_then(|m| {
+            wb_coeffs_to_illuminant_xy(&m, &[light[1] / light[0], 1., light[1] / light[2], 0.])
+        })
+        .filter(|&(x, y)| x > 0. && y > 0. && x + y < 1.)
+        .ok_or("Cannot measure this color")?;
+    Ok(lx_semantic::WbPreset::Picked(xy.0.into(), xy.1.into()))
+}
+
+#[derive(Default)]
+struct Patch {
+    n: [u32; 3],
+    weight: [f64; 3],
+    weight2: [f64; 3],
+    sum: [f64; 3],
+    squares: [f64; 3],
+}
+
+impl Patch {
+    fn add(&mut self, c: usize, value: f32, w: f64) -> Result<(), &'static str> {
+        if c >= 3 || !value.is_finite() {
+            return Err("Invalid camera sample");
+        }
+        if value >= 0.995 {
+            return Err("Too bright to measure, pick a darker spot");
+        }
+        let v = f64::from(value);
+        self.n[c] += 1;
+        self.weight[c] += w;
+        self.weight2[c] += w*w;
+        self.sum[c] += w*v;
+        self.squares[c] += w*v*v;
+        Ok(())
+    }
+
+    // Eight codes above black and a 10:1 signal-to-standard-error
+    // ratio in every channel. Texture also increases this uncertainty.
+    fn light(&self, range: u32) -> Result<[f32; 3], &'static str> {
+        let mut light = [0.; 3];
+        for (c, v) in light.iter_mut().enumerate() {
+            if self.n[c] < 4 {
+                return Err("Not enough samples");
+            }
+            let w = self.weight[c];
+            let n = w*w/self.weight2[c];
+            let mean = self.sum[c] / w;
+            let variance = (self.squares[c]/w - mean*mean).max(0.) * n / (n - 1.);
+            if mean <= 8. / range.max(1) as f64 {
+                return Err("Too dark to measure, pick a brighter spot");
+            }
+            if mean * mean * n < 100. * variance {
+                return Err("Too noisy to measure, pick a smoother spot");
+            }
+            *v = mean as f32;
+        }
+        Ok(light)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lx_semantic::geometry::Edit;
+
+    #[test]
+    fn measure_all_orientations_and_reject_bad_light() {
+        let pixels = lx_core::ImageF32::new(120,100,4,vec![0.;120*100*4]).unwrap();
+        let mut source = RawSource::from_ldr_raster(pixels,1,None).unwrap();
+        assert_ne!(unavailable(&source),"");
+        source.metadata.ldr=false;
+        source.metadata.raw=true;
+        source.metadata.raw_prepare=true;
+        source.metadata.standard_camera_matrix=Some([1.,0.,0.,0.,1.,0.,0.,0.,1.,0.,0.,0.]);
+        source.input.white=4095;
+        source.input.filters=0x94949494;
+        let mut data=vec![0u16;120*100];
+        for y in 0..100 {
+            for x in 0..120 {
+                let grey = (24..36).contains(&x) && (24..36).contains(&y);
+                data[y*120+x]=if grey {1000} else if x%2==0 && y%2==0 {2000} else {500};
+            }
+        }
+        source.input.pixels=RawPixels::MosaicU16(data);
+        let mut state=lx_semantic::SemanticState::default();
+        let mut geometry=state.geometry();
+        geometry.crop=[0.1,0.1,0.9,0.9];
+        state.set_geometry(geometry);
+        let expected=light_to_xy(&source,[1.;3]).unwrap();
+        for (orientation,[x,y]) in [[0.25,0.3],[0.25,0.7],[0.75,0.3],[0.75,0.7],
+            [0.3,0.25],[0.7,0.25],[0.3,0.75],[0.7,0.75]].into_iter().enumerate() {
+            source.metadata.orientation=orientation as i32;
+            let p=pick(&source,&state,[(x-0.1)/0.8,(y-0.1)/0.8],[120.,100.]).unwrap();
+            assert_eq!(p,lx_semantic::WbPreset::Picked(expected.0,expected.1),"orientation {orientation}");
+        }
+        for (value,reason) in [(4095,"Too bright"),(0,"Too dark")] {
+            source.input.pixels=RawPixels::MosaicU16(vec![value;120*100]);
+            assert!(pick(&source,&state,[0.5;2],[120.,100.]).unwrap_err().starts_with(reason));
+        }
+        let mut noisy=Patch::default();
+        for c in 0..3 {for v in [0.,0.5,0.,0.5] {noisy.add(c,v,1.).unwrap();}}
+        assert!(noisy.light(4095).unwrap_err().starts_with("Too noisy"));
+    }
 
     #[test]
     fn identity_crop_covers_the_sensor() {

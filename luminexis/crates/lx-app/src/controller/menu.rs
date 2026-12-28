@@ -33,6 +33,7 @@ enum Action {
     Slideshow(bool),
     CommandBar,
     Masks,
+    PickWhite,
 }
 
 struct Entry {
@@ -132,6 +133,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Loupe", "Shift+Z", Image, Loupe),
         item("&Inspect Photo", "I", Image, Stage(2)),
         item("&Hand", "H", Image, Stage(7)),
+        item("Pick a &Neutral Color", "W", Image, PickWhite),
     ]),
     ("&View", &[
         item("&Masks", "Shift+W", Image, Masks),
@@ -321,6 +323,7 @@ impl Controller {
             }
             Slideshow(play) => ui.global::<SlideshowState>().invoke_open(play),
             CommandBar => ui.set_cmd_open(true),
+            PickWhite => ui.invoke_toggle_picker(),
             Masks => ui.invoke_mask_action("toggle".into(), 0),
         }
         true

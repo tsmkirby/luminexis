@@ -466,6 +466,10 @@ impl Controller {
         let c = self.clone();
         ui.on_preset_step(move |d| c.preset_step(d));
         let c = self.clone();
+        ui.on_wb_shot(move || c.toggle_as_shot());
+        let c = self.clone();
+        ui.on_wb_auto(move || c.select_preset(WbPreset::Auto));
+        let c = self.clone();
         ui.on_command_submitted(move |t| {
             c.run_command(t.as_str());
         });
@@ -1298,7 +1302,8 @@ impl Controller {
             ui.set_preset_labels(ModelRc::new(VecModel::from(
                 st.wb_menu.labels().into_iter().map(SharedString::from).collect::<Vec<_>>(),
             )));
-            ui.set_preset_current(st.wb_menu.position(&st.wb_preset).unwrap_or(0) as i32);
+            ui.set_preset_current(st.wb_menu.position(&st.wb_preset).map_or(-1, |i| i as i32));
+            ui.set_wb_camera(st.camera_white());
             self.show_curve(&ui, *st.tone_curve());
             self.request_curve_input(&st);
             ui.set_basic_changed(changed);
@@ -1426,7 +1431,7 @@ impl Controller {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
-                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, metadata, format, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
+                Msg::Loaded { sensor, state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, metadata, format, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
                     self.set_loupe_prefetch(prefetch_full, detail_extent);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -1455,6 +1460,7 @@ impl Controller {
                         state.wb_menu = *menu;
                         i.state = state;
                         i.photo = PhotoControls::default();
+                        self.set_pick_sensor(sensor);
                         i.before_held = false;
                         i.last_sent = Some(i.state.clone());
                         i.shown_state = Some(i.state.clone());

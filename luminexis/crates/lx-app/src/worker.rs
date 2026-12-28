@@ -20,6 +20,18 @@ use std::time::{Duration, Instant};
 
 mod hybrid;
 mod geometry;
+
+pub(crate) fn pick_registration(
+    source: &lx_pipe::raw_input::RawSource, state: &SemanticState,
+) -> Result<crate::masks::native::Registration, String> {
+    let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
+    let (mut applier, _) = Applier::prepare_history(&mut history)?;
+    profiles::Resolver::default().attach(source, &mut history, state);
+    applier.apply_history(&mut history, state)?;
+    geometry::apply(source, &mut history, state.geometry())?;
+    crate::masks::native::Registration::new(source, &history)
+}
+
 mod mask_fit;
 mod mask_thumbnails;
 mod sharpen;
@@ -419,7 +431,7 @@ pub enum Msg {
     CurveInput { rev: u64, photo: u64, result: Result<Box<CurveInput>, String> },
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
+    Loaded { sensor: std::sync::Weak<lx_pipe::raw_input::RawSource>, state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -1573,6 +1585,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                                 Some((rev, option, measurement))
                             });
                         mixer.use_source(doc.source.clone());
+                        let sensor = Arc::downgrade(&doc.source);
                         let menu = doc.wb_menu();
                         let detail_extent = doc.initial_detail_extent(&selected);
                         let metadata = Box::new(doc.source.metadata.clone());
@@ -1583,7 +1596,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         baseline_state = before;
                         before_fit = frame_is_before.then_some(bounds);
                         Ok(Msg::Loaded {
-                            state: Box::new(selected), frame_is_before, fit: bounds, frame,
+                            sensor, state: Box::new(selected), frame_is_before, fit: bounds, frame,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
                             metadata, format, menu: Box::new(wb_menu_for(&menu)),

@@ -53,31 +53,43 @@ export struct VariantTile {
     status: string,
 }
 
-component PresetRow inherits Rectangle {
+component WhiteRow inherits Rectangle {
     in property <string> text;
-    in property <bool> changed;
-    in property <bool> reduce-motion;
-    callback prev();
-    callback next();
+    in property <bool> camera;
+    in property <bool> picking;
+    in property <string> reason;
+    callback shot();
+    callback auto-white();
+    callback pick();
     callback open-list();
     height: 36px;
     HorizontalLayout {
-        spacing: 4px; padding-bottom: 8px;
-        // prototype select: bg1, line2 border, 7px radius
-        Rectangle {
-            horizontal-stretch: 1;
-            background: Tokens.bg-bar; border-radius: 7px; border-width: 1px;
-            border-color: sel-hit.has-hover ? Tokens.focus : Tokens.border-strong;
-            Text { x: 10px; width: parent.width - 36px; text: root.text; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
-            Chevron { x: parent.width - 20px; y: (parent.height - self.height) / 2; open: true; tint: Tokens.text-dim; reduce-motion: true; }
-            sel-hit := TouchArea { clicked => { root.open-list(); } }
+        spacing: 5px; padding-bottom: 8px;
+        Pill { width: 66px; rounded: false; center-label: true; label: "As Shot";
+            selected: root.camera; activated => { root.shot(); } }
+        Pill { width: 50px; rounded: false; center-label: true; label: "Auto";
+            selected: root.text == "Auto"; activated => { root.auto-white(); } }
+        menu := Rectangle {
+            property <bool> named: root.text != "As Shot" && root.text != "Auto";
+            horizontal-stretch: 1; min-width: 0px;
+            background: self.named ? Tokens.focus-dim : menu-hit.has-hover ? Tokens.bg-raised : Tokens.bg-panel;
+            border-radius: Tokens.radius; border-width: 1px;
+            border-color: self.named || menu-hit.has-hover ? Tokens.focus : Tokens.border-strong;
+            accessible-role: button; accessible-label: "White balance presets";
+            accessible-action-default => { root.open-list(); }
+            Text { x: 8px; width: parent.width - 30px; text: menu.named ? root.text : "Presets";
+                color: menu.named ? Tokens.text : Tokens.text-dim; font-size: 12px; vertical-alignment: center; overflow: elide; }
+            Chevron { x: parent.width - 19px; y: (parent.height - self.height) / 2; open: true; tint: Tokens.text; reduce-motion: true; }
+            menu-hit := TouchArea { clicked => { root.open-list(); } }
         }
-        Rectangle { width: 26px; background: pb.has-hover ? Tokens.bg-input : Tokens.bg-raised; border-radius: 7px; border-width: 1px; border-color: Tokens.border-strong;
-            Text { text: "‹"; color: Tokens.text; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
-            pb := TouchArea { clicked => { root.prev(); } } }
-        Rectangle { width: 26px; background: nb.has-hover ? Tokens.bg-input : Tokens.bg-raised; border-radius: 7px; border-width: 1px; border-color: Tokens.border-strong;
-            Text { text: "›"; color: Tokens.text; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
-            nb := TouchArea { clicked => { root.next(); } } }
+        Pill {
+            width: 34px; rounded: false; selected: root.picking;
+            tooltip: root.reason == "" ? "Pick a neutral color (W)" : root.reason;
+            activated => { if root.reason == "" { root.pick(); } }
+            Path { width: 18px; height: 18px; viewbox-width: 24; viewbox-height: 24;
+                stroke: root.reason == "" ? Tokens.text : Tokens.text-disabled; stroke-width: 1.6px;
+                commands: "M 14 7 L 18 3 Q 21 1 22 5 L 21 7 L 17 11 M 11 5 L 19 13 M 13 7 L 4 16 L 3 21 L 8 20 L 17 11 M 7 14 L 12 14"; }
+        }
     }
 }
 
@@ -795,6 +807,34 @@ export component MainWindow inherits Window {
     out property <[length]> sharpening-slider-x: [sharpen-amount.slider-x, sharpen-radius.slider-x, sharpen-detail.slider-x, sharpen-masking.slider-x];
     out property <[length]> sharpening-slider-y: [sharpen-amount.slider-y, sharpen-radius.slider-y, sharpen-detail.slider-y, sharpen-masking.slider-y];
     out property <[length]> sharpening-slider-w: [sharpen-amount.slider-w, sharpen-radius.slider-w, sharpen-detail.slider-w, sharpen-masking.slider-w];
+    in property <bool> wb-camera: true;
+    in property <string> wb-reason;
+    in-out property <bool> picking;
+    in property <[color]> pick-grid;
+    in property <string> pick-rgb;
+    in-out property <string> pick-error;
+    changed picking => { root.pick-error = ""; }
+    callback wb-shot();
+    callback wb-auto();
+    callback wb-pick(float, float, bool);
+    callback wb-hover(float, float);
+    out property <length> wb-x: wb.absolute-position.x;
+    out property <length> wb-y: wb.absolute-position.y + 14px;
+    out property <length> wb-w: wb.width;
+    property <bool> pick-blocked: !root.has-image || root.geometry-open || root.before-view || root.split
+        || root.masks-open || root.loupe-held || root.loupe-latched || root.compare-open || root.strip-open
+        || root.library-mode || root.color-mode || root.print-mode || root.export-mode || root.map-mode
+        || root.gesture-live || root.river-preview-index >= 0 || root.sharpening-dragging;
+    property <bool> pick-conflict: root.pick-blocked || root.defringe-picking || root.hand-tool || root.photo-mode != 0 || !root.light-open;
+    changed pick-conflict => { if root.pick-conflict { root.picking = false; } }
+    public function toggle-picker() {
+        if root.picking { root.picking = false; }
+        else if !root.pick-blocked && root.wb-reason == "" {
+            root.light-open = true; root.defringe-picking = false; root.hand-tool = false; root.photo-mode = 0; root.mini-open = false;
+            root.probe-leave(); root.preset-open = false; root.picking = true; keys.focus();
+            if photo-touch.on-photo { root.wb-hover(photo-touch.px, photo-touch.py); }
+        }
+    }
     in property <string> preset-text: "As Shot";
     in property <bool> preset-changed;
     in property <[string]> preset-labels;
@@ -913,7 +953,7 @@ export component MainWindow inherits Window {
         keys.focus();
     }
     changed preset-open => {
-        if (root.preset-open) { root.preset-focus = root.preset-current; keys.focus(); }
+        if (root.preset-open) { root.preset-focus = max(0, root.preset-current); root.picking = false; keys.focus(); }
     }
     changed cmd-open => {
         if (root.cmd-open) { root.command-preview(root.cmd-text); }
@@ -1105,11 +1145,20 @@ export component MainWindow inherits Window {
             if (root.preset-open) {
                 if (e.text == Key.Escape) { root.preset-open = false; return accept; }
                 if (e.text == Key.Return) { root.preset-selected(root.preset-focus); root.preset-open = false; return accept; }
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                    root.preset-step(e.text == Key.LeftArrow ? -1 : 1);
+                    root.preset-focus = max(0, root.preset-current);
+                    return accept;
+                }
                 if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
                     root.preset-focus = clamp(root.preset-focus + (e.text == Key.UpArrow ? -1 : 1), 0, root.preset-labels.length - 1);
                     return accept;
                 }
             }
+            if (root.picking && e.text == Key.Escape) { root.picking = false; return accept; }
+            if (!root.cmd-open && !root.settings-open && !root.mini-open && !root.masks-open
+                && !e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta
+                && (e.text == "w" || e.text == "W")) { root.toggle-picker(); return accept; }
             if (root.masks-open && !root.cmd-open && !root.settings-open && !root.mini-open && e.text == Key.Escape) {
                 if (root.gesture-live && !root.mask-drawing) { root.canvas-release(false); }
                 else { root.mask-action("escape", 0); }
@@ -1369,7 +1418,7 @@ export component MainWindow inherits Window {
                         }
                         photo-touch := TouchArea {
                             enabled: !root.geometry-open && !root.strip-open && !root.compare-open && root.river-preview-index < 0 && root.has-image;
-                            mouse-cursor: root.pan-live ? grabbing : root.space-held || root.hand-tool ? grab : default;
+                            mouse-cursor: root.pan-live ? grabbing : root.space-held || root.hand-tool ? grab : root.picking && self.on-photo ? crosshair : default;
                             property <length> last-x;
                             property <length> last-y;
                             scroll-event(e) => {
@@ -1397,13 +1446,19 @@ export component MainWindow inherits Window {
                                 if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open && !root.hand-tool) {
                                     if (self.on-photo && (!root.zoomed || root.zoom-ready)) {
                                         root.probe-keyboard = false;
-                                        root.probe-hover(self.px, self.py);
+                                        if root.picking { root.wb-hover(self.px, self.py); }
+                                        else { root.probe-hover(self.px, self.py); }
                                     } else { root.probe-leave(); }
                                 }
                                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                                     keys.focus();
                                     if ((root.space-held || root.hand-tool) && self.on-photo) { root.pan-live = true; self.last-x = self.mouse-x; self.last-y = self.mouse-y; }
                                     else if (root.hand-tool) { }
+                                    else if root.picking {
+                                        if self.on-photo && (!root.zoomed || root.zoom-ready) {
+                                            root.wb-pick(self.px, self.py, e.modifiers.shift);
+                                        }
+                                    }
                                     else if (self.on-photo && root.mask-drawing && !root.before-view && !root.split && (!root.zoomed || root.zoom-ready)) {
                                         root.gesture-live = true;
                                         root.mask-pointer(0, self.px, self.py);
@@ -1437,6 +1492,25 @@ export component MainWindow inherits Window {
                                     root.probe-leave();
                                 }
                             }
+                        }
+                        if root.picking && photo-touch.on-photo && photo-touch.has-hover && !root.pan-live && !root.space-held
+                            && (!root.zoomed || root.zoom-ready) && min(photo.width, canvas.width) >= 158px && min(photo.height, canvas.height) >= 116px: Rectangle {
+                            width: 158px; height: 116px;
+                            x: clamp(photo-touch.mouse-x + (photo-touch.mouse-x + 176px > min(canvas.width, photo.x + photo.width) ? -176px : 18px), max(0px, photo.x), min(canvas.width, photo.x + photo.width) - self.width);
+                            y: clamp(photo-touch.mouse-y + 14px, max(0px, photo.y), min(canvas.height, photo.y + photo.height) - self.height);
+                            background: #181818; border-radius: 6px; border-width: 1px; border-color: Tokens.border-strong;
+                            for pixel[i] in root.pick-grid: Rectangle {
+                                x: 34px + mod(i,5) * 18px; y: 6px + floor(i/5) * 18px;
+                                width: 18px; height: 18px; background: pixel;
+                                border-color: i == 12 ? white : #ffffff30; border-width: i == 12 ? 2px : 1px;
+                            }
+                            Text { y: 96px; height: 19px; text: root.pick-rgb; font-family: Tokens.number-font;
+                                font-size: 11px; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
+                        }
+                        if root.picking && root.pick-error != "": Rectangle {
+                            y: 12px; width: min(canvas.width, error-label.preferred-width + 24px); height: 30px;
+                            background: Tokens.bg-panel; border-radius: Tokens.radius;
+                            error-label := Text { text: root.pick-error; font-size: 12px; color: Tokens.text; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         navigator := Rectangle {
                             x: canvas.width - self.width - 12px; y: canvas.height - self.height - 12px;
@@ -1837,10 +1911,11 @@ export component MainWindow inherits Window {
                             header-action: "Auto"; header-action-enabled: root.has-image;
                             header-action-clicked => { root.light-auto(); }
                             activated => { root.light-open = !root.light-open; root.preset-open = false; }
-                            wb := PresetRow {
-                                text: root.preset-text; changed: root.preset-changed;
-                                prev => { root.preset-step(-1); }
-                                next => { root.preset-step(1); }
+                            wb := WhiteRow {
+                                text: root.preset-text; camera: root.wb-camera; picking: root.picking; reason: root.wb-reason;
+                                shot => { root.picking = false; root.wb-shot(); keys.focus(); }
+                                auto-white => { root.picking = false; root.wb-auto(); keys.focus(); }
+                                pick => { root.toggle-picker(); keys.focus(); }
                                 open-list => { root.preset-open = !root.preset-open; }
                             }
                             r0 := CtlRow { idx: 0; gradient: 1; d: root.rows[0]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
@@ -2176,21 +2251,21 @@ export component MainWindow inherits Window {
             }
                     if root.preset-open: Rectangle {
                         // The camera's own presets can make this list long (29 rows for a Nikon D750), so the
-                        // height is capped and the list scrolls; `viewport-y` follows the keyboard focus.
+                        // height is capped and the list scrolls; `content-y` follows the keyboard focus.
                         height: min(root.preset-labels.length * 24px + 2px, min(sidebar.height - 120px, 480px));
                         x: 23px; y: clamp(wb.absolute-position.y - sidebar.absolute-position.y + wb.height - 8px, 0px, sidebar.height - self.height);
-                        width: parent.width - 23px - 23px - 60px;
+                        width: parent.width - 46px;
                         background: Tokens.bg-raised;
                         border-width: 1px; border-color: Tokens.focus; border-radius: 3px;
                         preset-scroll := ScrollView {
-                            viewport-y: max(0px, min(root.preset-focus * 24px - 120px, root.preset-labels.length * 24px - self.height));
+                            content-y: -max(0px, min(root.preset-focus * 24px - 120px, root.preset-labels.length * 24px - self.height));
                             VerticalLayout {
                                 padding: 1px;
                                 for name[i] in root.preset-labels: Rectangle {
                                     height: 24px;
                                     background: i == root.preset-focus || ta.has-hover ? #444444 : transparent;
-                                    Rectangle { width: 3px; background: Tokens.focus; visible: i == root.preset-focus; }
-                                    Text { x: 10px; text: i == root.preset-current ? "x" : ""; color: Tokens.text; vertical-alignment: center; }
+                                    Rectangle { x: 0px; width: 3px; background: Tokens.focus; visible: i == root.preset-focus; }
+                                    Rectangle { x: 12px; width: 6px; height: 6px; border-radius: 3px; background: Tokens.focus; visible: i == root.preset-current; }
                                     Text { x: 30px; width: parent.width - 40px; text: name; color: Tokens.text; font-size: Tokens.fs; vertical-alignment: center; overflow: elide; }
                                     ta := TouchArea { clicked => { root.preset-selected(i); root.preset-open = false; keys.focus(); } }
                                 }

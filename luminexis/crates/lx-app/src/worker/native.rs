@@ -1743,6 +1743,10 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
 mod tone_curve_tests;
 
 #[cfg(test)]
+#[path = "pick_tests.rs"]
+mod pick_tests;
+
+#[cfg(test)]
 mod zoom_tests {
     use super::*;
 

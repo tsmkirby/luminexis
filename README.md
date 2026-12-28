@@ -217,6 +217,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.
 - **One Auto button** in the Light panel sets Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation for the cropped
   photo in one undo step. Bright scenes stay bright, dark ones stay dark, and white balance is left alone. Shift + double-click a slider to set only that one.
+- **White balance in one row:** As Shot, Auto, a preset menu and an eyedropper. Press W and click something that should be grey. As Shot is a
+  switch: press it to see the camera's white balance, press it again to return to yours. The eyedropper does not work on JPEG and reduced-size RAW photos yet.
 - **Tone Curve** panel below Light. Adjust Shadows, Darks, Lights and Highlights, or edit points on the RGB, Red, Green, Blue, R/G and B/Y curves.
   Click to add a point, double-click to remove it. With the panel open, pointing at the photo shows that tone on the graph. Hold Shift and drag up or down
   on the photo to change the tone under the pointer.
@@ -225,7 +227,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- the Develop panels still missing: a white balance eyedropper, Noise and Colour Calibration;
+- the Develop panels still missing: Noise and Colour Calibration;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;

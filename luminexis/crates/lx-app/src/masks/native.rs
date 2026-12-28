@@ -254,7 +254,7 @@ fn curve_params(mut params: Vec<u8>, adjustments: &Adjustments) -> Vec<u8> {
     params
 }
 
-struct Registration {
+pub(crate) struct Registration {
     sensor: [f32; 2],
     prepared: [f32; 2],
     crop_offset: [f32; 2],
@@ -265,7 +265,7 @@ struct Registration {
 }
 
 impl Registration {
-    fn new(source: &RawSource, history: &History) -> Result<Self, String> {
+    pub(crate) fn new(source: &RawSource, history: &History) -> Result<Self, String> {
         for module in ["rotatepixels"] {
             if history
                 .effective(&Instance::base(module))
@@ -320,7 +320,7 @@ impl Registration {
         self.orientation & 4 != 0
     }
 
-    fn point(&self, point: Pos) -> Pos {
+    pub(crate) fn point(&self, point: Pos) -> Pos {
         let mut point = self.corrected(point);
         if let Some(lens) = &self.lens {
             point = lens.uncorrected(point);

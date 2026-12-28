@@ -234,6 +234,28 @@ impl SemanticState {
 }
 
 #[test]
+fn picked_light_survives_copy_sync_offsets_and_storage() {
+    let root = SemanticState::default();
+    let mut source = root.clone();
+    source.set_preset(WbPreset::Picked(0.48,0.39));
+    let selection = TransferSelection::from_group_mask(Group::Colour.bit());
+    for before in [None,Some(&root)] {
+        let mut target = root.clone();
+        target.as_shot_xy = (0.36,0.32);
+        target.transfer_from(&source,selection,before);
+        assert_eq!(target.wb_writes(),source.wb_writes());
+        assert_eq!(target.wb_preset,source.wb_preset);
+        let bytes = target.encode_edit(Some(&root)).unwrap();
+        let mut restored = SemanticState::decode_edit(&bytes,Some(&root)).unwrap();
+        assert_eq!(restored.wb_writes(),source.wb_writes());
+        restored.set(Temp,10.);
+        assert_ne!(restored.wb_writes(),source.wb_writes());
+        restored.reset(Temp);
+        assert_eq!(restored.wb_writes(),source.wb_writes());
+    }
+}
+
+#[test]
 fn neutral_source_settings_keep_absolute_white_balance_and_exposure() {
     let mut source = SemanticState::default();
     source.baseline.exposure = 1.25;

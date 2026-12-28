@@ -131,6 +131,10 @@ fn fitted_point(frame: &PhotoFrame, x: f32, y: f32) -> (u32, u32) {
 impl Controller {
     pub(super) fn wire_photo(self: &Rc<Self>, ui: &MainWindow) {
         let c = self.clone();
+        ui.on_wb_pick(move |x,y,keep| c.pick_white(x,y,keep));
+        let c = self.clone();
+        ui.on_wb_hover(move |x,y| c.pick_hover(x,y));
+        let c = self.clone();
         ui.on_probe_hover(move |x, y| c.update_probe(x, y, true));
         let c = self.clone();
         ui.on_probe_leave(move || {
@@ -175,6 +179,46 @@ impl Controller {
         ui.on_variation_apply(move |tile| c.apply_variation(tile as usize));
         let c = self.clone();
         ui.on_variation_close(move || c.close_variation(true));
+    }
+
+    fn pick_hover(&self, x: f32, y: f32) {
+        use slint::ComponentHandle;
+        let Some(ui) = self.ui.upgrade() else { return };
+        let detail = ui.get_zoomed().then(|| self.picker_detail()).flatten();
+        let Some((frame, [left, top, width, height])) = detail.or_else(|| {
+            self.inner
+                .borrow()
+                .last_float
+                .clone()
+                .map(|frame| (frame, [0., 0., 1., 1.]))
+        }) else {
+            return;
+        };
+        let scale = ui.window().scale_factor();
+        let mut grid = Vec::with_capacity(25);
+        for j in -2..=2 {
+            for i in -2..=2 {
+                let (px, py) = fitted_point(
+                    &frame,
+                    (x - left + i as f32 / (scale * ui.get_photo_w())) / width,
+                    (y - top + j as f32 / (scale * ui.get_photo_h())) / height,
+                );
+                let [r, g, b] = frame.rgb((px.min(frame.w - 1), py.min(frame.h - 1)));
+                let [r, g, b] = crate::display::REC2020_TO_SRGB
+                    .map(|m| crate::display::srgb_encode(m[0] * r + m[1] * g + m[2] * b));
+                grid.push(slint::Color::from_rgb_u8(
+                    (r * 255.).round() as u8,
+                    (g * 255.).round() as u8,
+                    (b * 255.).round() as u8,
+                ));
+                if i == 0 && j == 0 {
+                    ui.set_pick_rgb(
+                        format!("R {:.0}% G {:.0}% B {:.0}%", r * 100., g * 100., b * 100.).into(),
+                    );
+                }
+            }
+        }
+        ui.set_pick_grid(ModelRc::new(VecModel::from(grid)));
     }
 
     /// Display-linear colour of the photo as shown.

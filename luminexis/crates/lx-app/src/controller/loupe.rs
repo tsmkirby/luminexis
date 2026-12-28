@@ -304,6 +304,14 @@ impl Controller {
         [&l.source, &l.baseline].into_iter().flatten().any(|f| full_resolution(f.region))
     }
 
+    /// The texture actually placed on stage, including a partial 1:1 window.
+    pub(super) fn picker_detail(&self) -> Option<(Arc<PhotoFrame>, [f32; 4])> {
+        let l = self.loupe.try_borrow().ok()?;
+        let token = l.zoom_draw?.0;
+        let frame = [&l.source, &l.baseline].into_iter().flatten().find(|f| f.token == token)?;
+        Some((frame.photo.clone(), frame.region.map_or([0., 0., 1., 1.], |r| r.norm)))
+    }
+
     pub(super) fn full_photo(&self) -> Option<Arc<PhotoFrame>> {
         let ui = self.ui.upgrade()?;
         if !ui.get_zoomed() || !ui.get_zoom_ready() {

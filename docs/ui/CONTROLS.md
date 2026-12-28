@@ -82,6 +82,17 @@ SumClamped fields add the module default (0) to the summed contributions and cla
 
 ## White balance
 
+In Light, As Shot switches between the camera white at zero offsets and the last setting put aside on this photo
+during the session. Auto estimates the light. The preset button opens the full camera and illuminant menu and shows the chosen name. Up and
+Down move the highlight, Return chooses it and Escape closes the list. Left and Right step presets and camera tuning.
+
+Press W or choose Tools > Pick a Neutral Color to sample a neutral area of a Bayer or X-Trans RAW. The grid shows
+display RGB. The measurement averages black-corrected camera samples from the corresponding area, undoing the
+photo geometry. Shift-click keeps the picker active. Escape or W ends it. Space-drag pans and the wheel zooms.
+Shift+W still toggles Masks. Picking takes over from inspection, touch or hand mode. Switching to another photo tool
+ends the pick. Picked stores the measured illuminant as custom xy with zero offsets. Transfer keeps that light
+on the destination, and Temp and Tint shift it from that base.
+
 Preset list (label, native): As Shot (`illuminant` 10 CAMERA), Auto (CAMERA, or CUSTOM x,y when an estimate is supplied),
 A (1), D50 (0 PIPE), D55/D65/D75 (2 D with `temperature` 5500/6504/7500), E (3), F2/F7/F11 (4 F with `illum_fluo` 1/6/10),
 LED B5 (5 with `illum_led` 4). Enum values: `common/illuminants.h:28-36,45-67`. Chromaticities: `illuminants.h:86-116, 245-312`.

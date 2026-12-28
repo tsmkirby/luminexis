@@ -12,6 +12,8 @@ use super::Controller;
 
 #[derive(Default)]
 pub(super) struct Panel {
+    sensor: std::cell::RefCell<std::sync::Weak<lx_pipe::raw_input::RawSource>>,
+    remembered: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, lx_semantic::WhiteSetting>>,
     current: Arc<AtomicU64>,
     photo: std::cell::Cell<u64>,
     pending: std::cell::Cell<bool>,
@@ -19,6 +21,78 @@ pub(super) struct Panel {
 }
 
 impl Controller {
+    pub(super) fn set_pick_sensor(&self, sensor: std::sync::Weak<lx_pipe::raw_input::RawSource>) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_picking(false);
+            ui.set_wb_reason(
+                sensor
+                    .upgrade()
+                    .map_or("No photo", |s| crate::auto_wb::unavailable(&s))
+                    .into(),
+            );
+        }
+        self.auto_wb.sensor.replace(sensor);
+    }
+
+    pub(super) fn pick_white(&self, x: f32, y: f32, keep: bool) {
+        use slint::ComponentHandle;
+        let Some(ui) = self.ui.upgrade() else { return };
+        if !ui.get_picking() || !self.is_loaded() {
+            return;
+        }
+        let Some(source) = self.auto_wb.sensor.borrow().upgrade() else {
+            return;
+        };
+        let scale = ui.window().scale_factor();
+        let size = [ui.get_photo_w() * scale, ui.get_photo_h() * scale];
+        // A pointer on a pixel boundary belongs to the pixel to its right
+        // and below, just as in the magnifier. Centre the box on that site.
+        let at = if !ui.get_zoomed() && let Some(frame) = &self.inner.borrow().last_float {
+            let center = |v: f32, n: u32| ((v * n as f32).floor() + 0.5) / n as f32;
+            [center(x, frame.w), center(y, frame.h)]
+        } else {
+            [x, y]
+        };
+        let result = crate::auto_wb::pick(&source, &self.inner.borrow().state, at, size);
+        match result {
+            Ok(preset) => {
+                self.cancel_auto_wb();
+                ui.set_pick_error("".into());
+                ui.set_picking(keep);
+                self.edit(|s| {
+                    s.reset_wb();
+                    s.set_preset(preset);
+                });
+            }
+            Err(error) => ui.set_pick_error(error.into()),
+        }
+    }
+
+    pub(super) fn toggle_as_shot(&self) {
+        self.abandon_pending_auto();
+        let inner = self.inner.borrow();
+        let Some(path) = inner.shell.active_path().map(|p| p.to_owned()) else {
+            return;
+        };
+        let restore = if inner.state.camera_white() {
+            self.auto_wb.remembered.borrow().get(&path).cloned()
+        } else {
+            self.auto_wb
+                .remembered
+                .borrow_mut()
+                .insert(path, inner.state.white_setting());
+            None
+        };
+        drop(inner);
+        self.edit(|s| {
+            if let Some(setting) = restore {
+                s.restore_white(setting);
+            } else {
+                s.reset_wb();
+            }
+        });
+    }
+
     /// The user chose Auto and its estimate has not arrived, so nothing is in the history yet.
     /// A pasted Auto is already there and only waits for its estimate.
     pub(super) fn auto_wb_pending(&self) -> bool {
@@ -42,7 +116,7 @@ impl Controller {
             return;
         }
         self.cancel_auto_wb();
-        self.edit(|s| s.set_preset(preset));
+        self.edit(|s| if preset == WbPreset::AsShot { s.reset_wb(); } else { s.set_preset(preset); });
     }
 
     pub(super) fn request_auto_wb(&self) {

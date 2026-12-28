@@ -57,6 +57,8 @@ pub enum WbPreset {
     LedB5,
     /// A camera preset from `wb_presets.json` (Daylight, Cloudy, Shade, ...).
     Camera(CameraWb),
+    /// Measured scene illuminant, independent of the receiving camera.
+    Picked(f64, f64),
 }
 
 /// Our own illuminant section, in menu order. darktable's combo starts with five fixed rows
@@ -99,6 +101,7 @@ impl WbPreset {
         match self {
             Self::AsShot => "As Shot",
             Self::Auto => "Auto",
+            Self::Picked(..) => "Picked",
             Self::CameraReference { .. } => "Camera reference",
             Self::A => "A (incandescent)",
             Self::D50 => "D50",
@@ -140,7 +143,7 @@ impl WbPreset {
     /// `(illuminant enum, daylight temperature, fluo index, led index)`: illuminants.h:28-36, 45-67.
     fn native(&self) -> (f64, Option<f64>, Option<f64>, Option<f64>) {
         match self {
-            Self::AsShot | Self::Auto => (10.0, None, None, None),
+            Self::AsShot | Self::Auto | Self::Picked(..) => (10.0, None, None, None),
             Self::A => (1.0, None, None, None),
             Self::D50 => (0.0, None, None, None),
             Self::D55 => (2.0, Some(5500.0), None, None),
@@ -160,6 +163,7 @@ impl WbPreset {
     pub fn xy(&self, as_shot: (f64, f64), auto: Option<(f64, f64)>) -> (f64, f64) {
         match self {
             Self::AsShot => as_shot,
+            Self::Picked(x, y) => (*x, *y),
             Self::Auto => auto.unwrap_or(as_shot),
             // A D65-referenced image sits on the daylight locus at 6504 K.
             Self::CameraReference { .. } => daylight_xy(6504.0),
@@ -454,6 +458,10 @@ pub(crate) fn compose_wb(
             out.push(w("y", y));
         }
         return out;
+    }
+    if let WbPreset::Picked(x, y) = *preset {
+        let (x, y) = if shifted { shift_xy((x, y), temp, tint) } else { (x, y) };
+        return vec![w("illuminant", 7.0), w("x", x), w("y", y)];
     }
     let (ill, dtemp, fluo, led) = preset.native();
     let auto_active = *preset == WbPreset::Auto && auto.is_some();

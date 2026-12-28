@@ -595,6 +595,25 @@ impl SemanticState {
             self.version += 1;
         }
     }
+    pub fn white_setting(&self) -> WhiteSetting {
+        WhiteSetting { preset: self.wb_preset.clone(), temp: self.get(Temp), tint: self.get(Tint),
+            copied: self.copied_wb_base, auto: self.auto_wb.clone(), xy: self.auto_xy }
+    }
+
+    pub fn restore_white(&mut self, setting: WhiteSetting) {
+        self.set_preset(setting.preset);
+        self.set(Temp, setting.temp);
+        self.set(Tint, setting.tint);
+        self.copied_wb_base = setting.copied;
+        self.auto_wb = setting.auto;
+        self.auto_xy = setting.xy;
+    }
+
+    pub fn camera_white(&self) -> bool {
+        self.wb_preset == WbPreset::AsShot && self.copied_wb_base.is_none()
+            && self.get(Temp) == 0.0 && self.get(Tint) == 0.0
+    }
+
     /// Temp, Tint and the preset together.
     pub fn reset_wb(&mut self) {
         self.reset(Temp);
@@ -858,4 +877,15 @@ impl SemanticState {
         add(self.character.module());
         mods
     }
+}
+
+/// Session-only side of the As Shot switch. No history, masks or profile data.
+#[derive(Clone)]
+pub struct WhiteSetting {
+    preset: WbPreset,
+    temp: f64,
+    tint: f64,
+    copied: Option<(f64,f64)>,
+    auto: AutoWb,
+    xy: Option<(f64,f64)>,
 }
