@@ -24,7 +24,7 @@ mod mask_thumbnails;
 mod sharpen;
 mod harmony;
 mod mixer;
-mod profiles;
+pub(crate) mod profiles;
 mod native;
 mod native_gpu;
 mod recycle;
@@ -367,7 +367,7 @@ pub struct FrameInfo {
 pub enum Msg {
     /// The first frame already uses the selected saved state when there is one.
     /// `swapped`: the ops `lx-pipe` installed, for the latency header line.
-    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
+    Loaded { state: Box<SemanticState>, frame_is_before: bool, fit: FitBounds, frame: Frame, init_ms: f64, load_ms: f64, swapped: String, camera: String, metadata: Box<lx_history::ImageMetadata>, format: f32, menu: Box<lx_semantic::WbMenu>, early_harmony: Option<(u64, usize, crate::instruments::HarmonyMeasurement)>, saved_history: crate::edit_storage::Opened, prefetch_full: bool, detail_extent: Option<FitBounds> },
     LoadFailed(String),
     Loupe { token: u64, result: Result<(slint::wgpu_30::wgpu::Texture, Arc<PhotoFrame>, Option<crate::worker::DetailRegion>), String> },
     MaskAi { token: u64, result: Result<Raster, String> },
@@ -1522,6 +1522,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         mixer.use_source(doc.source.clone());
                         let menu = doc.wb_menu();
                         let detail_extent = doc.initial_detail_extent(&selected);
+                        let metadata = Box::new(doc.source.metadata.clone());
+                        let format = doc.source.format_factor();
                         document = Some(doc);
                         loaded_path = Some(raw.clone());
                         main_state = selected.clone();
@@ -1531,7 +1533,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                             state: Box::new(selected), frame_is_before, fit: bounds, frame,
                             init_ms: std::mem::take(&mut startup_ms), load_ms: start.elapsed().as_secs_f64() * 1e3,
                             swapped: String::new(), camera: crate::camera::title(&raw).unwrap_or_else(|| "Unknown camera".into()),
-                            menu: Box::new(wb_menu_for(&menu)),
+                            metadata, format, menu: Box::new(wb_menu_for(&menu)),
                             early_harmony, saved_history, prefetch_full: true, detail_extent,
                         })
                     })();

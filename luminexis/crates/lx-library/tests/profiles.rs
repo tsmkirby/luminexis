@@ -132,3 +132,32 @@ fn profiles_follow_their_name_to_another_body() {
     assert_eq!(cat.camera_profiles_for_body(body("NIKON D850"), &[hash[0], hash[2], [9; 32]]), [Some(hash[1]), None, None]);
     assert_eq!(cat.camera_profiles_for_body(body("NIKON D750"), &[hash[0], hash[2]]), [Some(hash[0]), Some(hash[2])]);
 }
+
+#[test]
+fn cancelled_profile_import_keeps_completed_files_and_can_resume() {
+    let temp = test_support::scratch("cancel-profiles-");
+    let paths: Vec<_> = (0..3).map(|i| {
+        let path = temp.path().join(format!("{i}.dcp"));
+        fs::write(&path, dcp(&format!("Synthetic {i}"))).unwrap();
+        path
+    }).collect();
+    let before: Vec<_> = paths.iter().map(|path| lx_library::hash_file(path).unwrap()).collect();
+    let mut cat = Catalogue::open(temp.path().join("library")).unwrap();
+    let calls = std::cell::Cell::new(0);
+    let scan = lx_profiles::scan_paths_until(&paths, || {
+        calls.set(calls.get() + 1);
+        calls.get() > 4
+    });
+    assert_eq!(scan.entries.len(), 1);
+    let scan = cat.scan_profile_paths(&paths);
+    calls.set(0);
+    let report = cat.import_discovered_profiles_until(&scan, || {
+        calls.set(calls.get() + 1);
+        calls.get() > 1
+    }).unwrap();
+    assert_eq!(report.imported, 1);
+    assert_eq!(cat.list_imported_profiles().unwrap().len(), 1);
+    let remaining = cat.import_discovered_profiles(&scan).unwrap();
+    assert_eq!((remaining.imported, remaining.duplicates), (2, 1));
+    assert_eq!(paths.iter().map(|path| lx_library::hash_file(path).unwrap()).collect::<Vec<_>>(), before);
+}

@@ -74,6 +74,35 @@ export component StagePills inherits HorizontalLayout {
 }
 
 // Chevron that points right when closed and rotates to point down when open (prototype .chev).
+// A tick box with its label. The whole line reacts.
+export component CheckLine inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+    height: 26px;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => { if (root.enabled) { root.toggled(); } }
+    Rectangle {
+        x: 0px; y: (parent.height - self.height) / 2; width: 16px; height: 16px;
+        border-radius: 4px; border-width: 1px;
+        border-color: line-focus.has-focus || (line-hit.has-hover && root.enabled) ? Tokens.focus : Tokens.border-strong;
+        background: root.checked && root.enabled ? Tokens.focus-dim : Tokens.bg-input;
+        if root.checked: Image { width: 10px; height: 10px; source: @image-url("icons/check.svg"); colorize: root.enabled ? Tokens.text : Tokens.text-disabled; }
+    }
+    Text { x: 24px; width: parent.width - 24px; height: parent.height; text: root.label; font-size: 12px; color: root.enabled ? Tokens.text : Tokens.text-disabled; vertical-alignment: center; overflow: elide; }
+    line-focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.toggled(); return accept; }
+            reject
+        }
+    }
+    line-hit := TouchArea { enabled: root.enabled; clicked => { line-focus.focus(); root.toggled(); } }
+}
+
 export component Chevron inherits Rectangle {
     in property <bool> open;
     in property <bool> reduce-motion;

@@ -104,6 +104,7 @@ impl Controller {
         view.on_open(move |scope| {
             if let Some(ui) = c.ui.upgrade() {
                 c.export.borrow_mut().scope = scope;
+                c.close_profile_picker(true);
                 ui.set_export_mode(true);
                 c.refresh_export(&ui);
                 ui.invoke_focus_keys();
@@ -117,6 +118,7 @@ impl Controller {
                 match c.enqueue_export(&view, true) {
                     Ok(()) => ui.set_message("Added to export queue".into()),
                     Err(error) => {
+                        c.close_profile_picker(true);
                         ui.set_export_mode(true);
                         c.refresh_export(&ui);
                         view.set_message(error.to_string().into());

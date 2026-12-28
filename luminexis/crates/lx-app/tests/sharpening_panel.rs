@@ -169,12 +169,13 @@ fn edit(path: &Path, saved: &Path) {
     // Owner decision, 2026-12-21 (P6-16).
     assert_eq!(h.ctrl.state().sharpening().amount, 40.0);
     assert_eq!(h.ctrl.state().sharpening(), Values::default());
+    ui.set_profile_open(false);
     ui.set_light_open(false);
     ui.set_colour_open(false);
     ui.set_rendering_open(false);
     h.repaint().unwrap();
-    let x = ui.get_panel_handle_xs().row_data(3).unwrap() - 165.0;
-    let y = ui.get_panel_handle_ys().row_data(3).unwrap();
+    let x = ui.get_panel_handle_xs().row_data(4).unwrap() - 165.0;
+    let y = ui.get_panel_handle_ys().row_data(4).unwrap();
     movement(&h, x, y);
     pointer(&h, x, y, true);
     pointer(&h, x, y, false);

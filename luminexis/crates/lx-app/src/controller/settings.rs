@@ -39,7 +39,15 @@ fn touch_sample_persists_and_missing_settings_default_to_three() {
     }
 }
 
-pub(super) const PANELS: [&str; 5] = ["Light", "Colour", "Rendering", "Detail", "Optics"];
+pub(super) const PANELS: [&str; 7] = [
+    "Profile",
+    "Light",
+    "Colour",
+    "Rendering",
+    "Detail",
+    "Lens",
+    "Optics",
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PanelSettings {
@@ -49,7 +57,10 @@ pub(super) struct PanelSettings {
 
 impl Default for PanelSettings {
     fn default() -> Self {
-        Self { order: (0..PANELS.len()).collect(), open: [true, true, false, false, false] }
+        Self {
+            order: (0..PANELS.len()).collect(),
+            open: [true, true, false, false, false, false, false],
+        }
     }
 }
 
@@ -93,10 +104,18 @@ impl PanelSettings {
         let ranks = ui.get_panel_ranks();
         let mut order: Vec<_> = (0..PANELS.len()).collect();
         order.sort_by_key(|&id| ranks.row_data(id).unwrap_or(id as i32));
-        Self { order, open: [
-            ui.get_light_open(), ui.get_colour_open(), ui.get_rendering_open(),
-            ui.get_detail_open(), ui.get_optics_open(),
-        ] }
+        Self {
+            order,
+            open: [
+                ui.get_profile_open(),
+                ui.get_light_open(),
+                ui.get_colour_open(),
+                ui.get_rendering_open(),
+                ui.get_detail_open(),
+                ui.get_lens_open(),
+                ui.get_optics_open(),
+            ],
+        }
     }
 
     pub fn apply_order(&self, ui: &crate::MainWindow) {
@@ -107,11 +126,13 @@ impl PanelSettings {
 
     pub fn restore(&self, ui: &crate::MainWindow) {
         self.apply_order(ui);
-        ui.set_light_open(self.open[0]);
-        ui.set_colour_open(self.open[1]);
-        ui.set_rendering_open(self.open[2]);
-        ui.set_detail_open(self.open[3]);
-        ui.set_optics_open(self.open[4]);
+        ui.set_profile_open(self.open[0]);
+        ui.set_light_open(self.open[1]);
+        ui.set_colour_open(self.open[2]);
+        ui.set_rendering_open(self.open[3]);
+        ui.set_detail_open(self.open[4]);
+        ui.set_lens_open(self.open[5]);
+        ui.set_optics_open(self.open[6]);
     }
 
     pub fn move_to(&mut self, id: usize, rank: usize) {
@@ -124,11 +145,13 @@ impl PanelSettings {
 
 #[test]
 fn panel_settings_migrate_and_round_trip() {
-    let mut settings = PanelSettings::parse("Optics=closed\nRemoved=open\nColour=closed\nOptics=open\n");
-    assert_eq!(settings.order, [4, 1, 0, 2, 3]);
-    assert_eq!(settings.open, [true, false, false, false, false]);
+    let mut settings = PanelSettings::parse(
+        "Optics=closed\nRemoved=open\nColour=closed\nOptics=open\nProfile=closed\n",
+    );
+    assert_eq!(settings.order, [6, 2, 0, 1, 3, 4, 5]);
+    assert_eq!(settings.open, [false, true, false, false, false, false, false]);
     settings.move_to(3, 0);
-    assert_eq!(settings.order, [3, 4, 1, 0, 2]);
+    assert_eq!(settings.order, [3, 6, 2, 0, 1, 4, 5]);
     let parent = crate::data_dir();
     fs::create_dir_all(&parent).unwrap();
     let dir = tempfile::tempdir_in(parent).unwrap();

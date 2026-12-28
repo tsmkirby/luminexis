@@ -181,6 +181,10 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - Lightroom-style sharpening (Amount 40 by default);
   - GreyCard defringe.
 - **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules.
+- **Profiles and looks:** import the camera profiles (DCP), looks (XMP), lens profiles (LCP) of your own Lightroom installation, or
+  `.cube` LUTs. Copies go to the Library, the originals stay untouched. Point at a profile to see it on the photo, set its Amount from
+  0 to 200 %, and switch its contrast curve off if you prefer ours. Lens corrections are automatic or chosen by hand, with
+  distortion, colour fringing and vignetting switched separately.
 - **Masks:** brush, gradient, shape, colour, tone-range and AI masks (subject, sky, people, depth and more), in layers and
   nested groups, with a live thumbnail per mask. AI masks run on the GPU.
 - **RAW decoding:** native rawspeed and LibRaw decoding, both matching their originals exactly and faster than them on
@@ -216,16 +220,14 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- the Develop panels still missing: Tone Curve (its engine is done), a white balance eyedropper, Noise, Lens and
+- the Develop panels still missing: Tone Curve (its engine is done), a white balance eyedropper, Noise and
   Colour Calibration;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;
 - chromatic aberration correction;
 - a redesigned Print workspace;
-- [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md). The engine for DCP camera profiles, with their
-  contrast curve as an option, for LCP lens corrections, and for XMP looks such as Adobe Color and Vintage and `.cube` LUTs, with an
-  Amount from 0 to 200 %, is done on CPU and GPU. Still missing: the panel to choose them.
+- first runs of the [profile import](docs/design/ADOBE-PROFILE-IMPORT.md) with complete Lightroom installations on other computers.
 
 ## Repository guide
 

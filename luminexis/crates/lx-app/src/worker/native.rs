@@ -11,7 +11,7 @@ pub(super) struct Document {
     profile: profiles::Resolver,
     applier: Applier,
     pub baseline: SemanticState,
-    mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
+    mask_base: Option<(FitBounds, SemanticState, profiles::Chosen, Arc<ImageF32>)>,
     gpu_cache: raw_prefix::NativeGpuSourceCache,
     stock_cache: raw_prefix::StockCache,
     detail_cache: raw_prefix::StockCache,
@@ -431,7 +431,8 @@ impl Document {
             let mut global = state.clone();
             global.mask_layers.clear();
             let source = match &self.mask_base {
-                Some((bounds, previous, source)) if *bounds == fit
+                Some((bounds, previous, chosen, source)) if *bounds == fit
+                    && *chosen == profiles::Chosen::new(&global)
                     && crate::controller::same_edit(previous, &global)
                     && previous.sharpening_preview() == global.sharpening_preview() => source.clone(),
                 _ => {
@@ -439,7 +440,8 @@ impl Document {
                         Some(photo) => photo.linear(),
                         None => self.render(&global, Some(fit), false)?.linear(),
                     };
-                    self.mask_base = Some((fit, global, source.clone()));
+                    let chosen = profiles::Chosen::new(&global);
+                    self.mask_base = Some((fit, global, chosen, source.clone()));
                     source
                 }
             };

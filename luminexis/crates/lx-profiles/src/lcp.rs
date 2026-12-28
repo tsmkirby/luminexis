@@ -65,7 +65,7 @@ impl PerspectiveModel {
         })
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CalibrationSample {
     pub focal_length: f64,
     /// APEX exposure value, 2 * log2(f-number).

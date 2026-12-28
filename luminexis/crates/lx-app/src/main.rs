@@ -114,6 +114,9 @@ fn run_gui(raws: Vec<PathBuf>, workspace: Option<&str>) -> Result<(), String> {
         let close_after_import = close_after_import.clone();
         ui.window().on_close_requested(move || {
             if let Some(ui) = weak.upgrade() {
+                ui.global::<lx_app::ProfilePickerState>().invoke_close();
+                let profile_import = ui.global::<lx_app::ProfileImportState>();
+                if profile_import.get_working() { profile_import.invoke_cancel_work(); }
                 let import = ui.global::<ImportState>();
                 if import.get_working() {
                     close_after_import.set(true);

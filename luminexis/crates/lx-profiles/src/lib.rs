@@ -23,7 +23,7 @@ pub use dcp::{
     parse_dcp, write_synthetic_dcp, identity_matrix,
 };
 pub use look::apply_amount;
-pub use discover::{Discovered, ScanReport, classify_bytes, classify_path, scan_paths, scan_roots};
+pub use discover::{Discovered, ScanReport, classify_bytes, classify_path, scan_paths, scan_roots, scan_paths_until, scan_roots_until};
 pub use lcp::{
     CalibrationSample, LcpError, LensProfile, Optical, PerspectiveModel, lens_matches, parse_lcp,
 };

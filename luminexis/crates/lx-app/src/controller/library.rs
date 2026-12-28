@@ -1065,6 +1065,7 @@ impl Controller {
         Ok(())
     }
     pub(super) fn toggle_library(&self) {
+        self.close_profile_picker(true);
         let Some(ui) = self.ui.upgrade() else {
             return;
         };

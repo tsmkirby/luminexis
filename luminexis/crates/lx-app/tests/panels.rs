@@ -75,13 +75,14 @@ fn panels_reorder_and_restart() {
     wheel_geometry(&h.ui);
 
     if phase == "reset" {
-        assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
+        assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
+        assert!(h.ui.get_profile_open());
         assert!(!h.ui.get_light_open() && !h.ui.get_colour_open());
         assert!(h.ui.get_rendering_open());
         return;
     }
     if phase == "restart" {
-        assert_eq!(ranks(&h), [2, 0, 1, 3, 4]);
+        assert_eq!(ranks(&h), [2, 0, 1, 3, 4, 5, 6]);
         assert!(!h.ui.get_light_open());
         assert!(!h.ui.get_colour_open());
         assert!(h.ui.get_rendering_open());
@@ -103,18 +104,19 @@ fn panels_reorder_and_restart() {
         h.key_special(Key::UpArrow, false);
         h.key_special(Key::Alt, false);
         settle(&mut h);
-        assert_eq!(ranks(&h), [2, 0, 1, 4, 3]);
+        assert_eq!(ranks(&h), [2, 0, 1, 4, 3, 5, 6]);
         wheel_geometry(&h.ui);
         h.ui.invoke_reset_panel_order();
         settle(&mut h);
-        assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
+        assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
         wheel_geometry(&h.ui);
         assert!(h.ui.get_rendering_open());
         return;
     }
 
-    assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
-    assert!(h.ui.get_light_open() && h.ui.get_colour_open());
+    assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
+    assert!(h.ui.get_profile_open());
+    assert!(h.ui.get_light_open() && !h.ui.get_colour_open());
     let original = h.ui.get_canvas_image().to_rgba8().unwrap();
     let state = h.ctrl.state();
     h.ui.set_light_open(false);
@@ -138,7 +140,7 @@ fn panels_reorder_and_restart() {
     h.key_special(slint::platform::Key::Escape, false);
     h.pointer_up(x, target + 15.0);
     settle(&mut h);
-    assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
+    assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
     assert!(!h.ui.get_panel_drag_active());
     h.pointer_down(x, y);
     let mut timings = Vec::new();
@@ -152,11 +154,11 @@ fn panels_reorder_and_restart() {
         h.ctrl.pump();
         assert!(h.ctrl.settled());
         assert_eq!(last_input, h.ctrl.last_shown_input());
-        assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
+        assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
     }
     assert!(h.ui.get_panel_drag_active());
     assert_eq!(h.ui.get_panel_drop_rank(), 2);
-    assert_eq!(ranks(&h), [0, 1, 2, 3, 4]);
+    assert_eq!(ranks(&h), [0, 1, 2, 3, 4, 5, 6]);
     assert_eq!(persisted, std::fs::read(&panel_file).unwrap());
     assert_eq!(modified, std::fs::metadata(&panel_file).unwrap().modified().unwrap());
     std::thread::sleep(Duration::from_millis(180));
@@ -164,7 +166,7 @@ fn panels_reorder_and_restart() {
     screenshot(&mut h, "panels-drag.png");
     h.pointer_up(x, target + 15.0);
     settle(&mut h);
-    assert_eq!(ranks(&h), [2, 0, 1, 3, 4]);
+    assert_eq!(ranks(&h), [2, 0, 1, 3, 4, 5, 6]);
     assert_eq!(wheel, wheel_geometry(&h.ui));
 
     // The moved header keeps focus. Keyboard moves in both directions.
@@ -174,15 +176,15 @@ fn panels_reorder_and_restart() {
     h.key_special(Key::UpArrow, false);
     h.key_special(Key::Alt, false);
     settle(&mut h);
-    assert_eq!(ranks(&h), [1, 0, 2, 3, 4]);
+        assert_eq!(ranks(&h), [1, 0, 2, 3, 4, 5, 6]);
     assert_eq!(wheel, wheel_geometry(&h.ui));
-    assert!(h.ui.get_panel_announcement().contains("Light moved to 2"));
+    assert!(h.ui.get_panel_announcement().contains("Profile moved to 2"));
     h.key_special(Key::Alt, true);
     h.key_special(Key::DownArrow, true);
     h.key_special(Key::DownArrow, false);
     h.key_special(Key::Alt, false);
     settle(&mut h);
-    assert_eq!(ranks(&h), [2, 0, 1, 3, 4]);
+    assert_eq!(ranks(&h), [2, 0, 1, 3, 4, 5, 6]);
     assert_eq!(wheel, wheel_geometry(&h.ui));
     h.ui.set_rendering_open(true);
     settle(&mut h);

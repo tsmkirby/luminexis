@@ -136,6 +136,8 @@ impl PreparedLook {
     pub fn finishes(&self) -> bool {
         self.lattice.is_some() || !self.curves.is_empty() || self.gray.is_some()
     }
+    pub fn supports_amount(&self) -> bool { self.adjustable }
+
     pub fn amount(&self, percent: Option<f32>) -> f32 {
         if self.adjustable {
             percent

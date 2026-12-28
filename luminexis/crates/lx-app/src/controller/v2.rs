@@ -251,6 +251,20 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
     if !before.same_grading(after) {
         return "Color grading".into();
     }
+    if before.look.map(|l| (l.hash, l.base)) != after.look.map(|l| (l.hash, l.base))
+        || before.camera_profile != after.camera_profile
+    {
+        return "Profile".into();
+    }
+    if before.look != after.look {
+        return "Profile amount".into();
+    }
+    if before.camera_profile_curve != after.camera_profile_curve {
+        return "Profile contrast curve".into();
+    }
+    if before.lens_profile != after.lens_profile || before.lens_options != after.lens_options {
+        return "Lens profile".into();
+    }
     "Rendering values".into()
 }
 

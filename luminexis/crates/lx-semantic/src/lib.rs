@@ -336,13 +336,23 @@ pub struct LookEdit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct LensOptions {
+    #[serde(default)]
+    pub automatic: bool,
     pub manual: bool,
     pub distortion: bool,
     pub fringing: bool,
     pub vignetting: bool,
 }
 impl Default for LensOptions {
-    fn default()->Self { Self {manual:false,distortion:true,fringing:true,vignetting:true} }
+    fn default() -> Self {
+        Self {
+            automatic: false,
+            manual: false,
+            distortion: true,
+            fringing: true,
+            vignetting: true,
+        }
+    }
 }
 
 /// Canonical semantic state: one value per control, the WB preset, and a version bumped on every change.

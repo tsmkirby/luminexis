@@ -23,6 +23,7 @@ mod geometry;
 mod v2;
 mod edit_sync;
 mod auto_wb;
+mod profiles;
 
 use crate::edit::History;
 use crate::edit_storage::{EditStorage, Event as EditEvent};
@@ -123,6 +124,7 @@ pub struct Controller {
     map: RefCell<map::Workspace>,
     worker: Worker,
     loupe: RefCell<loupe::Loupe>,
+    profiles: RefCell<profiles::ProfilesPanel>,
     masks: RefCell<masks::Panel>,
     geometry_drag: Cell<Option<geometry::Drag>>,
     inner: RefCell<Inner>,
@@ -343,6 +345,7 @@ impl Controller {
             slideshow: RefCell::default(),
             worker,
             loupe: RefCell::new(loupe::Loupe::default()),
+            profiles: RefCell::default(),
             masks: RefCell::default(),
             geometry_drag: Cell::new(None),
             color: RefCell::default(),
@@ -472,6 +475,7 @@ impl Controller {
         self.wire_color(ui);
         self.wire_library(ui);
         self.wire_import(ui);
+        self.wire_profiles(ui);
         #[cfg(feature = "map-workspace")]
         self.wire_map(ui);
         #[cfg(not(feature = "map-workspace"))]
@@ -558,6 +562,7 @@ impl Controller {
     }
 
     pub fn load(&self, raw: &Path) {
+        self.close_profile_picker(true);
         if self.settings_busy() { return; }
         self.keep_pending_auto();
         self.clear_river();
@@ -846,6 +851,7 @@ impl Controller {
 
     /// Apply a mutation to the state and commit it as one history entry.
     fn edit(&self, f: impl FnOnce(&mut SemanticState)) {
+        self.restore_profile_preview();
         if !self.is_loaded() {
             return;
         }
@@ -948,6 +954,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        self.close_profile_picker(true);
         if self.batch_history(true, false) { return; }
         if !self.is_loaded() { return; }
         if self.abandon_pending_auto() {
@@ -963,6 +970,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        self.close_profile_picker(true);
         if self.batch_history(false, false) { return; }
         if !self.is_loaded() { return; }
         self.abandon_pending_auto();
@@ -1113,7 +1121,7 @@ impl Controller {
     }
 
     fn sync_render_inner(&self, full: bool, origin: Instant, defer: bool) {
-        let mut st = self.inner.borrow().state.clone().with_sharpening_preview(self.sharpening_preview.get());
+        let mut st = self.profiles.borrow().preview_state.clone().unwrap_or_else(|| self.inner.borrow().state.clone()).with_sharpening_preview(self.sharpening_preview.get());
         self.geometry_preview(&mut st);
         let (unchanged, edit_unchanged) = {
             let inner = self.inner.borrow();
@@ -1278,11 +1286,13 @@ impl Controller {
             ui.set_preset_current(st.wb_menu.position(&st.wb_preset).unwrap_or(0) as i32);
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
-            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed);
+            ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed
+                + self.profile_changed_count(&st) + self.lens_changed_count(&st));
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
             self.show_harmony();
+            self.refresh_profile_panel();
         }
     }
 
@@ -1367,9 +1377,14 @@ impl Controller {
     /// Drain worker messages. Call regularly on the UI thread. Returns true if
     /// anything was received.
     pub fn pump(&self) -> bool {
+        if self.ui.upgrade().is_some_and(|ui| ui.get_library_mode() || ui.get_export_mode() || ui.get_color_mode() || ui.get_print_mode()) {
+            self.close_profile_picker(true);
+        }
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_import();
+        self.pump_catalogue_list();
+        self.pump_profile_import();
         #[cfg(feature = "map-workspace")]
         { any |= self.pump_map(); }
         any |= self.pump_export();
@@ -1394,7 +1409,7 @@ impl Controller {
                 Msg::Loupe { token, result } => self.receive_loupe(token, result),
                 Msg::MaskAi { token, result } => self.receive_mask_ai(token, result),
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
-                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
+                Msg::Loaded { state, frame_is_before, fit, frame, init_ms, load_ms, swapped, camera, metadata, format, menu, early_harmony, saved_history, prefetch_full, detail_extent } => {
                     self.set_loupe_prefetch(prefetch_full, detail_extent);
                     let (hash, render_ms) = (frame.hash, frame.render_ms);
                     let (img, pixels) = canvas_image(frame.texture, frame.pixels);
@@ -1441,7 +1456,7 @@ impl Controller {
                         i.first_frame_times = (init_ms, load_ms, render_ms);
                     }
                     if let Some(ui) = self.ui.upgrade() {
-                        ui.set_camera_title(camera.into());
+                        ui.set_camera_title(camera.clone().into());
                         ui.set_has_image(true);
                         ui.set_photo_width(frame.px.0 as i32);
                         ui.set_photo_height(frame.px.1 as i32);
@@ -1466,6 +1481,9 @@ impl Controller {
                     }
                     self.recompute_mixer_auto();
                     self.settle_loaded_auto_wb();
+                    {
+                        self.on_photo_identity(*metadata, format);
+                    }
                     let exp = self.inner.borrow().state.baseline.exposure;
                     self.log_line(&format!(
                         "loaded path={} prefix_taps={} prefix_uploads={} baseline.exposure={exp:.4} engine_init_ms={init_ms:.0} load_and_first_render_ms={load_ms:.0} first_render_ms={render_ms:.0} swaps={swapped}",

@@ -1,0 +1,250 @@
+import { Tokens } from "tokens.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
+import { Pill, Chevron, Disclosure } from "shell.slint";
+
+export struct ProfileReportRow {
+    name: string,
+    kind: string,
+    status: string,
+    reason: string,
+    group: string,
+}
+
+export struct ProfilePickerRow {
+    section: string,
+    label: string,
+    detail: string,
+    hash-key: string,
+    favourite: bool,
+    unsupported: string,
+    header: bool,
+    folded: bool,
+    chosen: bool,
+}
+
+export global ProfileImportState {
+    in-out property <bool> opened;
+    in-out property <bool> working;
+    in-out property <string> status;
+    in-out property <string> summary;
+    in-out property <[ProfileReportRow]> rows;
+    callback open();
+    callback close();
+    callback scan-installed();
+    callback choose-files();
+    callback choose-folder();
+    callback import-ready();
+    callback cancel-work();
+}
+
+export global ProfilePickerState {
+    in-out property <bool> opened;
+    in-out property <string> search;
+    in-out property <[ProfilePickerRow]> rows;
+    in-out property <int> hover-index: -1;
+    in-out property <int> focus-index: -1;
+    callback close();
+    callback apply(int);
+    callback hover(int);
+    callback toggle-favourite(int);
+    callback import-profiles();
+    callback search-changed();
+    callback toggle-group(string);
+    callback move-focus(int);
+}
+
+export global LensChooseState {
+    in-out property <bool> opened;
+    in-out property <string> maker;
+    in-out property <string> lens;
+    in-out property <[string]> makers;
+    in-out property <[string]> lenses;
+    callback close();
+    callback pick-maker(int);
+    callback pick-lens(int);
+    callback confirm();
+}
+
+export component ProfileImportWindow inherits Rectangle {
+    background: #000000bb;
+    public function focus-panel() { panel-keys.focus(); }
+    TouchArea {}
+    panel-keys := FocusScope {
+        width: min(720px, parent.width - 32px); height: min(580px, parent.height - 28px); x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+        enabled: ProfileImportState.opened;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if (ProfileImportState.working) { ProfileImportState.cancel-work(); return accept; }
+                ProfileImportState.close(); return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            width: parent.width; height: parent.height;
+            background: Tokens.bg-panel;
+            border-width: 1px; border-color: Tokens.border-strong; border-radius: Tokens.overlay-radius;
+            VerticalLayout {
+                padding: 14px; spacing: 9px;
+                HorizontalLayout {
+                    height: 38px; spacing: 12px;
+                    Text { text: "Import profiles"; color: Tokens.text; font-weight: 680; font-size: 23px; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Pill { label: "Close"; enabled: !ProfileImportState.working; activated => { ProfileImportState.close(); } }
+                }
+                Text {
+                    text: "Find installed Adobe profiles or import files. Copies land in the library; originals stay untouched.";
+                    color: Tokens.text-dim; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    height: 32px; spacing: 8px;
+                    Pill { label: "Find installed Adobe profiles"; enabled: !ProfileImportState.working; activated => { ProfileImportState.scan-installed(); } }
+                    Pill { label: "Import files…"; enabled: !ProfileImportState.working; activated => { ProfileImportState.choose-files(); } }
+                    Pill { label: "Folder"; enabled: !ProfileImportState.working; activated => { ProfileImportState.choose-folder(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Pill { label: ProfileImportState.working ? "Cancel" : "Import"; enabled: ProfileImportState.working || ProfileImportState.rows.length > 0; activated => {
+                        if (ProfileImportState.working) { ProfileImportState.cancel-work(); } else { ProfileImportState.import-ready(); }
+                    } }
+                }
+                Text { text: ProfileImportState.summary; color: Tokens.text; }
+                Rectangle { height: 1px; background: Tokens.border-strong; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for row in ProfileImportState.rows: Rectangle {
+                            height: 42px;
+                            background: Tokens.bg-raised;
+                            HorizontalLayout {
+                                padding-left: 8px; padding-right: 8px; spacing: 10px;
+                                Text { width: 220px; text: row.name; color: Tokens.text; vertical-alignment: center; overflow: elide; }
+                                Text { width: 56px; text: row.kind; color: Tokens.text-dim; vertical-alignment: center; }
+                                Text { width: 90px; text: row.status; color: Tokens.text; vertical-alignment: center; }
+                                Text { text: row.reason == "" ? row.group : row.reason; color: Tokens.text-dim; vertical-alignment: center; overflow: elide; }
+                            }
+                        }
+                    }
+                }
+                Text { text: ProfileImportState.status; color: Tokens.text-dim; }
+            }
+        }
+    }
+}
+
+export component ProfilePickerOverlay inherits Rectangle {
+    background: Tokens.bg-panel;
+    visible: ProfilePickerState.opened;
+    public function focus-panel() { search-input.focus(); }
+    keys := FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape { ProfilePickerState.close(); return accept; }
+            if event.modifiers.control && event.text == "f" { search-input.focus(); return accept; }
+            if event.text == Key.DownArrow { ProfilePickerState.move-focus(1); return accept; }
+            if event.text == Key.UpArrow { ProfilePickerState.move-focus(-1); return accept; }
+            if event.text == Key.Return && ProfilePickerState.focus-index >= 0 { ProfilePickerState.apply(ProfilePickerState.focus-index); return accept; }
+            return reject;
+        }
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            background: Tokens.bg-panel; border-radius: 10px; border-width: 1px; border-color: Tokens.border-strong;
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px; height: 32px;
+                    Text { text: "Profile"; color: Tokens.text; font-weight: 600; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Pill { label: "Import…"; activated => { ProfilePickerState.import-profiles(); } }
+                    Pill { label: "Back"; activated => { ProfilePickerState.close(); } }
+                }
+                Rectangle {
+                    height: 30px; background: Tokens.bg-input; border-radius: 6px; border-width: 1px; border-color: Tokens.border-strong;
+                    search-input := TextInput {
+                        x: 8px; width: parent.width - 16px; text <=> ProfilePickerState.search;
+                        color: Tokens.text; single-line: true; vertical-alignment: center;
+                        accessible-label: "Search profiles";
+                        edited => { ProfilePickerState.search-changed(); }
+                    }
+                    if ProfilePickerState.search == "": Text { x: 8px; text: "Search"; color: Tokens.text-dim; vertical-alignment: center; }
+                }
+                ListView {
+                    vertical-stretch: 1;
+                    for row[i] in ProfilePickerState.rows: Rectangle {
+                        height: Tokens.row-h;
+                        background: row.header ? Tokens.bg-raised : i == ProfilePickerState.hover-index || i == ProfilePickerState.focus-index ? Tokens.bg-input : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 8px;
+                            Rectangle {
+                                width: 16px;
+                                if row.header: Chevron { x: 3px; y: (parent.height - self.height) / 2; open: !row.folded; }
+                                if row.chosen: Image { x: 3px; width: 10px; height: 10px; source: @image-url("icons/check.svg"); colorize: Tokens.text; }
+                            }
+                            Text { horizontal-stretch: 1; text: row.label; color: Tokens.text; vertical-alignment: center; overflow: elide; }
+                            if row.unsupported != "": Text { text: "partly"; font-size: 11px; color: Tokens.text-disabled; vertical-alignment: center; }
+                            if !row.header: Text { width: 24px; text: row.favourite ? "★" : "☆"; color: Tokens.text-dim; horizontal-alignment: center; vertical-alignment: center;
+                                star-hit := TouchArea { clicked => { ProfilePickerState.toggle-favourite(i); } } }
+                        }
+                        row-hit := TouchArea {
+                            width: row.header ? parent.width : parent.width - 32px;
+                            clicked => { if row.header { ProfilePickerState.toggle-group(row.section); } else { ProfilePickerState.apply(i); } }
+                            changed has-hover => { if self.has-hover { ProfilePickerState.hover(row.header ? -1 : i); } else if (ProfilePickerState.hover-index == i) { ProfilePickerState.hover(-1); } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LensChooseWindow inherits Rectangle {
+    background: #000000aa;
+    visible: LensChooseState.opened;
+    public function focus-panel() { keys.focus(); }
+    keys := FocusScope {
+        width: parent.width; height: parent.height;
+        key-pressed(event) => {
+            if event.text == Key.Escape { LensChooseState.close(); return accept; }
+            if event.text == Key.Return { LensChooseState.confirm(); return accept; }
+            return reject;
+        }
+        Rectangle {
+            x: parent.width / 2 - 200px; y: 80px; width: 400px; height: 360px;
+            background: Tokens.bg-panel; border-radius: 10px; border-width: 1px; border-color: Tokens.border-strong;
+            VerticalLayout {
+                padding: 12px; spacing: 8px;
+                Text { text: "Choose lens"; color: Tokens.text; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 8px; vertical-stretch: 1;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Text { text: "Maker"; color: Tokens.text-dim; }
+                        ListView {
+                            for name[i] in LensChooseState.makers: Rectangle {
+                                height: 26px;
+                                background: LensChooseState.maker == name ? Tokens.focus-dim : maker-hit.has-hover ? Tokens.bg-raised : transparent;
+                                Text { x: 8px; text: name; color: Tokens.text; vertical-alignment: center; }
+                                maker-hit := TouchArea { clicked => { LensChooseState.pick-maker(i); } }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Text { text: "Lens"; color: Tokens.text-dim; }
+                        ListView {
+                            for name[i] in LensChooseState.lenses: Rectangle {
+                                height: 26px;
+                                background: LensChooseState.lens == name ? Tokens.focus-dim : lens-hit.has-hover ? Tokens.bg-raised : transparent;
+                                Text { x: 8px; text: name; color: Tokens.text; vertical-alignment: center; }
+                                lens-hit := TouchArea { clicked => { LensChooseState.pick-lens(i); } }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    Pill { label: "Cancel"; activated => { LensChooseState.close(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Pill { label: "Use lens"; activated => { LensChooseState.confirm(); } }
+                }
+            }
+        }
+    }
+}

@@ -42,6 +42,10 @@ impl ScanReport {
 }
 
 pub fn scan_roots(roots: &[PathBuf]) -> ScanReport {
+    scan_roots_until(roots, || false)
+}
+
+pub fn scan_roots_until(roots: &[PathBuf], cancelled: impl Fn() -> bool) -> ScanReport {
     let mut paths = Vec::new();
     for root in roots {
         if !root.exists() {
@@ -59,12 +63,17 @@ pub fn scan_roots(roots: &[PathBuf]) -> ScanReport {
             paths.push(root.clone());
         }
     }
-    scan_paths(&paths)
+    scan_paths_until(&paths, cancelled)
 }
 
 pub fn scan_paths(paths: &[PathBuf]) -> ScanReport {
+    scan_paths_until(paths, || false)
+}
+
+pub fn scan_paths_until(paths: &[PathBuf], cancelled: impl Fn() -> bool) -> ScanReport {
     let mut files = Vec::new();
     for path in paths {
+        if cancelled() { break; }
         if path.is_file() {
             files.push(path.clone());
             continue;
@@ -73,6 +82,7 @@ pub fn scan_paths(paths: &[PathBuf]) -> ScanReport {
             continue;
         }
         for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+            if cancelled() { break; }
             if entry.file_type().is_file() {
                 files.push(entry.path().to_path_buf());
             }
@@ -83,6 +93,7 @@ pub fn scan_paths(paths: &[PathBuf]) -> ScanReport {
     let mut report = ScanReport::default();
     let mut seen_hash = HashSet::new();
     for path in files {
+        if cancelled() { break; }
         if !is_profile_candidate(&path) {
             continue;
         }

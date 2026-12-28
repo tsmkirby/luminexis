@@ -274,6 +274,7 @@ struct MappedKey {
     modules: Vec<&'static str>,
     presence: [f64; lx_semantic::presence::IDS.len()],
     geometry: lx_semantic::geometry::Edit,
+    profiles: super::profiles::Chosen,
 }
 
 impl MappedKey {
@@ -285,6 +286,7 @@ impl MappedKey {
             modules: state.required_modules(),
             presence: lx_semantic::presence::IDS.map(|id| state.get(id)),
             geometry: state.geometry(),
+            profiles: super::profiles::Chosen::new(state),
         }
     }
 }
@@ -1424,6 +1426,31 @@ mod tests {
         assert!(initial != MappedKey::new(&state, (1600, 1600)));
         state.set_geometry(lx_semantic::geometry::Edit::default());
         assert!(initial == MappedKey::new(&state, (1600, 1600)));
+        let mut last = initial;
+        let mut changes = |state: &SemanticState| {
+            let key = MappedKey::new(state, (1600, 1600));
+            assert!(key != last);
+            last = key;
+        };
+        state.set_camera_profile(Some([1; 32]));
+        changes(&state);
+        state.set_camera_profile_curve(false);
+        changes(&state);
+        let mut look = lx_semantic::LookEdit { hash: [2; 32], cube: false, amount: None, base: None };
+        state.set_look(Some(look));
+        changes(&state);
+        look.amount = Some(50.0);
+        state.set_look(Some(look));
+        changes(&state);
+        state.set_lens_profile(Some([3; 32]));
+        changes(&state);
+        let mut options = state.lens_options;
+        options.vignetting = false;
+        state.set_lens_options(options);
+        changes(&state);
+        options.automatic = true;
+        state.set_lens_options(options);
+        changes(&state);
     }
 
     #[test]

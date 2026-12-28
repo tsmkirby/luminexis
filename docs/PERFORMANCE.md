@@ -76,6 +76,8 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 - **Give each stage a hash** of everything that affects its result: parameters, blend, profile, size, region, and earlier
   stages. An edit then restarts at the first stage that changed. When you add a control, add it to the hash and write a test
   that changes it. A missing entry shows an old picture. [P8-21]
+  There are several stores: `MappedKey` and `mask_base` in the app as well as the pipeline's own. Changing a profile went unseen in Fit
+  because one of them was forgotten. Test through the panel, and compare pixels, not only the saved edit. [P8-10e]
 - **Store a checkpoint only where a later edit restarts,** and not where storing costs as much as computing again. The Lab
   plane before the Mixer was dropped for exposure drags. [P8-57 Opus]
 - **Cache what depends only on the photo or the profile:** gamut tables, highlight chrominance, colour tables.

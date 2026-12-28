@@ -52,6 +52,10 @@ impl Catalogue {
     }
 
     pub fn import_discovered_profiles(&mut self, report: &ScanReport) -> Result<ProfileImportReport> {
+        self.import_discovered_profiles_until(report, || false)
+    }
+
+    pub fn import_discovered_profiles_until(&mut self, report: &ScanReport, cancelled: impl Fn() -> bool) -> Result<ProfileImportReport> {
         self.require_writable()?;
         let store = self.profile_store()?;
         let now = SystemTime::now()
@@ -61,6 +65,7 @@ impl Catalogue {
         let tx = self.db.transaction()?;
         let mut out = ProfileImportReport::default();
         for entry in &report.entries {
+            if cancelled() { break; }
             match entry.status {
                 ProfileStatus::Ready => out.ready += 1,
                 ProfileStatus::Missing => out.missing += 1,
