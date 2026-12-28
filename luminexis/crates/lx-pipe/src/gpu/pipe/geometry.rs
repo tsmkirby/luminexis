@@ -5,6 +5,38 @@ use super::{
 };
 
 impl GpuPipe {
+    pub(super) fn ashift_pipeline(&mut self) -> &StagePipe {
+        self.ashift.get_or_insert_with(|| build_stage_cached(
+            &self.core.device, "ashift", include_str!("../ashift.wgsl"), "cs",
+            &[(0, true), (1, false), (2, true)], true, self.core.pipeline_cache.clone(),
+        ))
+    }
+
+    pub(super) fn ashift_buffer(&mut self, src: &wgpu::Buffer, warp: lx_op_ashift::Warp,
+        input: lx_op_ashift::Roi, out: lx_op_ashift::Roi) -> Result<wgpu::Buffer, GpuError> {
+        let size = out.samples() as u64 * 16;
+        let limit = u64::from(self.core.device.limits().max_storage_buffer_binding_size);
+        if size == 0 || size > limit || src.size() > limit || input.samples() as u64 * 16 > src.size() {
+            return Err(GpuError::Message("ashift ROI exceeds binding limits".into()));
+        }
+        let (m, [cx, cy]) = warp.sampling_transform(out.scale);
+        let mut words = [0u32; 21];
+        words[..8].copy_from_slice(&[input.width, input.height, out.width, out.height,
+            input.x, input.y, out.x, out.y].map(|n| n as u32));
+        words[8..12].copy_from_slice(&[input.scale, out.scale, cx, cy].map(f32::to_bits));
+        for (word, v) in words[12..].iter_mut().zip(m.into_iter().flatten()) { *word = v.to_bits(); }
+        let pipe = self.ashift_pipeline().clone();
+        let params = param_buffer(&self.core.device, "ashift params", 84);
+        self.core.queue.write_buffer(&params, 0, bytemuck::cast_slice(&words));
+        let dst = self.pooled("ashift", size);
+        let group = bind_n(&self.core.device, &pipe.layout, &[src, &dst, &params]);
+        self.last_twin_time = self.submit_prefix(|this, encoder| {
+            this.record(encoder, &pipe.pipeline, &group, (out.width as u32).div_ceil(16),
+                (out.height as u32).div_ceil(16), Some(0), Some(1))
+        });
+        Ok(dst)
+    }
+
     pub(super) fn geometry_pipeline(&mut self) -> &StagePipe {
         self.geometry.get_or_insert_with(|| build_stage_cached(
             &self.core.device, "geometry", include_str!("../geometry.wgsl"), "cs",

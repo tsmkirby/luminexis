@@ -155,7 +155,8 @@ pub(super) fn camera_rgb_roi(
     if let Some(ai) = &history.ai_camera {
         return ai_camera(ai, roi_out, interpolation);
     }
-    let requested = demosaic::modify_roi_in(&roi_out);
+    let requested = fit_sensor_roi(roi_out, [input.width,input.height],
+        roi_out.scale < 1. && input.filters != 9 && history.effective(&Instance::base("ashift")).is_ok_and(|m| m.enabled));
     let mut roi_in = requested;
     // The CPU Markesteijn tile step differs from the GPU band grid. Preserve
     // the full-frame tile phase and scalar tail on both axes. The CFA is phased
@@ -482,7 +483,18 @@ fn blend_lanes<const C: usize>(plain: &[f32], model: &[f32], dst: &mut [f32], s:
     groups.len()*8
 }
 
-fn resize_camera_rgb(
+/// A full scaled footprint needs the last demosaic tile even when the
+/// scaled width rounds down. Keep that boundary stable across angle drags.
+pub(crate) fn fit_sensor_roi(out:demosaic::Roi, full:[u32;2], warped:bool) -> demosaic::Roi {
+    if warped && out.scale < 1. && out.x == 0 && out.y == 0
+        && [out.width,out.height] == full.map(|n|(n as f32*out.scale) as i64) {
+        demosaic::Roi::new(0,0,full[0].into(),full[1].into())
+    } else {
+        demosaic::modify_roi_in(&out)
+    }
+}
+
+pub(super) fn resize_camera_rgb(
     mut pixels: Arc<Vec<f32>>,
     roi_in: demosaic::Roi,
     roi_out: demosaic::Roi,

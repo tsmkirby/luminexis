@@ -37,6 +37,9 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         hash = mix_bytes(hash, &state.params);
         hash = mix_bytes(hash, &state.blend);
     }
+    if history.geometry_drag && instance.operation == "ashift" && state.enabled {
+        hash = mix_bytes(hash, b"geometry preview");
+    }
     if instance.operation == "demosaic" && let Some(ai) = &history.ai_camera {
         hash = mix_bytes(hash, &ai.pair.key);
         for amount in ai.amounts { hash = mix_bytes(hash, &amount.to_le_bytes()); }
@@ -104,6 +107,7 @@ pub fn through_camera(name: &str) -> bool {
             | "denoiseprofile"
             | "rotatepixels"
             | "lens"
+            | "ashift"
             | "flip"
     )
 }
@@ -132,7 +136,7 @@ mod tests {
         // key serves another edit's picture: Dehaze +100 was shown again at -100.
         for name in [
             "rawprepare", "temperature", "highlights", "demosaic", "denoiseprofile",
-            "rotatepixels", "lens", "flip", "exposure", "toneequal", "hazeremoval", "crop",
+            "rotatepixels", "lens", "ashift", "flip", "exposure", "toneequal", "hazeremoval", "crop",
         ] {
             assert!(through_crop(name), "{name} is missing from the colour-in cache key");
         }

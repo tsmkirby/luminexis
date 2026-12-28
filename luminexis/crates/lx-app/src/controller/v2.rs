@@ -554,7 +554,8 @@ impl Controller {
         self.close_compare();
         self.close_variation(false);
         let mut i = self.inner.borrow_mut();
-        let state = i.state.clone();
+        let mut state = i.state.clone();
+        self.geometry_preview(&mut state);
         let rev = i.gate.next();
         i.deferred_fit = None;
         i.inputs.insert(rev, (Instant::now(), state.clone()));

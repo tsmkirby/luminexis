@@ -286,13 +286,19 @@ int main(int argc, char **argv)
   dt_conf_init(&conf, argv[2], FALSE, NULL);
   dt_conf_set_string("plugins/lighttable/export/pixel_interpolator_warp", argv[5]);
 
-  const dt_iop_roi_t full_in = { .width = 81, .height = 63, .scale = 1.0f };
+  dt_iop_roi_t full_in = { .width = 81, .height = 63, .scale = 1.0f };
   struct {
     uint32_t params[223];
     dt_iop_roi_t requested;
   } call;
   FILE *input = fopen(argv[3], "rb");
   if(!input || fread(&call, sizeof(call), 1, input) != 1) return 3;
+  // Optional portrait fixture, preserving the original request ABI.
+  if(fgetc(input) == 1)
+  {
+    full_in.width = 63;
+    full_in.height = 81;
+  }
   fclose(input);
 
   dt_develop_t dev = {0};

@@ -29,6 +29,13 @@ pub struct StockCache {
     source_id: u64,
     raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
+    // Alternate camera key checked only after backward ROI planning.
+    pub(super) prewarp: Option<u64>,
+    // On a pan discard all destination checkpoints. Only the verified
+    // source plane can be carried across the change in window coordinates.
+    carried: Option<Arc<CameraRgb>>,
+    pub(super) warp_spare: Vec<f32>,
+    pub(super) warped: Option<(u64, CameraRgb)>,
     // Bound to the camera entry. Only a preview can resume from this stage.
     pub(super) denoised: Option<([u8; 2], CameraRgb)>,
     // A repeated setting replaces camera RGB. A changing strength keeps RGB
@@ -77,7 +84,16 @@ impl StockCache {
     /// unscaled frames omit the origin, so changing windows resets all stages.
     pub fn prepare_detail(&mut self, fit: &Self, rect: Option<[u32; 4]>) {
         if self.window != rect || (fit.source_id != 0 && self.source_id != fit.source_id) {
-            *self = Self { source_id: fit.source_id, window: rect, ..Default::default() };
+            let mut next = Self { source_id: fit.source_id, window: rect, ..Default::default() };
+            if self.prewarp.is_some() && self.window.is_some() && rect.is_some()
+                && (fit.source_id == 0 || self.source_id == fit.source_id) {
+                next.source_id=self.source_id;
+                next.prewarp=self.prewarp;
+                next.warp_spare=self.warped.take().and_then(|(_,f)|Arc::into_inner(f.pixels)).unwrap_or_default();
+                next.recycled=self.stock.take().and_then(|(_,f)|Arc::into_inner(f)).map(|f|f.data).unwrap_or_default();
+                next.carried=self.camera.take().map(|(_,frame)|frame).or_else(||self.carried.take());
+            }
+            *self=next;
         }
         self.retain_detail = true;
         if rect.is_some() { self.set_haze_window(None); }
@@ -146,6 +162,7 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+        self.warp_spare=Vec::new();
         self.noise_work = Default::default();
         self.clarity_spare.clear();
         self.texture = Default::default();
@@ -243,6 +260,17 @@ impl StockCache {
         }
     }
 
+    pub(super) fn prior_input(&self) -> Option<lx_op_finalscale::Roi> {
+        self.prewarp?;
+        let r=self.camera.as_ref().map(|(_,f)|f).or(self.carried.as_ref())?.roi;
+        Some(lx_op_finalscale::Roi::new(r.x as i32,r.y as i32,r.width as i32,r.height as i32,r.scale))
+    }
+
+    pub(super) fn before_warp(&self, key:u64, roi:Roi) -> Option<Arc<CameraRgb>> {
+        let frame = self.camera.as_ref().map(|(_,f)|f).or(self.carried.as_ref())?;
+        (self.prewarp == Some(key) && frame.roi == roi).then(|| frame.clone())
+    }
+
     pub fn cached_camera(
         &self,
         history: &History,
@@ -308,6 +336,9 @@ impl StockCache {
         self.denoised = None;
         self.noise_work = Default::default();
         self.noise_stats = None;
+        self.carried = None;
+        self.prewarp = None;
+        self.warped = None;
         self.camera = Some((camera_key(history, fit)?, Arc::new(frame)));
         self.demosaic_renders += 1;
         self.colorin = None;

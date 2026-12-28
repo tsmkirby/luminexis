@@ -52,7 +52,7 @@ pub(crate) fn can_register(source: &RawSource, history: &History) -> bool {
         return false;
     }
     // The same graph has no lens warp either.
-    Registration::new(source, history).is_ok_and(|registration| registration.lens.is_none())
+    Registration::new(source, history).is_ok_and(|registration| registration.lens.is_none() && registration.warp.is_none())
 }
 
 pub(crate) fn append(
@@ -60,7 +60,11 @@ pub(crate) fn append(
     history: &mut History,
     layers: &[Layer],
 ) -> Result<(), String> {
-    let registration = Registration::new(source, history)?;
+    let mut registration = Registration::new(source, history)?;
+    // Catalogue vectors are already on the original oriented photo.
+    registration.warp = None;
+    registration.user_crop = None;
+    registration.orientation = source.metadata.orientation.max(0);
     let mut forms = Forms {
         next: history.active_forms().iter().map(|form| form.id).max().unwrap_or(0),
         ..Default::default()
@@ -257,6 +261,7 @@ fn curve_params(mut params: Vec<u8>, adjustments: &Adjustments) -> Vec<u8> {
 pub(crate) struct Registration {
     sensor: [f32; 2],
     prepared: [f32; 2],
+    warp: Option<lx_pipe::raw_prefix::Warp>,
     crop_offset: [f32; 2],
     orientation: i32,
     /// User crop edges on the oriented frame: left, top, right, bottom.
@@ -300,6 +305,7 @@ impl Registration {
             None
         };
         Ok(Self {
+            warp: lx_pipe::raw_prefix::committed_warp(source,history)?,
             sensor: [raw.width as f32, raw.height as f32],
             prepared: [
                 (raw.width - left - right) as f32,
@@ -318,6 +324,21 @@ impl Registration {
 
     fn swapped(&self) -> bool {
         self.orientation & 4 != 0
+    }
+
+    pub(crate) fn original(&self, point: Pos, camera: i32) -> Pos {
+        let [x,y]=self.corrected(point);
+        let mut p=[x/self.prepared[0],y/self.prepared[1]];
+        let o=camera.max(0);
+        if o&2!=0 { p[0]=1.-p[0]; }
+        if o&1!=0 { p[1]=1.-p[1]; }
+        if o&4!=0 { p.swap(0,1); }
+        p
+    }
+
+    pub(crate) fn visible(&self, point: Pos) -> bool {
+        let p=self.corrected(point);
+        (0..2).all(|i| p[i]>=0. && p[i]<self.prepared[i])
     }
 
     pub(crate) fn point(&self, point: Pos) -> Pos {
@@ -342,6 +363,12 @@ impl Registration {
         }
         if self.orientation & 1 != 0 {
             point[1] = 1.0 - point[1];
+        }
+        if let Some(warp) = self.warp {
+            let out = warp.output();
+            let mut p = [[point[0]*out.width as f32,point[1]*out.height as f32]];
+            warp.distort_backtransform(&mut p);
+            return p[0];
         }
         std::array::from_fn(|i| point[i] * self.prepared[i])
     }

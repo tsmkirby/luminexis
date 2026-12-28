@@ -1,5 +1,6 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
+pub(crate) use bayer::fit_sensor_roi;
 pub(crate) use bayer::{ai_camera, ai_planes};
 mod cache;
 mod hash;
@@ -7,7 +8,7 @@ pub(crate) mod camera_look;
 mod color;
 mod edit_params;
 mod geometry;
-pub use geometry::compose_orientation;
+pub use geometry::{compose_orientation, committed_warp, MaskWarp, Warp};
 mod gpu;
 mod lens;
 pub use lens::LensGeometry;
@@ -865,6 +866,7 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}
+            "ashift" | "crop" | "flip" if history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) => {}
             "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
             "demosaic" => {
                 let Some(d) = rcd::Params::from_bytes(&state.params) else { return false };
@@ -900,6 +902,7 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}
+            "ashift" | "crop" | "flip" if history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) => {}
             "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
             "demosaic" => {
                 let Some(d) = rcd::Params::from_bytes(&state.params) else { return false };

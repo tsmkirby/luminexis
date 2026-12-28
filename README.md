@@ -221,6 +221,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Color removes coloured speckles. Judge it at 100% zoom.
 - **Colour Calibration** panel: shift the hue and saturation of the red, green and blue primaries without changing greys. A folded
   channel mixer sets how much of each input goes into red, green and blue, and can bring a mix back to neutral greys.
+- **Straighten and perspective** in the Crop tool: turn the photo with Angle, or draw a line along something that should be level or
+  upright. Vertical, Horizontal and Shear correct perspective, and Keep inside photo leaves no empty corners. Masks stay on their subject
+  when you crop, turn or straighten afterwards.
 - **AI denoise** in the same panel, for Bayer and X-Trans RAWs: pick AI, then Fast, Balanced or Best. The first use of each needs a small download,
   after a licence question. Your photos stay on your computer. It runs in the background, so you can keep editing, and the result is kept for the
   next time you open the photo (up to 10 GB, changeable in Settings). Luminance starts stronger at high ISO.
@@ -234,7 +237,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- straighten and Upright-style perspective;
+- perspective guides drawn on the photo, and automatic levelling and perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;
 - chromatic aberration correction;

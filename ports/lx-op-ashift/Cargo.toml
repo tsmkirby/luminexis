@@ -5,3 +5,8 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 description = "CPU port of darktable 5.6.2 iop/ashift.c"
+
+[dependencies]
+lx-op-finalscale = { path = "../lx-op-finalscale" }
+lx-par = { path = "../lx-par" }
+lx-vmath = { path = "../lx-vmath" }

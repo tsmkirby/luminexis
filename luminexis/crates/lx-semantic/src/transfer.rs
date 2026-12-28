@@ -239,10 +239,41 @@ impl SemanticState {
                     }
                 }
                 SettingKind::CropGeometry => {
-                    if before.is_none_or(|old| old.geometry != source.geometry) {
-                        self.set_geometry(source.geometry);
+                    let base = |s: &SemanticState| crate::geometry::Edit {
+                        angle: self.geometry.angle, vertical: self.geometry.vertical,
+                        horizontal: self.geometry.horizontal, shear: self.geometry.shear,
+                        keep_inside: self.geometry.keep_inside, ..s.geometry
+                    };
+                    if before.is_none_or(|old| base(old) != base(source)) {
+                        self.set_geometry(base(source));
                     }
                 }
+                SettingKind::Angle => {
+                    if before.is_none_or(|old| old.geometry.angle != source.geometry.angle) {
+                        self.geometry.angle = source.geometry.angle;
+                    }
+                }
+                SettingKind::Vertical => {
+                    if before.is_none_or(|old| old.geometry.vertical != source.geometry.vertical) {
+                        self.geometry.vertical = source.geometry.vertical;
+                    }
+                }
+                SettingKind::Horizontal => {
+                    if before.is_none_or(|old| old.geometry.horizontal != source.geometry.horizontal) {
+                        self.geometry.horizontal = source.geometry.horizontal;
+                    }
+                }
+                SettingKind::Shear => {
+                    if before.is_none_or(|old| old.geometry.shear != source.geometry.shear) {
+                        self.geometry.shear = source.geometry.shear;
+                    }
+                }
+                SettingKind::KeepInside => {
+                    if before.is_none_or(|old| old.geometry.keep_inside != source.geometry.keep_inside) {
+                        self.geometry.keep_inside = source.geometry.keep_inside;
+                    }
+                }
+
             }
         }
         if *self != previous && self.version == previous.version {
@@ -584,6 +615,11 @@ fn transfer_fixture_source() -> SemanticState {
     let mut geo = geometry::Edit::default();
     geo.set_crop([0.11, 0.12, 0.88, 0.87]);
     geo.turn(true);
+    geo.angle = 3.2;
+    geo.vertical = -41.;
+    geo.horizontal = 17.;
+    geo.shear = 8.;
+    geo.keep_inside = false;
     s.set_geometry(geo);
     s
 }
@@ -656,7 +692,14 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
         SettingKind::Look => format!("{:?}",s.look),
         SettingKind::LensProfile => format!("{:?}", s.lens_profile),
         SettingKind::CameraProfile => format!("{:?}", s.camera_profile),
-        SettingKind::CropGeometry => format!("{:?}", s.geometry),
+        SettingKind::CropGeometry => format!("{:?}", (s.geometry.crop, s.geometry.aspect,
+            s.geometry.locked, s.geometry.quarter_turns, s.geometry.mirror)),
+        SettingKind::Angle => s.geometry.angle.to_string(),
+        SettingKind::Vertical => s.geometry.vertical.to_string(),
+        SettingKind::Horizontal => s.geometry.horizontal.to_string(),
+        SettingKind::Shear => s.geometry.shear.to_string(),
+        SettingKind::KeepInside => s.geometry.keep_inside.to_string(),
+
     }
 }
 

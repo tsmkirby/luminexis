@@ -41,6 +41,11 @@ pub struct Edit {
     pub locked: bool,
     pub quarter_turns: u8,
     pub mirror: bool,
+    pub angle: f32,
+    pub vertical: f32,
+    pub horizontal: f32,
+    pub shear: f32,
+    pub keep_inside: bool,
 }
 
 impl Default for Edit {
@@ -51,6 +56,11 @@ impl Default for Edit {
             locked: false,
             quarter_turns: 0,
             mirror: false,
+            angle: 0.,
+            vertical: 0.,
+            horizontal: 0.,
+            shear: 0.,
+            keep_inside: true,
         }
     }
 }
@@ -62,8 +72,12 @@ impl Edit {
         *self == Self::default()
     }
 
+    pub fn warped(self) -> bool {
+        [self.angle, self.vertical, self.horizontal, self.shear].into_iter().any(|v| v != 0.)
+    }
+
     pub fn changes_pixels(self) -> bool {
-        self.crop != Self::FULL || self.quarter_turns != 0 || self.mirror
+        self.crop != Self::FULL || self.quarter_turns != 0 || self.mirror || self.warped()
     }
 
     pub fn set_crop(&mut self, [left, top, right, bottom]: [f32; 4]) {
@@ -82,6 +96,10 @@ impl Edit {
 
     pub(crate) fn normalized(mut self) -> Self {
         self.quarter_turns %= 4;
+        for (field, limit) in [(&mut self.angle,45.), (&mut self.vertical,100.),
+            (&mut self.horizontal,100.), (&mut self.shear,100.)] {
+            *field = if field.is_finite() { field.clamp(-limit, limit) } else { 0. };
+        }
         let crop = std::mem::replace(&mut self.crop, Self::FULL);
         self.set_crop(crop);
         self
@@ -146,6 +164,11 @@ mod tests {
         edit.set_crop([0.125, 0.25, 0.875, 0.75]);
         edit.aspect = Aspect::FourFive;
         edit.locked = true;
+        edit.angle = -4.3;
+        edit.vertical = 83.;
+        edit.horizontal = -36.;
+        edit.shear = 12.;
+        edit.keep_inside = false;
         edit.turn(true);
         edit.flip(true);
         state.set_geometry(edit);

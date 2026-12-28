@@ -67,6 +67,7 @@ pub(super) struct NativeInput {
     ai_denoised: Option<wgpu::Buffer>,
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
     rotate_plan: Option<(Roi, Roi)>,
+    ashift: Option<(lx_op_ashift::Warp, Roi, Roi)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
     demosaic_key: Option<u64>,
     grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
@@ -380,6 +381,7 @@ impl GpuPipe {
             ai_denoised: None,
             rotatepixels: None,
             rotate_plan: None,
+            ashift: None,
             exposure_history: None,
             demosaic_key: None,
             grouped_camera_key: None,
@@ -396,6 +398,15 @@ impl GpuPipe {
         if native.bayer_export_fit != Some(roi) {
             native.bayer_export_fit = Some(roi);
             self.plan.touch(Stage::Demosaic);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_native_ashift(&mut self, plan: Option<(lx_op_ashift::Warp, Roi, Roi)>) -> Result<(), GpuError> {
+        let native = self.native.as_mut().ok_or_else(|| GpuError::Message("missing native input".into()))?;
+        if native.ashift.is_some() || plan.is_some() {
+            native.ashift = plan;
+            self.plan.touch(Stage::Flip);
         }
         Ok(())
     }
@@ -521,6 +532,10 @@ impl GpuPipe {
 
     pub(crate) fn set_native_demosaic_key(&mut self, key: u64) {
         if let Some(native) = self.native.as_mut() { native.demosaic_key = Some(key); }
+    }
+
+    pub(crate) fn prior_camera_roi(&self) -> Option<Roi> {
+        self.grouped_camera.as_ref()?.roi
     }
 
     pub fn native_camera_key(&self) -> u64 {
@@ -1617,7 +1632,26 @@ impl GpuPipe {
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(u32, u32, f32), GpuError> {
         crate::cancel::check_gpu()?;
-        let (rgba, w, h, scale) = self.camera_for_exposure(native, demosaic_roi, times)?;
+        // Ashift reads its source without modifying it. A replay with no
+        // intervening operation can bind the retained plane directly.
+        let retained=self.grouped_camera.as_ref().filter(|c| {
+            native.ashift.is_some() && native.denoiseprofile.is_none() && native.haze.is_none()
+                && native.rotatepixels.is_none() && !native.lens.as_ref().is_some_and(|l|l.enabled)
+                && !c.after_haze && self.native_camera_key!=0 && c.key==self.native_camera_key
+                && c.mosaic==native.mosaic && c.roi==demosaic_roi
+        });
+        let borrowed=retained.is_some();
+        let (rgba,w,h,scale)=if let Some(c)=retained {
+            (c.pixels.clone(),c.width,c.height,c.scale)
+        } else { self.camera_for_exposure(native, demosaic_roi, times)? };
+        let scale=native.ashift.map_or(scale,|(_,_,out)|out.scale);
+        let (rgba,w,h) = if let Some((warp,input,out)) = native.ashift {
+            let shifted = self.ashift_buffer(&rgba, warp, input, out);
+            let size = rgba.size();
+            if !borrowed { self.pool.recycle(rgba, size, IMAGE); }
+            times.push((Stage::Flip, self.last_twin_time));
+            (shifted?,out.width as u32,out.height as u32)
+        } else { (rgba,w,h) };
         let o = native.options.orientation;
         let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
         if let Some(layers) = &self.native_exposure_layers {
@@ -1655,6 +1689,10 @@ impl GpuPipe {
             if let Some(lens) = native.lens.as_ref().filter(|lens| lens.enabled) {
                 geometry.push(("lens", lens.mask_geometry(dimensions)));
             }
+            let dimensions = if let Some((warp,_,_)) = native.ashift {
+                geometry.push(("ashift", MaskGeometry::Ashift(warp)));
+                [warp.output().width,warp.output().height]
+            } else { dimensions };
             geometry.push(("flip", MaskGeometry::Flip { orientation: o, buffer_dimensions: dimensions }));
             history.render(self, image_size, scale, geometry)?;
             times.push((Stage::Exposure, start.elapsed()));
@@ -1786,7 +1824,10 @@ impl GpuPipe {
             // the planes of the full-size demosaic.
             self.pool.drop_idle();
         }
-        let pixels = self.copy_grouped_camera(&image);
+        // A full sensor scratch plane may be several times larger than
+        // this ROI. Do not retain it and copy its unused suffix each step.
+        let pixels = self.pooled("retained camera RGB", image.size());
+        self.copy_buffer(&image,&pixels);
         self.grouped_camera = Some(GroupedCamera {
             last_haze: None,
             ambient: None,
@@ -1906,6 +1947,16 @@ impl GpuPipe {
         Ok(out)
     }
 
+    fn sensor_roi(native: &NativeInput, out:Roi) -> Roi {
+        if native.ashift.is_none() || native.xtrans.is_some() || out.scale >= 1. {
+            return bayer_input_roi(out);
+        }
+        let mut roi=lx_op_demosaic_rcd::Roi::new(out.x.into(),out.y.into(),out.width.into(),out.height.into());
+        roi.scale=out.scale;
+        let input=crate::raw_prefix::fit_sensor_roi(roi,[native.width,native.height],true);
+        Roi::new(input.x as i32,input.y as i32,input.width as i32,input.height as i32,1.)
+    }
+
     fn native_camera_input(
         &mut self,
         native: &NativeInput,
@@ -1941,7 +1992,7 @@ impl GpuPipe {
         }
         let (iw, ih) = (native.width, native.height);
         let prepared = if let Some(raw) = &native.raw {
-            let roi = demosaic_roi.map_or(Roi::new(0, 0, iw as i32, ih as i32, 1.0), bayer_input_roi);
+            let roi = demosaic_roi.map_or(Roi::new(0, 0, iw as i32, ih as i32, 1.0), |out| Self::sensor_roi(native,out));
             if roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0
                 || roi.x + roi.width > iw as i32 || roi.y + roi.height > ih as i32
             {
@@ -2067,7 +2118,7 @@ impl GpuPipe {
         native: &NativeInput,
         output_roi: Roi,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
-        let input_roi = bayer_input_roi(output_roi);
+        let input_roi = Self::sensor_roi(native,output_roi);
         let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
@@ -2085,6 +2136,16 @@ impl GpuPipe {
             let out = self.native_bayer_fit_in_bands(input, native, [x as u32, y as u32, w, h], filters, output_roi)?;
             return Ok((out, ow, oh, output_roi.scale));
         }
+        let keep = native.ashift.is_some() && self.resident_display && self.sensor_key.is_some()
+            && self.native_camera_key != 0 && output_roi.scale < 1. && input_roi.x==0 && input_roi.y==0
+            && [w,h]==[native.width,native.height];
+        if keep && let Some((_,pixels))=self.warp_sensor.as_ref().filter(|(key,_)|*key==self.native_camera_key) {
+            let src=pixels.clone();
+            let dest=Roi::new(0,0,output_roi.width,output_roi.height,output_roi.scale);
+            let out=self.finalscale_buffer(&src,input_roi,dest,Interpolator::FRESH_CONFIG,4,w)?;
+            return Ok((out,ow,oh,output_roi.scale));
+        }
+        self.drop_warp_sensor();
         let crop = if [w, h] == [native.width, native.height] && (x, y) == (0, 0) {
             None
         } else {
@@ -2118,8 +2179,12 @@ impl GpuPipe {
         let out = self.finalscale_buffer(
             &demosaiced, resample_input, resample_output, Interpolator::FRESH_CONFIG, 4, w,
         );
-        let bytes = demosaiced.size();
-        self.pool.recycle(demosaiced, bytes, IMAGE);
+        if keep {
+            self.warp_sensor=Some((self.native_camera_key,demosaiced));
+        } else {
+            let bytes = demosaiced.size();
+            self.pool.recycle(demosaiced, bytes, IMAGE);
+        }
         self.last_twin_time += elapsed;
         Ok((out?, ow, oh, output_roi.scale))
     }

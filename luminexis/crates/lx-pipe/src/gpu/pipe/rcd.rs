@@ -59,10 +59,11 @@ impl GpuPipe {
         let (tiles, border) = self.rcd_pipelines().clone();
         let lab = self.lab_pipeline(true).pipeline.clone();
         let resize = self.finalscale_pipeline().pipeline.clone();
+        let ashift = self.ashift_pipeline().pipeline.clone();
         let geometry = self.geometry_pipeline().pipeline.clone();
         let mut stages: Vec<_> = [border.pipeline, tiles.pipeline].into_iter()
             .chain(self.raw.native_bayer_pipelines().cloned())
-            .chain([lab, resize, geometry, self.copy_pipe.pipeline.clone(),
+            .chain([lab, resize, geometry, ashift, self.copy_pipe.pipeline.clone(),
                 self.exposure_pipe.pipeline.clone(), self.sigmoid_pipe.pipeline.clone(), self.curve_pipe.pipeline.clone(), self.creative_pipe.pipeline.clone()])
             .chain(self.cmte.bayer_pipelines().into_iter().cloned())
             .chain(self.twins.colorequal_pipelines()).collect();

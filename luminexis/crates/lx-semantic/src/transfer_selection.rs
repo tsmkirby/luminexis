@@ -26,6 +26,12 @@ pub enum SettingKind {
     RenderingCharacter,
     Masks,
     CropGeometry,
+    Angle,
+    Vertical,
+    Horizontal,
+    Shear,
+    KeepInside,
+
 }
 
 #[derive(Clone, Debug)]
@@ -113,7 +119,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
         });
         out.push(SettingDescriptor {
             group: Group::CropGeometry,
-            label: "Crop and geometry".into(),
+            label: "Crop and orientation".into(),
             kind: SettingKind::CropGeometry,
         });
         out.push(SettingDescriptor {
@@ -131,6 +137,16 @@ pub fn catalog() -> &'static [SettingDescriptor] {
         out.push(SettingDescriptor { group: Group::Noise, label: "Noise".into(), kind: SettingKind::Noise });
         for (i,label) in crate::Calibration::LABELS.iter().enumerate() {
             out.push(SettingDescriptor { group: Group::Calibration, label: (*label).into(), kind: SettingKind::Calibration(i) });
+        }
+        // Append so existing saved selections retain their bit positions.
+        for (label, kind) in [
+            ("Angle", SettingKind::Angle),
+            ("Vertical", SettingKind::Vertical),
+            ("Horizontal", SettingKind::Horizontal),
+            ("Shear", SettingKind::Shear),
+            ("Keep inside photo", SettingKind::KeepInside),
+        ] {
+            out.push(SettingDescriptor { group: Group::CropGeometry, label: label.into(), kind });
         }
         out
     })

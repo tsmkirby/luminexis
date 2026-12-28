@@ -6,6 +6,9 @@ use crate::raw_prefix::{
     render_stock, render_stock_cached,
 };
 
+#[path="ashift_routes.rs"]
+mod ashift_routes;
+
 #[path="creative_tests.rs"]
 mod creative_tests;
 

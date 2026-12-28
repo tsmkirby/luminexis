@@ -74,6 +74,7 @@ pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
 fn gpu_plan_stage(op: &str) -> Option<Stage> {
     match op {
         "atrous" => Some(Stage::Sharpen),
+        "ashift" => Some(Stage::Flip),
         "hazeremoval" => Some(Stage::Lens),
         "denoiseprofile" => Some(Stage::DenoiseProfile),
         "rotatepixels" => Some(Stage::RotatePixels),
@@ -82,6 +83,7 @@ fn gpu_plan_stage(op: &str) -> Option<Stage> {
 }
 
 fn gpu_plan_name(op: &str) -> &'static str {
+    if op == "ashift" { return "ashift"; }
     if op == "atrous" { return "atrous"; }
     if op == "hazeremoval" { return "hazeremoval"; }
     gpu_plan_stage(op).map(Stage::name).unwrap_or("unknown")
@@ -186,6 +188,7 @@ pub struct NativeGpuSourceCache {
 
 #[derive(PartialEq)]
 struct FitKey {
+    geometry_drag: bool,
     calibration: Option<[i16; 15]>,
     lens_profile: Option<([u8; 32],[bool;4])>,
     look: Option<([u8;32],u32)>,
@@ -211,6 +214,7 @@ impl FitKey {
             bounds: [0, 0],
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
+            geometry_drag: history.geometry_drag,
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
@@ -290,6 +294,9 @@ impl NativeGpuSourceCache {
     ) -> Result<ImageF32, String> {
         let stride = w as usize * 4;
         let len = stride * h as usize;
+        if history.effective(&Instance::base("ashift")).is_ok_and(|s|s.enabled) {
+            geometry::check_warp_plane(w,h)?;
+        }
         // The host image starts at readback, after the first band's GPU work.
         let mut data = Vec::new();
         self.each_band(pipe, source, history, display, [w, h, halo], gpu_masks, one_shot, |pipe, y, first, rows| {
@@ -714,6 +721,7 @@ impl NativeGpuSourceCache {
         let key = FitKey {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
+            geometry_drag: history.geometry_drag,
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
@@ -763,7 +771,7 @@ impl NativeGpuSourceCache {
         self.bind_source(source);
         if !pipe.tracing_native_stages() && exports_in_bands(source, history) {
             let [l, t, r, b] = source.input.crop;
-            let (w, h) = (source.input.width - l - r, source.input.height - t - b);
+            let [w,h] = super::detail_extent(source,history,[source.input.width-l-r, source.input.height-t-b])?;
             return self.render_bands(pipe, source, history, NativeGpuDisplay::default(), [w, h, 0], false, true, true);
         }
         self.run_whole_lab(pipe, source, history)?;
@@ -788,6 +796,9 @@ impl NativeGpuSourceCache {
 fn linear_bands(pipe: &GpuPipe, source: &RawSource, history: &History, key: &FitKey) -> Option<[u32; 3]> {
     let [l, t, r, b] = source.input.crop;
     let (w, h) = (source.input.width - l - r, source.input.height - t - b);
+    let [w,h] = if history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) {
+        super::detail_extent(source,history,[w,h]).ok()?
+    } else { [w,h] };
     let unmasked = history.active_forms().is_empty()
         && key.modules.iter().all(|row| {
             !row.enabled || row.blend.is_empty() || row.blend.get(..4) == Some(&[0; 4])
@@ -823,6 +834,9 @@ fn exports_in_bands(source: &RawSource, history: &History) -> bool {
     let [l, t, r, b] = source.input.crop;
     let w = source.input.width.saturating_sub(l).saturating_sub(r);
     let h = source.input.height.saturating_sub(t).saturating_sub(b);
+    let [w,h] = if history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) {
+        super::detail_extent(source,history,[w,h]).unwrap_or([w,h])
+    } else { [w,h] };
     u64::from(w) * u64::from(h) > 16_000_000
         && history.active_forms().is_empty() && super::supports_detail_window(source, history)
         && history.order().entries().iter().all(|id| history.render_effective(id).is_ok_and(|state| {
@@ -1014,7 +1028,7 @@ fn run_gpu_with_mosaic(
     let mut display = display;
     if display.scale == NativeGpuDisplay::PHOTO_SCALE {
         let rotate = history.effective(&Instance::base("rotatepixels")).map_err(|e| e.to_string())?.enabled;
-        let full = if rotate {
+        let full = if rotate || history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) {
             let (_, call) = commit_rawprepare(
                 source,
                 &history.effective(&Instance::base("rawprepare")).map_err(|e| e.to_string())?,
@@ -1138,12 +1152,13 @@ fn prepare_gpu_with_mosaic(
     let cropped = geometry.crop.is_some();
     let orientation = geometry.flip.unwrap_or(0);
     let rotate_on = geometry.rotate.is_some();
+    let warped = geometry.warp.is_some();
     if planned_crop && input.filters != 9 && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
     }
     let output = if let Some([x, y, w, h]) = window {
         demosaic::Roi::new(x.into(), y.into(), w.into(), h.into())
-    } else if planned_crop || rotate_on {
+    } else if planned_crop || rotate_on || warped {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
             fit,
@@ -1151,17 +1166,22 @@ fn prepare_gpu_with_mosaic(
     } else {
         super::bayer::fit_roi([call.width as u32, call.height as u32], fit)?
     };
-    let planned_camera = if planned_crop || window.is_some() || rotate_on {
+    if warped {
+        geometry::check_warp_plane(output.width as u32,output.height as u32)?;
+    }
+    let planned_camera = if planned_crop || window.is_some() || rotate_on || warped {
         let output_roi = lx_op_finalscale::Roi::new(
             output.x as i32, output.y as i32, output.width as i32, output.height as i32, output.scale,
         );
         let (planned, camera) = geometry.plan(output_roi);
         geometry = planned;
-        Some(camera)
+        Some(if history.geometry_drag {
+            geometry.preview_input(camera,pipe.prior_camera_roi())
+        } else { camera })
     } else {
         None
     };
-    let (roi_x, roi_y, width, height, scale) = if rotate_on {
+    let (roi_x, roi_y, width, height, scale) = if rotate_on || warped {
         (0, 0, output.width as i32, output.height as i32, output.scale)
     } else if let Some(camera) = planned_camera {
         // Windowed bands keep the sensor origin so drawn masks stay registered.
@@ -1213,7 +1233,12 @@ fn prepare_gpu_with_mosaic(
             None => key,
         }
     };
-    let camera_key = roi_key(cache_hash(history, fit, |op| through_camera(op) || op == "crop")?);
+    // Camera replay also compares the exact input ROI, including scale.
+    let camera_key = if warped && history.geometry_drag {
+        // Window belongs to the downstream prefix. Camera replay checks
+        // the actual planned sensor rectangle separately.
+        super::hash::mix_u64(cache_hash(history,None,|op| through_camera(op) && op!="ashift")?,source.cache_id)
+    } else { roi_key(cache_hash(history, fit, |op| (through_camera(op) && op != "ashift") || (!warped && op == "crop"))?) };
     // Exposure blends consume the camera profile. Grouped drawn masks
     // and CPU-composed exposure history use different graph inputs.
     let prefix_key = super::hash::mix_u64(
@@ -1276,9 +1301,10 @@ fn prepare_gpu_with_mosaic(
         pipe.set_native_bayer_export_fit(lx_op_finalscale::Roi::new(0, 0, width, height, scale))
             .map_err(map_error)?;
     }
+    pipe.set_native_ashift(geometry.warp.map(|w| (w,geometry.before_warp,geometry.before_flip))).map_err(map_error)?;
     if rotate_on {
         let camera = planned_camera.ok_or("rotatepixels requires a planned camera ROI")?;
-        pipe.set_native_rotate_plan(Some((camera, geometry.before_flip))).map_err(map_error)?;
+        pipe.set_native_rotate_plan(Some((camera, geometry.before_warp))).map_err(map_error)?;
     } else {
         pipe.set_native_rotate_plan(None).map_err(map_error)?;
     }
@@ -1376,7 +1402,7 @@ fn prepare_gpu_with_mosaic(
         require_unblended(&state, instance)?;
         match op {
             "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin" | "finalscale"
-            | "flip" | "crop" => {}
+            | "flip" | "crop" | "ashift" => {}
             "denoiseprofile" => {
                 pipe.set_native_denoiseprofile(Some(commit_denoise(
                     source,
@@ -1516,7 +1542,7 @@ fn prepare_gpu_with_mosaic(
                 return Err("unsupported drawn exposure history for the native GPU graph".into());
             }
         // The picture stays on the device when the masks only pass rawprepare.
-        } else if effective("lens")?.enabled || rotate_on || orientation != 0 || cropped
+        } else if effective("lens")?.enabled || rotate_on || warped || orientation != 0 || cropped
             || !pipe.try_set_grouped_exposures(
                 history, bias, [input.width, input.height], raw.crop, roi, Some(colorin.camera_to_lab()),
             ).map_err(map_error)?

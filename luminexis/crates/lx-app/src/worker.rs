@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod hybrid;
-mod geometry;
+pub(crate) mod geometry;
 
 pub(crate) fn pick_registration(
     source: &lx_pipe::raw_input::RawSource, state: &SemanticState,
@@ -180,7 +180,9 @@ fn native_adjustments(state: &SemanticState) -> bool {
 /// A view can be published as a rectangle even when a global filter needs
 /// the whole image. The RAW planner separately checks the processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
-    !state.geometry().changes_pixels()
+    (!state.geometry().changes_pixels() || (state.geometry().warped()
+        && !crate::masks::active(&state.mask_layers) && !lx_semantic::presence::active(state)
+        && state.get(ControlId::Texture)==0.))
         && ((state.get(lx_semantic::ControlId::Clarity) == 0.
             && state.get(lx_semantic::ControlId::Dehaze) == 0.)
             || native::Document::resident_presence(state))
@@ -1687,7 +1689,11 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     }
                     if let Some(job) = mask_ai_job.take() { let _ = job.join(); }
                     let source = document.as_mut().ok_or_else(|| "Open a photo first".to_string())
-                        .and_then(|doc| doc.ungraded(&main_state, None));
+                        .and_then(|doc| {
+                            let mut original=main_state.clone();
+                            if original.geometry().changes_pixels() { original.set_geometry(Default::default()); }
+                            doc.ungraded(&original,None)
+                        });
                     let reply = tx.clone();
                     mask_ai_job = Some(thread::spawn(move || {
                         let result = source.and_then(|image| crate::masks::ai::run(&image, kind, point, consent));
@@ -1728,7 +1734,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
                         let view = view.filter(|v| {
-                            v.scale < 1. || (doc.source.metadata.orientation <= 0 && detail_region_eligible(&state))
+                            v.scale < 1. || ((state.geometry().warped() || doc.source.metadata.orientation <= 0) && detail_region_eligible(&state))
                         });
                         let (photo, region, resident) = if let Some(view) = view {
                             if let Some(gpu) = &mut gpu { gpu.pipe.swap_detail_camera(); }
@@ -1828,7 +1834,8 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                                 before_fit = Some(bounds);
                                 let _ = tx.send(Msg::Before { fit: bounds, frame });
                             }
-                            doc.canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds)
+                            doc.live_canvas(&mut hybrid, gpu.as_mut(), &state, q, &lut, bounds,
+                                state.geometry()!=main_state.geometry())
                         })()
                     });
                     finish_next_fit = result.is_err() && lx_pipe::cancel::superseded_here();
@@ -1851,7 +1858,12 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
         if let Some((revision, frame, layers)) = thumbnail_request {
             let picture = Picture::Thumbnails(frame.w, frame.h);
             let thumbnails = gpu_job!(recovery, picture, gpu, hybrid, document, mask_thumbnails, {
-                mask_thumbnails.render(frame.mask_guide(), &layers, frame.mask_coverage.as_ref(), &lut)
+                let image=frame.mask_guide();
+                let mut edit=main_state.clone();
+                edit.mask_layers.clone_from(&layers);
+                let projected=document.as_ref().and_then(|doc| geometry::projected(&doc.source,&edit,&image).ok());
+                let layers=projected.as_deref().map_or(layers.as_slice(),|s| &s.mask_layers);
+                mask_thumbnails.render(image, layers, frame.mask_coverage.as_ref(), &lut)
             });
             let _ = tx.send(Msg::MaskThumbnails { revision, thumbnails });
         }

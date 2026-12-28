@@ -81,6 +81,10 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 - **Give the old checkpoint's buffer back before the next blend.** While the cache still held it, reuse never happened: 68 → 51 ms. [P8-84]
 - **Check a different summation order against the reference first.** Summing the same terms per row in f64 is more accurate and still moved a
   pixel by 2.6e-5, because the reference loses small terms. [P8-83a]
+- **For a filter whose output size changes with every step, keep one input picture at a fixed scale** slightly above the needed one and
+  sample straight to the wanted size while dragging; render exactly on release. Angle in Fit at 45 MP: CPU 103 → 60 ms, GPU 18 → 11. [P8-86a]
+- **Reuse an input picture when it contains the area needed,** not only when it is equal, and ask for a margin of two demosaic tiles
+  during a drag. Angle at 100 %: CPU 79 → 47 ms, GPU 27 → 6. [P8-86a]
 - **Give each stage a hash** of everything that affects its result: parameters, blend, profile, size, region, and earlier
   stages. An edit then restarts at the first stage that changed. When you add a control, add it to the hash and write a test
   that changes it. A missing entry shows an old picture. [P8-21]
@@ -194,6 +198,8 @@ Assembly check for a kernel crate:
 cargo rustc --offline --release --lib -p <crate> -- --emit=asm=<D:/…/kernel.s> -C codegen-units=1
 grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 ```
+- **Benchmark the plain case first and take the app's own route,** its separate camera for the 100 % view included. A benchmark that ran plain
+  Exposure after the geometry cases showed 29 ms where the app needs 7 to 9. [P8-86a]
 
 ## 9. Checklist for each new module
 

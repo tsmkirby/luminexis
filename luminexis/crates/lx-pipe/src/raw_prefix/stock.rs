@@ -481,7 +481,13 @@ fn render(
         let fit = fit_roi(extent, fit)?;
         Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
     };
-    let (geometry, camera_roi) = geometry.plan(output);
+    if geometry.warp.is_some() {
+        super::geometry::check_warp_plane(output.width as u32,output.height as u32)?;
+    }
+    let (mut geometry, mut camera_roi) = geometry.plan(output);
+    if history.geometry_drag && export.is_none() && cache.is_some() {
+        camera_roi=geometry.preview_input(camera_roi,cache.as_deref().and_then(|c|c.prior_input()));
+    }
     // Request support only at the demosaic. Keep all downstream stages on
     // the original 32-aligned window, including the sharpening checkpoint.
     let noise_crop = window.is_some()
@@ -552,8 +558,13 @@ fn render(
             lens_done: entry.camera.lens_done,
         }
     } else {
+        let prewarp = if geometry.warp.is_some() && cache.is_some() && history.profiled_noise.is_none() {
+            Some(super::cache_hash(history,None, |name| super::through_camera(name) && !matches!(name,"ashift"|"flip"))?)
+        } else { None };
         let cached_camera = match cache.as_deref() {
-            Some(cache) => cache.cached_camera(history, fit_key)?,
+            Some(cache) => cache.cached_camera(history, fit_key)?.or_else(|| {
+                cache.before_warp(prewarp?, demosaic_roi(camera_roi))
+            }),
             None => None,
         };
         if let Some(cached) = cached_camera {
@@ -565,7 +576,7 @@ fn render(
             let raw = input.expect("uncached camera input");
             let requested = lens.as_ref()
                 .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));
-            let key = super::cache_hash(history, None, super::through_camera)?;
+            let key = super::cache_hash(history, None, |op| super::through_camera(op) && op != "ashift")?;
             let reusable = cache.as_deref().and_then(|c| {
                 if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
                     && [requested.width as u32, requested.height as u32] == dimensions.prepared)
@@ -573,7 +584,13 @@ fn render(
                     c.sensor_window(key, requested, dimensions.prepared)
                 } else { None }
             });
-            let mut camera = if let Some(sensor) = reusable {
+            let unscaled = cache.as_deref().and_then(|c| c.sensor.as_ref())
+                .filter(|(k,frame)| geometry.warp.is_some() && *k == key
+                    && requested.scale < 1. && frame.roi == super::fit_sensor_roi(requested, dimensions.prepared, true));
+            let mut camera = if let Some((_, frame)) = unscaled {
+                super::bayer::resize_camera_rgb(frame.pixels.clone(),frame.roi,requested,
+                    Interpolator::FRESH_CONFIG,frame.processed_maximum)?
+            } else if let Some(sensor) = reusable {
                 sensor
             } else {
                 let mut sensor = None;
@@ -589,7 +606,7 @@ fn render(
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
                         if cache.as_deref().is_some_and(|c| !c.retain_detail) && fit.is_some() && roi.x == 0 && roi.y == 0
-                            && geometry.crop.is_none() && lens.is_none() && !source.metadata.four_bayer
+                            && (geometry.crop.is_none() || geometry.warp.is_some()) && lens.is_none() && !source.metadata.four_bayer
                             && source.input.filters != 9 && source.input.filters != 0
                         {
                             sensor = Some((*roi, Arc::clone(pixels)));
@@ -612,6 +629,7 @@ fn render(
             }
             if let Some(cache) = cache.as_mut() && (window.is_none() || cache.retain_detail) {
                 cache.store_camera(history, fit_key, camera.clone())?;
+                cache.prewarp = prewarp;
                 cache.store_dimensions(dimensions);
             }
             camera
@@ -722,6 +740,39 @@ fn render(
         } else {
             cache.denoised = None;
             cache.noise_work = Default::default();
+        }
+    }
+    // A planned crop is already an offset in the warp destination. For the
+    // ordinary RAW drag keep both sides of the sampler and let the strip
+    // walk consume Exposure directly from the transformed plane.
+    if global && !needs_masks && later_hit.is_none() && geometry.warp.is_some()
+        && geometry.rotate.is_none() && (lens.is_none() || camera.lens_done)
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        let mut remaining = consumed.as_ref().unwrap_or(history).clone();
+        for op in ["ashift","flip","crop"] {
+            if remaining.active_rows().iter().any(|row| row.instance.operation == op) {
+                remaining.set_enabled(op,false).map_err(|e| e.to_string())?;
+            }
+        }
+        if strips::single_exposure(source,&remaining,false,camera.lens_done)?.is_some() {
+            let key=super::cache_hash(history,fit,|op| super::through_camera(op) || op=="crop")?;
+            if let Some((_,frame))=cache.warped.as_ref().filter(|(k,_)| *k==key) {
+                camera=frame.clone();
+            } else {
+                let spare=cache.warped.take().and_then(|(_,f)|Arc::into_inner(f.pixels))
+                    .unwrap_or_else(||std::mem::take(&mut cache.warp_spare));
+                let started = Instant::now();
+                geometry.warp_into(&mut camera,spare)?;
+                if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                    eprintln!("lx-pipe stage ashift {}x{} {:.2} ms",
+                        camera.roi.width, camera.roi.height, started.elapsed().as_secs_f64()*1e3);
+                }
+                geometry.process(&Instance::base("flip"),&mut camera)?;
+                camera.roi=demosaic_roi(geometry.after_crop);
+                cache.warped=Some((key,camera.clone()));
+            }
+            consumed=Some(remaining);
         }
     }
     let pre_history = consumed.as_ref().unwrap_or(history);
@@ -1703,10 +1754,14 @@ fn mask_stages<'a>(
                 MaskGeometry::Lens { data: &lens.data, pipe: lens.pipe }
             }
             "rotatepixels" if geometry_plan.rotate.is_some() => {
-                roi = as_mask_roi(geometry_plan.before_flip);
+                roi = as_mask_roi(geometry_plan.before_warp);
                 MaskGeometry::RotatePixels {
                     data: geometry_plan.rotate.unwrap(), buffer_scale: 1.0, input_scale: 1.0,
                 }
+            }
+            "ashift" if geometry_plan.warp.is_some() => {
+                roi = as_mask_roi(geometry_plan.before_flip);
+                MaskGeometry::Ashift(geometry_plan.warp.unwrap())
             }
             "flip" if geometry_plan.flip.is_some() => {
                 roi = as_mask_roi(geometry_plan.after_flip);

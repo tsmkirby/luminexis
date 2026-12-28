@@ -1,4 +1,7 @@
-//! Darktable 5.6.2 ashift parameter ABI and fitting primitives.
+//! Darktable 5.6.2 ashift parameter ABI, perspective warp and fitting primitives.
+
+mod warp;
+pub use warp::*;
 
 pub mod simplex;
 

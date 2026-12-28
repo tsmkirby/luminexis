@@ -23,6 +23,54 @@ impl Controller {
     pub(super) fn wire_geometry(self: &Rc<Self>, ui: &MainWindow) {
         let controller = self.clone();
         ui.on_geometry_toggle(move || controller.toggle_geometry());
+        let c = self.clone();
+        ui.on_geometry_inside(move || c.change_geometry(|e| e.keep_inside = !e.keep_inside));
+        let c = self.clone();
+        let start = Rc::new(std::cell::Cell::new(None));
+        let drag = start.clone();
+        ui.on_geometry_adjust(move |index, value, commit| {
+            let mut edit = c.inner.borrow().state.geometry();
+            if !commit && drag.get().is_none() {
+                drag.set(Some(edit));
+            }
+            match index {
+                0 => edit.angle = (value * 10.).round() / 10.,
+                1 => edit.vertical = value.round(),
+                2 => edit.horizontal = value.round(),
+                3 => edit.shear = value.round(),
+                _ => return,
+            }
+            if commit {
+                if drag.take().is_some() {
+                    // A preview at the same angle may use a larger camera plane.
+                    let mut inner = c.inner.borrow_mut();
+                    inner.shown_state = None;
+                    inner.last_sent = None;
+                }
+                c.change_geometry(|e| *e = edit);
+            } else {
+                c.cancel_light_auto();
+                c.inner.borrow_mut().state.set_geometry(edit);
+                c.sync_slider(Instant::now());
+                c.show_geometry();
+            }
+        });
+        let c = self.clone();
+        ui.on_geometry_cancel(move || {
+            if let Some(edit) = start.take() {
+                c.inner.borrow_mut().state.set_geometry(edit);
+                c.show_geometry();
+                c.sync_render(true, Instant::now());
+            }
+        });
+        let c = self.clone();
+        ui.on_geometry_typed(move |index, text| {
+            if let Some(ui) = c.ui.upgrade()
+                && let Ok(v) = text.trim().trim_end_matches('°').parse::<f32>()
+            {
+                ui.invoke_geometry_adjust(index, v, true);
+            }
+        });
         let controller = self.clone();
         ui.on_geometry_orientation(move |action| controller.geometry_orientation(action));
         let controller = self.clone();
@@ -90,7 +138,9 @@ impl Controller {
         if !ui.get_geometry_open() {
             ui.invoke_menu_zoom(0.0);
         }
+        ui.set_straightening(false);
         ui.set_geometry_open(!ui.get_geometry_open());
+        self.update_fit();
         ui.invoke_focus_keys();
         self.show_geometry();
         self.sync_render(true, Instant::now());
@@ -100,6 +150,9 @@ impl Controller {
         if self.ui.upgrade().is_some_and(|ui| ui.get_geometry_open()) {
             let mut edit = state.geometry();
             edit.crop = Edit::FULL;
+            if edit.warped() {
+                edit.keep_inside = false;
+            }
             state.set_geometry(edit);
         }
     }
@@ -107,7 +160,22 @@ impl Controller {
     pub(super) fn show_geometry(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         let edit = self.inner.borrow().state.geometry();
-        show_edges(&ui, edit.crop);
+        ui.set_geometry_values(slint::ModelRc::new(slint::VecModel::from(vec![
+            edit.angle,
+            edit.vertical,
+            edit.horizontal,
+            edit.shear,
+        ])));
+        ui.set_keep_inside(edit.keep_inside);
+        let mut edges = edit.crop;
+        if ui.get_geometry_open()
+            && edit.warped()
+            && edit.keep_inside
+            && let Some(source) = self.auto_wb.sensor.borrow().upgrade()
+        {
+            edges = crate::worker::geometry::preview_crop(&source, edit).unwrap_or(edges);
+        }
+        show_edges(&ui, edges);
         ui.set_geometry_locked(edit.locked);
         ui.set_geometry_aspect(
             PRESETS
@@ -130,6 +198,9 @@ impl Controller {
         self.change_geometry(|edit| {
             edit.aspect = aspect;
             edit.locked = aspect != Aspect::Free;
+            if edit.warped() && edit.keep_inside && edit.crop == Edit::FULL {
+                return;
+            }
             if let Some(ratio) = aspect.ratio(frame) {
                 let [left, top, right, bottom] = edit.crop;
                 let width = (right - left).min((bottom - top) * ratio / frame);
@@ -146,10 +217,70 @@ impl Controller {
             return;
         };
         let edit = self.inner.borrow().state.geometry();
-        if phase == 0 && self.settled() {
+        if handle == 5 {
+            if !ui.get_straightening() {
+                self.geometry_drag.set(None);
+                return;
+            }
+            if phase == 0 {
+                self.geometry_drag.set(Some(Drag {
+                    start: at,
+                    edges: edit.crop,
+                    handle,
+                    frame_aspect: self.frame_aspect(),
+                }));
+            } else if phase >= 2 {
+                ui.set_straightening(false);
+                if let Some(drag) = self.geometry_drag.take()
+                    && phase == 2
+                {
+                    let dx = (at[0] - drag.start[0]) * ui.get_photo_w();
+                    let dy = (at[1] - drag.start[1]) * ui.get_photo_h();
+                    if dx.hypot(dy) >= 4. {
+                        if (edit.vertical != 0. || edit.horizontal != 0. || edit.shear != 0.)
+                            && let Some(source) = self.auto_wb.sensor.borrow().upgrade()
+                            && let Some(angle) =
+                                crate::worker::geometry::straighten(&source, edit, [drag.start, at])
+                        {
+                            // Preserve sub-tenth precision for the solved line.
+                            self.change_geometry(|e| e.angle = angle);
+                            return;
+                        }
+                        let theta = dy.atan2(dx).to_degrees();
+                        let delta = theta - 90. * (theta / 90.).round();
+                        let camera = self
+                            .auto_wb
+                            .sensor
+                            .borrow()
+                            .upgrade()
+                            .map_or(0, |s| s.metadata.orientation);
+                        let o = lx_pipe::raw_prefix::compose_orientation(
+                            camera,
+                            edit.quarter_turns,
+                            edit.mirror,
+                        );
+                        let sign = if (o & 7).count_ones() % 2 == 0 {
+                            1.
+                        } else {
+                            -1.
+                        };
+                        ui.invoke_geometry_adjust(0, edit.angle + sign * delta, true);
+                    }
+                }
+            }
+            return;
+        }
+        // Opening Crop starts a new Fit render. The displayed handles
+        // already define normalized coordinates while that request runs.
+        if phase == 0 && self.is_loaded() {
             self.geometry_drag.set(Some(Drag {
                 start: at,
-                edges: edit.crop,
+                edges: [
+                    ui.get_geometry_left(),
+                    ui.get_geometry_top(),
+                    ui.get_geometry_right(),
+                    ui.get_geometry_bottom(),
+                ],
                 handle,
                 frame_aspect: self.frame_aspect(),
             }));

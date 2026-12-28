@@ -156,7 +156,7 @@ def capture_fit(executable, plugin, output, env):
     print(f"{len(FIT_CASES)} shipped fit traces match bit-for-bit at one and eight workers")
 
 
-def capture(darktable, output, simplex_only=False, fit_only=False):
+def capture(darktable, output, simplex_only=False, fit_only=False, corners=False):
     output.mkdir(parents=True, exist_ok=True)
     gcc_tmp = output / "gcc-tmp"
     gcc_tmp.mkdir(exist_ok=True)
@@ -185,12 +185,19 @@ def capture(darktable, output, simplex_only=False, fit_only=False):
         capture_fit(executable, plugin, output, env)
         return
     manifest = {"plugin_sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(), "fixtures": {}}
-    for name, (overrides, roi) in CASES.items():
+    cases = CASES.copy()
+    if corners:
+        for bits in range(16):
+            cases[f"corner{bits:02}"] = (
+                {i: value if bits & (1 << i) else -value
+                 for i, value in enumerate((45., .32, .32, .15))}, FULL)
+    for name, (overrides, roi) in cases.items():
         params = [0.0, 0.0, 0.0, 0.0, 28.0, 1.0, 100.0, 1.0, 0, 0, 0.0, 1.0, 0.0, 1.0]
         for word, value in overrides.items():
             params[word] = value
         request = output / f"{name}.in"
-        request.write_bytes(struct.pack("<8f2i4f", *params) + bytes(836) + struct.pack("<4if", *roi))
+        request.write_bytes(struct.pack("<8f2i4f", *params) + bytes(836) + struct.pack("<4if", *roi)
+                            + (b"\x01" if name.startswith("corner") else b""))
         for kernel in FILTERS:
             hashes = []
             for workers in (1, 8):
@@ -217,5 +224,6 @@ if __name__ == "__main__":
                        help="trace the optimizer in the digest-pinned DLL")
     modes.add_argument("--fit-only", action="store_true",
                        help="trace line selection, fitting and auto-crop in the digest-pinned DLL")
+    modes.add_argument("--corners", action="store_true", help="also capture portrait warp extremes")
     args = parser.parse_args()
-    capture(args.darktable.resolve(), args.output.resolve(), args.simplex_only, args.fit_only)
+    capture(args.darktable.resolve(), args.output.resolve(), args.simplex_only, args.fit_only, args.corners)

@@ -117,12 +117,26 @@ pub fn sample_camera_grid(
     if sensor_w < 8 || sensor_h < 8 {
         return Err("frame too small".into());
     }
+    let map = if geometry.warped() {
+        let mut state=lx_semantic::SemanticState::default();
+        state.set_geometry(geometry);
+        Some(crate::worker::pick_registration(source,&state)?)
+    } else { None };
     let (crop_x0, crop_y0, crop_x1, crop_y1) = crop_on_sensor(geometry, sensor_w, sensor_h, source.metadata.orientation);
     let width = GRID.min(crop_x1.saturating_sub(crop_x0) as usize).max(2);
     let height = GRID.min(crop_y1.saturating_sub(crop_y0) as usize).max(2);
     let mut pixels = Vec::with_capacity(width * height);
     for gy in 0..height {
         for gx in 0..width {
+            if let Some(map)=&map {
+                let p=[(gx as f32+0.5)/width as f32,(gy as f32+0.5)/height as f32];
+                let [x,y]=map.point(p);
+                // The neutral estimator rejects zero samples while preserving grid adjacency.
+                pixels.push(if map.visible(p) {
+                    sample_rgb(source,(x*input.width as f32) as u32,(y*input.height as f32) as u32)?
+                } else { [0.;3] });
+                continue;
+            }
             let x = crop_x0 + ((gx as u32 * 2 + 1) * (crop_x1 - crop_x0) / (width as u32 * 2));
             let y = crop_y0 + ((gy as u32 * 2 + 1) * (crop_y1 - crop_y0) / (height as u32 * 2));
             pixels.push(sample_rgb(source, left + x, top + y)?);

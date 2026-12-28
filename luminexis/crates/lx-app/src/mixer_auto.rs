@@ -99,11 +99,19 @@ impl MixerAutoRequest<'_> {
         &self,
         gpu: &mut AnalysisGpu,
         working: &ImageF32,
-        mut params: AnalysisMixerParams,
+        params: AnalysisMixerParams,
         roi: f32,
         sigmoid: &lx_op_sigmoid::Data,
         long_edge: u32,
         loaded_mixer_enabled: bool,
+    ) -> Result<Option<MixerAutoResult>, String> {
+        self.solve_visible(gpu, working, params, roi, sigmoid, long_edge, loaded_mixer_enabled, None)
+    }
+
+    fn solve_visible(
+        &self, gpu: &mut AnalysisGpu, working: &ImageF32, mut params: AnalysisMixerParams,
+        roi: f32, sigmoid: &lx_op_sigmoid::Data, long_edge: u32, loaded_mixer_enabled: bool,
+        registration: Option<&crate::masks::native::Registration>,
     ) -> Result<Option<MixerAutoResult>, String> {
         if !gpu.has_mixer_curve() && self.baseline.character() != RenderingCharacter::Sigmoid {
             return Err("Sigmoid replay requires a Sigmoid baseline".into());
@@ -133,12 +141,33 @@ impl MixerAutoRequest<'_> {
             let bands = enabled.then(|| by_band(|id| state.mixer_native(id) as f32));
             (bands, state.live_grade())
         };
+        // Preserve the two-dimensional GPU neighbourhood for every trial.
+        // Only the statistics and their registered hue basis omit empty pixels.
+        let visible = registration.map(|map| {
+            (0..samples.w * samples.h).filter(|&i| map.visible([
+                ((i % samples.w) as f32 + 0.5) / samples.w as f32,
+                ((i / samples.w) as f32 + 0.5) / samples.h as f32,
+            ])).map(|i| i as usize).collect::<Vec<_>>()
+        });
+        let packed;
+        let samples = if let Some(indices) = &visible {
+            if indices.is_empty() { return Ok(None); }
+            let data = indices.iter().flat_map(|&i| samples.data[4*i..4*i+4].iter().copied()).collect();
+            packed = ImageF32::new(indices.len() as u32, 1, 4, data).map_err(|e| e.to_string())?;
+            &packed
+        } else { samples };
         let mut render = |trials: &[_]| -> Result<Vec<Vec<Pixel>>, String> {
             gpu.encoded_mixer(&checkpoint, params, roi, sigmoid, trials)
                 .map_err(|e| e.to_string())
                 .map(|rows| {
                     rows.into_iter()
-                        .map(|row| row.into_iter().map(|[r, g, b, _]| [r, g, b]).collect())
+                        .map(|row| {
+                            let rgb = |[r,g,b,_]: [u8;4]| [r,g,b];
+                            match &visible {
+                                Some(indices) => indices.iter().map(|&i| rgb(row[i])).collect(),
+                                None => row.into_iter().map(rgb).collect(),
+                            }
+                        })
                         .collect()
                 })
         };
@@ -243,9 +272,17 @@ impl MixerAutoRequest<'_> {
         long_edge: u32,
         loaded_mixer_enabled: bool,
     ) -> Result<Option<MixerAutoResult>, String> {
+        self.solve_native_visible(pipe, gpu, params, sigmoid, long_edge, loaded_mixer_enabled, None)
+    }
+
+    pub(crate) fn solve_native_visible(
+        &self, pipe: &mut GpuPipe, gpu: &mut AnalysisGpu, params: AnalysisMixerParams,
+        sigmoid: &lx_op_sigmoid::Data, long_edge: u32, loaded_mixer_enabled: bool,
+        registration: Option<&crate::masks::native::Registration>,
+    ) -> Result<Option<MixerAutoResult>, String> {
         let (working, roi) = pipe.capture_native_pre_mixer().map_err(|e| e.to_string())?;
         gpu.set_mixer_profile(Some(pipe));
-        let result = self.solve_sigmoid(gpu, &working, params, roi, sigmoid, long_edge, loaded_mixer_enabled);
+        let result = self.solve_visible(gpu, &working, params, roi, sigmoid, long_edge, loaded_mixer_enabled, registration);
         gpu.set_mixer_profile(None);
         result
     }

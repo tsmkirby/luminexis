@@ -162,7 +162,7 @@ impl Document {
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
-        let image = if fit.is_none() && detail_region_eligible(state) && state.live_grade().is_identity()
+        let image = if fit.is_none() && !state.geometry().changes_pixels() && detail_region_eligible(state) && state.live_grade().is_identity()
             && !crate::masks::active(&state.mask_layers) && !lx_semantic::presence::active(state)
             && raw_prefix::supports_detail_window(&self.source, &self.history)
         {
@@ -189,7 +189,7 @@ impl Document {
     // Only the untransformed window path has a known output extent
     // before a full render. Use the same eligibility checks as develop_view.
     pub(super) fn initial_detail_extent(&self, state: &SemanticState) -> Option<FitBounds> {
-        (self.source.metadata.orientation <= 0 && detail_region_eligible(state)
+        (!state.geometry().changes_pixels() && self.source.metadata.orientation <= 0 && detail_region_eligible(state)
             && raw_prefix::supports_detail_window(&self.source, &self.history))
             .then(|| self.extent())
     }
@@ -199,8 +199,14 @@ impl Document {
         (self.source.input.width - left - right, self.source.input.height - top - bottom)
     }
 
-    fn scale(&self, image: &ImageF32) -> f32 {
-        raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), self.extent())
+    fn scale(&self, image: &ImageF32, state: &SemanticState) -> f32 {
+        let mut extent = self.extent();
+        if state.geometry().warped()
+            && let Ok(history) = Self::render_history(&self.source, &self.history, state, false)
+            && let Ok([w,h]) = raw_prefix::detail_extent(&self.source,&history,[extent.0,extent.1]) {
+            extent = (w,h);
+        }
+        raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), extent)
     }
 
     fn render(
@@ -217,15 +223,16 @@ impl Document {
             let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
             let stock = self.render_cached_stock_shared(&history, fit)?;
             let image = if sharpen.active() {
-                sharpen.develop(&stock, self.scale(&stock), grade)
+                sharpen.develop(&stock, self.scale(&stock, state), grade)
             } else if !grade.is_identity() {
                 let mut data = vec![0.0; stock.data.len()];
                 lx_grade::process(&stock.data, &mut data, &grade);
                 ImageF32 { w: stock.w, h: stock.h, channels: stock.channels, data }
             } else {
                 return if defringe {
+                    let state = &*super::geometry::projected(&self.source, state, &stock)?;
                     let corrected = crate::masks::apply_defringe(
-                        &stock, state, self.scale(&stock), &mut Default::default(),
+                        &stock, state, self.scale(&stock, state), &mut Default::default(),
                     )?;
                     Ok(PhotoFrame::native(corrected, Some(stock)))
                 } else {
@@ -233,8 +240,9 @@ impl Document {
                 };
             };
             if defringe {
+                let state = &*super::geometry::projected(&self.source, state, &image)?;
                 let corrected = crate::masks::apply_defringe(
-                    &image, state, self.scale(&image), &mut Default::default(),
+                    &image, state, self.scale(&image, state), &mut Default::default(),
                 )?;
                 return Ok(PhotoFrame::native(corrected, Some(Arc::new(image))));
             }
@@ -247,7 +255,7 @@ impl Document {
         }
         let image = if sharpen.active() {
             let image = self.ungraded_shared(state, fit)?;
-            sharpen.develop(&image, self.scale(&image), grade)
+            sharpen.develop(&image, self.scale(&image, state), grade)
         } else if grade.is_identity() {
             Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?)
         } else {
@@ -264,6 +272,7 @@ impl Document {
     }
 
     fn fit_overlay(&mut self, source: Arc<ImageF32>, state: &SemanticState) -> Result<PhotoFrame, String> {
+        let state=&*super::geometry::projected(&self.source,state,&source)?;
         let size = (source.w, source.h);
         let mut coverage = self.fit_masks.take().filter(|(old, _)| *old == size)
             .map(|(_, cache)| cache).unwrap_or_default();
@@ -340,7 +349,7 @@ impl Document {
             let stock = self.render_cached_stock_shared(&history, Some(bounds))?;
             let edit = sharpen::Edit::new(&input);
             let image = if edit.active() {
-                Arc::new(edit.develop(&stock, self.scale(&stock), Default::default()))
+                Arc::new(edit.develop(&stock, self.scale(&stock, &input), Default::default()))
             } else {
                 stock
             };
@@ -355,7 +364,23 @@ impl Document {
     pub(super) fn auto_image(&mut self, state: &SemanticState) -> Result<ImageF32, String> {
         let (w, h) = self.extent();
         let fit = crate::light_auto::analysis_fit(w, h);
-        Ok(Arc::unwrap_or_clone(self.render_linear(state, Some(fit))?))
+        let mut image=Arc::unwrap_or_clone(self.render_linear(state, Some(fit))?);
+        if state.geometry().warped() && !state.geometry().keep_inside {
+            let registration=super::pick_registration(&self.source,state)?;
+            let (w,h)=(image.w,image.h);
+            let mut kept=0;
+            for i in 0..w*h {
+                if registration.visible([((i%w) as f32+0.5)/w as f32,((i/w) as f32+0.5)/h as f32]) {
+                    let at=i as usize*4;
+                    image.data.copy_within(at..at+4,kept*4);
+                    kept+=1;
+                }
+            }
+            image.data.truncate(kept*4);
+            image.w=kept as u32;
+            image.h=1;
+        }
+        Ok(image)
     }
 
     pub(crate) fn render_linear(
@@ -380,7 +405,8 @@ impl Document {
         &self, mut image: ImageF32, state: &SemanticState, gpu: Option<&lx_pipe::gpu::Core>,
     ) -> Result<PhotoFrame, String> {
         let defringe = crate::masks::has_defringe(state);
-        let scale = self.scale(&image);
+        let state=&*super::geometry::projected(&self.source,state,&image)?;
+        let scale = self.scale(&image, state);
         let mut guide = if defringe {
             let corrected = crate::masks::apply_defringe_on(
                 &image, state, scale, &mut Default::default(), gpu,
@@ -454,6 +480,32 @@ impl Document {
             }
         }
         self.frame(state, q, lut, fit)
+    }
+
+    pub(super) fn live_canvas(
+        &mut self,
+        hybrid: &mut Hybrid,
+        gpu: Option<&mut native_gpu::PreparedGpu>,
+        state: &SemanticState,
+        q: RenderReq,
+        lut: &EncodeLut,
+        fit: FitBounds,
+        moving: bool,
+    ) -> Result<Frame, String> {
+        self.history.geometry_drag = moving && !q.full && self.can_preview_geometry(state);
+        let result = self.canvas(hybrid, gpu, state, q, lut, fit);
+        self.history.geometry_drag = false;
+        result
+    }
+
+    fn can_preview_geometry(&self, state: &SemanticState) -> bool {
+        state.geometry().warped()
+            && !self.source.metadata.ldr
+            && self.history.profiled_noise.is_none()
+            && self.history.ai_camera.is_none()
+            && self.history.lens_profile.is_none()
+            && state.mask_layers.is_empty()
+            && !lx_semantic::presence::active(state)
     }
 
     pub fn canvas(
@@ -548,7 +600,8 @@ impl Document {
                     source
                 }
             };
-            match hybrid.native_mask_frame(source.clone(), state, q, lut, start) {
+            let projected=super::geometry::projected(&self.source,state,&source)?;
+            match hybrid.native_mask_frame(source.clone(), &projected, q, lut, start) {
                 Ok(Some(frame)) => return Ok(self.stamp_cache(frame)),
                 Ok(None) => {}
                 Err(error) => log_cpu_fallback("Fit masks", &error),
@@ -684,6 +737,7 @@ impl Document {
             global.mask_layers.clear();
             if let Some(photo) = self.vulkan(gpu, &global, None)? {
                 let source = photo.linear();
+                let state = &*super::geometry::projected(&self.source, state, &source)?;
                 let image = crate::masks::apply_cached(
                     &source, &state.mask_layers, 1.0, &mut Default::default(),
                 )?;
@@ -706,7 +760,13 @@ impl Document {
         let (fw, fh) = self.extent();
         self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, false)?;
+        let mut history=history;
+        if !view.zooming && self.can_preview_geometry(state) {
+            history.to_mut().geometry_drag=true;
+        }
         let extent = raw_prefix::detail_extent(&self.source, &history, [fw, fh])?;
+        let warped = state.geometry().warped();
+        let [fw, fh] = if warped { extent } else { [fw, fh] };
         let visible = view.visible(extent.map(|n| n as f32));
         let overlap = raw_prefix::zoom_halo(&self.source, &history);
         // CPU expands only the camera input. The device needs the support
@@ -714,7 +774,30 @@ impl Document {
         let extra = if gpu.is_none() && history.profiled_noise.is_some() {
             overlap.unwrap_or(0).saturating_sub(254)
         } else {overlap.unwrap_or(0)};
-        let (window, inner) = if self.source.input.filters == 9 {
+        let (window, inner) = if warped && !view.zooming && view.loupe.is_none() && view.scale>=1.
+            && extra==0 && self.can_preview_geometry(state) {
+            // During editing the next angle invalidates the pan margin.
+            // Keep the work and published sizes stable as the origin moves.
+            let mut work=[0;4];
+            let mut inner=[0;4];
+            for axis in 0..2 {
+                let full=[fw,fh][axis];
+                let span=((view.stage[axis]/view.scale).ceil() as u32).saturating_add(4).min(full);
+                let lo=(visible[axis]*full as f32).floor() as u32;
+                let start=lo.saturating_sub(1).min(full-span);
+                let origin=start.saturating_sub(48)/32*32;
+                let size=(span+2*48+31).div_ceil(32)*32;
+                work[axis]=origin;
+                work[axis+2]=size.min(full-origin);
+                inner[axis]=start;
+                inner[axis+2]=span;
+            }
+            (work,inner)
+        } else if warped {
+            // Geometry aligns the inverse sensor footprint. The destination
+            // only needs the capture sharpener's block grid and overlap.
+            aligned_detail(visible, [fw,fh], 32, 48 + extra, view.loupe.is_some())
+        } else if self.source.input.filters == 9 {
             aligned_detail(visible, [fw, fh], 96, 64 + extra, view.loupe.is_some())
         } else if gpu.is_some() || view.loupe.is_none() || extra > 0 {
             aligned_detail(visible, [fw, fh], 736, 48 + extra, view.loupe.is_some())
@@ -764,10 +847,12 @@ impl Document {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
         let texture = state.get(lx_semantic::ControlId::Texture) != 0.;
-        let can_window = extent == [fw, fh] && self.source.metadata.orientation <= 0
+        let warp_window = warped && !masked && !texture && !lx_semantic::presence::active(state)
+            && !crate::masks::has_defringe(state) && history.profiled_noise.is_none();
+        let can_window = extent == [fw, fh] && (warp_window || self.source.metadata.orientation <= 0)
             && (!texture || window[2].min(window[3]) >= 1024)
-            && detail_region_eligible(state) && overlap.is_some()
-            && (margin != 0 || window != [0, 0, fw, fh]);
+            && (warp_window || (!warped && detail_region_eligible(state))) && overlap.is_some()
+            && (warp_window || margin != 0 || window != [0, 0, fw, fh]);
         if let Some([w, h]) = view.render_bounds(extent)
             && (!can_window || 5 * u64::from(window[2]) * u64::from(window[3]) >= 4 * u64::from(w) * u64::from(h))
         {
@@ -997,7 +1082,8 @@ impl Document {
         if !crate::masks::has_defringe(state) {
             return Ok(image.clone());
         }
-        let scale = self.scale(image);
+        let state = &*super::geometry::projected(&self.source, state, image)?;
+        let scale = self.scale(image, state);
         let run = |pipe: &mut lx_pipe::gpu::GpuPipe| {
             crate::masks::apply_defringe_on(
                 image, state, scale, &mut Default::default(), Some(pipe.core()),
@@ -1120,14 +1206,14 @@ impl Document {
     pub(super) fn resident_presence(state: &SemanticState) -> bool {
         lx_semantic::presence::active(state)
             && !crate::masks::active(&state.mask_layers) && !crate::masks::has_defringe(state)
-            && !state.geometry().changes_pixels()
+            && (!state.geometry().changes_pixels() || state.geometry().warped())
     }
 
     fn presence_photo(
         &mut self, mut pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
         fit: Option<FitBounds>,
     ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
-        if lx_semantic::presence::active(state) && !state.geometry().changes_pixels()
+        if lx_semantic::presence::active(state) && (!state.geometry().changes_pixels() || state.geometry().warped())
             && !crate::masks::native::needed(&state.mask_layers)
             && let Some(pipe) = pipe.as_deref_mut()
         {
@@ -1165,19 +1251,21 @@ impl Document {
         // Native Vulkan Fit leaves sharpening, Grade and live twins on the pipe.
         pipe.reset_native_history_controls();
         self.apply_edit(state)?;
-        let mut history = self.history.clone();
+        let mut base = self.history.clone();
+        super::geometry::apply(&self.source,&mut base,state.geometry())?;
+        let mut history=base.clone();
         crate::masks::native::append_global_presence(&mut history, state)?;
         let sharpen = sharpen::Edit::new(state);
         let grade = sharpen.grade(state);
         let (mut image, readback) = native_gpu::render_presence(
-            pipe, &mut self.presence_preview, &self.source, &self.history, &history, fit, |lab| {
+            pipe, &mut self.presence_preview, &self.source, &base, &history, fit, |lab| {
                 if !sharpen.active() {
                     Self::grade_lab(lab, &grade);
                 }
             },
         )?;
         if sharpen.active() {
-            image = sharpen.develop(&image, self.scale(&image), grade);
+            image = sharpen.develop(&image, self.scale(&image, state), grade);
         }
         Ok(Some((Arc::new(self.finish_photo_on(image, state, Some(pipe.core()))?), readback)))
     }
@@ -1248,15 +1336,16 @@ impl Document {
             )?
         };
         if sharpen.active() {
-            image = sharpen.develop(&image, self.scale(&image), grade);
+            image = sharpen.develop(&image, self.scale(&image, state), grade);
         } else if crate::masks::has_defringe(state) && !grade.is_identity() {
             let mut data = vec![0.0; image.data.len()];
             lx_grade::process(&image.data, &mut data, &grade);
             image = ImageF32 { w: image.w, h: image.h, channels: image.channels, data };
         }
         if crate::masks::has_defringe(state) {
+            let state = &*super::geometry::projected(&self.source, state, &image)?;
             let corrected = crate::masks::apply_defringe_on(
-                &image, state, self.scale(&image), &mut Default::default(), Some(pipe.core()),
+                &image, state, self.scale(&image, state), &mut Default::default(), Some(pipe.core()),
             )?;
             return Ok(Some((Arc::new(PhotoFrame::native(corrected, Some(Arc::new(image)))), readback)));
         }
@@ -1377,8 +1466,9 @@ impl Document {
             let masked = self.uses_mask_history(state)?;
             let image = self.cpu_defringe_checkpoint(state, fit, false)?;
             if masked {
+                let state = &*super::geometry::projected(&self.source, state, &image)?;
                 let corrected = crate::masks::apply_defringe_on(
-                    &image, state, self.scale(&image), &mut Default::default(),
+                    &image, state, self.scale(&image, state), &mut Default::default(),
                     Some(gpu.pipe.core()),
                 )?;
                 return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(Arc::new(image))))));
@@ -1414,8 +1504,9 @@ impl Document {
                 if crate::masks::has_defringe(state) {
                     if masked {
                         // Native history already applied these layers.
+                        let state = &*super::geometry::projected(&self.source, state, &image)?;
                         let corrected = crate::masks::apply_defringe_on(
-                            &image, state, self.scale(&image), &mut Default::default(),
+                            &image, state, self.scale(&image, state), &mut Default::default(),
                             Some(gpu.pipe.core()),
                         )?;
                         return Ok(Some(Arc::new(PhotoFrame::native(corrected, Some(image)))));
@@ -1459,7 +1550,7 @@ impl Document {
         if crate::masks::native::needs_extended(&state.mask_layers) {
             return Ok(true);
         }
-        if !crate::masks::native::needed(&state.mask_layers) {
+        if state.geometry().warped() || !crate::masks::native::needed(&state.mask_layers) {
             return Ok(false);
         }
         self.apply_edit(state)?;
@@ -1609,6 +1700,7 @@ impl Document {
             let checkpoint = self.cpu_defringe_checkpoint(state, None, true)?;
             let corrected = self.export_defringe(gpu.as_deref_mut(), &checkpoint, state)?;
             let image = if overlay {
+                let state = &*super::geometry::projected(&self.source, state, &corrected)?;
                 match self.gpu_overlay_composite(gpu.as_deref_mut(), &corrected, &state.mask_layers, settings) {
                     Ok((image, true)) => {
                         return crate::export::finish_resized_linear(image, settings, &Default::default());
@@ -1641,6 +1733,7 @@ impl Document {
                     } else {
                         source
                     };
+                    let state=&*super::geometry::projected(&self.source,state,&source)?;
                     let image = match self.gpu_overlay_composite(gpu.as_deref_mut(), &source, &state.mask_layers, settings) {
                         Ok((image, true)) => {
                             return crate::export::finish_resized_linear(image, settings, &Default::default());
@@ -1776,6 +1869,10 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
     };
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
 }
+
+#[cfg(test)]
+#[path = "ashift_tests.rs"]
+mod ashift_tests;
 
 #[cfg(test)]
 #[path = "calibration_tests.rs"]

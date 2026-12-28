@@ -47,7 +47,7 @@ impl NativeGpuSourceCache {
         let preparation = history.effective(&Instance::base("rawprepare")).map_err(|e| e.to_string())?;
         let (raw, call) = commit_rawprepare(source, &preparation)?;
         if raw.crop != source.input.crop { return Ok(None); }
-        let (w, h) = (call.width as u32, call.height as u32);
+        let [w,h] = crate::raw_prefix::detail_extent(source,history,[call.width as u32,call.height as u32])?;
         let output = output_roi(w, h)?;
         self.resize_in_bands(pipe, source, history, [w, h], &output, false, NativeGpuDisplay::default(), false)
     }

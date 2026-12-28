@@ -3269,6 +3269,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-ashift"
+version = "0.1.0"
+dependencies = [
+ "lx-op-finalscale",
+ "lx-par",
+ "lx-vmath",
+]
+
+[[package]]
 name = "lx-op-atrous"
 version = "0.1.0"
 dependencies = [
@@ -3513,6 +3522,7 @@ dependencies = [
  "lx-lensfun",
  "lx-libraw",
  "lx-op-agx",
+ "lx-op-ashift",
  "lx-op-atrous",
  "lx-op-basecurve",
  "lx-op-bilat",

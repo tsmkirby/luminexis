@@ -1,9 +1,18 @@
 import { ComboBox, LineEdit } from "std-widgets.slint";
-import { Pill } from "shell.slint";
+import { ParamRow } from "widgets.slint";
+import { Pill, Disclosure, CheckLine } from "shell.slint";
 import { Tokens } from "tokens.slint";
 
 export component GeometryPanel inherits Rectangle {
     in property <int> aspect;
+    in property <[float]> values;
+    in property <bool> keep-inside;
+    in-out property <bool> straightening;
+    in-out property <bool> perspective;
+    callback cancel-drag();
+    callback adjust(int, float, bool);
+    callback typed(int, string);
+    callback toggle-inside();
     in property <string> ratio;
     in property <bool> locked;
     callback select-aspect(int);
@@ -25,7 +34,7 @@ export component GeometryPanel inherits Rectangle {
         spacing: 6px;
         HorizontalLayout {
             Text { text: "Crop and geometry"; color: Tokens.text; font-weight: 600; vertical-alignment: center; }
-            Pill { label: "Done"; rounded: false; activated => { root.done(); } }
+            Pill { center-label: true; label: "Done"; rounded: false; activated => { root.done(); } }
         }
         HorizontalLayout {
             spacing: 6px;
@@ -34,7 +43,7 @@ export component GeometryPanel inherits Rectangle {
                 current-index: root.aspect;
                 selected => { root.select-aspect(self.current-index); }
             }
-            Pill { label: root.locked ? "Locked" : "Lock"; selected: root.locked; rounded: false; activated => { root.lock(); } }
+            Pill { center-label: true; label: root.locked ? "Locked" : "Lock"; selected: root.locked; rounded: false; activated => { root.lock(); } }
         }
         if root.aspect == 6: LineEdit {
             text: root.ratio;
@@ -43,15 +52,45 @@ export component GeometryPanel inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 6px;
-            Pill { label: "Rotate left"; rounded: false; activated => { root.orient(0); } }
-            Pill { label: "Rotate right"; rounded: false; activated => { root.orient(1); } }
+            Pill { width: 133px; center-label: true; label: "Rotate left"; rounded: false; activated => { root.orient(0); } }
+            Pill { width: 133px; center-label: true; label: "Rotate right"; rounded: false; activated => { root.orient(1); } }
         }
         HorizontalLayout {
             spacing: 6px;
-            Pill { label: "Flip horizontal"; rounded: false; activated => { root.orient(2); } }
-            Pill { label: "Flip vertical"; rounded: false; activated => { root.orient(3); } }
+            Pill { width: 133px; center-label: true; label: "Flip horizontal"; rounded: false; activated => { root.orient(2); } }
+            Pill { width: 133px; center-label: true; label: "Flip vertical"; rounded: false; activated => { root.orient(3); } }
         }
-        Pill { label: "Reset geometry"; rounded: false; activated => { root.reset(); } }
+        ParamRow {
+            cancellable: true; cancel-drag => { root.cancel-drag(); }
+            label: "Angle"; minimum: -45; maximum: 45; step: 0.1;
+            value: root.values[0]; changed: self.value != 0;
+            text: round(self.value * 10) / 10 + (mod(round(self.value * 10), 10) == 0 ? ".0°" : "°");
+            live(v) => { root.adjust(0,v,false); }
+            committed(v) => { root.adjust(0,v,true); }
+            typed(t) => { root.typed(0,t); }
+            reset => { root.adjust(0,0,true); }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            Pill { width: 133px; center-label: true; label: root.straightening ? "Cancel line" : "Straighten"; rounded: false;
+                selected: root.straightening; activated => { root.straightening = !root.straightening; } }
+            Disclosure { width: 133px; label: "Perspective"; open: root.perspective;
+                activated => { root.perspective = !root.perspective; } }
+        }
+        if root.perspective: VerticalLayout {
+            for name[i] in ["Vertical", "Horizontal", "Shear"]: ParamRow {
+                cancellable: true; cancel-drag => { root.cancel-drag(); }
+                label: name; minimum: -100; maximum: 100; step: 1;
+                value: root.values[i+1]; changed: self.value != 0; text: round(self.value);
+                live(v) => { root.adjust(i+1,v,false); }
+                committed(v) => { root.adjust(i+1,v,true); }
+                typed(t) => { root.typed(i+1,t); }
+                reset => { root.adjust(i+1,0,true); }
+            }
+        }
+        CheckLine { label: "Keep inside photo"; checked: root.keep-inside;
+            toggled => { root.toggle-inside(); } }
+        Pill { center-label: true; label: "Reset geometry"; rounded: false; activated => { root.reset(); } }
     }
 }
 
@@ -61,6 +100,7 @@ export component CropOverlay inherits Rectangle {
     in property <float> right;
     in property <float> bottom;
     in property <int> grid;
+    in property <bool> straightening;
     callback drag(int, int, float, float);
 
     Rectangle { x: 0px; width: root.width; y: 0px; height: root.height * root.top; background: #0009; }
@@ -94,7 +134,15 @@ export component CropOverlay inherits Rectangle {
         }
     }
 
-    TouchArea {
+    if root.straightening && pointer.handle == 5: Path {
+        width: root.width; height: root.height;
+        viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+        stroke: Tokens.focus; stroke-width: 2px;
+        MoveTo { x: pointer.pressed-x / 1px; y: pointer.pressed-y / 1px; }
+        LineTo { x: pointer.mouse-x / 1px; y: pointer.mouse-y / 1px; }
+    }
+    pointer := TouchArea {
+        mouse-cursor: root.straightening ? crosshair : default;
         property <int> handle: -1;
         property <float> px: self.mouse-x / self.width;
         property <float> py: self.mouse-y / self.height;
@@ -104,7 +152,7 @@ export component CropOverlay inherits Rectangle {
         }
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                self.handle = self.near(root.left, root.top) ? 0
+                self.handle = root.straightening ? 5 : self.near(root.left, root.top) ? 0
                     : self.near(root.right, root.top) ? 1
                     : self.near(root.left, root.bottom) ? 2
                     : self.near(root.right, root.bottom) ? 3

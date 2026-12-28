@@ -411,6 +411,9 @@ impl Controller {
             .filter(|_| panel.thumbnail_layers.len() == layers.len()
                 && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b)))
             .and_then(|_| panel.thumbnail_planes.get(index)).and_then(Option::as_ref);
+        let projected = self.auto_wb.sensor.borrow().upgrade()
+            .and_then(|source| crate::worker::geometry::projected(&source, &inner.state, &image).ok());
+        let layers = projected.as_deref().map_or(layers, |s| &s.mask_layers);
         let weights =
             if let Some(part) = component.and_then(|n| layers[index].components.get(n)) {
                 masks::Coverage::new(&image).component(&layers[..index], part).map(Into::into)
@@ -839,7 +842,16 @@ impl Controller {
         if point.iter().any(|p| !p.is_finite()) {
             return;
         }
-        let point = point.map(|p| p.clamp(0.0, 1.0));
+        let mut point = point.map(|p| p.clamp(0.0, 1.0));
+        let edit = self.inner.borrow().state.geometry();
+        if edit.warped() {
+            let Some(source) = self.auto_wb.sensor.borrow().upgrade() else { return };
+            let Ok(map) = crate::worker::pick_registration(&source, &self.inner.borrow().state) else { return };
+            point = map.original(point, source.metadata.orientation);
+            if !point.iter().all(|v| v.is_finite()) { return; }
+        } else if edit.changes_pixels() {
+            point = masks::original_point(edit, point);
+        }
         let mut panel = self.masks.borrow_mut();
         let (Some(tool), Some(id)) = (panel.tool, panel.selected) else {
             return;

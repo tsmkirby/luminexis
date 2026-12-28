@@ -658,11 +658,11 @@ impl<'a> Coverage<'a> {
         earlier: &[Layer],
         component: &Component,
     ) -> Result<Vec<f32>, String> {
-        let size = [self.image.w, self.image.h];
+        let size = [self.roi.width as u32, self.roi.height as u32];
         let [left, top] = self.origin;
         let [width, height] = self.extent;
         let roi = self.roi;
-        let mut plane = vec![0.0; self.image.data.len() / 4];
+        let mut plane = vec![0.0; roi.width * roi.height];
         match &component.source {
             Source::Geometry {
                 shape: shape @ Shape::Brush { strokes },
@@ -852,6 +852,191 @@ impl<'a> Coverage<'a> {
         }
         Ok(plane)
     }
+}
+
+pub(crate) fn original_point(edit: lx_semantic::geometry::Edit, [u, v]: [f32; 2]) -> [f32; 2] {
+    let [l, t, r, b] = edit.crop;
+    let mut p = [l + u * (r - l), t + v * (b - t)];
+    for _ in 0..edit.quarter_turns {
+        p = [p[1], 1. - p[0]];
+    }
+    if edit.mirror {
+        p[0] = 1. - p[0];
+    }
+    p
+}
+
+/// A crop changes the units of lengths. Keep vector primitives on the fast
+/// path. A circular brush in normalized space becomes elliptical under a
+/// nonuniform crop, so evaluate that case in its original metric.
+pub(crate) fn reframe(image: &ImageF32, layers: &mut [Layer], edit: lx_semantic::geometry::Edit) {
+    let [l, t, r, b] = edit.crop;
+    let (sx, sy) = (r - l, b - t);
+    let (w, h) = (image.w as f32, image.h as f32);
+    let length = (w / sx).min(h / sy) / w.min(h);
+    let turn = |mut p: [f32; 2]| {
+        if edit.mirror {
+            p[0] = 1. - p[0];
+        }
+        for _ in 0..edit.quarter_turns {
+            p = [1. - p[1], p[0]];
+        }
+        p
+    };
+    let display = |p| {
+        let [x, y] = turn(p);
+        [(x - l) / sx, (y - t) / sy]
+    };
+    let inverse =
+        |x: usize, y: usize| original_point(edit, [(x as f32 + 0.5) / w, (y as f32 + 0.5) / h]);
+    let swap = edit.quarter_turns % 2 != 0;
+    for c in layers.iter_mut().flat_map(|layer| &mut layer.components) {
+        match &mut c.source {
+            Source::Circle {
+                center,
+                radius,
+                feather,
+            } => {
+                *center = display(*center);
+                *radius *= length;
+                *feather *= length;
+            }
+            Source::Ellipse {
+                center,
+                radii,
+                feather,
+            } => {
+                *center = display(*center);
+                if swap {
+                    radii.swap(0, 1);
+                }
+                for v in radii {
+                    *v *= length;
+                }
+                *feather *= length;
+            }
+            Source::Path { points, feather } => {
+                for p in points {
+                    *p = display(*p);
+                }
+                *feather *= length;
+            }
+            Source::Geometry {
+                shape: Shape::Linear { from, to },
+            } => {
+                // Transform the gradient's normal by the inverse transpose.
+                let ([x, y], [u, v]) = (turn(*from), turn(*to));
+                let (dx, dy) = (u - x, v - y);
+                let (a, b) = (dx * sx, dy * sy);
+                let k = (dx * dx + dy * dy) / (a * a + b * b).max(f32::MIN_POSITIVE);
+                *from = display(*from);
+                *to = [from[0] + a * k, from[1] + b * k];
+            }
+            Source::Geometry {
+                shape:
+                    Shape::Radial {
+                        center,
+                        radius,
+                        angle,
+                        ..
+                    },
+            } if *angle == 0. => {
+                *center = display(*center);
+                if swap {
+                    radius.swap(0, 1);
+                }
+                radius[0] /= sx;
+                radius[1] /= sy;
+            }
+            Source::Geometry {
+                shape: Shape::Brush { strokes },
+            } if sx == sy => {
+                for stroke in strokes {
+                    for p in &mut stroke.points {
+                        *p = display(*p);
+                    }
+                    stroke.radius /= sx;
+                }
+            }
+            Source::Ai { map, .. }
+                if map.width > 0
+                    && map.height > 0
+                    && map.values.len() == map.width as usize * map.height as usize =>
+            {
+                let mut values = vec![0u16; image.w as usize * image.h as usize];
+                lx_par::par_bands_mut(&mut values, image.w as usize, 16, |start, rows| {
+                    for (j, row) in rows.chunks_exact_mut(image.w as usize).enumerate() {
+                        for (x, dst) in row.iter_mut().enumerate() {
+                            let [u, v] = inverse(x, start + j);
+                            let i = ((u * map.width as f32) as u32).min(map.width - 1);
+                            let j = ((v * map.height as f32) as u32).min(map.height - 1);
+                            *dst = map.values[j as usize * map.width as usize + i as usize];
+                        }
+                    }
+                });
+                *map = Raster {
+                    width: image.w,
+                    height: image.h,
+                    values: values.into(),
+                };
+            }
+            Source::Geometry {
+                shape: shape @ (Shape::Brush { .. } | Shape::Radial { .. }),
+            } => {
+                let mut values = vec![0u16; image.w as usize * image.h as usize];
+                lx_par::par_bands_mut(&mut values, image.w as usize, 16, |start, rows| {
+                    let ctx = WeightContext {
+                        sample: None,
+                        depth: None,
+                        aspect: 1.,
+                        maps: &|_| None,
+                    };
+                    for (j, row) in rows.chunks_exact_mut(image.w as usize).enumerate() {
+                        for (x, dst) in row.iter_mut().enumerate() {
+                            let [u, v] = inverse(x, start + j);
+                            *dst = (shape.weight(u, v, &ctx) * 65535.).round() as u16;
+                        }
+                    }
+                });
+                c.source = Source::Ai {
+                    kind: AiKind::Subject,
+                    map: Raster {
+                        width: image.w,
+                        height: image.h,
+                        values: values.into(),
+                    },
+                    depth: Default::default(),
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Only spatial masks live in original coordinates. Range masks read the
+/// displayed pixels and refinement still uses the warped guide.
+pub(crate) fn project_layers(image: &ImageF32, layers: &mut [Layer], warp: &lx_pipe::raw_prefix::MaskWarp) -> Result<(),String> {
+    let [w,h]=warp.original_size();
+    let mut original=Coverage::new(image);
+    original.roi.width=w as usize;
+    original.roi.height=h as usize;
+    original.extent=[w as usize,h as usize];
+    for component in layers.iter_mut().flat_map(|layer| &mut layer.components) {
+        match &component.source {
+            Source::Geometry { shape: Shape::Luminance {..} | Shape::Color {..} }
+            | Source::Details {..} | Source::Parametric {..} | Source::Reuse {..} => continue,
+            _ => {}
+        }
+        let plane=warp.project(original.component(&[],component)?)?;
+        let mut values=vec![0u16;plane.len()];
+        lx_par::par_bands_mut(&mut values,1,4096,|i,block| {
+            for (dst,src) in block.iter_mut().zip(&plane[i..]) { *dst=(*src*65535.).round() as u16; }
+        });
+        component.invert=false;
+        component.source=Source::Ai { kind:AiKind::Subject,
+            map:Raster { width:image.w,height:image.h,values:values.into() },depth:Default::default() };
+    }
+    Ok(())
 }
 
 fn sample_raster(

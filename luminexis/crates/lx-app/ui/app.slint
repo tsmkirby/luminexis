@@ -456,8 +456,9 @@ export component MainWindow inherits Window {
     changed loupe-active => { root.loupe-update(); }
     in property <float> device-scale: 1.0;
     out property <bool> wide: self.width >= 2200px && self.width / max(1px, self.height) > 1.9;
-    out property <length> fit-width: max(1px, center-width - 40px);
-    out property <length> fit-height: max(1px, stage-height - (wide ? 28px : 72px));
+    property <length> geometry-space: geometry-open && center-width >= 700px ? 304px : 0px;
+    out property <length> fit-width: max(1px, center-width - geometry-space - 40px);
+    out property <length> fit-height: max(1px, stage-height - (geometry-open ? 104px : wide ? 28px : 72px));
     property <length> left-width: wide && !focus-mode ? Tokens.left-w : 0px;
     property <length> right-width: !focus-mode ? Tokens.right-w : 0px;
     property <length> center-width: self.width - left-width - right-width;
@@ -493,6 +494,14 @@ export component MainWindow inherits Window {
     in-out property <bool> optics-open;
     in property <[RowData]> defringe-rows;
     in-out property <bool> geometry-open;
+    in-out property <bool> straightening;
+    in-out property <bool> perspective-open;
+    in property <[float]> geometry-values;
+    in property <bool> keep-inside;
+    callback geometry-cancel();
+    callback geometry-adjust(int, float, bool);
+    callback geometry-typed(int, string);
+    callback geometry-inside();
     in property <float> geometry-left;
     in property <float> geometry-top;
     in property <float> geometry-right: 1;
@@ -1231,6 +1240,10 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (e.text == Key.Escape && root.mini-open) { root.mini-open = false; keys.focus(); return accept; }
+            if root.straightening && e.text == Key.Escape {
+                root.straightening = false;
+                return accept;
+            }
             if (root.geometry-open && (e.text == Key.Escape || e.text == Key.Return)) {
                 root.geometry-toggle();
                 return accept;
@@ -1386,8 +1399,8 @@ export component MainWindow inherits Window {
                             property <float> aspect: root.detail-width > 0 && root.zoomed ? root.detail-width / max(1, root.detail-height) : root.photo-width / max(1, root.photo-height);
                             width: root.zoomed && root.detail-width > 0 ? root.detail-width * 1px * root.actual-zoom / root.device-scale : max(1px, min(root.fit-width, root.fit-height * self.aspect, root.photo-width * 1px / root.device-scale));
                             height: self.width / self.aspect;
-                            x: root.zoomed ? parent.width / 2 - self.width * root.bound-x(root.zoom-center-x) : (parent.width - self.width) / 2;
-                            y: root.zoomed ? root.stage-center-y - self.height * root.bound-y(root.zoom-center-y) : (parent.height - self.height) / 2 + (root.wide ? 0px : 18px);
+                            x: root.zoomed ? parent.width / 2 - self.width * root.bound-x(root.zoom-center-x) : (parent.width - root.geometry-space - self.width) / 2;
+                            y: root.zoomed ? root.stage-center-y - self.height * root.bound-y(root.zoom-center-y) : (parent.height - self.height) / 2 + (root.geometry-open ? 30px : root.wide ? 0px : 18px);
                             visible: root.has-image && !root.compare-open && !root.zoomed;
                             source: root.canvas-image;
                             image-fit: fill;
@@ -1458,10 +1471,18 @@ export component MainWindow inherits Window {
                             left: root.geometry-left; top: root.geometry-top;
                             right: root.geometry-right; bottom: root.geometry-bottom;
                             grid: root.geometry-grid;
+                            straightening: root.straightening;
                             drag(phase, handle, x, y) => { keys.focus(); root.geometry-pointer(phase, handle, x, y); }
                         }
                         if root.geometry-open && root.has-image: GeometryPanel {
-                            x: canvas.width - self.width - 12px; y: 82px;
+                            x: canvas.width - self.width - 12px; y: max(4px, min(82px, canvas.height - self.height - 8px));
+                            values: root.geometry-values; keep-inside: root.keep-inside;
+                            straightening <=> root.straightening;
+                            perspective <=> root.perspective-open;
+                            cancel-drag => { root.geometry-cancel(); }
+                            adjust(i,v,end) => { root.geometry-adjust(i,v,end); }
+                            typed(i,t) => { root.geometry-typed(i,t); }
+                            toggle-inside => { root.geometry-inside(); }
                             aspect: root.geometry-aspect; ratio: root.geometry-ratio; locked: root.geometry-locked;
                             select-aspect(index) => { root.geometry-aspect-changed(index); }
                             custom-aspect(value) => { root.geometry-custom(value); keys.focus(); }

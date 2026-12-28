@@ -90,6 +90,7 @@ impl Session {
         self.profile.attach(source, &mut history, &request.state);
 
         applier.apply_history(&mut history, &request.state)?;
+        super::geometry::apply(source,&mut history,request.state.geometry())?;
         let (settings, sigmoid) = raw_prefix::mixer_analysis_settings(&history)?;
         if self.gpu.is_none() {
             let gpu = if let Some(start) = self.prewarm.take() {
@@ -103,18 +104,22 @@ impl Session {
         let (gpu, analysis) = self.gpu.as_mut().expect("native analysis initialized");
         let pipe = &mut gpu.pipe;
         raw_prefix::prepare_gpu(pipe, source, &history, Some(bounds))?;
+        let edit = request.state.geometry();
+        let registration = (edit.warped() && !edit.keep_inside)
+            .then(|| crate::masks::native::Registration::new(source, &history)).transpose()?;
         MixerAutoRequest {
             baseline: &request.state,
             relationship: request.relationship,
             wheel_grade: None,
         }
-        .solve_native(
+        .solve_native_visible(
             pipe,
             analysis,
             settings,
             &sigmoid,
             256,
             loaded_mixer_enabled,
+            registration.as_ref(),
         )
     }
 }

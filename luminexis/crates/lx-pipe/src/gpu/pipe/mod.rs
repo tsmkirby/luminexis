@@ -312,6 +312,7 @@ pub struct GpuPipe {
     filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
     geometry: Option<StagePipe>,
+    ashift: Option<StagePipe>,
     rotatepixels: Option<StagePipe>,
     gamma: Option<StagePipe>,
     finalscale: Option<StagePipe>,
@@ -343,6 +344,7 @@ pub struct GpuPipe {
     haze_runs: u64,
     sensor_key: Option<u64>,
     recovered_sensor: Option<(u64, wgpu::Buffer)>,
+    warp_sensor: Option<(u64, wgpu::Buffer)>,
     native_prefix_key: u64,
     native_camera_renders: u64,
     /// The frame is one export band. No later edit resumes from it, so the
@@ -519,6 +521,7 @@ impl GpuPipe {
             filmic_recon: None,
             raw,
             geometry: None,
+            ashift: None,
             rotatepixels: None,
             gamma: None,
             finalscale: None,
@@ -549,6 +552,7 @@ impl GpuPipe {
             haze_runs: 0,
             sensor_key: None,
             recovered_sensor: None,
+            warp_sensor: None,
             native_prefix_key: 0,
             native_camera_renders: 0,
             transient_frame: false,
@@ -1287,8 +1291,16 @@ impl GpuPipe {
         }
     }
 
+    fn drop_warp_sensor(&mut self) {
+        if let Some((_,old)) = self.warp_sensor.take() {
+            let bytes = old.size();
+            self.pool.recycle(old,bytes,IMAGE);
+        }
+    }
+
     pub(crate) fn set_sensor_key(&mut self, key: Option<u64>) {
         let key = key.filter(|_| self.native_trace.is_none());
+        if self.sensor_key != key { self.drop_warp_sensor(); }
         self.sensor_key = key;
         if self.recovered_sensor.as_ref().is_some_and(|(old, _)| Some(*old) != key) {
             let (_, old) = self.recovered_sensor.take().unwrap();

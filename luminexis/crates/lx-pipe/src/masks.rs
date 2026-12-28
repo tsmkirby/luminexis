@@ -16,6 +16,7 @@ pub enum MaskGeometry<'a> {
         left: u32,
         top: u32,
     },
+    Ashift(lx_op_ashift::Warp),
     RotatePixels {
         data: lx_op_rotatepixels::Committed,
         buffer_scale: f32,
@@ -69,6 +70,10 @@ impl MaskGeometry<'_> {
                     data.distort_transform(pipe, points);
                 }
             }
+            Self::Ashift(warp) => {
+                if backward { warp.distort_backtransform(points); }
+                else { warp.distort_transform(points); }
+            }
             Self::Flip {
                 orientation,
                 buffer_dimensions: [width, height],
@@ -115,6 +120,12 @@ impl MaskGeometry<'_> {
                 let ro = lx_op_lens::Roi::new(ro.x, ro.y, ow, oh, ro.scale);
                 data.distort_mask(pipe, input, ri, &mut output, ro)
                     .map_err(error)?;
+            }
+            Self::Ashift(warp) => {
+                let ri = lx_op_ashift::Roi::new(ri.x, ri.y, iw, ih, ri.scale);
+                let ro = lx_op_ashift::Roi::new(ro.x, ro.y, ow, oh, ro.scale);
+                warp.distort_mask(input, ri, &mut output, ro, lx_op_ashift::DEFAULT_WARP_FILTER)
+                    .map_err(|_| MaskTransportError::Distortion)?;
             }
             Self::Flip { orientation, .. } => {
                 let rect = lx_op_flip::Rect::new(iw, ih);
