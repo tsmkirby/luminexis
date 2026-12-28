@@ -38,7 +38,7 @@ impl NativeGpuSourceCache {
             supports_detail_window(source, history)
         };
         if pipe.tracing_native_stages() || !windowed || !history.active_forms().is_empty()
-            || !history.order().entries().iter().all(|id| history.effective(id).is_ok_and(|state| {
+            || !history.order().entries().iter().all(|id| history.render_effective(id).is_ok_and(|state| {
                 !state.enabled || state.blend.is_empty() || state.blend.get(..4) == Some(&[0; 4])
             }))
         {

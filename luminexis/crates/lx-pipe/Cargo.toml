@@ -10,6 +10,8 @@ description = "Native GPU editing pipe, RAW input, and prefix rendering"
 ai-denoise = ["dep:lx-ai"]
 
 [dependencies]
+lx-vmath = { path = "../../../ports/lx-vmath" }
+lx-profiles = { path = "../lx-profiles" }
 lx-ai = { path = "../lx-ai", optional = true }
 lx-grade = { path = "../lx-grade" }
 lx-vibrance = { path = "../lx-vibrance" }

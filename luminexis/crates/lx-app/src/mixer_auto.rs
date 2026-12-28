@@ -105,7 +105,7 @@ impl MixerAutoRequest<'_> {
         long_edge: u32,
         loaded_mixer_enabled: bool,
     ) -> Result<Option<MixerAutoResult>, String> {
-        if self.baseline.character() != RenderingCharacter::Sigmoid {
+        if !gpu.has_mixer_curve() && self.baseline.character() != RenderingCharacter::Sigmoid {
             return Err("Sigmoid replay requires a Sigmoid baseline".into());
         }
         let edge = working.w.max(working.h);
@@ -243,11 +243,11 @@ impl MixerAutoRequest<'_> {
         long_edge: u32,
         loaded_mixer_enabled: bool,
     ) -> Result<Option<MixerAutoResult>, String> {
-        if self.baseline.character() != RenderingCharacter::Sigmoid {
-            return Err("Sigmoid replay requires a Sigmoid baseline".into());
-        }
         let (working, roi) = pipe.capture_native_pre_mixer().map_err(|e| e.to_string())?;
-        self.solve_sigmoid(gpu, &working, params, roi, sigmoid, long_edge, loaded_mixer_enabled)
+        gpu.set_mixer_profile(Some(pipe));
+        let result = self.solve_sigmoid(gpu, &working, params, roi, sigmoid, long_edge, loaded_mixer_enabled);
+        gpu.set_mixer_profile(None);
+        result
     }
 }
 

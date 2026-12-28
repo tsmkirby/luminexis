@@ -165,7 +165,10 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
     The test computer switches between two speeds by itself: the same program gave 60 ms and then 130. Alternate old and new, look at every
     single value, and repeat with more pairs when they fall into two groups. [P8-33]
 11. **A fresh settings folder for every run.** A saved edit from the run before changed the "plain" rows. [P8-67]
-12. **Write down what did not help,** with its numbers, and take the code out again.
+12. **Test noisy frames of camera size, through every route.** Small smooth test pictures hide sampling faults. Use Fit at uneven sizes, a 100 %
+    region, the Loupe, `StockCache::render_window` over the whole frame, strips, GPU bands, and full and half export. [P8-10b]
+    The fine grain of the RCD demosaic depends on where its window starts: odd or even, and which 92-pixel tile. Align the window to the tiles.
+13. **Write down what did not help,** with its numbers, and take the code out again.
 
 Assembly check for a kernel crate:
 
@@ -185,7 +188,8 @@ Copy this into the result file and answer each line with a number, "yes", or a r
 - [ ] No serial part over the whole picture. Time with 1 and with 32 threads.
 - [ ] Neutral settings skip the module completely.
 - [ ] Point operation: joins the strip walk. Neighbourhood operation: tiled, halo computed and seams tested.
-- [ ] Parameters are part of the stage hash, with a test that a change shows.
+- [ ] Parameters are part of the stage hash, with a test that a change shows. State outside the module values, such as a profile, must
+      also be in the keys of the presence and local-mask previews (`CheckpointKey`). [P8-10b]
 - [ ] Works for Fit, 100% region, Loupe, export in bands, resized export, crop and rotation, on Bayer and X-Trans.
 - [ ] GPU twin wired into the app, f32 unless proven necessary, buffers from the pool, pipeline prewarmed, no readback.
 - [ ] CPU, GPU and memory compared with darktable on the same work (the integrator runs the GPU rows). Every gap listed, with its cause if known.

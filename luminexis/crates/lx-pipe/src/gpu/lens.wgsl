@@ -165,6 +165,38 @@ fn embedded_warp(x: u32, y: u32) -> vec4<f32> {
     );
 }
 
+// Each optical plane packs centre, focal lengths, k1..3, ty, tx, scale and inverse focal lengths.
+fn lcp_normal(i: u32, q: vec2<f32>) -> vec2<f32> {
+    return (q - vec2(map[i], map[i+1u])) * vec2(map[i+10u], map[i+11u]);
+}
+fn lcp_radial(i: u32, r: f32) -> f32 {
+    return 1.0f + r * (map[i+4u] + r * (map[i+5u] + r * map[i+6u]));
+}
+fn lcp_project(i: u32, q: vec2<f32>) -> vec2<f32> {
+    let r = q.x*q.x + q.y*q.y;
+    let t = vec2(map[i+8u], map[i+7u]);
+    let k = lcp_radial(i,r) + 2.0f*(t.y*q.y + t.x*q.x);
+    return vec2(map[i],map[i+1u]) + vec2(map[i+2u],map[i+3u]) * (map[i+9u]*(q*k+t*r));
+}
+fn lcp_warp(x: u32, y: u32) -> vec4<f32> {
+    let center = vec2(p.center_x, p.center_y);
+    let point = vec2(f32(p.out_x + i32(x)), f32(p.out_y + i32(y)));
+    let q = center + (point-center)*p.inverse_scale;
+    let green = lcp_project(0u,lcp_normal(0u,q));
+    let offset = vec2(f32(p.in_x), f32(p.in_y));
+    let bounds = vec2(f32(p.width - 1u), f32(p.height - 1u));
+    let g = clamp(green-offset,vec2(0.0f),bounds);
+    var r = g;
+    var b = g;
+    if p.radial_green == 0u {
+        let xy = lcp_normal(24u,green);
+        r = clamp(lcp_project(12u,xy)-offset,vec2(0.0f),bounds);
+        b = clamp(lcp_project(36u,xy)-offset,vec2(0.0f),bounds);
+    }
+    return vec4(sample_warp(r.x,r.y,0u),sample_warp(g.x,g.y,1u),
+                sample_warp(b.x,b.y,2u),sample_warp(g.x,g.y,3u));
+}
+
 @compute @workgroup_size(16, 8)
 fn warp(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= p.out_width || id.y >= p.rows { return; }
@@ -182,6 +214,10 @@ fn warp(@builtin(global_invocation_id) id: vec3<u32>) {
         if u >= 0 && v >= 0 && u < i32(p.width) && v < i32(p.height) {
             dst[index] = src[u32(v) * p.stride + u32(u)];
         }
+        return;
+    }
+    if p.warp == 2u {
+        dst[index] = lcp_warp(id.x,y);
         return;
     }
     if p.radial_count != 0u {
@@ -220,7 +256,11 @@ fn color(@builtin(global_invocation_id) id: vec3<u32>) {
         pixel = vec4(pixel.rgb * (1.0f + delta), select(pixel.a, delta, p.mask != 0u));
     }
     if p.optical != 0u {
-        if p.radial_count != 0u {
+        if p.optical == 2u {
+            let q = lcp_normal(512u,point);
+            let gain = 1.0f / max(1e-4f,lcp_radial(512u,q.x*q.x+q.y*q.y));
+            pixel = vec4(pixel.rgb * gain,pixel.a);
+        } else if p.radial_count != 0u {
             let relative = point - vec2(p.center_x, p.center_y);
             let radius = p.normalizer * lens_hypot(relative);
             let value = radial_spline(segment(radius, 512u), radius, 512u, 528u);

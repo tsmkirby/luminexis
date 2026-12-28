@@ -271,3 +271,28 @@ mod tests {
         assert_eq!(h.redo(), Some(1.0));
     }
 }
+
+#[test]
+fn camera_profile_undo_redo() {
+    let mut state = lx_semantic::SemanticState::default();
+    let mut history = History::new(state.clone(), crate::controller::same_edit);
+    state.set_camera_profile(Some([5;32]));
+    assert!(history.push(state.clone()));
+    state.set_camera_profile_curve(false);
+    assert!(history.push(state));
+    assert!(history.undo().unwrap().camera_profile_curve);
+    assert!(!history.redo().unwrap().camera_profile_curve);
+    assert!(history.undo().unwrap().camera_profile_curve);
+    assert_eq!(history.undo().unwrap().camera_profile, None);
+    assert_eq!(history.redo().unwrap().camera_profile, Some([5;32]));
+}
+
+#[test]
+fn lens_profile_undo_redo() {
+    let mut state = lx_semantic::SemanticState::default();
+    let mut history = History::new(state.clone(), crate::controller::same_edit);
+    state.set_lens_profile(Some([5;32]));
+    assert!(history.push(state));
+    assert_eq!(history.undo().unwrap().lens_profile, None);
+    assert_eq!(history.redo().unwrap().lens_profile, Some([5;32]));
+}

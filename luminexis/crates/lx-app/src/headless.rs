@@ -393,6 +393,22 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     let timeout = Duration::from_secs(120);
     h.load_and_wait(raw, timeout)?;
     h.repaint()?;
+    // `LX_ZOOM_PROFILE` and `LX_ZOOM_LENS_PROFILE` name a .dcp and a .lcp file.
+    // They go through the library's own store. Needs LX_LIBRARY_STORE.
+    let put = |name: &str, kind| -> Result<Option<[u8; 32]>, String> {
+        let Some(path) = std::env::var_os(name) else { return Ok(None) };
+        let root = std::env::var_os("LX_LIBRARY_STORE").ok_or("profiles need LX_LIBRARY_STORE")?;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        lx_profiles::ProfileStore::open(Path::new(&root).join("profiles"))
+            .and_then(|store| store.put(kind, &bytes)).map_err(|e| e.to_string())?;
+        Ok(Some(lx_profiles::hash_bytes(&bytes)))
+    };
+    let camera = put("LX_ZOOM_PROFILE", lx_profiles::ProfileKind::CameraDcp)?;
+    let lens = put("LX_ZOOM_LENS_PROFILE", lx_profiles::ProfileKind::LensLcp)?;
+    if camera.is_some() || lens.is_some() {
+        h.ctrl.set_bench_profiles(camera, lens);
+        h.wait(timeout, |h| h.ctrl.settled())?;
+    }
     let drag = std::env::var("LX_ZOOM_DRAG").unwrap_or_else(|_| "exposure".into());
     let control = control_index(match drag.as_str() {
         "exposure" => ControlId::Exposure,
@@ -1569,6 +1585,20 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
             }
             // `vibrance=60`, `saturation=-30`
             other => match other.split_once('=') {
+                Some(("lens-profile", path)) => {
+                    let bytes = std::fs::read(path)?;
+                    let profile = lx_profiles::parse_lcp(&bytes)?;
+                    if !profile.rectilinear_raw() || profile.samples.is_empty() {
+                        return Err("Unsupported lens profile".into());
+                    }
+                    state.set_lens_profile(Some(lx_profiles::hash_bytes(&bytes)));
+                }
+                Some((kind @ ("profile" | "profile-curve"), path)) => {
+                    let bytes = std::fs::read(path)?;
+                    lx_profiles::parse_dcp(&bytes)?;
+                    state.set_camera_profile(Some(lx_profiles::hash_bytes(&bytes)));
+                    state.set_camera_profile_curve(kind == "profile-curve");
+                }
                 Some(("vibrance", amount)) => state.set(lx_semantic::ControlId::Vibrance, amount.parse()?),
                 Some(("saturation", amount)) => state.set(lx_semantic::ControlId::Saturation, amount.parse()?),
                 _ => return Err(format!("Unknown export edit: {edit}").into()),

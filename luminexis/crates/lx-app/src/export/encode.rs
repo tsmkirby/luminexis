@@ -316,6 +316,7 @@ pub(super) fn write(
                         ] {
                             image.remove(&tag);
                         }
+                        image.retain(|tag, _| !super::exif::describes_tiff_pixels(*tag));
                         write_exif_ifd(dir, &image, false)?;
                         if let Some(photo) = photo {
                             dir.write_tag(Tag::ExifDirectory, photo)?;

@@ -28,7 +28,7 @@ pub fn start_hash() -> u64 {
 }
 
 /// Darktable piece hash: operation, instance, params, and blend when present.
-pub fn piece_hash(instance: &Instance, state: &ModuleDefaults) -> u64 {
+pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults) -> u64 {
     let mut hash = start_hash();
     hash = mix_bytes(hash, instance.operation.as_bytes());
     hash = mix_u64(hash, instance.priority as u32 as u64);
@@ -36,6 +36,17 @@ pub fn piece_hash(instance: &Instance, state: &ModuleDefaults) -> u64 {
     if state.enabled {
         hash = mix_bytes(hash, &state.params);
         hash = mix_bytes(hash, &state.blend);
+    }
+    if let Some((digest, _)) = &history.lens_profile
+        && instance.operation == "lens" && instance.priority == 0 {
+        hash = mix_bytes(hash, digest);
+    }
+    if let Some((digest, _)) = &history.camera_profile
+        && instance.operation == "channelmixerrgb" && instance.priority == 0 {
+        hash = mix_bytes(hash, digest);
+    }
+    if instance.operation == "sigmoid" && history.uses_profile_curve() {
+        hash = mix_bytes(hash, b"profile-curve");
     }
     hash
 }
@@ -56,9 +67,9 @@ pub fn cache_hash(
             continue;
         }
         let state = history
-            .effective(instance)
+            .render_effective(instance)
             .map_err(|error| error.to_string())?;
-        hash = mix_u64(hash, piece_hash(instance, &state));
+        hash = mix_u64(hash, piece_hash(history, instance, &state));
     }
     if let Some([width, height]) = roi {
         hash = mix_u64(hash, u64::from(width));

@@ -1,0 +1,18 @@
+[package]
+name = "lx-profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Local discovery and parsing of user-installed camera, lens, and look profiles"
+
+[dependencies]
+lx-camdata = { path = "../lx-camdata" }
+blake3 = "1.8.7"
+flate2 = "1.1.11"
+lx-lensfun = { path = "../../../ports/lx-lensfun" }
+roxmltree = "0.21.3"
+walkdir = "2.5"
+
+[dev-dependencies]
+tempfile = "3.27"

@@ -89,6 +89,8 @@ fn skip_image_tag(tag: u16) -> bool {
             | 0x0144
             | 0x0145
             | 0x014a
+            // Where the RAW file keeps its embedded JPEG preview.
+            | 0x0200..=0x0209
             | 0x8769
             | 0x013b
             | 0x02bc
@@ -158,6 +160,25 @@ fn skip_image_tag(tag: u16) -> bool {
             | 0xc74e
             | 0xc761
     )
+}
+
+/// Tags that describe the pixels of the RAW file or its preview. In a TIFF they
+/// would describe ours, wrongly: strict readers refuse the file.
+pub(super) fn describes_tiff_pixels(tag: u16) -> bool {
+    skip_image_tag(tag) || matches!(tag, 0x0152..=0x0156 | 0x015b | 0x0211..=0x0214)
+}
+
+#[test]
+fn preview_layout_never_reaches_an_export() {
+    for tag in [0x0201, 0x0202] {
+        assert!(skip_image_tag(tag), "{tag:#x} points into the RAW file");
+    }
+    for tag in [0x0201, 0x0202, 0x0211, 0x0212, 0x0213] {
+        assert!(describes_tiff_pixels(tag), "{tag:#x}");
+    }
+    for tag in [0x010f, 0x0110, 0x0132] {
+        assert!(!describes_tiff_pixels(tag), "{tag:#x} is about the photo");
+    }
 }
 
 fn skip_photo_tag(tag: u16) -> bool {

@@ -98,6 +98,18 @@ impl SemanticState {
                 continue;
             }
             match d.kind {
+                SettingKind::LensProfile => {
+                    if before.is_none_or(|old| old.lens_profile != source.lens_profile) {
+                        self.lens_profile = source.lens_profile;
+                    }
+                }
+                SettingKind::CameraProfile => {
+                    if before.is_none_or(|old| old.camera_profile != source.camera_profile
+                        || old.camera_profile_curve != source.camera_profile_curve) {
+                        self.camera_profile = source.camera_profile;
+                        self.camera_profile_curve = source.camera_profile_curve;
+                    }
+                }
                 SettingKind::Control(id) => {
                     if before.is_none_or(|old| {
                         old.get(id) != source.get(id)
@@ -477,6 +489,8 @@ fn stored_edit_round_trips_a_camera_preset() {
 fn transfer_fixture_source() -> SemanticState {
     use mixer::{Band, MixerChannel, MixerId};
     let mut s = SemanticState::default();
+    s.set_lens_profile(Some([8;32]));
+    s.set_camera_profile(Some([7;32]));
     s.set(Exposure, 1.1);
     s.set(Highlights, -11.0);
     s.set(Shadows, 12.0);
@@ -578,6 +592,8 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::LensProfile => format!("{:?}", s.lens_profile),
+        SettingKind::CameraProfile => format!("{:?}", s.camera_profile),
         SettingKind::CropGeometry => format!("{:?}", s.geometry),
     }
 }
@@ -619,4 +635,40 @@ fn auto_sync_with_only_exposure_selected_ignores_contrast() {
     target.transfer_from(&source, sel, Some(&before));
     assert_eq!(target.get(Exposure), 1.5);
     assert_eq!(target.get(Contrast), -10.0);
+}
+
+#[test]
+fn camera_profile_round_trip_and_sync() {
+    let mut source = SemanticState::default();
+    source.set_camera_profile(Some([42;32]));
+    let restored = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
+    let mut target = SemanticState::default();
+    let mut selection = TransferSelection::empty();
+    selection.set(catalog().iter().position(|d| d.kind == SettingKind::CameraProfile).unwrap(), true);
+    target.transfer_from(&restored, selection, None);
+    assert_eq!(target.camera_profile, Some([42;32]));
+    assert!(target.camera_profile_curve);
+    source.set_camera_profile_curve(false);
+    let off = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
+    target.transfer_from(&off, selection, Some(&restored));
+    assert!(!target.camera_profile_curve);
+    target.set_camera_profile(Some([43;32]));
+    assert!(target.camera_profile_curve);
+    target.reset_all();
+    assert!(!target.camera_profile_curve);
+    assert_eq!(target.camera_profile, None);
+}
+
+#[test]
+fn lens_profile_round_trip_and_sync() {
+    let mut source = SemanticState::default();
+    source.set_lens_profile(Some([42;32]));
+    let restored = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
+    let mut target = SemanticState::default();
+    let mut selection = TransferSelection::empty();
+    selection.set(catalog().iter().position(|d| d.kind == SettingKind::LensProfile).unwrap(), true);
+    target.transfer_from(&restored, selection, None);
+    assert_eq!(target.lens_profile, Some([42;32]));
+    target.reset_all();
+    assert_eq!(target.lens_profile, None);
 }

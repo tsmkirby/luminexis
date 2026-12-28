@@ -315,6 +315,16 @@ impl GpuPipe {
                 }
             }
         }
+        if let Some(m) = map.lcp.filter(|m| m.base.is_some()) {
+            params.warp = 2;
+            [params.center_x, params.center_y] = m.center;
+            params.inverse_scale = m.inverse_scale;
+            params.radial_green = u32::from(m.ca.is_none());
+            if let Some(base) = m.base { coefficients.extend_from_slice(&base.words()); }
+            if let Some(ca) = m.ca {
+                for plane in ca { coefficients.extend_from_slice(&plane.words()); }
+            }
+        }
         let upload_map = map.warps() && coefficients.is_empty();
         let stage = self
             .lens
@@ -446,7 +456,11 @@ impl GpuPipe {
                 }
             }
         }
-        let upload_map = params.optical != 0 && params.radial_count == 0;
+        if let Some(v) = map.lcp.and_then(|m| m.vignette) {
+            params.optical = 2;
+            coefficients.extend_from_slice(&v.words());
+        }
+        let upload_map = params.optical == 1 && params.radial_count == 0;
         let mut data = vec![
             0.0f32;
             if upload_map {

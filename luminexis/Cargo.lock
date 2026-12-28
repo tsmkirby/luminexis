@@ -3094,6 +3094,7 @@ dependencies = [
  "lx-op-sigmoid",
  "lx-par",
  "lx-pipe",
+ "lx-profiles",
  "lx-semantic",
  "png 0.17.16",
  "pollster",
@@ -3206,6 +3207,7 @@ dependencies = [
  "lx-op-highlights",
  "lx-op-lens",
  "lx-op-toneequal",
+ "lx-profiles",
  "regex",
  "roxmltree",
 ]
@@ -3233,6 +3235,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-exiv2",
  "lx-jpeg",
+ "lx-profiles",
  "roxmltree",
  "rusqlite",
  "tempfile",
@@ -3535,9 +3538,11 @@ dependencies = [
  "lx-op-temperature",
  "lx-op-toneequal",
  "lx-par",
+ "lx-profiles",
  "lx-rawspeed",
  "lx-semantic",
  "lx-vibrance",
+ "lx-vmath",
  "naga",
  "pollster",
  "rawler",
@@ -3546,6 +3551,19 @@ dependencies = [
  "tempfile",
  "tiff",
  "wgpu",
+]
+
+[[package]]
+name = "lx-profiles"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "flate2",
+ "lx-camdata",
+ "lx-lensfun",
+ "roxmltree",
+ "tempfile",
+ "walkdir",
 ]
 
 [[package]]

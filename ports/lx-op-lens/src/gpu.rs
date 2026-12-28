@@ -27,6 +27,7 @@ enum Model<'a> {
 }
 
 pub struct LensMap<'a> {
+    pub lcp: Option<crate::lcp::Lcp>,
     model: Model<'a>,
     input: Roi,
     output: Roi,
@@ -76,7 +77,16 @@ impl<'a> LensMap<'a> {
             let normalizer = 1.0 / center[0].hypot(center[1]);
             (spline, center, normalizer, 2.0 * lens.vignette.strength)
         });
+        let lcp = lens.lcp.map(|m| {
+            let mut m = m.scaled(input.scale);
+            if passthrough {
+                m.ca = None;
+                m.vignette = None;
+            }
+            m
+        });
         let model = match lens.method() {
+            _ if lcp.is_some() => Model::Copy,
             Method::Lensfun => {
                 let filter = if pipe.monochrome || pipe.mask_display == 128 {
                     NO_TCA
@@ -103,13 +113,14 @@ impl<'a> LensMap<'a> {
             _ => Model::Copy,
         };
         let map = Self {
+            lcp,
             model,
             input,
             output,
             manual,
             show_mask,
             mask_display: pipe.mask_display,
-            lensfun_copy: lens.method() == Method::Lensfun,
+            lensfun_copy: lcp.is_none() && lens.method() == Method::Lensfun,
         };
         if map.lensfun_copy && !map.warps() && output_count > input_count {
             return Err(ProcessError::BufferTooShort);
@@ -118,6 +129,9 @@ impl<'a> LensMap<'a> {
     }
 
     pub fn warps(&self) -> bool {
+        if let Some(m) = self.lcp {
+            return m.warps();
+        }
         matches!(
             self.model,
             Model::Lensfun { warp: true, .. } | Model::Metadata { .. }
@@ -172,6 +186,9 @@ impl<'a> LensMap<'a> {
 
     /// Pre-warp optical gain. Lensfun's forward F32 path also clips negatives.
     pub fn pre_color(&self) -> bool {
+        if let Some(m) = self.lcp {
+            return m.vignette.is_some();
+        }
         matches!(
             self.model,
             Model::Lensfun {
@@ -212,6 +229,24 @@ impl<'a> LensMap<'a> {
             (self.input.width - 1) as f32,
             (self.input.height - 1) as f32,
         ];
+        if let Some(m) = self.lcp {
+            par_bands_mut(output, width, 4, |start, band| {
+                for (dy, row) in band.chunks_exact_mut(width).enumerate() {
+                    let y = self.output.y + (first + start + dy) as i32;
+                    for (x, dst) in row.iter_mut().enumerate() {
+                        *dst = m
+                            .map([(self.output.x + x as i32) as f32, y as f32])
+                            .map(|[u, v]| {
+                                [
+                                    (u - self.input.x as f32).clamp(0., limit[0]),
+                                    (v - self.input.y as f32).clamp(0., limit[1]),
+                                ]
+                            });
+                    }
+                }
+            });
+            return;
+        }
         par_bands_mut(output, width, 4, |start, band| match &self.model {
             Model::Lensfun {
                 modifier, finite, ..
@@ -323,6 +358,10 @@ impl<'a> LensMap<'a> {
                 };
                 for (x, dst) in row.iter_mut().enumerate() {
                     let px = (roi.x + x as i32) as f32;
+                    if let Some(m) = self.lcp {
+                        *dst = if post { 1. } else { m.gain([px, y as f32]) };
+                        continue;
+                    }
                     let gain = match &self.model {
                         Model::Metadata {
                             coefficients,

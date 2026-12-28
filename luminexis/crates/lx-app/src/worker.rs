@@ -24,6 +24,7 @@ mod mask_thumbnails;
 mod sharpen;
 mod harmony;
 mod mixer;
+mod profiles;
 mod native;
 mod native_gpu;
 mod recycle;

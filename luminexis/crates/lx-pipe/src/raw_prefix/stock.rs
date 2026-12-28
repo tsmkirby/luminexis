@@ -184,6 +184,8 @@ struct CheckpointKey {
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
     forms: Vec<StoredForm>,
+    /// Lens profile, camera profile and its curve. They are no module values.
+    profiles: ([Option<[u8; 32]>; 2], bool),
 }
 
 pub(super) struct PresenceReplay<'a> {
@@ -256,6 +258,13 @@ impl PresencePreview {
                 .map(|id| base.effective(id).map_err(|err| err.to_string()))
                 .collect::<Result<_, _>>()?,
             forms: base.active_forms().to_vec(),
+            profiles: (
+                [
+                    base.lens_profile.as_ref().map(|(digest, _)| *digest),
+                    base.camera_profile.as_ref().map(|(digest, _)| *digest),
+                ],
+                base.camera_profile_curve,
+            ),
         };
         let checkpoint = if fit.is_some() { &mut self.fit } else { &mut self.full };
         // Exposure follows the camera checkpoint but precedes the Lab
@@ -265,6 +274,7 @@ impl PresencePreview {
             let old = &entry.key;
             if old != &key && old.source_id == key.source_id && old.bounds == key.bounds
                 && old.window == key.window && old.order == key.order && old.forms == key.forms
+                && old.profiles == key.profiles
                 && order.entries().iter().zip(old.modules.iter().zip(&key.modules))
                     .all(|(id, (a, b))| id.operation == "exposure" || a == b)
             {
@@ -333,12 +343,12 @@ fn render(
         });
     let mut haze = None;
     if global && history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "hazeremoval")
-        && let Some(exposure) = strips::leading_exposure(source, history, false, true)?
+        && let Some(exposure) = strips::leading_exposure(source, history, false, true, false)?
     {
         for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic")
             .take_while(|id| id.operation != "colorin").filter(|id| id.operation == "hazeremoval")
         {
-            let state = history.effective(id).map_err(|e| e.to_string())?;
+            let state = history.render_effective(id).map_err(|e| e.to_string())?;
             if !state.enabled || word(&state.blend, 0) != BlendParams::UNIFORM { continue; }
             let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                 .ok_or("invalid hazeremoval parameters")?;
@@ -382,7 +392,7 @@ fn render(
                     if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
                         return false;
                     }
-                    history.effective(instance).ok().is_some_and(|state| state.enabled)
+                    history.render_effective(instance).ok().is_some_and(|state| state.enabled)
                         && stage_key(instance)
                             .ok()
                             .and_then(|hash| cache.cached_stage(hash))
@@ -476,7 +486,7 @@ fn render(
                 if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
                     continue;
                 }
-                if history.effective(instance).ok().is_some_and(|state| state.enabled) {
+                if history.render_effective(instance).ok().is_some_and(|state| state.enabled) {
                     if let Ok(hash) = stage_key(instance) {
                         if let Some(frame) = cache.cached_stage(hash) {
                             hit = Some(frame);
@@ -504,6 +514,7 @@ fn render(
             roi: later_hit.as_ref().expect("later checkpoint").roi,
             pixels: std::sync::Arc::new(Vec::new()),
             processed_maximum: dimensions.processed_maximum,
+            lens_done: false,
         }
     } else if let Some(frame) = &kept {
         frame.clone()
@@ -516,6 +527,7 @@ fn render(
                 std::sync::Arc::clone(&entry.camera.pixels)
             },
             processed_maximum: entry.camera.processed_maximum,
+            lens_done: entry.camera.lens_done,
         }
     } else {
         let cached_camera = match cache.as_deref() {
@@ -536,7 +548,7 @@ fn render(
                     c.sensor_window(key, requested, dimensions.prepared)
                 } else { None }
             });
-            let camera = if let Some(sensor) = reusable {
+            let mut camera = if let Some(sensor) = reusable {
                 sensor
             } else {
                 let mut sensor = None;
@@ -563,12 +575,16 @@ fn render(
                     cache.store_opposed(key, reference_workers, opposed);
                     if let Some((roi, pixels)) = sensor {
                         cache.sensor = Some((key, CameraRgb {
-                            roi, pixels, processed_maximum: camera.processed_maximum,
+                            roi, pixels, processed_maximum: camera.processed_maximum, lens_done: false,
                         }));
                     }
                 }
                 camera
             };
+            // Keep the corrected picture, so that a drag does not repeat the lens.
+            if cache.is_some() && let Some(lens) = lens.as_mut() && lens_follows_demosaic(history)? {
+                lens.process(&mut camera)?;
+            }
             if let Some(cache) = cache.as_mut() && (window.is_none() || cache.retain_detail) {
                 cache.store_camera(history, fit_key, camera.clone())?;
                 cache.store_dimensions(dimensions);
@@ -590,6 +606,7 @@ fn render(
                     roi: camera.roi,
                     pixels: camera.pixels.clone(),
                     processed_maximum: camera.processed_maximum,
+                    lens_done: camera.lens_done,
                 },
                 dimensions,
                 color: None,
@@ -632,7 +649,12 @@ fn render(
         None
     };
     let (mask_stages, mask_instances) = if needs_masks {
-        mask_stages(history, &camera, mask_lens.as_ref(), &geometry, crop_buffer)?
+        // Mask geometry starts before the lens, also when its pixels are done.
+        let start = match &mask_lens {
+            Some(lens) if camera.lens_done => demosaic_roi(lens.input),
+            _ => camera.roi,
+        };
+        mask_stages(history, start, mask_lens.as_ref(), &geometry, crop_buffer)?
     } else {
         (Vec::new(), Vec::new())
     };
@@ -667,7 +689,7 @@ fn render(
                 if matches!(instance.operation.as_str(), "rawprepare" | "temperature" | "highlights" | "demosaic" | "colorin") {
                     continue;
                 }
-                if !history.effective(instance).map_err(|error| error.to_string())?.enabled {
+                if !history.render_effective(instance).map_err(|error| error.to_string())?.enabled {
                     continue;
                 }
                 let hash = stage_key(instance)?;
@@ -702,7 +724,7 @@ fn render(
     let mut points = None;
     if export.as_ref().is_some_and(|plan| !plan.observed)
         && !raster && !needs_masks && presence.is_none() && cache.is_none()
-        && let Some(exposure) = strips::single_exposure(source, history, true)?
+        && let Some(exposure) = strips::single_exposure(source, history, true, camera.lens_done)?
     {
         let own_size = export_destination
             == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
@@ -712,7 +734,7 @@ fn render(
         && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
             && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal"))))
         && (!needs_masks || global)
-        && let Some(exposure) = strips::leading_exposure(source, history, false, haze.is_some())?
+        && let Some(exposure) = strips::leading_exposure(source, history, false, haze.is_some(), camera.lens_done)?
     {
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
         if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {
@@ -746,7 +768,7 @@ fn render(
                 .take_while(|instance| instance.operation != "channelmixerrgb")
                 .filter(|instance| instance.operation != "flip")
             {
-                needs_rgb |= history.effective(instance).map_err(|error| error.to_string())?.enabled;
+                needs_rgb |= history.render_effective(instance).map_err(|error| error.to_string())?.enabled;
             }
             if needs_rgb {
                 camera.replace_pixels(lab_to_working(&lab));
@@ -760,7 +782,7 @@ fn render(
         // the ordinary ordered walk, as does export with its own bias.
         if !raster && !needs_masks && export.is_none() && presence.is_none()
             && adjust_colorout.is_none() && let Some(cache) = cache.as_deref_mut()
-            && let Some(exposure) = strips::single_exposure(source, history, false)?
+            && let Some(exposure) = strips::single_exposure(source, history, false, camera.lens_done)?
             && let Some(image) = strips::render_default(
                 source, history, fit_key, &camera, cache, &mut spare, Some(&exposure),
             )?
@@ -908,7 +930,7 @@ fn render(
         })
         .skip(usize::from(resume_last.is_some()))
     {
-        let state = history.effective(instance).map_err(|e| e.to_string())?;
+        let state = history.render_effective(instance).map_err(|e| e.to_string())?;
         if !state.enabled {
             continue;
         }
@@ -1018,7 +1040,7 @@ fn render(
                 // beyond it never receive the cropped Lab picture.
                 .take_while(|id| id.operation != "colorout")
                 .all(|id| id.operation == "finalscale"
-                    || history.effective(id).is_ok_and(|state| !state.enabled))
+                    || history.render_effective(id).is_ok_and(|state| !state.enabled))
             && let Ok(blend) = BlendParams::from_bytes(&state.blend)
             && blend.mask_mode == BlendParams::UNIFORM
             && masks.as_ref().is_some_and(|m| matches!(m.blend_space(instance),
@@ -1074,6 +1096,9 @@ fn render(
                     )
                 }) {
                     output = gpu;
+                    if let Some(look) = super::camera_look::prepare(source, history, instance) {
+                        look.apply(&mut output);
+                    }
                 } else {
                     mix_channels_into(source, history, instance, src.as_slice(), &mut output)?;
                 }
@@ -1172,6 +1197,16 @@ fn render(
                     if !done {
                         return Err("colorequal could not process the frame".into());
                     }
+                }
+            }
+            "sigmoid" if history.uses_profile_curve() => {
+                let tone = super::camera_look::tone::prepare(history).unwrap();
+                if let Some(gpu) = presence_output(presence.as_deref_mut(), instance, "sigmoid", |pipe| {
+                    pipe.eval_profile_curve(src.as_slice(), width as u32, height as u32, &tone)
+                }) {
+                    output = gpu;
+                } else {
+                    tone.apply(src.as_slice(), &mut output);
                 }
             }
             "sigmoid" => {
@@ -1497,26 +1532,35 @@ fn convert_blend_space(to_lab: bool, pixels: &[f32]) -> Vec<f32> {
     }
 }
 
+/// No enabled stage between the demosaic and the lens.
+fn lens_follows_demosaic(history: &History) -> Result<bool, String> {
+    for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic").skip(1) {
+        if id.operation == "lens" { return Ok(id.priority == 0); }
+        if history.render_effective(id).map_err(|e| e.to_string())?.enabled { return Ok(false); }
+    }
+    Ok(false)
+}
+
 fn mask_stages<'a>(
     history: &History,
-    camera: &CameraRgb,
+    start: lx_op_demosaic_rcd::Roi,
     lens: Option<&'a LensStage>,
     geometry_plan: &Geometry,
     crop_buffer: lx_op_crop::Roi,
 ) -> Result<(Vec<MaskStage<'a>>, Vec<Instance>), String> {
     let instances = history.order().entries();
     let camera_roi = MaskRoi {
-        x: camera.roi.x as i32,
-        y: camera.roi.y as i32,
-        width: camera.roi.width as usize,
-        height: camera.roi.height as usize,
-        scale: camera.roi.scale,
+        x: start.x as i32,
+        y: start.y as i32,
+        width: start.width as usize,
+        height: start.height as usize,
+        scale: start.scale,
     };
     let mut stages = Vec::new();
     let mut ids = Vec::new();
     let mut roi = camera_roi;
     for instance in instances {
-        let state = history.effective(instance).map_err(|error| error.to_string())?;
+        let state = history.render_effective(instance).map_err(|error| error.to_string())?;
         if !state.enabled {
             continue;
         }
@@ -1589,12 +1633,17 @@ pub fn stock_output(
         .skip(1)
     {
         let state = history
-            .effective(instance)
+            .render_effective(instance)
             .map_err(|error| error.to_string())?;
         if !state.enabled {
             continue;
         }
         match (instance.operation.as_str(), instance.priority) {
+            ("sigmoid", 0) if history.uses_profile_curve() => {
+                super::camera_look::tone::prepare(history).unwrap().apply(adapted, &mut output);
+                observe("sigmoid", &output);
+                mapped = true;
+            }
             ("sigmoid", 0) => {
                 let params = sigmoid_params(&state.params)?;
                 sigmoid::process(
@@ -1639,6 +1688,19 @@ fn linear_rec2020_output(lab: &[f32], output: &mut [f32]) -> Result<(), String> 
     colorout::process(&piece, lab, output, 4, lab.len() / 4)
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+fn tone_processor(history: &History, params: &[u8])
+    -> Result<impl Fn(&[f32], &mut [f32]) + Sync + use<>, String>
+{
+    let curve = super::camera_look::tone::prepare(history);
+    let normal = if curve.is_none() {
+        Some(sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(params)?)))
+    } else { None };
+    Ok(move |src: &[f32], dst: &mut [f32]| match &curve {
+        Some(t) => t.strip(src, dst),
+        None => normal.as_ref().unwrap()(src, dst),
+    })
 }
 
 pub(super) fn sigmoid_params(bytes: &[u8]) -> Result<sigmoid::Params, String> {

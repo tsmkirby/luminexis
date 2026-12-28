@@ -2,12 +2,14 @@
 mod bayer;
 mod cache;
 mod hash;
+pub(crate) mod camera_look;
 mod color;
 mod edit_params;
 mod geometry;
 pub use geometry::compose_orientation;
 mod gpu;
 mod lens;
+pub use lens::LensGeometry;
 mod stock;
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use cache::StockCache;
@@ -736,10 +738,11 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
     if !hl.enabled || !highlights::Params::from_bytes(&hl.params)
         .is_some_and(|params| params.mode == highlights::mode::OPPOSED) { return false; }
     for id in history.order().entries() {
-        let Ok(state) = history.effective(id) else { return false };
+        let Ok(state) = history.render_effective(id) else { return false };
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
+            "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
@@ -770,10 +773,11 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
     if !hl.enabled || !highlights::Params::from_bytes(&hl.params)
         .is_some_and(|params| params.mode == highlights::mode::OPPOSED) { return false; }
     for id in history.order().entries() {
-        let Ok(state) = history.effective(id) else { return false };
+        let Ok(state) = history.render_effective(id) else { return false };
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "colorout" => return true,
+            "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"

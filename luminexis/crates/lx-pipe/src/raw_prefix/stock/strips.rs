@@ -31,13 +31,13 @@ fn mark(start: &mut Option<Instant>, totals: &Option<StripTimes>, index: usize) 
 }
 
 /// The exposure stage when it is the only work between demosaic and input colour.
-pub(super) fn single_exposure(source: &RawSource, history: &History, export: bool)
+pub(super) fn single_exposure(source: &RawSource, history: &History, export: bool, lens_done: bool)
     -> Result<Option<lx_op_exposure::Data>, String>
 {
-    leading_exposure(source, history, export, false)
+    leading_exposure(source, history, export, false, lens_done)
 }
 
-pub(super) fn leading_exposure(source: &RawSource, history: &History, export: bool, after_haze: bool)
+pub(super) fn leading_exposure(source: &RawSource, history: &History, export: bool, after_haze: bool, lens_done: bool)
     -> Result<Option<lx_op_exposure::Data>, String>
 {
     let mut haze = false;
@@ -49,6 +49,7 @@ pub(super) fn leading_exposure(source: &RawSource, history: &History, export: bo
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "flip" if super::super::geometry::flip_orientation(source, &state)?.is_none() => {}
+            "lens" if lens_done && id.priority == 0 => {}
             "hazeremoval" if after_haze && !haze && exposure.is_none() => haze = true,
             "exposure" if exposure.is_none() && (state.blend.is_empty()
                 || state.blend.get(..4) == Some(&[0; 4])) => {
@@ -93,7 +94,7 @@ pub(super) fn run_points(
     let mut spatial = false;
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| **id != points.last).skip(1) {
-        let state = history.effective(id).map_err(|e| e.to_string())?;
+        let state = history.render_effective(id).map_err(|e| e.to_string())?;
         if !state.enabled { continue; }
         // An export at the picture's own size leaves finalscale without work.
         let point = matches!(id.operation.as_str(), "channelmixerrgb" | "colorbalancergb" | "sigmoid")
@@ -146,9 +147,12 @@ pub(super) fn run_points(
             "channelmixerrgb" => {
                 let (settings, context, profiles) =
                     super::super::color::commit_channel_context(source, history, id)?;
+                let look = super::super::camera_look::prepare(source, history, id);
                 let piece = mixer::commit_params(&settings, &context);
                 stages.push(Box::new(move |src, dst| {
-                    mixer::process(&piece, &context, &profiles, src, dst).map_err(|e| e.to_string())
+                    mixer::process(&piece, &context, &profiles, src, dst).map_err(|e| e.to_string())?;
+                    if let Some(look) = &look { look.strip(dst); }
+                    Ok(())
                 }));
             }
             "colorbalancergb" => {
@@ -161,7 +165,7 @@ pub(super) fn run_points(
                 }));
             }
             "sigmoid" => {
-                let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&state.params)?));
+                let map_tone = tone_processor(history, &state.params)?;
                 stages.push(Box::new(move |src, dst| {
                     map_tone(src, dst);
                     Ok(())
@@ -223,7 +227,7 @@ pub(super) fn render_default(
     use lx_op_colorbalancergb as balance;
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| id.operation != "colorin") {
-        let state = history.effective(id).map_err(|e| e.to_string())?;
+        let state = history.render_effective(id).map_err(|e| e.to_string())?;
         if !state.enabled || id.operation == "finalscale" { continue; }
         enabled.push((id, state));
         if id.operation == "colorout" { break; }
@@ -249,6 +253,7 @@ pub(super) fn render_default(
     let (settings, context, profiles) =
         super::super::color::commit_channel_context(source, history, mix)?;
     let piece = mixer::commit_params(&settings, &context);
+    let look = super::super::camera_look::prepare(source, history, mix);
     let working = balance::WorkProfile::linear_rec2020();
     let committed = grade.map(|(_, state)| -> Result<_, String> {
         let (params, controls) = edit_params::color_balance(&state.params)?;
@@ -256,7 +261,7 @@ pub(super) fn render_default(
     }).transpose()?;
     let balance = committed.as_ref()
         .map(|(committed, controls)| (balance::strip_processor(committed, &working), controls));
-    let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
+    let map_tone = tone_processor(history, &params.params)?;
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
     let len = camera.pixels.len();
@@ -320,6 +325,7 @@ pub(super) fn render_default(
                 let _ = error.set(e.to_string());
                 return;
             }
+            if let Some(look) = &look { look.strip(rgb); }
             mark(&mut stamp, &timings, 3);
             let toned = if let Some((balance, controls)) = &balance {
                 balance(rgb, graded);
@@ -383,7 +389,7 @@ pub(super) fn render_balance(
     if last.operation != "channelmixerrgb" || frame.in_lab { return Ok(None); }
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| *id != last).skip(1) {
-        let state = history.effective(id).map_err(|e| e.to_string())?;
+        let state = history.render_effective(id).map_err(|e| e.to_string())?;
         if !state.enabled || id.operation == "finalscale" { continue; }
         enabled.push((id, state));
         if id.operation == "colorout" { break; }
@@ -398,7 +404,7 @@ pub(super) fn render_balance(
     let (settings, chroma) = edit_params::color_balance(&controls.params)?;
     let committed = balance::commit_params(&settings, &profile);
     let process = balance::strip_processor(&committed, &profile);
-    let map_tone = sigmoid::strip_processor(sigmoid::commit_params(&sigmoid_params(&params.params)?));
+    let map_tone = tone_processor(history, &params.params)?;
     let colorout = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
         .map_err(|e| e.to_string())?;
     let mut allocate = || super::super::overwrite_buffer(spare, frame.pixels.len());

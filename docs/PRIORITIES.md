@@ -95,3 +95,5 @@ A task is done when:
 - 2026-12-23: Astra 6.3 reviews and fixes the pipeline code; DeepSeek runs all tests, measurements and results.
 - 2026-12-23: One Auto button that mirrors Lightroom's: Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation. It does NOT change white balance, which has its own Auto in the WB menu. Not a Tone Auto button. No Midtones slider.
 - 2026-12-27: The new Vibrance and Saturation were shown as before/after pictures on four photos and approved as they are (P8-33).
+- 2026-12-27: A camera profile brings its contrast curve. A checkbox with the profile turns it off, it is ticked when a profile is chosen, and the choice is saved with the edit. The curve replaces the tone mapper.
+- 2026-12-27: The default render curve for profiles without a curve of their own may ship, with its credits and the Adobe DNG notice. It is the only Adobe data in the project.

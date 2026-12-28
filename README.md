@@ -223,8 +223,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - Effects: post-crop vignette, grain and glow;
 - chromatic aberration correction;
 - a redesigned Print workspace;
-- [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md), including DCP camera profiles,
-  LCP lens corrections, and supported XMP looks such as Adobe Color and Vintage.
+- [import user-installed Lightroom profiles](docs/design/ADOBE-PROFILE-IMPORT.md). The engine for DCP camera profiles, with their
+  contrast curve as an option, and for LCP lens corrections is done on CPU and GPU. Still missing: the panel to choose them, and
+  supported XMP looks such as Adobe Color and Vintage.
 
 ## Repository guide
 

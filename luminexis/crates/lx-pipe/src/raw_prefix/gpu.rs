@@ -31,7 +31,7 @@ pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
     let mut stages = Vec::new();
     for instance in history.order().entries() {
         let op = instance.operation.as_str();
-        let state = match history.effective(instance) {
+        let state = match history.render_effective(instance) {
             Ok(state) => state,
             Err(error) => {
                 return GpuHistoryEligibility {
@@ -89,7 +89,7 @@ fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
     let mut clarity = false;
     let mut texture = false;
     for id in history.order().entries() {
-        let state = history.effective(id).ok()?;
+        let state = history.render_effective(id).ok()?;
         if !state.enabled { continue; }
         match id.operation.as_str() {
             "hazeremoval" => haze = true,
@@ -179,6 +179,8 @@ pub struct NativeGpuSourceCache {
 
 #[derive(PartialEq)]
 struct FitKey {
+    lens_profile: Option<[u8; 32]>,
+    camera_profile: Option<([u8; 32], bool)>,
     bounds: [u32; 2],
     order: IopOrder,
     modules: Vec<ModuleDefaults>,
@@ -194,10 +196,12 @@ impl FitKey {
         let modules = order
             .entries()
             .iter()
-            .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
+            .map(|instance| history.render_effective(instance).map_err(|error| error.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             bounds: [0, 0],
+            lens_profile: history.lens_profile.as_ref().map(|p| p.0),
+            camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
             modules,
             forms: history.active_forms().to_vec(),
@@ -640,9 +644,11 @@ impl NativeGpuSourceCache {
         let modules = order
             .entries()
             .iter()
-            .map(|instance| history.effective(instance).map_err(|error| error.to_string()))
+            .map(|instance| history.render_effective(instance).map_err(|error| error.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let key = FitKey {
+            lens_profile: history.lens_profile.as_ref().map(|p| p.0),
+            camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
             order: order.clone(),
             modules,
@@ -748,7 +754,7 @@ fn exports_in_bands(source: &RawSource, history: &History) -> bool {
     let h = source.input.height.saturating_sub(t).saturating_sub(b);
     u64::from(w) * u64::from(h) > 16_000_000
         && history.active_forms().is_empty() && super::supports_detail_window(source, history)
-        && history.order().entries().iter().all(|id| history.effective(id).is_ok_and(|state| {
+        && history.order().entries().iter().all(|id| history.render_effective(id).is_ok_and(|state| {
             !state.enabled || state.blend.is_empty() || state.blend.get(..4) == Some(&[0; 4])
         }))
 }
@@ -759,7 +765,7 @@ pub fn mixer_analysis_settings(
 ) -> Result<(crate::gpu::AnalysisMixerParams, lx_op_sigmoid::Data), String> {
     let effective = |name| {
         history
-            .effective(&Instance::base(name))
+            .render_effective(&Instance::base(name))
             .map_err(|e| e.to_string())
     };
     let sigmoid = effective("sigmoid")?;
@@ -982,7 +988,7 @@ fn prepare_gpu_with_mosaic(
     let map_error = |error: crate::gpu::GpuError| error.to_string();
     let effective = |op| {
         history
-            .effective(&Instance::base(op))
+            .render_effective(&Instance::base(op))
             .map_err(|e| e.to_string())
     };
     let input = &source.input;
@@ -1201,6 +1207,7 @@ fn prepare_gpu_with_mosaic(
         return Err("native GPU Filmic requires an exclusive tone mapper".into());
     }
     pipe.set_native_history_sigmoid(sigmoid);
+    pipe.set_profile_curve(super::camera_look::tone::prepare(history).as_deref());
     pipe.set_colorin_rec2020(&colorin, correction)
         .map_err(map_error)?;
 
@@ -1214,7 +1221,7 @@ fn prepare_gpu_with_mosaic(
     let mut haze = false;
     for instance in history.order().entries() {
         let op = instance.operation.as_str();
-        let state = history.effective(instance).map_err(|e| e.to_string())?;
+        let state = history.render_effective(instance).map_err(|e| e.to_string())?;
         // The export-type Develop pipe returns colorout before display diagnostics.
         if op == "colorout" {
             has_colorout = state.enabled;
@@ -1321,6 +1328,10 @@ fn prepare_gpu_with_mosaic(
                     .map_err(map_error)?;
             }
             "lens" => {
+                if let Some(profile) = super::lens::calibration(source, history)? {
+                    pipe.set_native_lcp(profile, source.metadata.monochrome).map_err(map_error)?;
+                    continue;
+                }
                 let (database, embedded) = source
                     .lens_data
                     .as_ref()
@@ -1340,7 +1351,8 @@ fn prepare_gpu_with_mosaic(
             "channelmixerrgb" => {
                 let (params, context, profiles) =
                     color::commit_channel_context(source, history, instance)?;
-                pipe.set_channelmixerrgb(&params, &context, &profiles)
+                let look = super::camera_look::prepare(source, history, instance);
+                pipe.set_channelmixerrgb_look(&params, &context, &profiles, look.as_ref())
                     .map_err(map_error)?;
             }
             "toneequal" => {
@@ -1855,3 +1867,7 @@ fn xtrans_sensor_bands_partition_every_row_with_cfa_phase_and_halo() {
         assert_eq!(next, h);
     }
 }
+
+#[cfg(test)]
+#[path = "profile_curve_routes.rs"]
+mod profile_curve_routes;

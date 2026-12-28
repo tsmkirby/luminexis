@@ -15,6 +15,8 @@ pub struct CameraRgb {
     /// Shared so a camera-cache hit does not copy the Fit frame before exposure.
     pub pixels: Arc<Vec<f32>>,
     pub(super) processed_maximum: [f32; 4],
+    /// The lens stage is already in these pixels. Caches keep it that way.
+    pub(super) lens_done: bool,
 }
 
 impl CameraRgb {
@@ -109,7 +111,7 @@ pub(super) fn camera_rgb_roi(
                 && roi_out.width == i64::from(input.width) && roi_out.height == i64::from(input.height)
             {
                 return Ok(CameraRgb {
-                    roi: roi_out, pixels: input.pixels, processed_maximum: input.processed_maximum,
+                    roi: roi_out, pixels: input.pixels, processed_maximum: input.processed_maximum, lens_done: false,
                 });
             }
             let ri = lx_op_finalscale::Roi::new(0, 0, input.width as i32, input.height as i32, 1.0);
@@ -119,7 +121,7 @@ pub(super) fn camera_rgb_roi(
             let mut pixels = vec![0.0; roi_out.samples() * 4];
             lx_op_finalscale::process(Interpolator::Lanczos3, lx_op_finalscale::Sampling::Plain,
                 &mut pixels, &ro, &input.pixels, &ri).map_err(|error| format!("raster Fit: {error:?}"))?;
-            return Ok(CameraRgb { roi: roi_out, pixels: Arc::new(pixels), processed_maximum: input.processed_maximum });
+            return Ok(CameraRgb { roi: roi_out, pixels: Arc::new(pixels), processed_maximum: input.processed_maximum, lens_done: false });
         }
         return linear_camera_rgb(source, history, input, roi_out, reference_workers, interpolation, observe_highlights);
     }
@@ -302,6 +304,7 @@ fn resize_camera_rgb(
         roi: roi_out,
         pixels,
         processed_maximum,
+        lens_done: false,
     })
 }
 

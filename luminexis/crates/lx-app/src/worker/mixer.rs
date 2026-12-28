@@ -36,6 +36,7 @@ impl Request {
 #[derive(Default)]
 pub(super) struct Session {
     source_path: Option<PathBuf>,
+    profile: super::profiles::Resolver,
     source: Option<Arc<RawSource>>,
     gpu: Option<(PreparedGpu, AnalysisGpu)>,
     prewarm: Option<std::thread::JoinHandle<Result<PreparedGpu, String>>>,
@@ -45,6 +46,7 @@ impl Session {
     pub(super) fn open(&mut self, path: PathBuf) {
         self.source_path = Some(path);
         self.source = None;
+        self.profile = Default::default();
     }
 
     pub(super) fn prewarm(&mut self, cache: &std::path::Path) {
@@ -56,6 +58,7 @@ impl Session {
     }
 
     pub(super) fn use_source(&mut self, source: Arc<RawSource>) {
+        self.profile = Default::default();
         self.source = Some(source);
     }
 
@@ -84,6 +87,8 @@ impl Session {
             .map_err(|e| e.to_string())?
             .enabled;
         let (mut applier, _) = Applier::prepare_history(&mut history)?;
+        self.profile.attach(source, &mut history, request.state.camera_profile, request.state.lens_profile);
+        history.camera_profile_curve = request.state.camera_profile_curve;
         applier.apply_history(&mut history, &request.state)?;
         let (settings, sigmoid) = raw_prefix::mixer_analysis_settings(&history)?;
         if self.gpu.is_none() {

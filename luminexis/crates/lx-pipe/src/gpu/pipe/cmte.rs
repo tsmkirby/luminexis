@@ -258,7 +258,18 @@ pub(super) struct ToneScratch {
     filtered: bool,
 }
 
+use crate::raw_prefix::camera_look::Look;
+
+struct CameraLook {
+    layout: wgpu::BindGroupLayout,
+    pipeline: super::LazyPipeline,
+    params: wgpu::Buffer,
+    values: Option<[f32;32]>,
+    tables: Option<([u8;32], wgpu::Buffer)>,
+}
+
 pub(super) struct CmTe {
+    look: CameraLook,
     cm_layout: wgpu::BindGroupLayout,
     cm_fast: super::LazyPipeline,
     cm_precise: super::LazyPipeline,
@@ -294,8 +305,8 @@ const P_MM: u8 = 11;
 const P_QUANT: u8 = 12;
 
 impl CmTe {
-    pub(super) fn bayer_pipelines(&self) -> [&super::LazyPipeline; 2] {
-        [&self.cm_fast, &self.cm_precise]
+    pub(super) fn bayer_pipelines(&self) -> [&super::LazyPipeline; 3] {
+        [&self.cm_fast, &self.cm_precise, &self.look.pipeline]
     }
 
     pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue, cache: Option<&wgpu::PipelineCache>) -> Self {
@@ -392,7 +403,14 @@ impl CmTe {
             mm_init: tone_pipes[11].clone(),
             quant: tone_pipes[12].clone(),
         };
+        let (layout, pipelines) = build_multi(device, "camera-look", include_str!("../camera_look.wgsl"),
+            &["cs"], &[(0,false),(1,true),(2,true)], cache);
         Self {
+            look: CameraLook {
+                layout, pipeline: pipelines[0].clone(),
+                params: param_buffer(device, "camera-look-params", 128),
+                tables: None, values: None,
+            },
             cm_layout,
             cm_fast: cm_pipes[0].clone(),
             cm_precise: cm_pipes[1].clone(),
@@ -455,7 +473,7 @@ fn build_multi(
                 bind_group_layouts: &[Some(&layout)],
                 immediate_size: 0,
             });
-            let module = if matches!(label, "toneequal" | "channelmixerrgb")
+            let module = if matches!(label, "toneequal" | "channelmixerrgb" | "camera-look")
                 && !matches!(entry, "pack" | "mm_init")
                 && device
                     .features()
@@ -881,6 +899,12 @@ impl GpuPipe {
         ctx: &CommitContext,
         profiles: &Profiles,
     ) -> Result<(), GpuError> {
+        self.set_channelmixerrgb_look(params, ctx, profiles, None)
+    }
+
+    pub(crate) fn set_channelmixerrgb_look(
+        &mut self, params: &CmParamsIn, ctx: &CommitContext, profiles: &Profiles, look: Option<&Look>,
+    ) -> Result<(), GpuError> {
         self.require_f64("channelmixerrgb")?;
         refuse_adaptation(params.adaptation)?;
         let piece = cm_commit(params, ctx);
@@ -888,7 +912,14 @@ impl GpuPipe {
         refuse_adaptation(eff.adaptation)?;
         let gpu = pack_cm(&eff, profiles, self.width, self.height, self.stride);
         let precise = gpu.precise != 0;
-        let key = cm_key(&eff, profiles);
+        let mut key = cm_key(&eff, profiles);
+        self.cmte.look.values = None;
+        if let Some(look) = look {
+            let values = self.upload_camera_look(look)?;
+            for byte in look.hash { key = (key ^ u64::from(byte)).wrapping_mul(0x100000001b3); }
+            for value in values { key = (key ^ u64::from(value.to_bits())).wrapping_mul(0x100000001b3); }
+            self.cmte.look.values = Some(values);
+        }
         self.cmte.cm = Some(CmState { gpu, precise });
         if !self.cmte.cm_live {
             self.cmte.cm_live = true;
@@ -896,6 +927,47 @@ impl GpuPipe {
         }
         self.plan.set_key(Stage::ChannelMixerRgb, key);
         Ok(())
+    }
+
+    fn upload_camera_look(&mut self, look: &Look) -> Result<[f32;32], GpuError> {
+        let mut p = [0.;32];
+        p[3] = look.gain;
+        p[4] = look.weight;
+        p[5..14].copy_from_slice(&look.input);
+        p[14..23].copy_from_slice(&look.output);
+        let mut data: [&[f32];3] = [&[];3];
+        if let Some(t) = &look.profile.huesat {
+            p[23..27].copy_from_slice(&[t.hue_divs as f32,t.sat_divs as f32,t.val_divs as f32,t.encoding as f32]);
+            data[0] = &t.data1;
+            if let Some(second) = &t.data2 { data[1] = second; p[31] = 1.; }
+        }
+        if let Some(t) = &look.profile.look {
+            p[27..31].copy_from_slice(&[t.hue_divs as f32,t.sat_divs as f32,t.val_divs as f32,t.encoding as f32]);
+            data[2] = &t.data;
+        }
+        if self.cmte.look.tables.as_ref().map(|t| t.0) != Some(look.hash) {
+            let size = data.iter().map(|s| s.len() as u64 * 4).sum::<u64>().max(4);
+            if size > u64::from(self.core.device.limits().max_storage_buffer_binding_size) {
+                return Err(GpuError::Message("DCP exceeds storage binding limit".into()));
+            }
+            let buffer = param_buffer(&self.core.device, "camera-look-tables", size);
+            let mut offset = 0;
+            for slice in data {
+                if !slice.is_empty() {
+                    self.core.queue.write_buffer(&buffer, offset, bytemuck::cast_slice(slice));
+                    offset += slice.len() as u64 * 4;
+                }
+            }
+            self.cmte.look.tables = Some((look.hash,buffer));
+        }
+        Ok(p)
+    }
+
+    fn camera_look_group(&self, dst: &wgpu::Buffer, mut p: [f32;32], dims: [u32;3]) -> wgpu::BindGroup {
+        let look = &self.cmte.look;
+        p[..3].copy_from_slice(&dims.map(|v| v as f32));
+        self.core.queue.write_buffer(&look.params, 0, bytemuck::cast_slice(&p));
+        bind_n(&self.core.device, &look.layout, &[dst, &look.params, &look.tables.as_ref().unwrap().1])
     }
 
     pub fn set_toneequal(&mut self, params: &TeParamsIn, roi_scale: f32) -> Result<(), GpuError> {
@@ -1107,8 +1179,13 @@ impl GpuPipe {
             self.width.div_ceil(16),
             self.height.div_ceil(16),
             begin,
-            end,
+            if self.cmte.look.values.is_some() { None } else { end },
         );
+        if let Some(p) = self.cmte.look.values {
+            let group = self.camera_look_group(&dst, p, [self.width,self.height,self.stride]);
+            self.record(encoder, &self.cmte.look.pipeline, &group,
+                self.width.div_ceil(16), self.height.div_ceil(16), None, end);
+        }
     }
 
     fn cm_source(&self) -> wgpu::Buffer {
@@ -1867,5 +1944,23 @@ impl GpuPipe {
         }
         self.pool.recycle(src, bytes, IMAGE);
         self.pool.recycle(dst, bytes, IMAGE);
+    }
+}
+
+#[test]
+fn camera_look_gpu_matches_cpu() {
+    use crate::raw_prefix::camera_look::tests::{fixture, pixels, compare};
+    let mut pipe = GpuPipe::new().unwrap();
+    let mut look = fixture();
+    for weight in [0.31, 0.86] {
+        look.weight = weight;
+        let mut input = pixels(1031);
+        let (src,dst,bytes,stride) = pipe.scratch_pair(&input,1031,1).unwrap();
+        let params = pipe.upload_camera_look(&look).unwrap();
+        let group = pipe.camera_look_group(&src,params,[1031,1,stride]);
+        super::dispatch(&pipe.core,&pipe.cmte.look.pipeline,&group,1031,1);
+        let actual = pipe.take_scratch(dst,src,bytes,1031,1,stride).unwrap();
+        look.apply(&mut input);
+        compare(&input,&actual);
     }
 }

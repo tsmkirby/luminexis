@@ -112,6 +112,9 @@ pub struct ImageMetadata {
     pub aperture: f32,
     pub focal_length: f32,
     pub exif_crop_factor: f32,
+    /// The same factor from the pixel density of the sensor, 0 when unknown.
+    /// Canon files have no 35 mm equivalent. Stock defaults do not use it.
+    pub focal_plane_factor: f32,
     pub exposure_bias: f32,
     pub highlight_preservation_ev: f32,
     pub focus_distance: f32,

@@ -19,6 +19,7 @@ local-defringe = []
 map-workspace = []
 
 [dependencies]
+lx-profiles = { path = "../lx-profiles" }
 # Same versions already used by Slint Winit. The renderer adapter hook is version-specific.
 i-slint-core = { version = "=1.19.1", default-features = false }
 softbuffer = { version = "0.4.8", default-features = false }

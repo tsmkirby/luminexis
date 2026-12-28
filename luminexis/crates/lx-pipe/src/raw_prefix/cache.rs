@@ -181,7 +181,7 @@ impl StockCache {
                 row.copy_from_slice(&sensor.pixels[at..at + stride]);
             }
         });
-        Some(CameraRgb { roi, pixels: Arc::new(pixels), processed_maximum: sensor.processed_maximum })
+        Some(CameraRgb { roi, pixels: Arc::new(pixels), processed_maximum: sensor.processed_maximum, lens_done: false })
     }
 
     pub(super) fn clear_stock(&mut self) {
@@ -463,7 +463,7 @@ pub(super) fn render_keys(history: &History, fit: Option<[u32; 2]>)
             let mut table = Vec::with_capacity(order.len());
             for instance in order {
                 if !names.insert(instance.operation.as_str()) { return None; }
-                hash = mix_u64(hash, piece_hash(instance, &history.effective(instance).ok()?));
+                hash = mix_u64(hash, piece_hash(history, instance, &history.render_effective(instance).ok()?));
                 let mut key = hash;
                 if let Some([w, h]) = fit {
                     key = mix_u64(mix_u64(key, u64::from(w)), u64::from(h));

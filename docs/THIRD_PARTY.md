@@ -176,3 +176,41 @@ saturation and value factors on HSV of linear ProPhoto, taken from Camera Raw 18
 Nothing here is adopted into the product. If the recommended Saturation operator is implemented, the simplest route is
 the measured Camera Raw form already written down in `bench/p830_lightroom.py`, which carries no GPL obligation; if
 ART's source is used instead, ART's GPL-3.0-or-later attribution applies under the rule above.
+
+## Camera profile render curve
+
+Only the six default render points are bundled. The negative exposure ramp is not used.
+
+Adapted from GreyCard (Jess Olmstead, GPL-3), greycard-core/src/tone_curve.rs.
+Natural cubic spline and ToneCurve::default_render points.
+This product includes DNG technology under license by Adobe.
+
+The spline is the natural cubic spline through the points: one cubic
+between each pair, the whole twice continuously differentiable, its
+second derivative zero at both ends. The curve's second derivatives
+at the points come from the tridiagonal system that continuity
+gives, solved by elimination down the diagonal and substitution back
+up (the natural cubic spline as Burden and Faires, *Numerical
+Analysis*, set it out). Before the first point and past the last the
+curve holds the end point's value.
+
+A file's own render with a negative `BaselineExposure` puts that
+exposure in its curve rather than before it
+([`ToneCurve::after_negative_exposure`]): a ramp that keeps white at
+one, ported from rawler's `ToneCurve::negative_exposure`
+(`dng/profile_render/tone_curve.rs` in dnglab's rawler, LGPL-2.1,
+copyright 2026 Daniel Vogelbacher), which follows the DNG SDK's
+exposure tone (Adobe).
+
+A file's own render whose file carries no curve takes
+[`ToneCurve::default_render`]: the points of rawler's
+`DEFAULT_RENDER_POINTS` (the same file, LGPL-2.1, copyright 2026
+Daniel Vogelbacher), the curve rawler's reference render takes in
+the same place.
+
+
+
+## RawTherapee lens profiles
+
+The LCP reader and lens mapping adapt [RawTherapee 5.13 rtengine/lcp.cc](https://github.com/RawTherapee/RawTherapee/blob/5.13/rtengine/lcp.cc),
+Copyright (c) 2012 Oliver Duis, GPL-3.0-or-later. No Adobe profiles are distributed.

@@ -51,7 +51,8 @@ pub(crate) fn can_register(source: &RawSource, history: &History) -> bool {
     {
         return false;
     }
-    Registration::new(source, history).is_ok()
+    // The same graph has no lens warp either.
+    Registration::new(source, history).is_ok_and(|registration| registration.lens.is_none())
 }
 
 pub(crate) fn append(
@@ -260,11 +261,12 @@ struct Registration {
     orientation: i32,
     /// User crop edges on the oriented frame: left, top, right, bottom.
     user_crop: Option<[f32; 4]>,
+    lens: Option<lx_pipe::raw_prefix::LensGeometry>,
 }
 
 impl Registration {
     fn new(source: &RawSource, history: &History) -> Result<Self, String> {
-        for module in ["lens", "rotatepixels"] {
+        for module in ["rotatepixels"] {
             if history
                 .effective(&Instance::base(module))
                 .map_err(error)?
@@ -306,6 +308,11 @@ impl Registration {
             crop_offset: [left as f32, top as f32],
             orientation,
             user_crop,
+            lens: lx_pipe::raw_prefix::LensGeometry::new(
+                source,
+                history,
+                [(raw.width - left - right) as i32, (raw.height - top - bottom) as i32],
+            )?,
         })
     }
 
@@ -313,7 +320,16 @@ impl Registration {
         self.orientation & 4 != 0
     }
 
-    fn point(&self, mut point: Pos) -> Pos {
+    fn point(&self, point: Pos) -> Pos {
+        let mut point = self.corrected(point);
+        if let Some(lens) = &self.lens {
+            point = lens.uncorrected(point);
+        }
+        std::array::from_fn(|i| (point[i] + self.crop_offset[i]) / self.sensor[i])
+    }
+
+    /// Pixels of the picture after the lens and before rotation and crop.
+    fn corrected(&self, mut point: Pos) -> Pos {
         if let Some([cx, cy, cw, ch]) = self.user_crop {
             point[0] = cx + point[0] * (cw - cx);
             point[1] = cy + point[1] * (ch - cy);
@@ -327,12 +343,11 @@ impl Registration {
         if self.orientation & 1 != 0 {
             point[1] = 1.0 - point[1];
         }
-        std::array::from_fn(|i| {
-            (point[i] * self.prepared[i] + self.crop_offset[i]) / self.sensor[i]
-        })
+        std::array::from_fn(|i| point[i] * self.prepared[i])
     }
 
-    fn length(&self, length: f32) -> f32 {
+    /// A radius or feather of a shape at `at`.
+    fn length(&self, at: Pos, length: f32) -> f32 {
         let display = if let Some([cx, cy, cw, ch]) = self.user_crop {
             let (width, height) = if self.swapped() {
                 (self.prepared[1], self.prepared[0])
@@ -343,7 +358,18 @@ impl Registration {
         } else {
             self.prepared[0].min(self.prepared[1])
         };
-        length * display / self.sensor[0].min(self.sensor[1])
+        let mut pixels = length * display;
+        if let Some(lens) = &self.lens && pixels > 0.0 {
+            // The correction magnifies this part of the picture a little.
+            let [x, y] = self.corrected(at);
+            let across = |a: Pos, b: Pos| {
+                let ([ax, ay], [bx, by]) = (lens.uncorrected(a), lens.uncorrected(b));
+                (ax - bx).hypot(ay - by)
+            };
+            let r = pixels;
+            pixels = (across([x - r, y], [x + r, y]) + across([x, y - r], [x, y + r])) / 4.0;
+        }
+        pixels / self.sensor[0].min(self.sensor[1])
     }
 }
 
@@ -465,7 +491,7 @@ impl Forms {
                     1,
                     "Circle",
                     1,
-                    floats([x, y, reg.length(*radius), reg.length(*feather)]),
+                    floats([x, y, reg.length(*center, *radius), reg.length(*center, *feather)]),
                 )
             }
             Source::Ellipse {
@@ -484,10 +510,10 @@ impl Forms {
                 let mut bytes = floats([
                     x,
                     y,
-                    reg.length(a),
-                    reg.length(b),
+                    reg.length(*center, a),
+                    reg.length(*center, b),
                     0.0,
-                    reg.length(*feather),
+                    reg.length(*center, *feather),
                 ]);
                 bytes.extend(0_u32.to_le_bytes());
                 (32, "Ellipse", 1, bytes)
@@ -496,7 +522,7 @@ impl Forms {
                 let mut bytes = Vec::new();
                 for &point in points {
                     let [x, y] = reg.point(point);
-                    let border = reg.length(*feather);
+                    let border = reg.length(point, *feather);
                     bytes.extend(floats([x, y, x, y, x, y, border, border]));
                     bytes.extend(1_u32.to_le_bytes());
                 }
@@ -708,6 +734,97 @@ mod tests {
         compare("inverted group with subtract path and ellipse", &layers);
         assert_eq!(pipe.uploads(), 1);
         assert_eq!(lx_library::hash_file(&photo).unwrap(), before);
+    }
+
+    /// Drawn masks sit on the corrected picture. Cold, from the kept corrected
+    /// picture, and on the GPU.
+    #[test]
+    fn grouped_masks_follow_the_lens_profile() {
+        let _quiet = crate::heavy_test();
+        use lx_pipe::gpu::{Core, GpuPipe};
+        use lx_pipe::raw_prefix::{PresencePreview, StockCache, render_stock, render_stock_cached};
+        let photo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../bench/work/fullcorpus/rawspeed/panasonic/Panasonic_-_DMC-LX7_-_16_9.RW2");
+        let mut source = lx_pipe::raw_input::open(&photo, lx_par::threads()).unwrap();
+        source.metadata.focal_length = 5.0;
+        source.metadata.aperture = 2.0;
+        let mut baseline = source.history(Default::default()).unwrap();
+        let bounds = Some([1597, 1201]);
+        let flat = render_stock(&source, &baseline, bounds).unwrap();
+        let xml = br#"<root Lens="Synthetic" SensorFormatFactor="4.7" FocalLength="5"><PerspectiveModel FocalLengthX="0.8" ImageXCenter="0.51"
+            RadialDistortParam1="-0.12" RadialDistortParam2="0.02"><VignetteModel FocalLengthX="0.8" VignetteModelParam1="-0.3"/></PerspectiveModel></root>"#;
+        baseline.lens_profile = Some(([31; 32], std::sync::Arc::new(lx_profiles::parse_lcp(xml).unwrap())));
+        // A small circle near a corner lands where it was drawn, in the size
+        // that the same circle has without a lens.
+        let centre = [0.16_f32, 0.2_f32];
+        let mut no_lens = baseline.clone();
+        no_lens.lens_profile = None;
+        let measure = |base: &History| {
+            let mut spot = Layer::new(1);
+            spot.components.push(Component::new(Source::Circle { center: centre, radius: 0.05, feather: 0.001 }));
+            spot.adjustments.exposure = 1.0;
+            let mut history = base.clone();
+            append(&source, &mut history, &[spot]).unwrap();
+            let plain = render_stock(&source, base, bounds).unwrap();
+            let spotted = render_stock(&source, &history, bounds).unwrap();
+            let (mut n, mut sum) = (0.0f64, [0.0f64; 2]);
+            for (i, (a, b)) in plain.data.chunks_exact(4).zip(spotted.data.chunks_exact(4)).enumerate() {
+                if (a[1] - b[1]).abs() > 1e-3 {
+                    n += 1.0;
+                    sum[0] += (i % plain.w as usize) as f64 + 0.5;
+                    sum[1] += (i / plain.w as usize) as f64 + 0.5;
+                }
+            }
+            let off = [
+                sum[0] / n - f64::from(centre[0]) * plain.w as f64,
+                sum[1] / n - f64::from(centre[1]) * plain.h as f64,
+            ];
+            (off, (n / std::f64::consts::PI).sqrt())
+        };
+        let (off, radius) = measure(&baseline);
+        let (control_off, control) = measure(&no_lens);
+        eprintln!("masks with a lens profile: off centre {off:?}, radius {radius:.2}; no lens {control_off:?}, {control:.2}");
+        assert!(off.iter().all(|v| v.abs() < 1.5));
+        assert!((radius / control - 1.0).abs() < 0.03);
+
+        let mut pipe = GpuPipe::with_core(Core::headless_vulkan().unwrap()).unwrap();
+        let mut preview = PresencePreview::default();
+        let mut cache = StockCache::default();
+        // That graph has no lens warp, so the app composites these layers.
+        assert!(!can_register(&source, &baseline));
+        let mut layers = grouped_exposure_fixture();
+        for exposure in [0.6, 1.2, 0.3] {
+            layers[0].adjustments.exposure = exposure;
+            let mut history = baseline.clone();
+            append(&source, &mut history, &layers).unwrap();
+            let cold = render_stock(&source, &history, bounds).unwrap();
+            let warm = render_stock_cached(&mut cache, &source, &history, bounds).unwrap();
+            assert!(cold.data != flat.data);
+            assert!(cold.data == warm.data, "kept picture differs at {exposure}");
+        }
+
+        // Local adjustments on the GPU. One preview outlives profile changes.
+        let mut shape = grouped_exposure_fixture()[2].clone();
+        shape.parent = None;
+        shape.adjustments = Default::default();
+        shape.adjustments.set_local_value("basic.shadows", 40.0);
+        shape.adjustments.set_local_value(lx_semantic::spec(presence::IDS[0]).key, 35.0);
+        let (mut pictures, mut seen) = (Vec::new(), Vec::new());
+        for (name, base) in [("on", &baseline), ("off", &no_lens), ("on again", &baseline)] {
+            let mut history = base.clone();
+            append(&source, &mut history, &[shape.clone()]).unwrap();
+            let cpu = render_stock(&source, &history, bounds).unwrap();
+            let gpu = preview.render_gpu_twins(&mut pipe, &source, base, &history, bounds, |_| {}).unwrap().0;
+            let max = gpu.data.iter().zip(&cpu.data).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+            eprintln!("masks with a lens profile, GPU local layer, lens {name}: max {max:e}");
+            pictures.push((name, max));
+            seen.push(gpu.data);
+        }
+        assert!(pictures.iter().all(|(_, max)| *max <= 1e-5), "{pictures:?}");
+        let moved = seen[0].iter().zip(&seen[1]).filter(|(a, b)| (*a - *b).abs() > 1e-3).count();
+        eprintln!("masks with a lens profile: {moved} of {} values moved by the lens", seen[0].len());
+        assert!(moved > seen[0].len() / 10);
+        assert!(seen[0] == seen[2]);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod embedded;
 pub mod gpu;
+pub mod lcp;
 mod module;
 mod params;
 mod vignette;

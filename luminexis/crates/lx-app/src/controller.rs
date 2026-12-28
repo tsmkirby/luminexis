@@ -143,6 +143,9 @@ pub fn same_edit(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_rendering(b)
         && a.same_mixer(b)
         && a.same_grading(b)
+        && a.lens_profile == b.lens_profile
+        && a.camera_profile == b.camera_profile
+        && a.camera_profile_curve == b.camera_profile_curve
         && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
@@ -971,6 +974,15 @@ impl Controller {
 
     pub(crate) fn set_bench_masks(&self, layers: Vec<lx_semantic::masks::Layer>) {
         self.inner.borrow_mut().state.mask_layers = layers;
+        self.commit_current();
+    }
+
+    pub(crate) fn set_bench_profiles(&self, camera: Option<[u8; 32]>, lens: Option<[u8; 32]>) {
+        {
+            let state = &mut self.inner.borrow_mut().state;
+            state.set_camera_profile(camera);
+            state.set_lens_profile(lens);
+        }
         self.commit_current();
     }
 

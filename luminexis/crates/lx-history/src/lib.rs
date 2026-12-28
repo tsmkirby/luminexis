@@ -125,6 +125,10 @@ impl Default for LoadOptions<'_> {
 /// module instances in `order()` and may also need enabled no-history modules.
 #[derive(Clone, Debug)]
 pub struct History {
+    pub lens_profile: Option<([u8; 32], std::sync::Arc<lx_profiles::LensProfile>)>,
+    pub camera_profile_curve: bool,
+    /// Immutable asset for the base channelmixerrgb piece. Never serialized into XMP.
+    pub camera_profile: Option<([u8; 32], std::sync::Arc<lx_profiles::CameraProfile>)>,
     rows: Vec<HistoryRow>,
     cursor: usize,
     order: IopOrder,
@@ -204,6 +208,9 @@ impl History {
         };
 
         let mut history = Self {
+            lens_profile: None,
+            camera_profile: None,
+            camera_profile_curve: false,
             rows: Vec::new(),
             cursor: 0,
             order,
@@ -459,6 +466,21 @@ impl History {
         Ok(())
     }
 
+    pub fn uses_profile_curve(&self) -> bool {
+        self.camera_profile_curve && self.camera_profile.is_some()
+    }
+
+    /// Use one common tone slot. Editing and undo still see the original rows.
+    pub fn render_effective(&self, id: &Instance) -> Result<ModuleDefaults> {
+        if self.uses_profile_curve() && matches!(id.operation.as_str(),
+            "sigmoid" | "agx" | "filmicrgb" | "basecurve") {
+            let mut state = self.defaults(id)?;
+            state.enabled = id.operation == "sigmoid" && id.priority == 0;
+            return Ok(state);
+        }
+        self.effective(id)
+    }
+
     pub fn effective(&self, id: &Instance) -> Result<ModuleDefaults> {
         let mut state = self.defaults(id)?;
         if let Some(row) = self
@@ -476,6 +498,9 @@ impl History {
         }
         if let Some(params) = self.live_writes.get(id) {
             state.params.clone_from(params);
+        }
+        if self.lens_profile.is_some() && id.operation == "lens" && id.priority == 0 {
+            state.enabled = true;
         }
         Ok(state)
     }

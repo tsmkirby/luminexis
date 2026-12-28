@@ -13,6 +13,8 @@ mod geography;
 mod import;
 mod metadata;
 mod parallel;
+mod profiles;
+pub use profiles::*;
 mod removal;
 mod saved_filters;
 mod selection;
@@ -78,7 +80,7 @@ pub struct Catalogue {
     store: PathBuf,
     newer_version: Option<i64>,
 }
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 macro_rules! photo_columns {
     () => {
@@ -227,6 +229,9 @@ impl Catalogue {
         }
         if version < 5 {
             tx.execute_batch(include_str!("geography.sql"))?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("profiles.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -342,8 +347,26 @@ fn backup_catalogue(db: &Connection, store: &Path) -> Result<PathBuf> {
     if wal.exists() {
         fs::copy(&wal, store.join(format!("catalogue-backup-{stamp}.sqlite3-wal")))?;
     }
+    let profiles = store.join("profiles");
+    if profiles.is_dir() {
+        copy_dir(&profiles, &store.join(format!("catalogue-backup-{stamp}-profiles")))?;
+    }
     prune_backups(store)?;
     Ok(backup)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 fn prune_backups(store: &Path) -> Result<()> {
@@ -362,6 +385,10 @@ fn prune_backups(store: &Path) -> Result<()> {
         let wal = PathBuf::from(format!("{}-wal", oldest.display()));
         let _ = fs::remove_file(&oldest);
         let _ = fs::remove_file(wal);
+        if let Some(stem) = oldest.file_stem().and_then(|s| s.to_str()) {
+            let profiles = store.join(format!("{stem}-profiles"));
+            let _ = fs::remove_dir_all(profiles);
+        }
     }
     Ok(())
 }

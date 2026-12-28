@@ -257,6 +257,8 @@ pub struct GpuPipe {
     plan: Plan,
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
+    curve_pipe: StagePipe,
+    curve: Option<([u8;32], wgpu::Buffer)>,
     display_pipe: StagePipe,
     grade_pipe: StagePipe,
     /// A driver may finish compiling the grade shader at its first submission.
@@ -382,6 +384,8 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let curve_pipe = build_stage_cached(device, "profile-curve", include_str!("../profile_curve.wgsl"),
+            "cs", &[(0,true),(1,false),(2,true),(3,true)], true, core.pipeline_cache.clone());
         let sigmoid_pipe = build_stage_cached(device, "sigmoid", SIGMOID_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let display_pipe = build_stage_cached(device, "display", DISPLAY_WGSL, "cs", &[(0, true), (1, false), (2, true), (3, true)], false, core.pipeline_cache.clone());
         let grade_pipe = build_stage_cached(device, "lx-grade", include_str!("../grade.wgsl"), "grade_in_place", &[(1, false), (2, true)], true, core.pipeline_cache.clone());
@@ -453,6 +457,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
+            curve_pipe, curve: None,
             display_pipe,
             grade_pipe,
             grade_submitted: std::cell::Cell::new(false),
@@ -590,6 +595,7 @@ impl GpuPipe {
         }
         rgba_bytes(&image.data, image.w, image.h)?;
         self.clear_native();
+        self.set_profile_curve(None);
         self.ensure_images(image.w, image.h)?;
         self.disable_filmic();
         self.twins.live[stages::LIVE_AGX] = false;
@@ -620,6 +626,7 @@ impl GpuPipe {
             return Err(GpuError::Message("empty working image".into()));
         }
         self.clear_native();
+        self.set_profile_curve(None);
         self.ensure_images(width, height)?;
         self.alloc_source_if_missing()?;
         let padded = super::layout::pad_rows(rgba, width, height, self.stride);
@@ -1365,6 +1372,33 @@ impl GpuPipe {
         Ok(out)
     }
 
+    pub(crate) fn set_profile_curve(&mut self, tone: Option<&crate::raw_prefix::camera_look::tone::Tone>) {
+        if self.curve.as_ref().map(|c| c.0) == tone.map(|t| t.hash) { return; }
+        self.curve = tone.map(|t| {
+            let mut data = Vec::with_capacity(21 + t.table.len());
+            data.extend(t.input);
+            data.extend(t.output);
+            data.extend([t.knee,t.room,t.rate]);
+            data.extend_from_slice(&t.table);
+            let lut = param_buffer(&self.core.device, "profile-curve", data.len() as u64 * 4);
+            self.core.queue.write_buffer(&lut,0,bytemuck::cast_slice(&data));
+            (t.hash,lut)
+        });
+        self.binds = None;
+        self.plan.touch(Stage::Sigmoid);
+    }
+
+    pub(crate) fn eval_profile_curve(&mut self, rgba:&[f32], width:u32, height:u32,
+        tone:&crate::raw_prefix::camera_look::tone::Tone) -> Result<Vec<f32>,GpuError> {
+        self.set_profile_curve(Some(tone));
+        let (src,dst,bytes,stride) = self.scratch_pair(rgba,width,height)?;
+        self.core.queue.write_buffer(&self.copy_buf,0,bytemuck::cast_slice(&[width,height,stride,0]));
+        let group = bind_n(&self.core.device,&self.curve_pipe.layout,
+            &[&src,&dst,&self.copy_buf,&self.curve.as_ref().unwrap().1]);
+        dispatch(&self.core,&self.curve_pipe.pipeline,&group,width,height);
+        self.take_scratch(src,dst,bytes,width,height,stride)
+    }
+
     pub fn eval_sigmoid(
         &mut self,
         rgba: &[f32],
@@ -1639,9 +1673,11 @@ impl GpuPipe {
         let display_img = images.display.clone().ok_or_else(|| GpuError::Message("display buffer is missing".into()))?;
         // After colorequal, the exposure buffer holds that stage's image until
         // rgbcurve overwrites it. basecurve reads that. AgX then reuses the ping.
-        let sigmoid = bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[
-            &base_img, &sigmoid_img, &self.sig_buf,
-        ]);
+        let sigmoid = if let Some((_, lut)) = &self.curve {
+            bind_n(&self.core.device, &self.curve_pipe.layout, &[&base_img, &sigmoid_img, &self.copy_buf, lut])
+        } else {
+            bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[&base_img, &sigmoid_img, &self.sig_buf])
+        };
         let display = bind_n(&self.core.device, &self.display_pipe.layout, &[
             &ping, &display_img, &self.lut_buf, &self.disp_buf,
         ]);
@@ -1823,6 +1859,7 @@ impl GpuPipe {
             Stage::ColorBalanceRgb => (self.twins.cbr_pipeline(), &binds.colorbalance),
             Stage::RgbCurve => (&self.twins.rgb.pipeline, &binds.rgbcurve),
             Stage::BaseCurve => (&self.twins.base.pipeline, &binds.basecurve),
+            Stage::Sigmoid if self.curve.is_some() => (&self.curve_pipe.pipeline, &binds.sigmoid),
             Stage::Sigmoid => (&self.sigmoid_pipe.pipeline, &binds.sigmoid),
             Stage::Agx => {
                 let pipe = if self.twins.agx_precise { &self.twins.agx } else { &self.twins.agx_fast };

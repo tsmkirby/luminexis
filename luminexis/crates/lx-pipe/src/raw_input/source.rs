@@ -100,6 +100,18 @@ impl RawSource {
         }
     }
 
+    /// Crop factor of the picture for a lens profile, 0 when unknown.
+    pub fn format_factor(&self) -> f32 {
+        let known = |f: &f32| f.is_finite() && *f > 0.;
+        let m = &self.metadata;
+        [m.exif_crop_factor, m.focal_plane_factor].into_iter().find(known)
+            .or_else(|| {
+                let (database, _) = self.lens_data.as_ref()?;
+                database.find_cameras(Some(&m.make), Some(&m.model)).first().map(|c| c.crop_factor).filter(known)
+            })
+            .unwrap_or_default()
+    }
+
     pub fn history(&self, options: LoadOptions<'_>) -> lx_history::Result<History> {
         History::load(self.metadata.clone(), options)
     }
@@ -269,6 +281,10 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
             .or_else(|| number(TiffTag::APERTUREVALUE).map(|ev| (ev / 2.0).exp2()))
             .unwrap_or(0.0);
         metadata.focal_length = number(TiffTag::FOCALLENGTH).unwrap_or(0.0);
+        metadata.exif_crop_factor = format_factor(metadata.focal_length, number(TiffTag(0xa405)));
+        metadata.focus_distance = number(TiffTag(0x9206)).unwrap_or_default();
+        metadata.focal_plane_factor =
+            focal_plane_factor([0xa002, 0xa003, 0xa20e, 0xa20f, 0xa210].map(|tag| number(TiffTag(tag))));
         metadata.exposure_bias = number(TiffTag::EXPOSUREBIASVALUE)
             .or_else(|| {
                 if !matches!(bytes.get(..4)?, b"IIU\0" | b"MM\0U") {
@@ -351,6 +367,40 @@ fn export_highlight_override(root: &TiffIfd<'_>, maker: &str) -> Option<f32> {
     None
 }
 
+fn format_factor(focal: f32, equivalent: Option<f32>) -> f32 {
+    equivalent.map(|mm| mm / focal)
+        .filter(|factor| factor.is_finite() && *factor > 0.0)
+        .unwrap_or_default()
+}
+
+/// Crop factor of a picture `width` x `height` with `x`, `y` pixels per `unit`.
+fn focal_plane_factor([width, height, x, y, unit]: [Option<f32>; 5]) -> f32 {
+    let factor = || {
+        let mm = match unit.unwrap_or(2.) as u32 {
+            2 => 25.4,
+            3 => 10.,
+            4 => 1.,
+            5 => 0.001,
+            _ => return None,
+        };
+        let (w, h) = (width? / x? * mm, height? / y? * mm);
+        // Some cameras write other numbers here.
+        let shape = w.max(h) / w.min(h);
+        Some(36f32.hypot(24.) / w.hypot(h)).filter(|f| (0.4..=8.).contains(f) && (1.0..=2.5).contains(&shape))
+    };
+    factor().unwrap_or_default()
+}
+
+#[test]
+fn sensor_format_from_pixel_density() {
+    let factor = |v: [f32; 5]| focal_plane_factor(v.map(Some));
+    assert!((factor([5472., 3648., 5472000. / 1415., 3648000. / 943., 2.]) - 1.004).abs() < 0.01);
+    assert!((factor([4000., 2250., 4000. / 2.23, 2250. / 1.254, 3.]) - 1.69).abs() < 0.01);
+    assert_eq!(factor([6000., 4000., 0., 0., 2.]), 0.);
+    assert_eq!(factor([6000., 4000., 72., 72., 2.]), 0.);
+    assert_eq!(focal_plane_factor([None; 5]), 0.);
+}
+
 fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {
     let exposure = cr3.metadata.exif_exposure().unwrap_or_default();
     let root = cr3
@@ -380,6 +430,11 @@ fn cr3_metadata(cr3: &Cr3<'_>) -> ImageMetadata {
         exposure: exposure.shutter,
         aperture: exposure.aperture,
         focal_length: exposure.focal_length,
+        exif_crop_factor: format_factor(exposure.focal_length, Some(cr3.lens.focal_length_35mm.into())),
+        focus_distance: number(exif.as_ref(), 0x9206).unwrap_or_default() as f32,
+        focal_plane_factor: focal_plane_factor(
+            [0xa002, 0xa003, 0xa20e, 0xa20f, 0xa210].map(|tag| number(exif.as_ref(), tag).map(|v| v as f32)),
+        ),
         lens: String::from_utf8_lossy(&cr3.lens.model).trim_end_matches('\0').to_owned(),
         exposure_bias: number(exif.as_ref(), 0x9204).unwrap_or(0.0) as f32,
         // common/exif.cc derives Develop's Canon highlight compensation from

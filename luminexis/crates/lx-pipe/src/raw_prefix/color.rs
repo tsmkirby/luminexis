@@ -149,7 +149,9 @@ pub(super) fn mix_channels_into(
 ) -> Result<(), String> {
     let (params, context, profiles) = commit_channel_context(source, history, instance)?;
     let piece = cat::commit_params(&params, &context);
-    cat::process(&piece, &context, &profiles, working, output).map_err(|error| error.to_string())
+    cat::process(&piece, &context, &profiles, working, output).map_err(|error| error.to_string())?;
+    if let Some(look) = super::camera_look::prepare(source, history, instance) { look.apply(output); }
+    Ok(())
 }
 
 pub(super) fn commit_channel_context(

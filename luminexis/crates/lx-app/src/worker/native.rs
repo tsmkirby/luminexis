@@ -8,6 +8,7 @@ use std::time::Instant;
 pub(super) struct Document {
     pub source: Arc<RawSource>,
     history: History,
+    profile: profiles::Resolver,
     applier: Applier,
     pub baseline: SemanticState,
     mask_base: Option<(FitBounds, SemanticState, Arc<ImageF32>)>,
@@ -41,12 +42,18 @@ impl Document {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, baseline) = Applier::prepare_history(&mut history)?;
         Ok(Self {
-            source, history, applier, baseline, mask_base: None,
+            source, history, applier, baseline, profile: Default::default(), mask_base: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
+    }
+
+    fn apply_edit(&mut self, state: &SemanticState) -> Result<(), String> {
+        self.profile.attach(&self.source, &mut self.history, state.camera_profile, state.lens_profile);
+        self.history.camera_profile_curve = state.camera_profile_curve;
+        self.applier.apply_history(&mut self.history, state)
     }
 
     pub fn cache_counts(&self) -> (u64, u64, u64) {
@@ -122,7 +129,7 @@ impl Document {
     pub fn ungraded_shared(
         &mut self, state: &SemanticState, fit: Option<FitBounds>,
     ) -> Result<Arc<ImageF32>, String> {
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
@@ -177,7 +184,7 @@ impl Document {
         let grade = sharpen.grade(state);
         let defringe = crate::masks::has_defringe(state);
         if self.uses_mask_history(state)? {
-            self.applier.apply_history(&mut self.history, state)?;
+            self.apply_edit(state)?;
             let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
             let stock = self.render_cached_stock_shared(&history, fit)?;
             let image = if sharpen.active() {
@@ -215,7 +222,7 @@ impl Document {
         } else if grade.is_identity() {
             Arc::unwrap_or_clone(self.ungraded_shared(state, fit)?)
         } else {
-            self.applier.apply_history(&mut self.history, state)?;
+            self.apply_edit(state)?;
             let history = Self::render_history(&self.source, &self.history, state, false)?;
             raw_prefix::render_with_colorout_input(
                 &self.source, &history, fit.map(|(w, h)| [w, h]), |lab| Self::grade_lab(lab, &grade),
@@ -592,7 +599,7 @@ impl Document {
         view: crate::worker::DetailView, lut: &EncodeLut,
     ) -> Result<(Arc<PhotoFrame>, Option<crate::worker::DetailRegion>, Option<slint::wgpu_30::wgpu::Texture>), String> {
         let (fw, fh) = self.extent();
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, false)?;
         let extent = raw_prefix::detail_extent(&self.source, &history, [fw, fh])?;
         let visible = view.visible(extent.map(|n| n as f32));
@@ -893,7 +900,7 @@ impl Document {
             return Ok(None);
         }
         let masked = self.uses_mask_history(state)?;
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
         let eligibility = raw_prefix::gpu_history_eligibility(&history);
         if !eligibility.eligible {
@@ -988,7 +995,7 @@ impl Document {
             && !crate::masks::native::needed(&state.mask_layers)
             && let Some(pipe) = pipe.as_deref_mut()
         {
-            self.applier.apply_history(&mut self.history, state)?;
+            self.apply_edit(state)?;
             let history = Self::render_history(&self.source, &self.history, state, false)?;
             match self.gpu_cache.render_shared_display(pipe, &self.source, &history,
                 fit.map(|(w, h)| [w, h]), Self::display_controls(state))
@@ -1021,7 +1028,7 @@ impl Document {
         }
         // Native Vulkan Fit leaves sharpening, Grade and live twins on the pipe.
         pipe.reset_native_history_controls();
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let mut history = self.history.clone();
         crate::masks::native::append_global_presence(&mut history, state)?;
         let sharpen = sharpen::Edit::new(state);
@@ -1083,7 +1090,7 @@ impl Document {
             return Ok(None);
         }
         pipe.reset_native_history_controls();
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, true)?.into_owned();
         let mut sharpen = sharpen::Edit::new(state);
         if fit.is_none() {
@@ -1171,7 +1178,7 @@ impl Document {
             return Ok(None);
         }
         let masked = self.uses_mask_history(state)?;
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let bounds = fit.map(|(w, h)| [w, h]);
         let history = Self::render_history(&self.source, &self.history, state, masked)?;
         let eligibility = raw_prefix::gpu_history_eligibility(&history);
@@ -1245,7 +1252,7 @@ impl Document {
             )?)));
         }
         let masked = self.uses_mask_history(state)?;
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let bounds = fit.map(|(w, h)| [w, h]);
         let history = Self::render_history(&self.source, &self.history, state, masked)?;
         let eligibility = raw_prefix::gpu_history_eligibility(&history);
@@ -1319,7 +1326,7 @@ impl Document {
         if !crate::masks::native::needed(&state.mask_layers) {
             return Ok(false);
         }
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         Ok(crate::masks::native::can_register(&self.source, &self.history))
     }
 
@@ -1372,7 +1379,7 @@ impl Document {
         {
             return Ok(None);
         }
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, masked)?.into_owned();
         if !raw_prefix::gpu_history_eligibility(&history).eligible {
             return Ok(None);
@@ -1535,7 +1542,7 @@ impl Document {
                 Arc::unwrap_or_clone(image), settings, None, &Default::default(),
             );
         }
-        self.applier.apply_history(&mut self.history, state)?;
+        self.apply_edit(state)?;
         let history = Self::render_history(&self.source, &self.history, state, masked)?;
         match gpu {
             Some(pipe) => crate::export::render_native_export_on(

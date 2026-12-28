@@ -11,6 +11,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 pub(super) struct NativeLens {
     database: Arc<Database>,
+    profile: Option<lx_op_lens::lcp::Calibration>,
     defaults: LensParams,
     params: LensParams,
     metadata: Option<EmbeddedCorrection>,
@@ -41,6 +42,10 @@ impl NativeLens {
     }
 
     pub(super) fn recommit(&mut self, dimensions: [i32; 2]) {
+        if let Some(profile) = self.profile {
+            self.committed.lcp = Some(profile.prepare(dimensions));
+            return;
+        }
         let mut defaults = self.defaults.clone();
         self.committed.commit(
             &self.database,
@@ -85,6 +90,7 @@ impl GpuPipe {
         defaults.reload_defaults(&database, image, metadata.as_ref());
         let mut state = NativeLens {
             database,
+            profile: None,
             params: defaults.clone(),
             defaults,
             metadata,
@@ -97,6 +103,25 @@ impl GpuPipe {
         native.lens = Some(state);
         self.plan.touch(Stage::Lens);
         Ok(method)
+    }
+
+    pub(crate) fn set_native_lcp(&mut self, profile: lx_op_lens::lcp::Calibration, monochrome: bool) -> Result<(), GpuError> {
+        let native = self.native.as_mut()
+            .ok_or_else(|| GpuError::Message("upload a native mosaic first".into()))?;
+        let mut state = NativeLens {
+            database: Arc::default(),
+            profile: Some(profile),
+            params: LensParams::default(),
+            defaults: LensParams::default(),
+            metadata: None,
+            committed: LensCorrection::default(),
+            monochrome,
+            enabled: true,
+        };
+        state.recommit(native.pre_lens_dimensions());
+        native.lens = Some(state);
+        self.plan.touch(Stage::Lens);
+        Ok(())
     }
 
     /// Apply a lens history module blob. An absent blob restores image defaults.

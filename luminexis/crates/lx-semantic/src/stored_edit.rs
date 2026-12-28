@@ -30,6 +30,12 @@ struct StoredEdit<'a> {
     format: EditFormat,
     mapping_version: u32,
     state_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lens_profile: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_profile: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera_profile_curve: Option<bool>,
     controls: BTreeMap<ControlId, f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sharpening: Option<sharpening::Values>,
@@ -132,6 +138,9 @@ impl SemanticState {
             format: EditFormat::V2,
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
+            lens_profile: self.lens_profile,
+            camera_profile: self.camera_profile,
+            camera_profile_curve: self.camera_profile.map(|_| self.camera_profile_curve),
             sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
             defringe: self.defringe,
             geometry: self.geometry,
@@ -268,6 +277,9 @@ impl SemanticState {
             live: None,
             rendering: BTreeMap::new(),
             version: edit.state_version,
+            lens_profile: edit.lens_profile,
+            camera_profile: edit.camera_profile,
+            camera_profile_curve: edit.camera_profile.is_some() && edit.camera_profile_curve.unwrap_or(true),
         };
         for (id, value) in edit.controls {
             state.values[idx(id)] = value;

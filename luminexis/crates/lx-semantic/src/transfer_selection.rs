@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingKind {
     Control(ControlId),
+    LensProfile,
+    CameraProfile,
     WhiteBalance,
     MixerHue,
     MixerSaturation,
@@ -109,6 +111,16 @@ pub fn catalog() -> &'static [SettingDescriptor] {
             group: Group::CropGeometry,
             label: "Crop and geometry".into(),
             kind: SettingKind::CropGeometry,
+        });
+        out.push(SettingDescriptor {
+            group: Group::Colour,
+            label: "Camera profile".into(),
+            kind: SettingKind::CameraProfile,
+        });
+        out.push(SettingDescriptor {
+            group: Group::Optics,
+            label: "Lens profile".into(),
+            kind: SettingKind::LensProfile,
         });
         out
     })

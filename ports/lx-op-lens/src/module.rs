@@ -44,6 +44,8 @@ pub struct VignetteDisplay {
 }
 
 pub struct LensCorrection {
+    pub lcp: Option<crate::lcp::Lcp>,
+    scratch: Vec<f32>,
     method: Method,
     pub(crate) lensfun: Lensfun,
     pub(crate) metadata: MetadataLens,
@@ -54,6 +56,8 @@ pub struct LensCorrection {
 impl Default for LensCorrection {
     fn default() -> Self {
         Self {
+            lcp: None,
+            scratch: Vec::new(),
             method: Method::Lensfun,
             lensfun: Lensfun::default(),
             metadata: MetadataLens::default(),
@@ -83,6 +87,7 @@ impl LensCorrection {
         } else {
             params
         };
+        self.lcp = None;
         self.method = active.selected_method();
         self.vignette = active.vignette;
         match self.method {
@@ -102,6 +107,13 @@ impl LensCorrection {
     }
 
     pub fn available_corrections(&self, dimensions: [i32; 2], monochrome: bool) -> Corrections {
+        if let Some(m) = self.lcp {
+            return Corrections::from_bits(
+                u32::from(m.ca.is_some() && !monochrome)
+                    | (u32::from(m.vignette.is_some()) << 1)
+                    | (u32::from(m.base.is_some()) << 2),
+            );
+        }
         match self.method {
             Method::Lensfun => self.lensfun.available_corrections(dimensions, monochrome),
             Method::EmbeddedMetadata => self.metadata.available_corrections(),
@@ -124,6 +136,9 @@ impl LensCorrection {
     }
 
     pub fn modify_roi_in(&self, pipe: Pipe, output: Roi) -> Roi {
+        if let Some(m) = self.lcp {
+            return m.roi(pipe, output);
+        }
         match self.method {
             Method::Lensfun => self.lensfun.modify_roi_in(pipe, output),
             Method::EmbeddedMetadata => self.metadata.modify_roi_in(pipe, output),
@@ -136,6 +151,9 @@ impl LensCorrection {
     }
 
     pub fn distort_transform(&self, pipe: Pipe, points: &mut [[f32; 2]]) -> bool {
+        if let Some(m) = self.lcp {
+            return m.transform(points, true);
+        }
         match self.method {
             Method::Lensfun => self.lensfun.distort_transform(pipe, points),
             Method::EmbeddedMetadata => self.metadata.distort_transform(pipe, points),
@@ -144,6 +162,9 @@ impl LensCorrection {
     }
 
     pub fn distort_backtransform(&self, pipe: Pipe, points: &mut [[f32; 2]]) -> bool {
+        if let Some(m) = self.lcp {
+            return m.transform(points, false);
+        }
         match self.method {
             Method::Lensfun => self.lensfun.distort_backtransform(pipe, points),
             Method::EmbeddedMetadata => self.metadata.distort_backtransform(pipe, points),
@@ -159,6 +180,9 @@ impl LensCorrection {
         output: &mut [f32],
         roi_out: Roi,
     ) -> Result<(), ProcessError> {
+        if let Some(m) = self.lcp {
+            return m.process(pipe, input, roi_in, output, roi_out, 1, &mut Vec::new());
+        }
         match self.method {
             Method::Lensfun => self
                 .lensfun
@@ -202,6 +226,18 @@ impl LensCorrection {
             input
         };
 
+        if let Some(m) = self.lcp {
+            m.process(
+                pipe,
+                source,
+                roi_in,
+                output,
+                roi_out,
+                channels,
+                &mut self.scratch,
+            )?;
+            return Ok(pipe.mask_display);
+        }
         match self.method {
             Method::Lensfun => self
                 .lensfun

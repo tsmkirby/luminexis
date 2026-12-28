@@ -64,6 +64,7 @@ pub struct AnalysisGpu {
     measure_params: Buffer,
     knots: [f32; 1440],
     mixer: Option<GpuPipe>,
+    mixer_curve: Option<Buffer>,
     mixer_settings: Option<[u32; 9]>,
     faulted: AtomicBool,
 }
@@ -224,6 +225,7 @@ impl AnalysisGpu {
             measure_params,
             knots,
             mixer: None,
+            mixer_curve: None,
             mixer_settings: None,
             faulted: AtomicBool::new(false),
         })
@@ -412,7 +414,16 @@ impl AnalysisGpu {
         Ok(result)
     }
 
-    /// Encode registered candidate renders through colorequal, Sigmoid, the
+    /// Reuse the resident profile table for native Mixer Auto candidates.
+    pub fn set_mixer_profile(&mut self, pipe: Option<&GpuPipe>) {
+        self.mixer_curve = pipe.and_then(|p| p.curve.as_ref().map(|c| c.1.clone()));
+    }
+
+    pub fn has_mixer_curve(&self) -> bool {
+        self.mixer_curve.is_some()
+    }
+
+    /// Encode registered candidate renders through colorequal, tone mapping, the
     /// native live grade and display. Use a padded checkpoint from
     /// `fit_mixer_checkpoint` or `downsample`.
     /// Each edit sets all three node curves. Spatial settings come from params.
@@ -458,8 +469,12 @@ impl AnalysisGpu {
         let images = pipe.images.as_ref().expect("colorequal plane");
         let mixer_plane = &images.exposure;
         let size = mixer_plane.size();
-        let sig_params = data_buffer(&self.core, "analysis sigmoid parameters",
-            &[pack_sigmoid(sigmoid, w, h, source.stride, luma_cut())]);
+        let sig_params = if self.mixer_curve.is_some() {
+            data_buffer(&self.core, "analysis curve dimensions", &[w, h, source.stride, 0])
+        } else {
+            data_buffer(&self.core, "analysis sigmoid parameters",
+                &[pack_sigmoid(sigmoid, w, h, source.stride, luma_cut())])
+        };
         let batch = edits.iter().any(|(edit, _)| edit.is_some()).then(|| {
             let ce = images.ce.as_ref().expect("colorequal scratch");
             let prefix = [&ce.uv, &ce.pack].map(|plane| {
@@ -496,8 +511,13 @@ impl AnalysisGpu {
                 &source.buffer
             };
             let mapped = empty_buffer(&self.core, "analysis sigmoid output", size, Usage::STORAGE);
-            let group = bind_n(&self.core.device, &self.sigmoid.layout, &[working, &mapped, &sig_params]);
-            dispatch(encoder, &self.sigmoid, &group, w.div_ceil(16), h.div_ceil(16));
+            let (stage, group) = if let Some(lut) = &self.mixer_curve {
+                (&pipe.curve_pipe, bind_n(&self.core.device, &pipe.curve_pipe.layout,
+                    &[working, &mapped, &sig_params, lut]))
+            } else {
+                (&self.sigmoid, bind_n(&self.core.device, &self.sigmoid.layout, &[working, &mapped, &sig_params]))
+            };
+            dispatch(encoder, stage, &group, w.div_ceil(16), h.div_ceil(16));
             self.encode_grade(encoder, source, &mapped, grade)
         });
         drop(batch);
