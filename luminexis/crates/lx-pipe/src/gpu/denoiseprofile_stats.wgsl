@@ -252,6 +252,7 @@ fn ordered_threshold(@builtin(workgroup_id) group: vec3<u32>,
         workgroupBarrier();
     }
     if lane == 0u {
+        noise_sums[3u * band.band + channel] = sum;
         let deviation = sqrt(max(1e-6, sum * band.inv_count - band.variance));
         let numerator = band.adjustment[channel] * band.variance;
         let q = numerator / deviation;

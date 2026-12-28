@@ -60,6 +60,7 @@ pub struct DenoiseProfile {
     forward: wgpu::ComputePipeline,
     inverse: wgpu::ComputePipeline,
     nlm: wgpu::ComputePipeline,
+    shrink: wgpu::ComputePipeline,
     decompose: wgpu::ComputePipeline,
     accumulate: wgpu::ComputePipeline,
     finish_wavelets: wgpu::ComputePipeline,
@@ -175,6 +176,7 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             forward: pipeline("forward", &[1, 2]),
             inverse: pipeline("inverse", &[1, 2, 4]),
             nlm: pipeline("nlm", &[1, 2, 5]),
+            shrink: pipeline("shrink", &[1, 2, 3, 6, 9]),
             decompose: pipeline("decompose", &[1, 2, 3, 6]),
             accumulate: pipeline("accumulate", &[2, 3, 6, 7]),
             finish_wavelets: pipeline("finish_wavelets", &[2, 3, 4, 6, 7]),
@@ -182,7 +184,7 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
             estimate_chunks: pipeline("estimate_chunks", &[3, 6, 7]),
             estimate_prefixes: pipeline("estimate_prefixes", &[6, 7]),
             round_chunks: pipeline("round_chunks", &[3, 6, 7]),
-            ordered_threshold: pipeline("ordered_threshold", &[3, 6, 7]),
+            ordered_threshold: pipeline("ordered_threshold", &[3, 6, 7, 9]),
         }
     }
 
@@ -196,6 +198,24 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
         geometry: Geometry,
         input: &wgpu::Buffer,
         output: &wgpu::Buffer,
+    ) -> Result<(), GpuError> {
+        let sums = storage(device, BANDS as u64 * 12);
+        self.encode_native(
+            device, encoder, settings, geometry, input, output, &sums, None, None,
+        )
+    }
+
+    pub(crate) fn encode_native(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        settings: &Committed,
+        geometry: Geometry,
+        input: &wgpu::Buffer,
+        output: &wgpu::Buffer,
+        sums: &wgpu::Buffer,
+        global: Option<lx_op_denoiseprofile::Statistics>,
+        scratch: Option<&wgpu::Buffer>,
     ) -> Result<(), GpuError> {
         let limits = device.limits();
         let extent = [geometry.width, geometry.height].map(|size| u32::try_from(size).ok());
@@ -215,9 +235,10 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
         if dispatch
             .into_iter()
             .any(|groups| groups > limits.max_compute_workgroups_per_dimension)
-            || size > u64::from(limits.max_storage_buffer_binding_size)
-            || input.size() != size
-            || output.size() != size
+            // The resident pool can lend a slightly larger plane. Dispatch
+            // and indexing use the logical extent, never the buffer length.
+            || [input.size(), output.size()].into_iter().any(|bytes|
+                bytes < size || bytes > u64::from(limits.max_storage_buffer_binding_size))
         {
             return Err(GpuError::Message(
                 "profiled denoise storage buffer extent is unsupported".into(),
@@ -305,6 +326,71 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                 compute(device, &mut pass, &self.nlm, &uniform, &bindings, dispatch);
             }
             Filter::Wavelets(bands) => {
+                if let Some(temp) = scratch {
+                    let thresholds = global.map(|s| s.limits(settings, bands.len()));
+                    // Ping-pong with the destination. The residual must end
+                    // in temp so that inverse can write the destination.
+                    let (mut cur, mut next) = if bands.len() % 2 == 0 {
+                        (temp, output)
+                    } else {
+                        (output, temp)
+                    };
+                    bindings.extend([(1, input), (2, cur)]);
+                    bindings.extend(power);
+                    compute(
+                        device,
+                        &mut pass,
+                        &self.forward,
+                        &uniform,
+                        &bindings,
+                        dispatch,
+                    );
+                    for (index, level) in bands.iter().enumerate() {
+                        let mut constants = BandBatch::zeroed();
+                        constants.entries[0] = BandParams {
+                            adjustment: thresholds.as_ref().map_or(level.adjustment, |t| t[index])
+                                [..3]
+                                .try_into()
+                                .unwrap(),
+                            inv_count: if global.is_some() {
+                                0.
+                            } else {
+                                1. / (count as f32 - 1.)
+                            },
+                            variance: level.variance,
+                            inv_variance: level.inv_variance,
+                            band: index as u32,
+                            slot: 0,
+                        };
+                        let band = upload(
+                            device,
+                            bytemuck::bytes_of(&constants),
+                            wgpu::BufferUsages::UNIFORM,
+                        );
+                        // Native input is a disposable work copy, dead after forward.
+                        compute(
+                            device,
+                            &mut pass,
+                            &self.shrink,
+                            &uniform,
+                            &[(1, cur), (2, next), (3, input), (6, &band), (9, sums)],
+                            dispatch,
+                        );
+                        std::mem::swap(&mut cur, &mut next);
+                    }
+                    bindings.clear();
+                    bindings.extend([(1, input), (2, output), (4, cur)]);
+                    bindings.extend(power);
+                    compute(
+                        device,
+                        &mut pass,
+                        &self.inverse,
+                        &uniform,
+                        &bindings,
+                        dispatch,
+                    );
+                    return Ok(());
+                }
                 // Small previews can keep every detail plane resident and
                 // run the ordered variance passes for several levels together.
                 const DETAIL_BUDGET: u64 = 160 << 20;
@@ -416,7 +502,12 @@ fn denoise_pow(base: vec4<f32>, power: vec4<f32>) -> vec4<f32> {
                         &mut pass,
                         &self.ordered_threshold,
                         &uniform,
-                        &bindings,
+                        &[
+                            (3, &detail),
+                            (6, &band_uniform),
+                            (7, &statistics),
+                            (9, sums),
+                        ],
                         [3, 1, depth],
                     );
                     if let Some(denoised) = &denoised {

@@ -43,6 +43,7 @@ struct BandBatch {
 @group(0) @binding(4) var<storage, read> residual: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> offsets: array<vec2<i32>>;
 @group(0) @binding(6) var<uniform> bands: BandBatch;
+@group(0) @binding(9) var<storage, read_write> noise_sums: array<f32>;
 @group(0) @binding(7) var<storage, read_write> statistics: array<vec4<u32>>;
 
 fn index(p: vec2<u32>) -> u32 {
@@ -227,9 +228,7 @@ fn wavelet_tap(center: vec3<f32>, offset: u32, coefficient: f32) -> Tap {
     return Tap(weight * neighbor, weight);
 }
 
-@compute @workgroup_size(8, 8)
-fn decompose(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= params.extent) { return; }
+fn coarse_pixel(id: vec3<u32>) -> vec4<f32> {
     let i = index(id.xy);
     let center = input[i];
     let stride = i32(1u << bands.entries[0].band);
@@ -251,9 +250,44 @@ fn decompose(@builtin(global_invocation_id) id: vec3<u32>) {
         weights += ((a.weight + b.weight) + e.weight) + (c.weight + d.weight);
         sum += (e.value + (a.value + b.value)) + (c.value + d.value);
     }
-    let coarse = divide4(sum, vec4<f32>(weights));
+    return divide4(sum, vec4<f32>(weights));
+}
+
+@compute @workgroup_size(8, 8)
+fn decompose(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let i = index(id.xy);
+    let coarse = coarse_pixel(id);
     output[i] = coarse;
-    detail[bands.entries[0].slot * params.pixel_count + i] = center - coarse;
+    detail[bands.entries[0].slot * params.pixel_count + i] = input[i] - coarse;
+}
+
+// With known whole-image statistics there is no cross-pixel dependency
+// between decomposition and shrinkage. Keep just one running detail sum.
+@compute @workgroup_size(8, 8)
+fn shrink(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.extent) { return; }
+    let i = index(id.xy);
+    let band = bands.entries[0];
+    let coarse = coarse_pixel(id);
+    output[i] = coarse;
+    let d = input[i] - coarse;
+    var t = vec4<f32>(band.adjustment, 0.0);
+    if band.inv_count > 0.0 {
+        for (var c = 0u; c < 3u; c++) {
+            let sum = noise_sums[3u * band.band + c];
+            let deviation = sqrt(max(1e-6, sum * band.inv_count - band.variance));
+            let numerator = band.adjustment[c] * band.variance;
+            let q = numerator / deviation;
+            t[c] = select(q, fma(fma(-q, deviation, numerator), 1.0 / deviation, q),
+                          deviation < 3.402823466e38);
+        }
+    }
+    var previous = vec4<f32>(0.0);
+    if band.band != 0u { previous = detail[i]; }
+    let amount = min(d + t, vec4<f32>(0.0)) + max(d - t, vec4<f32>(0.0));
+    let nan = (bitcast<vec4<u32>>(d) & vec4<u32>(0x7fffffffu)) > vec4<u32>(0x7f800000u);
+    detail[i] = previous + select(amount, vec4<f32>(0.0), nan);
 }
 
 @compute @workgroup_size(8, 8)

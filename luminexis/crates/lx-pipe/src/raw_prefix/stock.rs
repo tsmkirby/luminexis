@@ -477,6 +477,23 @@ fn render(
         Roi::new(fit.x as i32, fit.y as i32, fit.width as i32, fit.height as i32, fit.scale)
     };
     let (geometry, camera_roi) = geometry.plan(output);
+    // Request support only at the demosaic. Keep all downstream stages on
+    // the original 32-aligned window, including the sharpening checkpoint.
+    let noise_crop = window.is_some()
+        && history.profiled_noise.is_some()
+        && cache.as_ref().is_some_and(|c| c.retain_detail)
+        && history.lens_profile.is_none();
+    let noise_inner = camera_roi;
+    let camera_roi = if noise_crop {
+        let halo = 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1);
+        let x = (camera_roi.x - halo).max(0) / 32 * 32;
+        let y = (camera_roi.y - halo).max(0) / 32 * 32;
+        let right = (camera_roi.x + camera_roi.width + halo).min(dimensions.prepared[0] as i32);
+        let bottom = (camera_roi.y + camera_roi.height + halo).min(dimensions.prepared[1] as i32);
+        Roi::new(x, y, right - x, bottom - y, 1.)
+    } else {
+        camera_roi
+    };
     // A later-stage edit keeps colour-in and every matching suffix checkpoint.
     // Resume from that picture instead of cloning camera RGB and replaying exposure.
     let later_hit = if presence.is_none() && !needs_masks {
@@ -616,6 +633,90 @@ fn render(
     if later_hit.is_none() {
         observe("demosaic", &camera.pixels);
     }
+    // Keep the original history for every downstream hash and for masks.
+    // Only the pre-colour walk sees a consumed base instance. Local instances
+    // still have their own parameters and blends.
+    let mut consumed = None;
+    if let Some(cache) = cache.as_deref_mut() {
+        if let Some(values) = history.profiled_noise {
+            if later_hit.is_none() && kept.is_none() {
+                if let Some((_, frame)) = cache.denoised.as_ref().filter(|(k, _)| *k == values) {
+                    camera = frame.clone();
+                } else {
+                    let state = history
+                        .effective(&Instance::base("denoiseprofile"))
+                        .map_err(|e| e.to_string())?;
+                    let mut output = cache
+                        .denoised
+                        .take()
+                        .and_then(|(_, frame)| Arc::try_unwrap(frame.pixels).ok())
+                        .unwrap_or_default();
+                    let (d, g) = super::denoise_setup(source, &state, dimensions, &camera)?;
+                    let whole = g.roi_scale == 1.
+                        && camera.roi.x == 0
+                        && camera.roi.y == 0
+                        && [g.width as u32, g.height as u32] == dimensions.prepared;
+                    let known = if window.is_some() {
+                        Some(super::noise_statistics(source, history)?)
+                    } else if whole {
+                        let key = super::noise_key(source, history)?;
+                        source
+                            .noise_stats
+                            .lock()
+                            .ok()
+                            .and_then(|s| *s)
+                            .filter(|(k, _)| *k == key)
+                            .map(|(_, s)| s)
+                    } else {
+                        cache.noise_stats
+                    };
+                    let rect = if noise_crop {
+                        let inner = demosaic_roi(noise_inner);
+                        let rect = [
+                            (inner.x - camera.roi.x) as usize,
+                            (inner.y - camera.roi.y) as usize,
+                            inner.width as usize,
+                            inner.height as usize,
+                        ];
+                        camera.roi = inner;
+                        rect
+                    } else {
+                        [0, 0, g.width, g.height]
+                    };
+                    output.resize(rect[2] * rect[3] * 4, 0.);
+                    let stats = cache.noise_work.region(
+                        &d,
+                        g,
+                        camera.pixels.as_chunks::<4>().0,
+                        Some(output.as_chunks_mut::<4>().0),
+                        known,
+                        fit.is_some() || cache.retain_detail,
+                        rect,
+                    );
+                    cache.noise_stats = Some(stats);
+                    if whole && known.is_none() {
+                        *source
+                            .noise_stats
+                            .lock()
+                            .map_err(|_| "noise statistics unavailable")? =
+                            Some((super::noise_key(source, history)?, stats));
+                    }
+                    camera.replace_pixels(output);
+                    if fit.is_some() || cache.retain_detail {
+                        cache.denoised = Some((values, camera.clone()));
+                    }
+                }
+                observe("denoiseprofile", &camera.pixels);
+            }
+            let mut remaining = history.clone();
+            remaining.profiled_noise = None;
+            consumed = Some(remaining);
+        } else {
+            cache.denoised = None;
+            cache.noise_work = Default::default();
+        }
+    }
+    let pre_history = consumed.as_ref().unwrap_or(history);
     // Ambient light belongs to the entire camera, even during a windowed
     // drag. A promotion must also produce the entire filtered picture.
     let mut haze_light = None;
@@ -734,7 +835,7 @@ fn render(
         && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
             && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal"))))
         && (!needs_masks || global)
-        && let Some(exposure) = strips::leading_exposure(source, history, false, haze.is_some(), camera.lens_done)?
+        && let Some(exposure) = strips::leading_exposure(source, pre_history, false, haze.is_some(), camera.lens_done)?
     {
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
         if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {
@@ -782,7 +883,7 @@ fn render(
         // the ordinary ordered walk, as does export with its own bias.
         if !raster && !needs_masks && export.is_none() && presence.is_none()
             && adjust_colorout.is_none() && let Some(cache) = cache.as_deref_mut()
-            && let Some(exposure) = strips::single_exposure(source, history, false, camera.lens_done)?
+            && let Some(exposure) = strips::single_exposure(source, pre_history, false, camera.lens_done)?
             && let Some(image) = strips::render_default(
                 source, history, fit_key, &camera, cache, &mut spare, Some(&exposure),
             )?
@@ -797,7 +898,7 @@ fn render(
             let prelude = if raster { ("colorin", "channelmixerrgb") } else { ("demosaic", "colorin") };
             pre_color_suffix(
                 source,
-                history,
+                pre_history,
                 &mut camera,
                 prelude,
                 Some(dimensions),

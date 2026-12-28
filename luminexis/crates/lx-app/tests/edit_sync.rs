@@ -198,6 +198,11 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     let mut curve = *state.tone_curve();
     curve.parametric.lights = 35.0;
     state.set_tone_curve(curve);
+    state.set_noise(lx_semantic::Noise {
+        mode: lx_semantic::NoiseMode::Profiled,
+        luminance: 30,
+        color: 70,
+    });
     seed(&mut catalogue, ids[0], &records[0].path, &root, &state);
     let mut scene = Headless::new().unwrap();
     let ui = scene.ui.clone_strong();

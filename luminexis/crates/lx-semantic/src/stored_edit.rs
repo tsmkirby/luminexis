@@ -33,6 +33,8 @@ struct StoredEdit<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     look: Option<LookEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    noise: Option<Noise>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tone_curve_v1: Option<lx_grade::curve::Curves>,
     #[serde(default)]
     lens_options: LensOptions,
@@ -147,6 +149,7 @@ impl SemanticState {
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
             look: self.look,
+            noise: (self.noise != Noise::default()).then_some(self.noise),
             tone_curve_v1: (self.tone_curve != Default::default()).then_some(self.tone_curve),
             lens_options: self.lens_options,
             lens_name: self.lens_name.clone(),
@@ -287,6 +290,7 @@ impl SemanticState {
             values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
+            noise: edit.noise.unwrap_or_default(),
             tone_curve: edit.tone_curve_v1.unwrap_or_default(),
             rendering: BTreeMap::new(),
             version: edit.state_version,
@@ -421,4 +425,27 @@ fn tone_curve_roundtrip_sync_and_reset() {
     target.transfer_from(&source, selection, Some(&saved));
     assert_eq!(target.tone_curve(), &Default::default());
     assert!(!String::from_utf8(target.encode_edit(None).unwrap()).unwrap().contains("tone_curve_v1"));
+}
+
+#[test]
+fn noise_roundtrip_sync_and_reset() {
+    use crate::{transfer::Group, transfer_selection::TransferSelection};
+    let mut source = SemanticState::default();
+    let mut n = Noise { mode: NoiseMode::Profiled, luminance: 12, color: 87 };
+    source.set_noise(n);
+    let saved = SemanticState::decode_edit(&source.encode_edit(None).unwrap(), None).unwrap();
+    let selection = TransferSelection::from_group_mask(Group::Noise.bit());
+    let mut target = SemanticState::default();
+    target.transfer_from(&saved, selection, None);
+    assert_eq!(target.noise(), n);
+    n.mode = NoiseMode::Off;
+    source.set_noise(n);
+    target.transfer_from(&source, selection, Some(&saved));
+    assert_eq!(target.noise(), n);
+    let bytes = target.encode_edit(None).unwrap();
+    assert_eq!(SemanticState::decode_edit(&bytes, None).unwrap().noise(), n);
+    target.reset_all();
+    assert_eq!(target.noise(), Noise::default());
+    let reset: serde_json::Value = serde_json::from_slice(&target.encode_edit(None).unwrap()).unwrap();
+    assert!(reset.get("noise").is_none());
 }

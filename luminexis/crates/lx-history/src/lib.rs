@@ -125,6 +125,7 @@ impl Default for LoadOptions<'_> {
 /// module instances in `order()` and may also need enabled no-history modules.
 #[derive(Clone, Debug)]
 pub struct History {
+    pub profiled_noise: Option<[u8; 2]>,
     pub lens_flags: [bool;4], // distortion, fringing, vignetting, manual
     pub look: Option<([u8;32], std::sync::Arc<lx_profiles::PreparedLook>, f32)>,
     pub lens_profile: Option<([u8; 32], std::sync::Arc<lx_profiles::LensProfile>)>,
@@ -210,6 +211,7 @@ impl History {
         };
 
         let mut history = Self {
+            profiled_noise: None,
             lens_flags: [true,true,true,false], look: None,
             lens_profile: None,
             camera_profile: None,
@@ -518,6 +520,15 @@ impl History {
         }
         if let Some(params) = self.live_writes.get(id) {
             state.params.clone_from(params);
+        }
+        if let Some([y, uv]) = self.profiled_noise
+            && id.priority == 0 && id.operation == "denoiseprofile" && self.image.raw
+        {
+            let mut params = defaults::noise_defaults(&self.image);
+            params.y[4].fill(f32::from(y) / 100.);
+            params.y[5].fill(f32::from(uv) / 100.);
+            state.params.copy_from_slice(&params.to_history());
+            state.enabled = true;
         }
         if self.lens_profile.is_some() && self.lens_flags[..3].contains(&true) && id.operation == "lens" && id.priority == 0 {
             state.enabled = true;

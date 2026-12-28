@@ -8,3 +8,5 @@ publish = false
 [dependencies]
 rayon = "1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+lx-vmath = { path = "../lx-vmath" }
+lx-par = { path = "../lx-par" }

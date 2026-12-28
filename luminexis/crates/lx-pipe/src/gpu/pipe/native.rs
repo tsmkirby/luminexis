@@ -67,6 +67,7 @@ pub(super) struct NativeInput {
     rotatepixels: Option<(lx_op_rotatepixels::Committed, Interpolator)>,
     rotate_plan: Option<(Roi, Roi)>,
     pub(super) exposure_history: Option<super::native_masks::ExposureHistory>,
+    demosaic_key: Option<u64>,
     grouped_camera_key: Option<[lx_history::ModuleDefaults; 4]>,
 }
 
@@ -75,6 +76,9 @@ pub(super) struct GroupedCamera {
     pub(super) last_haze: Option<lx_op_hazeremoval::Params>,
     pub(super) ambient: Option<(u32, wgpu::Buffer)>,
     after_haze: bool,
+    demosaic_key: Option<u64>,
+    denoised: Option<wgpu::Buffer>,
+    noise_sums: Option<wgpu::Buffer>,
     mosaic: wgpu::Buffer,
     key: u64,
     stages: Option<[lx_history::ModuleDefaults; 4]>,
@@ -114,7 +118,9 @@ impl NativeInput {
     }
 }
 struct NativeDenoiseProfile {
-    kernel: super::super::DenoiseProfile,
+    statistics: Option<lx_op_denoiseprofile::Statistics>,
+    crop: Option<[u32;4]>,
+    kernel: std::sync::Arc<super::super::DenoiseProfile>,
     settings: lx_op_denoiseprofile::Committed,
     geometry: lx_op_denoiseprofile::Geometry,
 }
@@ -333,6 +339,10 @@ impl GpuPipe {
         if self.detail_camera.as_ref().is_some_and(|c| c.mosaic != mosaic)
             && let Some(old) = self.detail_camera.take()
         {
+            if let Some(buf)=old.denoised {
+                let bytes=buf.size();
+                self.pool.recycle(buf,bytes,IMAGE);
+            }
             let bytes = old.pixels.size();
             self.pool.recycle(old.pixels, bytes, IMAGE);
         }
@@ -364,6 +374,7 @@ impl GpuPipe {
             rotatepixels: None,
             rotate_plan: None,
             exposure_history: None,
+            demosaic_key: None,
             grouped_camera_key: None,
         });
         self.plan.touch(Stage::Demosaic);
@@ -435,6 +446,7 @@ impl GpuPipe {
             // A checkpoint from an earlier frame would only hold memory.
             self.release_ambient();
             let held = [self.native_prefix.take().map(|prefix| prefix.buf), self.native_pre_tail.take(),
+                self.grouped_camera.as_mut().and_then(|camera|camera.denoised.take()),
                 self.grouped_camera.take().map(|camera| camera.pixels)];
             for buffer in held.into_iter().flatten() {
                 let bytes = buffer.size();
@@ -495,6 +507,14 @@ impl GpuPipe {
     }
 
     pub fn native_haze_runs(&self) -> u64 { self.haze_runs }
+
+    pub(crate) fn native_demosaic_key(&self) -> Option<u64> {
+        self.native.as_ref()?.demosaic_key
+    }
+
+    pub(crate) fn set_native_demosaic_key(&mut self, key: u64) {
+        if let Some(native) = self.native.as_mut() { native.demosaic_key = Some(key); }
+    }
 
     pub fn native_camera_key(&self) -> u64 {
         self.native_camera_key
@@ -902,11 +922,16 @@ impl GpuPipe {
                 return Err(GpuError::Message("profiled denoise ROI does not match the native mosaic".into()));
             }
             if let Some(stage) = &mut native.denoiseprofile {
+                stage.statistics = None;
+                stage.crop = None;
                 stage.settings = settings;
                 stage.geometry = geometry;
             } else {
                 native.denoiseprofile = Some(NativeDenoiseProfile {
-                    kernel: super::super::DenoiseProfile::new(&self.core.device),
+                    statistics: None,
+                    crop: None,
+                    kernel: self.noise_kernel.get_or_init(||std::sync::Arc::new(
+                        super::super::DenoiseProfile::new(&self.core.device))).clone(),
                     settings,
                     geometry,
                 });
@@ -976,6 +1001,21 @@ impl GpuPipe {
         Ok(())
     }
 
+    pub(crate) fn crop_after_noise(&mut self, crop: [u32; 4]) {
+        if let Some(stage) = self.native.as_mut().and_then(|n| n.denoiseprofile.as_mut()) {
+            stage.crop = Some(crop);
+        }
+        // A later whole replay must never reuse the shorter prefix.
+        self.native_prefix_key ^= 0x8bb4_3cc7_a833_19ec;
+        self.native_camera_key ^= 0x8bb4_3cc7_a833_19ec;
+    }
+
+    pub(crate) fn set_noise_statistics(&mut self, stats: lx_op_denoiseprofile::Statistics) {
+        if let Some(stage) = self.native.as_mut().and_then(|n| n.denoiseprofile.as_mut()) {
+            stage.statistics = Some(stats);
+        }
+    }
+
     fn run_native_denoiseprofile(
         &mut self,
         rgba: wgpu::Buffer,
@@ -989,6 +1029,25 @@ impl GpuPipe {
         };
         let size = rgba.size();
         let output = self.pooled("native profiled denoise", size);
+        let keep = self.resident_display
+            && native.demosaic_key.is_some()
+            && stage.statistics.is_none()
+            && self.native_camera_key != 0;
+        let saved = self
+            .grouped_camera
+            .as_ref()
+            .filter(|_| keep)
+            .and_then(|c| c.noise_sums.clone());
+        let scratch =
+            (saved.is_some() || stage.statistics.is_some()).then(|| self.pooled("noise wavelet", size));
+        let sums = saved.unwrap_or_else(|| {
+            self.core.device.checked_buffer(&wgpu::BufferDescriptor {
+                label: Some("noise band sums"),
+                size: 84,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
         let device = &self.core.device;
         let mut encoder = device.create_command_encoder(&Default::default());
         if let Some(ts) = &self.timestamps {
@@ -1007,10 +1066,15 @@ impl GpuPipe {
             roi_scale: native.bayer_preview.map_or(stage.geometry.roi_scale, |_| scale),
             ..stage.geometry
         };
-        let encoded = stage.kernel.encode(
+        let encoded = stage.kernel.encode_native(
             device, &mut encoder, &stage.settings, geometry, &rgba, &output,
+            &sums,stage.statistics,scratch.as_ref(),
         );
         if let Err(error) = encoded {
+            if let Some(buf)=scratch {
+                let bytes=buf.size();
+                self.pool.recycle(buf,bytes,IMAGE);
+            }
             self.pool.recycle(rgba, size, IMAGE);
             self.pool.recycle(output, size, IMAGE);
             return Err(error);
@@ -1033,6 +1097,11 @@ impl GpuPipe {
             0
         };
         let submission = self.core.queue.submit([encoder.finish()]);
+        if let Some(buf)=scratch {
+            let bytes=buf.size();
+            self.pool.recycle(buf,bytes,IMAGE);
+        }
+        if keep && let Some(slot)=self.grouped_camera.as_mut(){ slot.noise_sums=Some(sums); }
         let timing = self.read_timestamps(&[Stage::DenoiseProfile], queries, submission);
         self.pool.recycle(rgba, size, IMAGE);
         match timing {
@@ -1386,14 +1455,73 @@ impl GpuPipe {
     }
 
     fn camera_before_exposure(
-        &mut self, native: &NativeInput, demosaic_roi: Option<Roi>,
+        &mut self,
+        native: &NativeInput,
+        demosaic_roi: Option<Roi>,
         times: &mut Vec<(Stage, Duration)>,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
-        let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
+        // Only interactive histories have a second restart point. The original
+        // camera remains valid across strength edits. All subsequent edits read
+        // the filtered plane, using the same work copy as an ordinary replay.
+        let keep = self.resident_display
+            && native.denoiseprofile.is_some()
+            && native.demosaic_key.is_some()
+            && self.native_camera_key != 0;
+        let crop = native.denoiseprofile.as_ref().and_then(|s| s.crop);
+        let hit = self
+            .grouped_camera
+            .as_ref()
+            .filter(|c| {
+                keep && !c.after_haze
+                    && c.key == self.native_camera_key
+                    && c.mosaic == native.mosaic
+                    && c.roi == demosaic_roi
+            })
+            .and_then(|c| {
+                let [w, h] = crop.map_or([c.width, c.height], |r| [r[2], r[3]]);
+                Some((c.denoised.clone()?, w, h, c.scale))
+            });
+        let (rgba, w, h, scale) = if let Some((pixels, w, h, scale)) = hit {
+            (self.copy_grouped_camera(&pixels), w, h, scale)
+        } else {
+            let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
+            crate::cancel::check_gpu()?;
+            self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
+            if let Some(slot) = self.grouped_camera.as_mut() {
+                if let Some(old) = slot.denoised.take() {
+                    let bytes = old.size();
+                    self.pool.recycle(old, bytes, IMAGE);
+                }
+                if slot.key != self.native_camera_key {
+                    slot.key = self.native_camera_key;
+                    slot.last_haze = None;
+                    self.release_ambient();
+                }
+            }
+            let pixels = self.run_native_denoiseprofile(rgba, native, [w, h], scale, times)?;
+            let (pixels, w, h) = if let Some([x, y, cw, ch]) = crop {
+                if x + cw > w || y + ch > h {
+                    return Err(GpuError::Message("invalid Noise crop".into()));
+                }
+                let part = self.geometry_buffer(&pixels, [w, h, cw, ch, 4, 0, x, y], w, cw)?;
+                let bytes = pixels.size();
+                self.pool.recycle(pixels, bytes, IMAGE);
+                (part, cw, ch)
+            } else {
+                (pixels, w, h)
+            };
+            if keep {
+                let saved = self.copy_grouped_camera(&pixels);
+                self.grouped_camera.as_mut().expect("keyed camera").denoised = Some(saved);
+            }
+            (pixels, w, h, scale)
+        };
         crate::cancel::check_gpu()?;
-        self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
-        let rgba = self.run_native_denoiseprofile(rgba, native, [w, h], scale, times)?;
-        crate::cancel::check_gpu()?;
+        // The uncorrected detail path already consumed the camera ROI.
+        // A lens replay would restore the larger demosaic dimensions here.
+        if crop.is_some() {
+            return Ok((rgba, w, h, scale));
+        }
         let (rgba, w, h) = if let Some((data, filter)) = native.rotatepixels {
             let (ri, ro) = native.rotate_plan.unwrap_or_else(|| {
                 let ri = Roi::new(0, 0, w as i32, h as i32, scale);
@@ -1447,6 +1575,10 @@ impl GpuPipe {
             if promote {
                 let old = std::mem::replace(&mut slot.pixels, pixels.clone());
                 slot.after_haze = true;
+                if let Some(noise) = slot.denoised.take() {
+                    let bytes = noise.size();
+                    self.pool.recycle(noise, bytes, IMAGE);
+                }
                 slot.width = w;
                 slot.height = h;
                 let bytes = old.size();
@@ -1622,7 +1754,8 @@ impl GpuPipe {
             return self.native_camera_input(native, roi, times);
         }
         if let Some(cache) = &self.grouped_camera {
-            let key_hit = self.native_camera_key != 0 && cache.key == self.native_camera_key;
+            let key_hit = self.native_camera_key != 0 && (cache.key == self.native_camera_key
+                || (native.demosaic_key.is_some() && cache.demosaic_key == native.demosaic_key));
             let stage_hit = stages.as_ref().is_some_and(|stages| cache.stages.as_ref() == Some(stages));
             if !cache.after_haze && cache.mosaic == native.mosaic && cache.roi == roi && (key_hit || (self.native_camera_key == 0 && stage_hit)) {
                 let (pixels, w, h, scale) = (cache.pixels.clone(), cache.width, cache.height, cache.scale);
@@ -1632,6 +1765,10 @@ impl GpuPipe {
         }
         self.release_ambient();
         if let Some(stale) = self.grouped_camera.take() {
+            if let Some(buf)=stale.denoised {
+                let bytes=buf.size();
+                self.pool.recycle(buf,bytes,IMAGE);
+            }
             let bytes = stale.pixels.size();
             self.pool.recycle(stale.pixels, bytes, IMAGE);
         }
@@ -1647,6 +1784,9 @@ impl GpuPipe {
             last_haze: None,
             ambient: None,
             after_haze: false,
+            demosaic_key: native.demosaic_key,
+            denoised: None,
+            noise_sums: None,
             mosaic: native.mosaic.clone(),
             key: self.native_camera_key,
             stages,

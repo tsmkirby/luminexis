@@ -217,6 +217,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.
 - **One Auto button** in the Light panel sets Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation for the cropped
   photo in one undo step. Bright scenes stay bright, dark ones stay dark, and white balance is left alone. Shift + double-click a slider to set only that one.
+- **Noise** panel for RAW photos with darktable's profiled denoiser: it knows how your camera's noise looks at each ISO. Luminance smooths grain,
+  Color removes coloured speckles. Judge it at 100% zoom.
 - **White balance in one row:** As Shot, Auto, a preset menu and an eyedropper. Press W and click something that should be grey. As Shot is a
   switch: press it to see the camera's white balance, press it again to return to yours. The eyedropper does not work on JPEG and reduced-size RAW photos yet.
 - **Tone Curve** panel below Light. Adjust Shadows, Darks, Lights and Highlights, or edit points on the RGB, Red, Green, Blue, R/G and B/Y curves.
@@ -227,7 +229,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- the Develop panels still missing: Noise and Colour Calibration;
+- the Develop panels still missing: Colour Calibration, and AI denoise in the Noise panel;
 - straighten and Upright-style perspective;
 - heal, clone, and AI Remove and AI Heal;
 - Effects: post-crop vignette, grain and glow;

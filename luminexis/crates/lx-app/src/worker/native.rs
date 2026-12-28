@@ -81,6 +81,7 @@ impl Document {
 
     pub(super) fn holds_spare_frames(&self) -> bool {
         !self.recycler.is_empty() || !self.detail_recycler.is_empty()
+            || self.curve_cache.holds_noise_work() || self.stock_cache.holds_noise_work() || self.detail_cache.holds_noise_work()
     }
 
     pub(super) fn release_spare_frames(&mut self) {
@@ -91,6 +92,7 @@ impl Document {
         self.fit_masks = None;
         self.detail_recycler = Default::default();
         self.detail_cache.release_recycled();
+        self.curve_cache.release_recycled();
         self.recycler = Default::default();
         self.stock_cache.release_recycled();
     }
@@ -680,7 +682,11 @@ impl Document {
         let extent = raw_prefix::detail_extent(&self.source, &history, [fw, fh])?;
         let visible = view.visible(extent.map(|n| n as f32));
         let overlap = raw_prefix::zoom_halo(&self.source, &history);
-        let extra = overlap.unwrap_or(0);
+        // CPU expands only the camera input. The device needs the support
+        // in its dispatch rectangle as well.
+        let extra = if gpu.is_none() && history.profiled_noise.is_some() {
+            overlap.unwrap_or(0).saturating_sub(254)
+        } else {overlap.unwrap_or(0)};
         let (window, inner) = if self.source.input.filters == 9 {
             aligned_detail(visible, [fw, fh], 96, 64 + extra, view.loupe.is_some())
         } else if gpu.is_some() || view.loupe.is_none() || extra > 0 {
@@ -712,14 +718,18 @@ impl Document {
                 window[axis + 2] = end.min(n) - window[axis];
             }
         }
-        if gpu.is_none() && (extra >= 64 || state.get(lx_semantic::ControlId::Dehaze) != 0.)
+        if gpu.is_none() && (extra >= 64 || history.profiled_noise.is_some() || state.get(lx_semantic::ControlId::Dehaze) != 0.)
             && self.source.input.filters != 9
         {
             // Leave the published margin alone. Only the demosaic needs the
             // 92-pixel RCD phase, while sharpening needs a multiple of 32.
             for axis in 0..2 {
                 let origin = mask_rect[axis].saturating_sub(48 + extra) / 32 * 32;
-                window[axis + 2] -= origin - window[axis];
+                if history.profiled_noise.is_some() {
+                    window[axis+2]=(mask_rect[axis]+mask_rect[axis+2]+48+extra).min([fw,fh][axis])-origin;
+                } else {
+                    window[axis + 2] -= origin - window[axis];
+                }
                 window[axis] = origin;
             }
         }
@@ -1738,6 +1748,9 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
     Ok(RawSource::from_ldr_raster(image, orientation, profile)?)
 }
 
+#[cfg(test)]
+#[path = "noise_tests.rs"]
+mod noise_tests;
 #[cfg(test)]
 #[path = "tone_curve_tests.rs"]
 mod tone_curve_tests;

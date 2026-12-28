@@ -73,6 +73,11 @@ Times are from an i9-13900K (32 threads, AVX2, no AVX-512) and an RTX 4090. Expe
 
 ## 5. Caches, regions and scheduling
 
+- **A filter that needs numbers from the whole photo can still work on the visible region.** Compute those numbers once per photo, keep them,
+  and filter only the region plus its reach. First check that they do not depend on the sliders. Profiled denoise at 100 % on 45 MP: GPU 440 → 20 ms and
+  5 GB less graphics memory; CPU, together with AVX2 and a kept decomposition, 2,920 → 65 ms. [P8-83a]
+- **Check a different summation order against the reference first.** Summing the same terms per row in f64 is more accurate and still moved a
+  pixel by 2.6e-5, because the reference loses small terms. [P8-83a]
 - **Give each stage a hash** of everything that affects its result: parameters, blend, profile, size, region, and earlier
   stages. An edit then restarts at the first stage that changed. When you add a control, add it to the hash and write a test
   that changes it. A missing entry shows an old picture. [P8-21]

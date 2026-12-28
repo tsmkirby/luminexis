@@ -484,7 +484,7 @@ export component MainWindow inherits Window {
     out property <length> hue-plot-h: colour.plot-h;
     out property <bool> instruments-ready: root.tone-density.width > 0 && root.hue-density.width > 0;
     // Stable card IDs are independent of the semantic control and pipeline order.
-    in property <[int]> panel-ranks: [0, 1, 3, 4, 5, 6, 7, 2];
+    in property <[int]> panel-ranks: [0, 1, 3, 4, 5, 7, 8, 2, 6];
     callback panel-move(int, int);
     callback panel-save-open();
     callback reset-panel-order();
@@ -516,6 +516,18 @@ export component MainWindow inherits Window {
     callback defringe-reset(int);
     callback defringe-typed(int, string);
     changed profile-open => { root.panel-save-open(); }
+    in-out property <bool> noise-open;
+    changed noise-open => { root.panel-save-open(); }
+    in property <bool> noise-raw;
+    in property <string> noise-profile;
+    in property <int> noise-mode;
+    in property <int> noise-count;
+    in property <int> noise-luminance: 50;
+    in property <int> noise-color: 50;
+    callback noise-select(int);
+    callback noise-adjust(int, float, bool);
+    callback noise-typed(int, string);
+    callback noise-cancel();
     in-out property <bool> curve-open;
     changed curve-open => { root.panel-save-open(); }
     out property <length> curve-x: editor.graph-x;
@@ -535,8 +547,8 @@ export component MainWindow inherits Window {
     out property <int> panel-drop-rank: root.panel-target();
     out property <length> live-wheel-top: live-wheel.absolute-position.y;
     out property <length> live-wheel-bottom: live-wheel.absolute-position.y + live-wheel.height;
-    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px, curve-card.handle-x / 1px];
-    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px, curve-card.handle-y / 1px];
+    out property <[float]> panel-handle-xs: [profile-card.handle-x / 1px, light-card.handle-x / 1px, colour-card.handle-x / 1px, rendering-header.handle-x / 1px, detail-card.handle-x / 1px, lens-card.handle-x / 1px, optics-card.handle-x / 1px, curve-card.handle-x / 1px, noise-card.handle-x / 1px];
+    out property <[float]> panel-handle-ys: [profile-card.handle-y / 1px, light-card.handle-y / 1px, colour-card.handle-y / 1px, rendering-header.handle-y / 1px, detail-card.handle-y / 1px, lens-card.handle-y / 1px, optics-card.handle-y / 1px, curve-card.handle-y / 1px, noise-card.handle-y / 1px];
     // Cache committed geometry independently of pointer position. Preview
     // bindings only read these values, even while neighboring cards animate.
     property <length> profile-top: root.committed-panel-top(0);
@@ -555,6 +567,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[5] < root.panel-ranks[id] ? lens-card.height + 8px : 0px)
         + (root.panel-ranks[6] < root.panel-ranks[id] ? optics-card.height + 8px : 0px)
         + (root.panel-ranks[7] < root.panel-ranks[id] ? curve-card.height + 8px : 0px)
+        + (root.panel-ranks[8] < root.panel-ranks[id] ? noise-card.height + 8px : 0px)
     }
     function panel-top(id: int) -> length {
         if (id == 0) { return root.profile-top; }
@@ -564,6 +577,7 @@ export component MainWindow inherits Window {
         if (id == 4) { return root.detail-top; }
         if (id == 5) { return root.lens-top; }
         if (id == 7) { return root.committed-panel-top(7); }
+        if (id == 8) { return root.committed-panel-top(8); }
         root.optics-top
     }
     function panel-height(id: int) -> length {
@@ -574,6 +588,7 @@ export component MainWindow inherits Window {
         if (id == 4) { return detail-card.height; }
         if (id == 5) { return lens-card.height; }
         if (id == 7) { return curve-card.height; }
+        if (id == 8) { return noise-card.height; }
         optics-card.height
     }
     // Keep the original header geometry as the hit-test reference while the
@@ -598,6 +613,7 @@ export component MainWindow inherits Window {
         + (root.panel-drag-id != 5 && y > root.panel-top(5) + 28px ? 1 : 0)
         + (root.panel-drag-id != 6 && y > root.panel-top(6) + 28px ? 1 : 0)
         + (root.panel-drag-id != 7 && y > root.panel-top(7) + 28px ? 1 : 0)
+        + (root.panel-drag-id != 8 && y > root.panel-top(8) + 28px ? 1 : 0)
     }
     function panel-insertion() -> length {
         let rank = root.panel-drop-rank;
@@ -612,6 +628,7 @@ export component MainWindow inherits Window {
         + (root.panel-ranks[5] < slot ? lens-card.height + 8px : 0px)
         + (root.panel-ranks[6] < slot ? optics-card.height + 8px : 0px)
         + (root.panel-ranks[7] < slot ? curve-card.height + 8px : 0px)
+        + (root.panel-ranks[8] < slot ? noise-card.height + 8px : 0px)
         - (rank > source ? root.panel-height(root.panel-drag-id) + 8px : 0px) - 4px
     }
     function panel-key-move(id: int, delta: int) {
@@ -1870,7 +1887,7 @@ export component MainWindow inherits Window {
                         value-entered(n, field, t) => { root.grade-value(n, field, t); }
                     }
                     panel-stack := Rectangle {
-                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + curve-card.height + 56px;
+                        height: profile-card.height + light-card.height + colour-card.height + rendering-header.height + detail-card.height + lens-card.height + optics-card.height + curve-card.height + noise-card.height + 64px;
                         profile-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(0);
                             animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
@@ -2163,6 +2180,47 @@ export component MainWindow inherits Window {
                                 preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
                             }
                         }
+                        noise-card := Card {
+                            x: 0px; width: panel-stack.width; y: root.panel-preview-top(8);
+                            animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
+                            panel-count: root.panel-ranks.length; position: root.panel-ranks[8]; dragging: root.panel-dragging && root.panel-drag-id == 8;
+                            move-panel(delta) => { root.panel-key-move(8, delta); }
+                            drag-panel(phase, y) => { root.panel-drag(8, phase, y); }
+                            cancel-panel-drag => { root.panel-drag-id = -1; }
+                            label: "Noise"; count: root.noise-raw ? root.noise-count : 0;
+                            summary: !root.noise-raw ? "RAW only" : root.noise-mode == 0 ? "Off" : "Profiled  " + root.noise-luminance + " / " + root.noise-color;
+                            open: root.noise-open; reduce-motion: root.reduce-motion;
+                            header-action: root.noise-count > 0 && root.noise-raw ? "Reset" : "";
+                            header-action-clicked => { root.noise-select(-1); }
+                            activated => { root.noise-open = !root.noise-open; }
+                            if root.noise-raw: HorizontalLayout {
+                                spacing: 4px; height: 28px;
+                                for mode[i] in ["Off", "Profiled"]: Pill {
+                                    center-label: true;
+                                    label: mode; selected: root.noise-mode == i;
+                                    activated => { root.noise-select(i); }
+                                }
+                            }
+                            if root.noise-raw && root.noise-mode == 1: VerticalLayout {
+                                for name[i] in ["Luminance", "Color"]: ParamRow {
+                                    label: name; minimum: 0; maximum: 100; neutral: 50; step: 1; discrete: true;
+                                    value: i == 0 ? root.noise-luminance : root.noise-color;
+                                    changed: self.value != 50; text: "" + round(self.value);
+                                    accessible-role: slider; accessible-label: name; accessible-value: self.value;
+                                    accessible-action-increment => { root.noise-adjust(i, self.value + 1, true); }
+                                    accessible-action-decrement => { root.noise-adjust(i, self.value - 1, true); }
+                                    cancellable: true; cancel-drag => { root.noise-cancel(); }
+                                    live(v) => { root.noise-adjust(i, v, false); }
+                                    committed(v) => { root.noise-adjust(i, v, true); }
+                                    typed(t) => { root.noise-typed(i, t); self.focus-slider(); }
+                                    reset => { root.noise-adjust(i, 50, true); }
+                                }
+                            }
+                            if !root.noise-raw || root.noise-mode == 1: Text {
+                                text: root.noise-profile + (root.noise-raw && root.zoom-level == 0 ? "  ·  Zoom to 100% to judge noise" : "");
+                                color: Tokens.text-dim; font-size: 11px; wrap: word-wrap;
+                            }
+                        }
                         lens-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(5);
                             animate y { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
@@ -2242,7 +2300,7 @@ export component MainWindow inherits Window {
                             width: parent.width - 16px; height: 40px; z: 3;
                             background: Tokens.bg-raised; border-color: Tokens.focus; border-width: 1px; border-radius: 8px;
                             Text {
-                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics", "Tone Curve"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
+                                x: 12px; text: ["Profile", "Light", "Colour", "Rendering", "Detail", "Lens", "Optics", "Tone Curve", "Noise"][root.panel-drag-id] + "  |  Position " + (root.panel-drop-rank + 1);
                                 color: Tokens.text; vertical-alignment: center; font-weight: 600;
                             }
                         }

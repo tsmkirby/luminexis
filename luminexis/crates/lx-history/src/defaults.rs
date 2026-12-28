@@ -210,6 +210,25 @@ pub(crate) fn noise_camera(image: &ImageMetadata) -> lx_op_denoiseprofile::Camer
     }
 }
 
+pub(crate) fn noise_defaults(image: &ImageMetadata) -> lx_op_denoiseprofile::Params {
+    lx_op_denoiseprofile::Params::for_image(Some(&NOISE_PROFILES), noise_camera(image))
+}
+
+impl ImageMetadata {
+    pub fn noise_description(&self) -> String {
+        if !self.raw { return "Noise reduction requires a RAW photo".into(); }
+        if noise_defaults(self).coefficients.a[0] != -1. {
+            return "No profile, using generic".into();
+        }
+        let make = self.camera_make.trim();
+        let model = self.camera_model.trim();
+        let name = if model.to_lowercase().starts_with(&make.to_lowercase()) {
+            model.to_owned()
+        } else { format!("{make} {model}") };
+        format!("{name} at ISO {:.0}", self.iso)
+    }
+}
+
 pub(crate) fn uncompensated_noise_profile(
     image: &ImageMetadata,
 ) -> lx_op_denoiseprofile::Coefficients {
@@ -510,8 +529,7 @@ fn native_defaults(
             }
         }
         "denoiseprofile" => {
-            let profile =
-                lx_op_denoiseprofile::Params::for_image(Some(&NOISE_PROFILES), noise_camera(image));
+            let profile = noise_defaults(image);
             p.copy_from_slice(&profile.to_history());
         }
         "lens" => {

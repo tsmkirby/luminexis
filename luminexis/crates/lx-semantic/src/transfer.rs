@@ -22,10 +22,11 @@ pub enum Group {
     Masks,
     CropGeometry,
     ToneCurve,
+    Noise,
 }
 
 impl Group {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Light,
         Self::TonePresence,
         Self::Colour,
@@ -36,6 +37,7 @@ impl Group {
         Self::Masks,
         Self::CropGeometry,
         Self::ToneCurve,
+        Self::Noise,
     ];
 
     pub const fn bit(self) -> u16 {
@@ -44,6 +46,7 @@ impl Group {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Noise => "Noise",
             Self::ToneCurve => "Tone Curve",
             Self::Light => "Light",
             Self::TonePresence => "Tone / Presence",
@@ -101,6 +104,11 @@ impl SemanticState {
                 continue;
             }
             match d.kind {
+                SettingKind::Noise => {
+                    if before.is_none_or(|old| old.noise != source.noise) {
+                        self.set_noise(source.noise);
+                    }
+                }
                 SettingKind::ToneCurve => {
                     if before.is_none_or(|old| old.tone_curve != source.tone_curve) {
                         self.set_tone_curve(source.tone_curve);
@@ -525,6 +533,7 @@ fn stored_edit_round_trips_a_camera_preset() {
 fn transfer_fixture_source() -> SemanticState {
     use mixer::{Band, MixerChannel, MixerId};
     let mut s = SemanticState::default();
+    s.noise.mode = NoiseMode::Profiled;
     s.tone_curve.parametric.lights = 42.;
     s.set_look(Some(LookEdit{hash:[2;32],cube:true,amount:Some(141.),base:Some([3;32])}));
     s.set_lens_profile(Some([8;32]));
@@ -630,6 +639,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
+        SettingKind::Noise => format!("{:?}", s.noise),
         SettingKind::ToneCurve => format!("{:?}", s.tone_curve),
         SettingKind::Look => format!("{:?}",s.look),
         SettingKind::LensProfile => format!("{:?}", s.lens_profile),

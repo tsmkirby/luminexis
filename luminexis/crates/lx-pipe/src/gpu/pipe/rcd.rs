@@ -77,6 +77,7 @@ impl GpuPipe {
             stages.push(self.gamma_pipeline().pipeline.clone());
             stages.push(self.display_pipe.pipeline.clone());
         }
+        let noise = self.noise_kernel.clone();
         let masks = drawn_masks.then(|| (self.grouped_mask_kernels.clone(), self.core.device.clone()));
         Some(std::thread::spawn(move || {
             let start = std::time::Instant::now();
@@ -91,6 +92,7 @@ impl GpuPipe {
                 }
             });
             if let Some((kernels, device)) = masks {
+                noise.get_or_init(|| std::sync::Arc::new(super::super::DenoiseProfile::new(&device)));
                 kernels.get_or_init(|| std::sync::Arc::new(super::super::ColorMaskKernels::new(&device)));
             }
             if std::env::var_os("LX_PIPELINE_PROBE_GPU_TIMINGS").is_some() {

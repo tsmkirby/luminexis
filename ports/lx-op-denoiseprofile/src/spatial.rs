@@ -522,3 +522,5 @@ impl Nlm<'_> {
         }
     }
 }
+mod preview;
+pub use preview::{Statistics, WaveletWork};

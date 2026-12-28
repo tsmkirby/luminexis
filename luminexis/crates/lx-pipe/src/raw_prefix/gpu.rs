@@ -309,7 +309,9 @@ impl NativeGpuSourceCache {
         display: NativeGpuDisplay, [w, h, halo]: [u32; 3], gpu_masks: bool, one_shot: bool,
         mut publish: impl FnMut(&mut GpuPipe, u32, u32, u32) -> Result<(), crate::gpu::GpuError>,
     ) -> Result<(), String> {
-        let bands: Vec<_> = if halo > 0 {
+        let bands: Vec<_> = if halo>0 && source.input.filters==9 {
+            band_rows(h,XTRANS_BAND_GRID,halo+XTRANS_BAND_HALO,2048).collect()
+        } else if halo > 0 {
             // Two or three grid steps of interior, because the halo costs more here.
             let halo = halo + BAYER_BAND_HALO;
             band_rows(h, BAYER_BAND_GRID, halo, 2 * halo + 3 * BAYER_BAND_GRID - 1).collect()
@@ -369,25 +371,77 @@ impl NativeGpuSourceCache {
     }
 
     pub fn resident_detail(
-        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
-        window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
-    ) -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>), String> {
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        window: [u32; 4],
+        inner: [u32; 4],
+        display: NativeGpuDisplay,
+    ) -> Result<
+        (
+            wgpu::Texture,
+            impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>,
+        ),
+        String,
+    > {
         let [l, t, r, b] = source.input.crop;
         let work = if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
-            let part = presence_tail_window(source, history, window, inner)
-                .filter(|_| display.grade.is_identity());
+            let part =
+                presence_tail_window(source, history, window, inner).filter(|_| display.grade.is_identity());
             self.render_resident(pipe, source, history, None, false, display, part)?;
             part.unwrap_or(window)
         } else {
-            self.run_window(pipe, source, history, window, display)?;
-            window
+            if history.profiled_noise.is_some()
+                && super::zoom_halo(source, history).is_some()
+                && history.lens_profile.is_none()
+            {
+                // Drop just the wavelet reach. Keep downstream support and
+                // align the start to the capture sharpening block grid.
+                let [x, y, w, h] = window;
+                let dx = if x == 0 { 0 } else { 224 };
+                let dy = if y == 0 { 0 } else { 224 };
+                let cw = w.saturating_sub(
+                    dx + if x + w == source.input.width - l - r {
+                        0
+                    } else {
+                        224
+                    },
+                );
+                let ch = h.saturating_sub(
+                    dy + if y + h == source.input.height - t - b {
+                        0
+                    } else {
+                        224
+                    },
+                );
+                let part = [x + dx, y + dy, cw, ch];
+                let cut = inner[0] >= part[0]
+                    && inner[1] >= part[1]
+                    && inner[0] + inner[2] <= part[0] + cw
+                    && inner[1] + inner[3] <= part[1] + ch;
+                pipe.with_resident_display(None, |pipe| -> Result<(), String> {
+                    self.prepare_window(pipe, source, history, window, display, false)?;
+                    if cut {
+                        pipe.crop_after_noise([dx, dy, cw, ch]);
+                    }
+                    pipe.run().map_err(|e| e.to_string())?;
+                    self.camera_renders = pipe.native_camera_renders();
+                    Ok(())
+                })?;
+                if cut { part } else { window }
+            } else {
+                self.run_window(pipe, source, history, window, display)?;
+                window
+            }
         };
         let [left, top, width, height] = work;
         let [x, y, w, h] = inner;
         if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
             return Err("unexpected detail bounds".into());
         }
-        pipe.detail_snapshot([x - left, y - top, w, h]).map_err(|e| e.to_string())
+        pipe.detail_snapshot([x - left, y - top, w, h])
+            .map_err(|e| e.to_string())
     }
 
     fn run_window(
@@ -728,6 +782,10 @@ fn linear_bands(pipe: &GpuPipe, source: &RawSource, history: &History, key: &Fit
         && key.modules.iter().all(|row| {
             !row.enabled || row.blend.is_empty() || row.blend.get(..4) == Some(&[0; 4])
         });
+    if history.profiled_noise.is_some() && unmasked && key.display.scale == NativeGpuDisplay::PHOTO_SCALE
+        && let Some(halo)=super::zoom_halo(source,history) {
+        return Some([w,h,halo]);
+    }
     let banded = u64::from(w) * u64::from(h) > 16_000_000
         && key.display.scale == NativeGpuDisplay::PHOTO_SCALE
         && ((super::supports_detail_window(source, history) && (key.gpu_masks || unmasked))
@@ -1159,9 +1217,12 @@ fn prepare_gpu_with_mosaic(
         Some(super::hash::mix_u64(cache_hash(history, None, |op|
             matches!(op, "rawprepare" | "temperature" | "highlights"))?, source.cache_id))
     } else { None };
+    let demosaic_key = if history.profiled_noise.is_some() {
+        roi_key(cache_hash(history, fit, |op| (through_camera(op) && op != "denoiseprofile") || op == "crop")?)
+    } else { camera_key };
     let reuse = mosaic.as_ref().and_then(|buffer| buffer.as_ref()).is_some()
         && pipe.native_source_ready()
-        && pipe.native_camera_key() == camera_key;
+        && (pipe.native_camera_key() == camera_key || pipe.native_demosaic_key() == Some(demosaic_key));
     if reuse {
         pipe.reset_native_optional_controls();
         pipe.set_native_options(options).map_err(map_error)?;
@@ -1183,7 +1244,12 @@ fn prepare_gpu_with_mosaic(
     }
     pipe.set_sensor_key(sensor_key);
     pipe.set_native_cache_keys(camera_key, prefix_key);
-    let _ = pipe.set_native_denoiseprofile(None);
+    pipe.set_native_demosaic_key(demosaic_key);
+    // Keep the kernel and its reusable scratch when only controls change.
+    if !history.order().entries().iter().any(|id| id.operation == "denoiseprofile"
+        && history.render_effective(id).is_ok_and(|state| state.enabled)) {
+        let _ = pipe.set_native_denoiseprofile(None);
+    }
     let _ = pipe.set_native_rotatepixels(None);
     let _ = pipe.set_native_shadhi(None, 1.0, 1.0);
     let _ = pipe.set_native_local_contrast(None, 1.0, 1.0);
@@ -1302,9 +1368,20 @@ fn prepare_gpu_with_mosaic(
             | "flip" | "crop" => {}
             "denoiseprofile" => {
                 pipe.set_native_denoiseprofile(Some(commit_denoise(
-                    source, &state, &call, wb.coeffs, hl_context.processed_maximum, scale,
+                    source,
+                    &state,
+                    &call,
+                    wb.coeffs,
+                    hl_context.processed_maximum,
+                    scale,
                 )?))
-                    .map_err(map_error)?;
+                .map_err(map_error)?;
+                if history.profiled_noise.is_some()
+                    && (window.is_some()
+                        || (fit.is_none() && !planned_crop && !rotate_on && history.lens_profile.is_none()))
+                {
+                    pipe.set_noise_statistics(super::noise_statistics(source, history)?);
+                }
             }
             "rotatepixels" => {
                 let params = lx_op_rotatepixels::Params::from_bytes(

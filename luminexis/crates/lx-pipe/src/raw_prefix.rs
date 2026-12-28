@@ -509,7 +509,37 @@ fn pre_color_suffix(
         if instance.operation == "denoiseprofile" {
             let dimensions = dimensions.ok_or("profiled denoise requires unscaled dimensions")?;
             output.resize(frame.pixels.len(), 0.0);
-            denoise(source, &state, dimensions, frame, &mut output)?;
+            let (d, g) = denoise_setup(source, &state, dimensions, frame)?;
+            let pixels = frame.pixels.as_chunks::<4>().0;
+            let out = output.as_chunks_mut::<4>().0;
+            if (export || presence.is_some()) && instance.priority == 0 && history.profiled_noise.is_some() {
+                let whole = frame.roi.scale == 1.
+                    && frame.roi.x == 0
+                    && frame.roi.y == 0
+                    && [g.width as u32, g.height as u32] == dimensions.prepared;
+                let key = noise_key(source, history)?;
+                let known = if whole {
+                    source
+                        .noise_stats
+                        .lock()
+                        .ok()
+                        .and_then(|s| *s)
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, s)| s)
+                } else {
+                    None
+                };
+                let stats =
+                    lx_op_denoiseprofile::WaveletWork::default().run(&d, g, pixels, Some(out), known, false);
+                if whole && known.is_none() {
+                    *source
+                        .noise_stats
+                        .lock()
+                        .map_err(|_| "noise statistics unavailable")? = Some((key, stats));
+                }
+            } else {
+                lx_op_denoiseprofile::process(&d, g, pixels, out);
+            }
             let original = std::sync::Arc::clone(&frame.pixels);
             frame.replace_pixels(std::mem::take(&mut output));
             observe("denoiseprofile-unblended", frame);
@@ -556,13 +586,12 @@ fn pre_color_suffix(
     Ok(())
 }
 
-fn denoise(
+fn denoise_setup(
     source: &RawSource,
     state: &ModuleDefaults,
     dimensions: FrameDimensions,
     frame: &CameraRgb,
-    output: &mut [f32],
-) -> Result<(), String> {
+) -> Result<(lx_op_denoiseprofile::Committed, lx_op_denoiseprofile::Geometry), String> {
     use lx_op_denoiseprofile as denoise;
     static PROFILES: std::sync::LazyLock<denoise::ProfileDatabase> =
         std::sync::LazyLock::new(denoise::ProfileDatabase::shipped);
@@ -586,13 +615,96 @@ fn denoise(
         temperature: dimensions.temperature[..3].try_into().unwrap(),
         processed_maximum: dimensions.processed_maximum,
     };
-    denoise::process(
-        &denoise::commit(&params, Some(&PROFILES), camera),
-        geometry,
-        frame.pixels.as_chunks::<4>().0,
-        output.as_chunks_mut::<4>().0,
+    Ok((denoise::commit(&params, Some(&PROFILES), camera), geometry))
+}
+
+// Only the stages producing camera RGB and the selected noise profile
+// affect this statistic. Presence can add downstream instances to the
+// module order and masks without changing any of these inputs.
+fn noise_key(source: &RawSource, history: &History) -> Result<u64, String> {
+    let mut key = hash::mix_u64(hash::start_hash(), source.cache_id);
+    for id in history.order().entries().iter().filter(|id| {
+        matches!(
+            id.operation.as_str(),
+            "rawprepare" | "temperature" | "highlights" | "demosaic"
+        )
+    }) {
+        let state = history.render_effective(id).map_err(|e| e.to_string())?;
+        key = hash::mix_u64(key, hash::piece_hash(history, id, &state));
+    }
+    let id = Instance::base("denoiseprofile");
+    let mut profile = history.effective(&id).map_err(|e| e.to_string())?;
+    let mut params = lx_op_denoiseprofile::Params::from_history(
+        lx_op_denoiseprofile::HISTORY_VERSION,
+        &profile.params,
+        None,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    params.y[4..].fill([0.; lx_op_denoiseprofile::BANDS]);
+    profile.params = params.to_history().to_vec();
+    Ok(hash::mix_u64(key, hash::piece_hash(history, &id, &profile)))
+}
+
+// One unity-scale entry per decoded source. The two curve amounts enter
+// only after this reduction. Camera coefficients and ISO belong to source.
+fn noise_statistics(
+    source: &RawSource,
+    history: &History,
+) -> Result<lx_op_denoiseprofile::Statistics, String> {
+    let key = noise_key(source, history)?;
+    let mut slot = source
+        .noise_stats
+        .lock()
+        .map_err(|_| "noise statistics unavailable")?;
+    if let Some((k, s)) = *slot
+        && k == key
+    {
+        return Ok(s);
+    }
+    let start = std::time::Instant::now();
+    let raw = process(source, history, |_, _| {})?;
+    let mut dims = FrameDimensions {
+        sensor: (source.input.width.into(), source.input.height.into()),
+        prepared: [raw.width, raw.height],
+        temperature: raw.temperature.map_or([0.; 4], |t| t.coeffs),
+        processed_maximum: raw.processed_maximum,
+    };
+    let roi = lx_op_demosaic_rcd::Roi::new(0, 0, raw.width.into(), raw.height.into());
+    let full = bayer::camera_rgb_roi(
+        source,
+        history,
+        raw,
+        roi,
+        false,
+        1,
+        &mut lx_op_highlights::opposed::OpposedCache::cold(),
+        lx_op_finalscale::Interpolator::FRESH_CONFIG,
+        |_| {},
+        |_, _| {},
+    )?;
+    dims.processed_maximum = full.processed_maximum;
+    let state = history
+        .effective(&Instance::base("denoiseprofile"))
+        .map_err(|e| e.to_string())?;
+    let (d, g) = denoise_setup(source, &state, dims, &full)?;
+    let stats = lx_op_denoiseprofile::WaveletWork::default().run(
+        &d,
+        g,
+        full.pixels.as_chunks::<4>().0,
+        None,
+        None,
+        false,
     );
-    Ok(())
+    *slot = Some((key, stats));
+    if std::env::var_os("LX_NOISE_PROFILE").is_some() {
+        eprintln!(
+            "noise first whole-image pass {}x{} {:?}",
+            g.width,
+            g.height,
+            start.elapsed()
+        );
+    }
+    Ok(stats)
 }
 
 fn blend_camera_stage(
@@ -695,6 +807,11 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
 /// Interactive windows supply additional Mixer overlap. Export bands and
 /// whole-photo rendering keep their original, point-only eligibility.
 pub fn zoom_halo(source: &RawSource, history: &History) -> Option<u32> {
+    if history.profiled_noise.is_some() && history.lens_profile.is_none() {
+        let mut plain = history.clone();
+        plain.profiled_noise = None;
+        return zoom_halo(source, &plain).map(|n| n + 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1));
+    }
     if !supports_window(source, history, true) { return None; }
     let mut halo = 0;
     // Each of at most eight à trous levels reaches two samples at

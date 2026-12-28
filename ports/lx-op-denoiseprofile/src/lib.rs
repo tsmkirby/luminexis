@@ -127,3 +127,4 @@ fn sample_curve(x: &[f32; BANDS], y: &[f32; BANDS]) -> [f32; BANDS] {
         f32::from(quantized as u16) * (1.0 / 65536.0)
     })
 }
+pub use spatial::{Statistics, WaveletWork};

@@ -29,6 +29,8 @@ pub struct StockCache {
     source_id: u64,
     raw: Option<(u64, Arc<RawPrefix>)>,
     camera: Option<(u64, Arc<CameraRgb>)>,
+    // Bound to the camera entry. Only a preview can resume from this stage.
+    pub(super) denoised: Option<([u8; 2], CameraRgb)>,
     // A repeated setting replaces camera RGB. A changing strength keeps RGB
     // and only the small ambient estimate computed from it.
     pub(super) haze_candidate: Option<u64>,
@@ -38,6 +40,8 @@ pub struct StockCache {
     // Lab and RGB before a windowed collapse. Released at the end of a drag.
     pub(super) clarity_spare: Vec<Vec<f32>>,
     pub(super) after_clarity: Option<[u32; 4]>,
+    pub(super) noise_work: lx_op_denoiseprofile::WaveletWork,
+    pub(super) noise_stats: Option<lx_op_denoiseprofile::Statistics>,
     pub(super) after_haze: Option<[u32; 4]>,
     // One unscaled Bayer checkpoint, shared with the Fit resampler.
     pub(super) sensor: Option<(u64, CameraRgb)>,
@@ -92,6 +96,8 @@ impl StockCache {
         }
     }
 
+    pub fn holds_noise_work(&self) -> bool { self.noise_work.retained() }
+
     /// Crop only after the whole-image ambient estimate and guided filter.
     pub fn set_haze_window(&mut self, rect: Option<[u32; 4]>) {
         if self.after_haze != rect {
@@ -101,6 +107,9 @@ impl StockCache {
     }
 
     pub(super) fn promote_haze(&mut self, key: u64, camera: CameraRgb) {
+        self.denoised = None;
+        self.noise_work = Default::default();
+        self.noise_stats = None;
         self.camera = None;
         self.ambient = None;
         self.haze = Some((key, camera));
@@ -137,6 +146,7 @@ impl StockCache {
     /// Free a lent buffer that no render has used.
     pub fn release_recycled(&mut self) {
         self.recycled = Vec::new();
+        self.noise_work = Default::default();
         self.clarity_spare.clear();
         self.texture = Default::default();
         self.mixer_work = Default::default();
@@ -262,6 +272,9 @@ impl StockCache {
         self.haze = None;
         self.ambient = None;
         self.haze_candidate = None;
+        self.denoised = None;
+        self.noise_work = Default::default();
+        self.noise_stats = None;
         self.camera = None;
         self.sensor = None;
         self.dimensions = None;
@@ -281,6 +294,9 @@ impl StockCache {
         self.haze = None;
         self.ambient = None;
         self.haze_candidate = None;
+        self.denoised = None;
+        self.noise_work = Default::default();
+        self.noise_stats = None;
         self.camera = Some((camera_key(history, fit)?, Arc::new(frame)));
         self.demosaic_renders += 1;
         self.colorin = None;
@@ -432,6 +448,12 @@ fn camera_key(history: &History, fit: Option<[u32; 2]>) -> Result<u64, String> {
     // Camera RGB is before crop, but the demosaic ROI follows the crop. A Zoom
     // region can request the same output Fit size as the canvas while needing a
     // different camera window, so crop belongs in this key. Exposure does not.
+    // The global wavelets run after this checkpoint. When active they also
+    // prevent lens correction from being folded into demosaic.
+    if history.profiled_noise.is_some() {
+        return cache_hash(history, fit, |name| (through_camera(name) && name != "denoiseprofile") || name == "crop")
+            .map(|key| super::hash::mix_bytes(key, b"before global noise"));
+    }
     cache_hash(history, fit, |name| through_camera(name) || name == "crop")
 }
 

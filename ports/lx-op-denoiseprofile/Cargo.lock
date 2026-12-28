@@ -43,9 +43,22 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "lx-op-denoiseprofile"
 version = "0.1.0"
 dependencies = [
+ "lx-par",
+ "lx-vmath",
  "rayon",
  "serde_json",
 ]
+
+[[package]]
+name = "lx-par"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "memchr"

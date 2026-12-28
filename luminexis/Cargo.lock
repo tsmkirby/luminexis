@@ -3361,6 +3361,8 @@ dependencies = [
 name = "lx-op-denoiseprofile"
 version = "0.1.0"
 dependencies = [
+ "lx-par",
+ "lx-vmath",
  "rayon",
  "serde_json",
 ]

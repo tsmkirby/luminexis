@@ -39,7 +39,7 @@ fn touch_sample_persists_and_missing_settings_default_to_three() {
     }
 }
 
-pub(super) const PANELS: [&str; 8] = [
+pub(super) const PANELS: [&str; 9] = [
     "Profile",
     "Light",
     "Colour",
@@ -48,6 +48,7 @@ pub(super) const PANELS: [&str; 8] = [
     "Lens",
     "Optics",
     "Tone Curve",
+    "Noise",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,8 +60,8 @@ pub(super) struct PanelSettings {
 impl Default for PanelSettings {
     fn default() -> Self {
         Self {
-            order: vec![0, 1, 7, 2, 3, 4, 5, 6],
-            open: [true, true, false, false, false, false, false, false],
+            order: vec![0, 1, 7, 2, 3, 4, 8, 5, 6],
+            open: [true, true, false, false, false, false, false, false, false],
         }
     }
 }
@@ -86,6 +87,10 @@ impl PanelSettings {
         if !result.order.contains(&7) {
             let light = result.order.iter().position(|&id| id == 1).unwrap();
             result.order.insert(light + 1, 7);
+        }
+        if !result.order.contains(&8) {
+            let detail = result.order.iter().position(|&id| id == 4).unwrap();
+            result.order.insert(detail + 1, 8);
         }
         result
     }
@@ -120,6 +125,7 @@ impl PanelSettings {
                 ui.get_lens_open(),
                 ui.get_optics_open(),
                 ui.get_curve_open(),
+                ui.get_noise_open(),
             ],
         }
     }
@@ -140,6 +146,7 @@ impl PanelSettings {
         ui.set_lens_open(self.open[5]);
         ui.set_optics_open(self.open[6]);
         ui.set_curve_open(self.open[7]);
+        ui.set_noise_open(self.open[8]);
     }
 
     pub fn move_to(&mut self, id: usize, rank: usize) {
@@ -155,10 +162,10 @@ fn panel_settings_migrate_and_round_trip() {
     let mut settings = PanelSettings::parse(
         "Optics=closed\nRemoved=open\nColour=closed\nOptics=open\nProfile=closed\n",
     );
-    assert_eq!(settings.order, [6, 2, 0, 1, 7, 3, 4, 5]);
-    assert_eq!(settings.open, [false, true, false, false, false, false, false, false]);
+    assert_eq!(settings.order, [6, 2, 0, 1, 7, 3, 4, 8, 5]);
+    assert_eq!(settings.open, [false, true, false, false, false, false, false, false, false]);
     settings.move_to(3, 0);
-    assert_eq!(settings.order, [3, 6, 2, 0, 1, 7, 4, 5]);
+    assert_eq!(settings.order, [3, 6, 2, 0, 1, 7, 4, 8, 5]);
     let parent = crate::data_dir();
     fs::create_dir_all(&parent).unwrap();
     let dir = tempfile::tempdir_in(parent).unwrap();

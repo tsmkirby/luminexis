@@ -346,6 +346,10 @@ impl Controller {
             panel.lens_makers.clear();
             panel.automatic_lens = None;
         }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_noise_raw(metadata.raw);
+            ui.set_noise_profile(metadata.noise_description().into());
+        }
         self.profiles.borrow_mut().identity = Some(PhotoIdentity {
             make: metadata.make.clone(),
             model: metadata.model.clone(),

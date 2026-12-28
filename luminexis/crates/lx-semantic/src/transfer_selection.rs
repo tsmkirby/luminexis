@@ -12,6 +12,7 @@ pub enum SettingKind {
     Control(ControlId),
     Look,
     ToneCurve,
+    Noise,
     LensProfile,
     CameraProfile,
     WhiteBalance,
@@ -126,6 +127,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
         });
         out.push(SettingDescriptor {group: Group::Colour,label:"Look".into(),kind:SettingKind::Look});
         out.push(SettingDescriptor { group: Group::ToneCurve, label: "Tone Curve".into(), kind: SettingKind::ToneCurve });
+        out.push(SettingDescriptor { group: Group::Noise, label: "Noise".into(), kind: SettingKind::Noise });
         out
     })
 }
