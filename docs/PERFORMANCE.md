@@ -219,6 +219,16 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **A comparison with "the CPU" must say so.** An export called without a GPU opens one of its own. Set `LX_GPU=off`. [P8-89]
 - When a kernel compares a pixel with its own average, first measure how far the CPU moves if its input changes by one rounding step.
   The GPU cannot agree more closely than that. [P8-89]
+- **Fit bounds turn with the photo.** The GPU fitted an upright photo before turning it and rendered up to 2.25 times the pixels shown. A test that
+  only compares pictures of equal size skips this without a word: compare the sizes too. [P8-90]
+- **A turn that reverses an axis starts at the far edge of the rounded size.** That edge can be one pixel beyond the picture. Leaving it out moved
+  the GPU picture by one pixel at some window sizes only. Test all eight orientations at several sizes. [P8-90]
+- **Grain goes on once, last.** The CPU picture handed to Defringe already had grain, and the GPU route added it again. A helper that hands out an
+  intermediate picture must stop before the last stage. [P8-90]
+- **Copied settings reach every kind of file.** A sensor correction copied to a file without a sensor mosaic made the CPU render fail. Run new raw
+  stages over the list of camera files, not over three photos. [P8-90]
+- **Measure a slider at Fit and at 100 %, on both devices, before calling it done.** AgX takes 4 ms at Fit and 289 at 100 %, because its 100 % view
+  renders the whole photo. [P8-90]
 
 ## 9. Checklist for each new module
 

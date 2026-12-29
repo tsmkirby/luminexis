@@ -54,8 +54,8 @@ fn optics_and_local_defringe_offscreen() {
     h.load_and_wait(&path, WAIT).unwrap();
     h.ui.set_optics_open(true);
     let before = settled(&mut h);
-    assert_eq!(h.ui.get_defringe_rows().row_count(), 6);
-    assert_eq!(h.ui.get_defringe_rows().row_data(1).unwrap().value, 310.0);
+    assert_eq!(h.ui.get_defringe_rows().row_count(), Control::ALL.len());
+    assert_eq!(h.ui.get_defringe_rows().row_data(Control::PurpleCenter as usize).unwrap().value, 310.0);
     h.ui.invoke_defringe_commit(2, 160.0);
     assert_eq!(h.ctrl.state().defringe().get(Control::PurpleWidth), 160.0);
     h.ui.invoke_defringe_commit(0, 100.0);

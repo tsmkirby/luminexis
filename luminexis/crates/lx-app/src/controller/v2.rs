@@ -224,6 +224,12 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
         }
         return "Edit mask".into();
     }
+    if before.hot_pixels() != after.hot_pixels() {
+        return format!("Hot pixels {}", ["Off","Normal","Aggressive"][after.hot_pixels() as usize]);
+    }
+    if before.defringe().enabled() != after.defringe().enabled() {
+        return format!("Defringe {}",if after.defringe().enabled() {"on"} else {"off"});
+    }
     let ca = after.chromatic_aberration();
     if ca != before.chromatic_aberration() {
         return if ca.raw != before.chromatic_aberration().raw {

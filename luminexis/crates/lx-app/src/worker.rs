@@ -830,8 +830,8 @@ struct Applier {
     loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 8] = [
-    "cacorrect", "cacorrectrgb",
+const ADDED_MODULES: [&str; 9] = [
+    "hotpixels", "cacorrect", "cacorrectrgb",
     "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
 ];
 
@@ -971,6 +971,7 @@ impl Applier {
                 continue;
             }
             let enable = match m {
+                "hotpixels" => st.hot_pixels() != 0,
                 "cacorrect" => ca.raw,
                 "cacorrectrgb" => ca.amount != 0,
                 _ => req.contains(&m) || (m == "shadhi" && shadhi_active),
@@ -989,6 +990,11 @@ impl Applier {
             }
         }
         let mut writes = regular.compose_restoring(&mut self.applied);
+        if st.hot_pixels() != 0 {
+            for (field,value) in crate::ai_denoise::hot_fields(st.hot_pixels()) {
+                writes.push(lx_semantic::NativeWrite {module:"hotpixels",field,value});
+            }
+        }
         if ca.amount != 0 {
             for (field, value) in [
                 ("strength", ca.strength()), ("radius", f64::from(ca.radius)),

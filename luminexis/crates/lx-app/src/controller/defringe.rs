@@ -3,6 +3,10 @@ use lx_semantic::defringe::{Control, Values};
 use slint::{Model, ModelRc};
 use std::{rc::Rc, time::Instant};
 
+fn rounded(id: Control, value: f32) -> f32 {
+    if id == Control::Radius { (value * 10.).round() / 10. } else { value.round() }
+}
+
 impl Controller {
     pub(super) fn pick_defringe(&self, x: f32, y: f32) -> bool {
         let Some(ui) = self.ui.upgrade().filter(|ui| ui.get_defringe_picking()) else {
@@ -40,6 +44,12 @@ impl Controller {
 
     pub(super) fn wire_defringe(self: &Rc<Self>, ui: &MainWindow) {
         let c = self.clone();
+        ui.on_hot_selected(move |i| {
+            if c.is_loaded() && c.ui.upgrade().is_some_and(|ui| ui.get_hot_reason().is_empty()) {
+                c.edit(|s| s.set_hot_pixels(i as u8));
+            }
+        });
+        let c = self.clone();
         let start = Rc::new(std::cell::Cell::new(None));
         let drag = start.clone();
         ui.on_ca_adjust(move |index, value, commit| {
@@ -74,11 +84,13 @@ impl Controller {
                 c.show_all();
             }
         });
+        let c = self.clone();
+        ui.on_toggle_defringe(move |on| c.edit(|s| s.enable_defringe(on)));
         ui.set_defringe_rows(ModelRc::from(self.defringe_rows.clone()));
         let c = self.clone();
         ui.on_defringe_live(move |index, value| {
             if let Some(&id) = Control::ALL.get(index as usize).filter(|_| c.is_loaded()) {
-                c.inner.borrow_mut().state.set_defringe(id, value.round());
+                c.inner.borrow_mut().state.set_defringe(id, rounded(id,value));
                 c.sync_render(false, Instant::now());
                 c.show_all();
             }
@@ -86,7 +98,7 @@ impl Controller {
         let c = self.clone();
         ui.on_defringe_commit(move |index, value| {
             if let Some(&id) = Control::ALL.get(index as usize) {
-                c.edit(|state| state.set_defringe(id, value.round()));
+                c.edit(|state| state.set_defringe(id, rounded(id,value)));
             }
         });
         let c = self.clone();
@@ -98,9 +110,9 @@ impl Controller {
         let c = self.clone();
         ui.on_defringe_typed(move |index, text| {
             if let Some(&id) = Control::ALL.get(index as usize) {
-                if let Ok(value) = text.trim().parse::<f32>() {
+                if let Ok(value) = text.trim().trim_end_matches("px").trim().parse::<f32>() {
                     if value.is_finite() {
-                        c.edit(|state| state.set_defringe(id, value.round()));
+                        c.edit(|state| state.set_defringe(id, rounded(id,value)));
                         return;
                     }
                 }
@@ -117,13 +129,13 @@ impl Controller {
             let neutral = Values::default().get(id);
             let row = RowData {
                 label: id.label().into(),
-                minimum: 0.0,
+                minimum: if id == Control::Radius {0.5} else {0.},
                 maximum: id.maximum(),
                 neutral,
-                step: 1.0,
-                units: if id.maximum() == 360.0 { "°" } else { "" }.into(),
+                step: if id == Control::Radius {0.1} else {1.},
+                units: if id == Control::Radius {" px"} else if id.maximum() == 360.0 { "°" } else { "" }.into(),
                 value,
-                text: format!("{value:.0}").into(),
+                text: if id == Control::Radius {format!("{value:.1} px")} else {format!("{value:.0}")}.into(),
                 changed: value != neutral,
             };
             changed += i32::from(row.changed);
@@ -144,6 +156,11 @@ impl Controller {
                     else { "Requires an RGB Bayer RAW mosaic." }
                 } else { "" }
             } else { "Requires an RGB Bayer RAW mosaic." };
+            ui.set_defringe_enabled(values.enabled());
+            let mosaic = self.auto_wb.sensor.borrow().upgrade().is_some_and(|s|
+                lx_pipe::raw_prefix::supports_bayer_ca(&s) || s.input.xtrans.is_some());
+            ui.set_hot_reason(if mosaic {""} else {"Requires a Bayer or X-Trans RAW mosaic."}.into());
+            ui.set_hot_mode(if mosaic {inner.state.hot_pixels().into()} else {0});
             ui.set_ca_reason(reason.into());
             ui.set_ca_raw(ca.raw && reason.is_empty());
             ui.set_ca_amount(ca.amount.into());

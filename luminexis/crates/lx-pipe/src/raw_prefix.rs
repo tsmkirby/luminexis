@@ -662,7 +662,7 @@ fn noise_key(source: &RawSource, history: &History) -> Result<u64, String> {
     for id in history.order().entries().iter().filter(|id| {
         matches!(
             id.operation.as_str(),
-            "rawprepare" | "temperature" | "highlights" | "cacorrect" | "demosaic"
+            "rawprepare" | "temperature" | "highlights" | "cacorrect" | "hotpixels" | "demosaic"
         )
     }) {
         let state = history.render_effective(id).map_err(|e| e.to_string())?;
@@ -897,7 +897,7 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
-            "cacorrect" if id.priority == 0 => {}
+            "cacorrect" | "hotpixels" if id.priority == 0 => {}
             // The camera request brings its own support.
             "cacorrectrgb" if id.priority == 0 && state.params.len() == 20
                 && cacorrect::halo(f32::from_bits(word(&state.params, 4)), word(&state.params, 16) != 0).is_some() => {}
@@ -937,7 +937,7 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
-            "cacorrect" if id.priority == 0 => {}
+            "cacorrect" | "hotpixels" if id.priority == 0 => {}
             // The camera request brings its own support.
             "cacorrectrgb" if id.priority == 0 && state.params.len() == 20
                 && cacorrect::halo(f32::from_bits(word(&state.params, 4)), word(&state.params, 16) != 0).is_some() => {}
@@ -958,4 +958,28 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
         }
     }
     false
+}
+
+
+fn hot_settings(history: &History) -> Result<Option<(f32,bool)>,String> {
+    if !history.active_rows().iter().any(|r| r.enabled && r.instance.operation=="hotpixels") {
+        return Ok(None);
+    }
+    let id=Instance::base("hotpixels");
+    let stage=history.effective(&id).map_err(|e|e.to_string())?;
+    if !stage.enabled {return Ok(None)}
+    require_unblended(&stage,&id)?;
+    let p=&stage.params;
+    if p.len()!=16 || word(p,0)!=0.25f32.to_bits() || word(p,8)!=0 {
+        return Err("Unsupported hot pixel strength or diagnostic marking".into());
+    }
+    Ok(Some((f32::from_bits(word(p,4)),word(p,12)!=0)))
+}
+
+pub fn repair_hot_pixels(history:&History, pixels:&mut Arc<Vec<f32>>, width:u32,
+    cfa:Option<lx_op_hotpixels::Cfa>, origin:[usize;2]) -> Result<(),String> {
+    if let Some((threshold,permissive))=hot_settings(history)? {
+        lx_op_hotpixels::repair(Arc::make_mut(pixels).as_mut_slice(),width as usize,cfa.as_ref(),origin,threshold,permissive);
+    }
+    Ok(())
 }

@@ -47,9 +47,7 @@ pub(crate) fn has_defringe(state: &lx_semantic::SemanticState) -> bool {
 /// rendered on the CPU stock path that the Native oracle uses.
 pub(crate) fn without_defringe(state: &lx_semantic::SemanticState) -> lx_semantic::SemanticState {
     let mut plain = state.clone();
-    for id in lx_semantic::defringe::Control::ALL {
-        plain.set_defringe(id, lx_semantic::defringe::Values::default().get(id));
-    }
+    plain.clear_defringe();
     for layer in &mut plain.mask_layers {
         layer.adjustments.defringe = 0.0;
     }
@@ -82,7 +80,15 @@ pub(crate) fn apply_defringe_on(
     let options = defringe::DefringeOptions { purple, green, ..Default::default() }
         .at_pixels_per_site(scale.max(0.1));
     let mut result = source.clone();
-    process_defringe(&mut result, &options, gpu);
+    let global = state.defringe();
+    if global.active() {
+        use lx_semantic::defringe::Control;
+        process_defringe(&mut result, &defringe::DefringeOptions {
+            radius: global.get(Control::Radius),
+            threshold: global.get(Control::Threshold),
+            ..options
+        }, gpu);
+    }
     let layers = &state.mask_layers;
     let instances: Vec<_> = tree_order(layers).into_iter()
         .filter_map(|(i, _, enabled)| (enabled && fringe_layer(&layers[i])).then_some(&layers[i]))

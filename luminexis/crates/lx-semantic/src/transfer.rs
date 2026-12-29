@@ -221,12 +221,20 @@ impl SemanticState {
                         }
                     }
                 }
+                SettingKind::HotPixels => {
+                    if before.is_none_or(|old| old.hot_pixels != source.hot_pixels) {
+                        self.set_hot_pixels(source.hot_pixels);
+                    }
+                }
                 SettingKind::ChromaticAberration => {
                     if before.is_none_or(|old| old.ca != source.ca) {
                         self.ca = source.ca;
                     }
                 }
                 SettingKind::Defringe => {
+                    if before.is_none_or(|old| old.defringe.disabled != source.defringe.disabled) {
+                        self.defringe.disabled = source.defringe.disabled;
+                    }
                     for id in defringe::Control::ALL {
                         if before.is_none_or(|old| old.defringe.get(id) != source.defringe.get(id)) {
                             self.defringe.set(id, source.defringe.get(id));
@@ -239,7 +247,7 @@ impl SemanticState {
                     }
                     for p in rendering_params() {
                         if before.is_none_or(|old| old.rendering_value(p) != source.rendering_value(p)) {
-                            self.set_rendering(p, source.rendering_value(p));
+                            self.set_rendering_verbatim(p, source.rendering_value(p));
                         }
                     }
                 }
@@ -622,6 +630,7 @@ fn transfer_fixture_source() -> SemanticState {
     );
     s.set_sharpening(sharpening::Control::Amount, 45.0);
     s.set_sharpening(sharpening::Control::Radius, 1.2);
+    s.set_hot_pixels(2);
     s.set_defringe(defringe::Control::PurpleAmount, 0.4);
     s.set_chromatic_aberration(ca::ChromaticAberration {
         raw: true, amount: 50, radius: 8, guide: 2, mode: 1,
@@ -710,6 +719,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
         SettingKind::Masks => format!("{:?}", s.mask_layers),
         SettingKind::Effect(i) => format!("{:?}",s.effects.group(i)),
         SettingKind::Calibration(i) => s.calibration.0[i].to_string(),
+        SettingKind::HotPixels => s.hot_pixels.to_string(),
         SettingKind::ChromaticAberration => format!("{:?}", s.ca),
         SettingKind::Noise => format!("{:?}", s.noise),
         SettingKind::ToneCurve => format!("{:?}", s.tone_curve),

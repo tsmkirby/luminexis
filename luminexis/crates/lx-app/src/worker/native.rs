@@ -65,7 +65,7 @@ impl Document {
         self.profile.attach(&self.source, &mut self.history, state);
         self.applier.apply_history(&mut self.history, state)?;
         let noise = state.noise();
-        let paired = self.ai.resolve(&self.source, noise, state.chromatic_aberration().raw);
+        let paired = self.ai.resolve(&self.source, noise, state.sensor_corrections());
         if self.history.ai_camera.is_some() != paired.is_some() {
             self.detail_curve_input = None;
             self.mask_base = None;
@@ -81,7 +81,7 @@ impl Document {
 
     pub(super) fn require_ai(&mut self, state: &SemanticState,
         cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
-        self.ai.require(&self.source, state.noise(), state.chromatic_aberration().raw, cancel)?;
+        self.ai.require(&self.source, state.noise(), state.sensor_corrections(), cancel)?;
         Ok(())
     }
 
@@ -315,16 +315,17 @@ impl Document {
     /// CPU stock checkpoint immediately before defringe. The GPU graph is
     /// within 1e-5 of this picture, but defringe's deviation threshold is
     /// discontinuous at about 2e-7, so the GPU graph cannot feed it.
+    /// Without grain: callers add it last, as `render` does.
     fn cpu_defringe_checkpoint(
         &mut self, state: &SemanticState, fit: Option<FitBounds>, export: bool,
     ) -> Result<ImageF32, String> {
         let plain = crate::masks::without_defringe(state);
         if self.uses_mask_history(&plain)? {
-            return Ok(Arc::unwrap_or_clone(self.render(&plain, fit, export)?.linear()));
+            return Ok(Arc::unwrap_or_clone(self.render_base(&plain, fit, export)?.linear()));
         }
         let mut global = plain;
         global.mask_layers.clear();
-        Ok(Arc::unwrap_or_clone(self.render(&global, fit, export)?.linear()))
+        Ok(Arc::unwrap_or_clone(self.render_base(&global, fit, export)?.linear()))
     }
 
     // The photo as the user has it, with only the eight Auto sliders at their

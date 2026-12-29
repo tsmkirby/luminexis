@@ -57,6 +57,8 @@ struct StoredEdit<'a> {
     defringe: defringe::Values,
     #[serde(default, skip_serializing_if = "ca::ChromaticAberration::is_default")]
     ca: ca::ChromaticAberration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hot_pixels: Option<u8>,
     #[serde(default, skip_serializing_if = "geometry::Edit::is_default")]
     geometry: geometry::Edit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,6 +171,7 @@ impl SemanticState {
             sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
             defringe: self.defringe,
             ca: self.ca,
+            hot_pixels: (self.hot_pixels != 0).then_some(self.hot_pixels),
             geometry: self.geometry,
             guides: self.guides.clone(),
             mask_layers: self.mask_layers.clone(),
@@ -271,6 +274,7 @@ impl SemanticState {
             sharpening,
             defringe: defringe::Values::default(),
             ca: edit.ca.normalized(),
+            hot_pixels: edit.hot_pixels.filter(|v| *v <= 2).unwrap_or(0),
             geometry: edit.geometry.normalized(),
             guides: edit.guides,
             sharpening_preview: None,
@@ -320,6 +324,7 @@ impl SemanticState {
         for (id, value) in edit.controls {
             state.values[idx(id)] = value;
         }
+        state.defringe.disabled = edit.defringe.disabled;
         for id in defringe::Control::ALL {
             state.defringe.set(id, edit.defringe.get(id));
         }

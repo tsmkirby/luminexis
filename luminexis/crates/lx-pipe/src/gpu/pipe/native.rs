@@ -2171,6 +2171,9 @@ impl GpuPipe {
             None
         };
         let input = prepared.as_ref().unwrap_or(&native.mosaic);
+        let repaired = self.hot_pixels.map(|(threshold,permissive)|
+            self.hot_pixel_buffer(input,iw,ih,native.xtrans.as_ref().map(|(cfa,_)|cfa),threshold,permissive));
+        let input = repaired.as_ref().unwrap_or(input);
         let rgba = match (&native.xtrans, native.bayer_preview) {
             (Some((_, mode)), _) if demosaic_roi.is_some() => {
                 self.native_xtrans_export_buffer(input, native, demosaic_roi.unwrap(), *mode)
@@ -2188,6 +2191,10 @@ impl GpuPipe {
                 native.ppg_threshold, native.lmmse_refine, native.bayer_dual,
             ).map(|buf| (buf, iw, ih, 1.0)),
         };
+        if let Some(buf) = repaired {
+            let size=buf.size();
+            self.pool.recycle(buf,size,IMAGE);
+        }
         if self.sensor_key.is_none() && let Some(buf) = prepared {
             let size = buf.size();
             self.pool.recycle(buf, size, IMAGE);

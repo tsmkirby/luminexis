@@ -224,6 +224,9 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   channel mixer sets how much of each input goes into red, green and blue, and can bring a mix back to neutral greys.
 - **Effects** panel: a vignette that follows the crop, film grain that belongs to the photo (the same at every zoom level and in the export),
   and three kinds of glow: Diffusion, Bloom and Halation. They work on every photo and copy to others separately.
+- **Rendering controls:** AgX, Sigmoid, Filmic and Base curve each have their own sliders, the important ones first and the rest under Advanced.
+- **Hot pixels** (Off, Normal, Aggressive) in the Detail panel for RAW photos, and a **Defringe** switch with Radius and Threshold in Optics.
+- Fujifilm photos taken with automatic dynamic range (DR200, DR400) open at the right brightness.
 - **Remove chromatic aberration** in the Optics panel, for RAW photos from ordinary (Bayer) sensors: one switch removes the coloured edges a lens leaves
   along branches and buildings. **Remaining fringes** cleans up what is left and also works on X-Trans RAW and JPEG photos. Both are off by default.
 - **Straighten and perspective** in the Crop tool: turn the photo with Angle, or draw a line along something that should be level or

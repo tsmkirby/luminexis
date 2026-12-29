@@ -129,6 +129,7 @@ pub(super) fn camera_rgb_roi(
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
     }
     let mut ca = None;
+    let mut hot = false;
     for instance in history
         .order()
         .entries()
@@ -139,6 +140,7 @@ pub(super) fn camera_rgb_roi(
     {
         let stage = history.effective(instance).map_err(|error| error.to_string())?;
         if stage.enabled {
+            if instance.operation == "hotpixels" && instance.priority == 0 { hot = true; continue; }
             if instance.operation == "cacorrect" && instance.priority == 0 {
                 if let Some(phase) = super::cacorrect::phase(source, input.filters) {
                     if stage.params.as_slice() != [0,0,0,0,2,0,0,0] {
@@ -199,7 +201,7 @@ pub(super) fn camera_rgb_roi(
         roi_in.height += dy;
         // A look can publish a bare region without a sharpening halo. Include
         // the complete 112-wide RCD tiles covering the requested interior.
-        if history.look.is_some() || ca.is_some() {
+        if history.look.is_some() || ca.is_some() || hot {
             let cover = super::rcd_cover;
             (roi_in.x,roi_in.width)=cover(requested.x,requested.width,input.width);
             (roi_in.y,roi_in.height)=cover(requested.y,requested.height,input.height);
@@ -214,6 +216,9 @@ pub(super) fn camera_rgb_roi(
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
+    }
+    if hot {
+        super::repair_hot_pixels(history,&mut input.pixels,input.width,input.xtrans,[roi_in.x as usize,roi_in.y as usize])?;
     }
     let recovered = timing.map(|t| t.elapsed());
     // pixelpipe_hb.c phases each RAW piece's CFA at its negotiated input origin.
@@ -575,6 +580,8 @@ fn linear_camera_rgb(
         .skip_while(|id| id.operation != "highlights")
         .skip(1)
         .take_while(|id| id.operation != "demosaic")
+        // A copied edit may carry these. Without a mosaic they switch themselves off.
+        .filter(|id| !matches!(id.operation.as_str(), "cacorrect" | "hotpixels"))
     {
         if history.effective(instance).map_err(|error| error.to_string())?.enabled {
             return Err(format!("unsupported linear RAW prefix stage {}", instance.operation));

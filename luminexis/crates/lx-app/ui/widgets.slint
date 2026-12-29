@@ -461,6 +461,9 @@ export component ParamRow inherits Rectangle {
         }
         sl := ParamSlider {
             horizontal-stretch: 1;
+            // A choice is a menu. The slider only keeps the arrow keys.
+            opacity: root.choices.length > 0 ? 0 : 1;
+            max-width: root.choices.length > 0 ? 2px : 10000px;
             gradient: root.gradient;
             auto-shift: root.auto-shift;
             step: root.step;
@@ -511,8 +514,8 @@ export component ParamRow inherits Rectangle {
             if root.choices.length > 0: Rectangle {
                 x: parent.width - 18px;
                 width: 18px;
-                Text { text: "v"; color: Tokens.text-dim; horizontal-alignment: center; vertical-alignment: center; }
-                TouchArea { clicked => { options.show(); } }
+                Image { x: 2px; width: 10px; height: 8px; source: @image-url("icons/chevron-down.svg"); colorize: Tokens.text-dim; }
+                TouchArea { x: 18px - root.value-width; width: root.value-width; clicked => { root.focus-slider(); options.show(); } }
                 options := PopupWindow {
                     x: parent.width - 190px; y: parent.height;
                     width: 190px; height: root.choices.length * Tokens.row-h + 2px;
@@ -540,10 +543,12 @@ export component ParamRow inherits Rectangle {
             }
         }
         if !root.enabled: Text {
-            text: "not yet bound";
-            width: 78px;
+            text: root.text;
+            width: root.value-width;
             color: Tokens.text-disabled;
-            font-size: 10px;
+            font-size: 12px;
+            font-family: Tokens.number-font;
+            overflow: elide;
             horizontal-alignment: right;
             vertical-alignment: center;
         }

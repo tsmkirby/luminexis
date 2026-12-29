@@ -272,7 +272,7 @@ impl Controller {
         ui.set_ai_running(true);
         ui.set_ai_note("Preparing RAW…".into());
         let tier = ui.get_ai_pending() as u8;
-        let key = ai::PairKey::new(&source, tier, self.inner.borrow().state.chromatic_aberration().raw);
+        let key = ai::PairKey::new(&source, tier, self.inner.borrow().state.sensor_corrections());
         let stop = Arc::new(AtomicBool::new(false));
         let (send, progress) = mpsc::channel();
         let (finish, done) = mpsc::channel();

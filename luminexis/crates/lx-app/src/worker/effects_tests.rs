@@ -296,7 +296,9 @@ fn effects_output_grid() {
         edit.grain_amount = 60.;
         state.set_effects(edit);
         let (actual, profile) = doc.export_opened(Some(&state), &settings, None).unwrap();
-        assert_eq!(icc, profile);
+        // Bytes 24 to 35 of a profile are its creation time, to the second.
+        let undated = |icc: &[u8]| [&icc[..24], &icc[36..]].concat();
+        assert_eq!(undated(&icc), undated(&profile));
         assert_ne!(expected.data, actual.data);
         lx_semantic::effects::grain::Plan::new(
             edit,

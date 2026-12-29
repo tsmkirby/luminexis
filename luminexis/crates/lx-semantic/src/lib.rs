@@ -372,6 +372,7 @@ pub struct SemanticState {
     pub mask_layers: Vec<masks::Layer>,
     sharpening: sharpening::Values,
     defringe: defringe::Values,
+    hot_pixels: u8,
     ca: ca::ChromaticAberration,
     geometry: geometry::Edit,
     guides: Vec<geometry::Guide>,
@@ -424,6 +425,7 @@ impl Default for SemanticState {
             mask_layers: Vec::new(),
             sharpening: sharpening::Values::default(), sharpening_preview: None,
             defringe: defringe::Values::default(),
+            hot_pixels: 0,
             ca: Default::default(),
             geometry: geometry::Edit::default(),
             guides: Vec::new(),
@@ -493,21 +495,175 @@ impl SemanticState {
     pub fn rendering_value(&self, p: &RenderingParam) -> f64 {
         self.rendering.get(p.key).copied().unwrap_or_else(|| self.rendering_neutral(p))
     }
+    /// Display range of a parameter, in the units the panel shows. AgX's pivot is
+    /// shown in EV against the current black point and range (agx.c:1002-1018).
+    pub fn rendering_display(&self, p: &RenderingParam) -> (f64, f64, f64) {
+        (
+            self.rendering_to_display(p, p.min),
+            self.rendering_to_display(p, p.max),
+            self.rendering_to_display(p, self.rendering_value(p)),
+        )
+    }
+
+    /// A native value in the units the panel shows.
+    pub fn rendering_to_display(&self, p: &RenderingParam, native: f64) -> f64 {
+        if let (Some(black), Some(white)) = (
+            RenderingCharacter::AgX.range_param("range_black_relative_ev"),
+            RenderingCharacter::AgX.range_param("range_white_relative_ev"),
+        ) && p.character == RenderingCharacter::AgX && p.field == "curve_pivot_x"
+        {
+            let black = self.rendering_value(black);
+            let white = self.rendering_value(white);
+            return black + native * (white - black);
+        }
+        native * p.display_factor + p.display_offset
+    }
+
+    /// Native value for a display value in the units the panel shows.
+    pub fn rendering_from_display(&self, p: &RenderingParam, display: f64) -> f64 {
+        if let (Some(black), Some(white)) = (
+            RenderingCharacter::AgX.range_param("range_black_relative_ev"),
+            RenderingCharacter::AgX.range_param("range_white_relative_ev"),
+        ) && p.character == RenderingCharacter::AgX && p.field == "curve_pivot_x"
+        {
+            let black = self.rendering_value(black);
+            let white = self.rendering_value(white);
+            let range = white - black;
+            return if range > 0.0 { (display - black) / range } else { p.neutral };
+        }
+        (display - p.display_offset) / p.display_factor
+    }
+
     pub fn set_rendering(&mut self, p: &RenderingParam, value: f64) {
         // The bridge stores native floats and discrete choices. Canonicalize
         // before comparing to the loaded value so an exact reset stays neutral.
         if value.is_finite() {
             let v = value.clamp(p.min, p.max);
             let v = if p.choices.is_empty() { f64::from(v as f32) } else { v.round() };
-            if self.rendering_value(p) != v {
-                if f64::from(self.rendering_neutral(p) as f32) == v {
-                    self.rendering.remove(p.key);
-                } else {
-                    self.rendering.insert(p.key, v);
+            let previous = self.rendering_value(p);
+            if previous != v {
+                // The controls darktable's `gui_changed` couples to the exposure
+                // range, reproduced so a dragged control does what the module's
+                // does: the range scales and the pivot keeps its EV.
+                let follow = (p.character == RenderingCharacter::AgX
+                    && p.field == "range_black_relative_ev"
+                    || p.character == RenderingCharacter::AgX
+                        && p.field == "range_white_relative_ev")
+                    .then(|| self.agx_pivot_ev())
+                    .flatten();
+                let scale = match (p.character, p.field) {
+                    // agx.c:1781-1795: `ratio = (new - prev) / (prev + 1)`.
+                    (RenderingCharacter::AgX, "dynamic_range_scaling") => {
+                        Some((v - previous) / (previous + 1.0))
+                    }
+                    // filmicrgb.c:4642-4660: `ratio = (new - prev) / (prev + 100)`.
+                    (RenderingCharacter::Filmic, "security_factor") => {
+                        Some((v - previous) / (previous + 100.0))
+                    }
+                    _ => None,
+                };
+                self.store_rendering(p, v);
+                if let Some((pivot, ev)) = follow {
+                    self.follow_agx_pivot(pivot, ev);
+                }
+                if let Some(ratio) = scale {
+                    self.scale_exposure_range(p.character, ratio);
+                }
+                if p.character == RenderingCharacter::Filmic && p.field=="grey_point_source" && v>0. && previous>0. {
+                    let shift = (previous/v).log2();
+                    for (name,delta) in [("black_point_source",-shift),("white_point_source",shift)] {
+                        let q=p.character.param(name).unwrap();
+                        self.store_rendering(q,(self.rendering_value(q)+delta).clamp(q.min,q.max) as f32 as f64);
+                    }
+                }
+                if p.character == RenderingCharacter::Filmic && matches!(p.field,
+                    "auto_hardness"|"security_factor"|"black_point_source"|"white_point_source"|"grey_point_source") {
+                    let get = |field| self.rendering_value(p.character.param(field).unwrap()) as f32;
+                    if get("auto_hardness") != 0. {
+                        let black = get("black_point_source");
+                        let power = (get("grey_point_target") / 100.).ln() /
+                            (-black / (get("white_point_source") - black)).ln();
+                        if power.is_finite() {
+                            self.store_rendering(p.character.param("output_power").unwrap(),power.clamp(1.,10.) as f64);
+                        }
+                    }
                 }
                 self.version += 1;
             }
         }
+    }
+
+    /// Multiply the character's black and white relative exposure by `1 + ratio`,
+    /// as the module's GUI does, keeping the pivot's EV.
+    fn scale_exposure_range(&mut self, character: RenderingCharacter, ratio: f64) {
+        let (Some(black), Some(white)) = (
+            character.param("range_black_relative_ev").or_else(|| character.param("black_point_source")),
+            character.param("range_white_relative_ev").or_else(|| character.param("white_point_source")),
+        ) else { return };
+        let follow = (character == RenderingCharacter::AgX).then(|| self.agx_pivot_ev()).flatten();
+        let factor = 1.0 + ratio;
+        let old_black = self.rendering_value(black);
+        let old_white = self.rendering_value(white);
+        let new_black = f64::from((old_black * factor) as f32).clamp(black.min, black.max);
+        let new_white = f64::from((old_white * factor) as f32).clamp(white.min, white.max);
+        if new_black == old_black && new_white == old_white {
+            return;
+        }
+        self.store_rendering(black, new_black);
+        self.store_rendering(white, new_white);
+        if let Some((pivot, ev)) = follow {
+            self.follow_agx_pivot(pivot, ev);
+        }
+    }
+
+    fn store_rendering(&mut self, p: &RenderingParam, v: f64) {
+        if f64::from(self.rendering_neutral(p) as f32) == v {
+            self.rendering.remove(p.key);
+        } else {
+            self.rendering.insert(p.key, v);
+        }
+    }
+
+    /// Store a value verbatim, without the panel's `gui_changed` couplings.
+    /// Copy/paste and catalogue loading use this: the reference copies its params
+    /// struct as bytes, so a pasted character must reproduce the source exactly
+    /// rather than re-deriving the pivot or the exposure range.
+    pub fn set_rendering_verbatim(&mut self, p: &RenderingParam, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let v = value.clamp(p.min, p.max);
+        let v = if p.choices.is_empty() { f64::from(v as f32) } else { v.round() };
+        if self.rendering_value(p) != v {
+            self.store_rendering(p, v);
+            self.version += 1;
+        }
+    }
+
+    /// The AgX pivot and its EV in the current exposure range, when the edited
+    /// parameter is one of the three the module recomputes the pivot for.
+    fn agx_pivot_ev(&self) -> Option<(&'static RenderingParam, f64)> {
+        let character = RenderingCharacter::AgX;
+        let pivot = character.range_param("curve_pivot_x")?;
+        let black = self.rendering_value(character.range_param("range_black_relative_ev")?);
+        let white = self.rendering_value(character.range_param("range_white_relative_ev")?);
+        Some((pivot, black + self.rendering_value(pivot) * (white - black)))
+    }
+
+    /// Clamp a preserved pivot EV into the new range and store the fraction.
+    fn follow_agx_pivot(&mut self, pivot: &'static RenderingParam, ev: f64) {
+        let character = RenderingCharacter::AgX;
+        let Some(black) = character.range_param("range_black_relative_ev") else { return };
+        let Some(white) = character.range_param("range_white_relative_ev") else { return };
+        let black = self.rendering_value(black);
+        let white = self.rendering_value(white);
+        let range = white - black;
+        if range <= 0.0 {
+            return;
+        }
+        let clamped = ev.clamp(black, white);
+        let native = f64::from(((clamped - black) / range) as f32).clamp(pivot.min, pivot.max);
+        self.store_rendering(pivot, native);
     }
     pub fn reset_rendering(&mut self, p: &RenderingParam) {
         if self.rendering.remove(p.key).is_some() {
@@ -688,15 +844,15 @@ impl SemanticState {
         self.set_preset(WbPreset::AsShot);
         for range in GradeRange::ALL { self.reset_grade(range); }
         self.set_live_grade(Default::default());
+        self.set_hot_pixels(0);
         self.set_chromatic_aberration(Default::default());
-        for id in defringe::Control::ALL {
-            self.set_defringe(id, defringe::Values::default().get(id));
-        }
+        self.clear_defringe();
     }
     pub fn is_neutral(&self) -> bool {
         self.effects.is_default() && self.calibration == Calibration::default() && self.noise == Noise::default() && self.tone_curve == Default::default() && self.look.is_none() && self.lens_profile.is_none() && self.camera_profile.is_none() && ALL.iter().all(|id| self.get(*id) == spec(*id).neutral)
             && self.sharpening.is_default()
             && self.defringe.is_default()
+            && self.hot_pixels == 0
             && self.ca.is_default()
             && self.geometry.is_default() && self.guides.is_empty()
             && self.mixer.iter().all(|v| *v == 0.0)
@@ -955,4 +1111,16 @@ impl SemanticState {
             self.version += 1;
         }
     }
+}
+
+impl SemanticState {
+    /// 0 off, 1 normal, 2 permissive.
+    pub fn hot_pixels(&self) -> u8 { self.hot_pixels }
+    pub fn set_hot_pixels(&mut self, mode: u8) {
+        if mode <= 2 && self.hot_pixels != mode {
+            self.hot_pixels = mode;
+            self.version += 1;
+        }
+    }
+    pub fn sensor_corrections(&self) -> (bool,u8) { (self.ca.raw,self.hot_pixels) }
 }

@@ -214,16 +214,17 @@ pub(crate) fn limit() -> u64 {
 pub(crate) struct PairKey {
     tier: u8,
     ca: bool,
+    hot: u8,
 }
 
 impl PairKey {
-    pub(crate) fn new(source: &RawSource, tier: u8, ca: bool) -> Self {
-        Self { tier, ca: ca && raw_prefix::supports_bayer_ca(source) }
+    pub(crate) fn new(source: &RawSource, tier: u8, (ca,hot): (bool,u8)) -> Self {
+        Self { tier, hot, ca: ca && raw_prefix::supports_bayer_ca(source) }
     }
 }
 
 impl From<u8> for PairKey {
-    fn from(tier: u8) -> Self { Self { tier, ca: false } }
+    fn from(tier: u8) -> Self { Self { tier, hot: 0, ca: false } }
 }
 
 #[derive(Default)]
@@ -235,7 +236,7 @@ pub(crate) fn wanted(noise: Noise) -> bool {
 
 impl Kept {
     // This path also runs for samples, detail windows and history replays.
-    pub(crate) fn resolve(&mut self, source: &Arc<RawSource>, noise: Noise, ca: bool) -> Option<AiCamera> {
+    pub(crate) fn resolve(&mut self, source: &Arc<RawSource>, noise: Noise, ca: (bool,u8)) -> Option<AiCamera> {
         if !wanted(noise) {
             return None;
         }
@@ -257,7 +258,7 @@ impl Kept {
         &mut self,
         source: &Arc<RawSource>,
         noise: Noise,
-        ca: bool,
+        ca: (bool,u8),
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
         if wanted(noise) && self.resolve(source, noise, ca).is_none() {
@@ -384,6 +385,13 @@ pub(crate) fn prepare(
         history.add_module("cacorrect").map_err(|e| e.to_string())?;
         history.set_enabled("cacorrect", true).map_err(|e| e.to_string())?;
     }
+    if variant.hot != 0 {
+        history.add_module("hotpixels").map_err(|e|e.to_string())?;
+        history.set_enabled("hotpixels",true).map_err(|e|e.to_string())?;
+        for (field,value) in hot_fields(variant.hot) {
+            history.set_param("hotpixels",field,value).map_err(|e|e.to_string())?;
+        }
+    }
     let mut normalized = None;
     let raw = raw_prefix::process(source, &history, |op, r| {
         if op == "rawprepare" {
@@ -399,6 +407,7 @@ pub(crate) fn prepare(
     let hashing = Instant::now();
     let mut hash = Sha256::new();
     hash.update(b"LX-AI-camera-v3");
+    if variant.hot != 0 { hash.update(b"hotpixels-v1"); hash.update([variant.hot]); }
     if variant.ca { hash.update(b"cacorrect-v2-two-passes"); }
     hash.update(m.id);
     hash.update(format!(
@@ -443,6 +452,7 @@ pub(crate) fn prepare(
     let maximum = raw.processed_maximum;
     // The network reads the mosaic the ordinary demosaic reads, with blown
     // samples already recovered. Raw clipped samples come out pink and green.
+    let (source_width,source_cfa) = (raw.width,raw.xtrans);
     let mut recovered = if variant.ca {
         raw_prefix::corrected_ai_mosaic(source, &history, raw.clone())?
     } else { Arc::clone(&raw.pixels) };
@@ -455,6 +465,9 @@ pub(crate) fn prepare(
         |r| if !variant.ca { recovered = r.pixels.clone() },
     )?
     .pixels;
+    if variant.hot != 0 {
+        raw_prefix::repair_hot_pixels(&history, &mut recovered, source_width, source_cfa, [0;2])?;
+    }
     let mut plain = vec![0.; rgba.len() / 4 * 3];
     lx_par::par_bands_mut(&mut plain, 3, 4096, |first, band| {
         for (out, p) in band
@@ -679,4 +692,8 @@ mod tests {
             SMALL_TILE
         );
     }
+}
+
+pub(crate) fn hot_fields(mode: u8) -> [(&'static str,f64);2] {
+    [("threshold",if mode == 2 {0.02} else {0.05}), ("permissive",f64::from(mode==2))]
 }

@@ -74,7 +74,7 @@ pub fn gpu_history_eligibility(history: &History) -> GpuHistoryEligibility {
 fn gpu_plan_stage(op: &str) -> Option<Stage> {
     match op {
         // Host-corrected uploads end at the highlight boundary.
-        "cacorrect" => Some(Stage::Highlights),
+        "hotpixels" | "cacorrect" => Some(Stage::Highlights),
         "atrous" => Some(Stage::Sharpen),
         "ashift" => Some(Stage::Flip),
         "cacorrectrgb" | "hazeremoval" => Some(Stage::Lens),
@@ -85,6 +85,7 @@ fn gpu_plan_stage(op: &str) -> Option<Stage> {
 }
 
 fn gpu_plan_name(op: &str) -> &'static str {
+    if op == "hotpixels" { return "hotpixels"; }
     if op == "cacorrect" { return "cacorrect"; }
     if op == "cacorrectrgb" { return "cacorrectrgb"; }
     if op == "ashift" { return "ashift"; }
@@ -115,7 +116,7 @@ fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
                 clarity = true;
             }
             "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
-            "rawprepare" | "temperature" | "highlights" | "cacorrect" | "demosaic" | "denoiseprofile"
+            "rawprepare" | "temperature" | "highlights" | "hotpixels" | "cacorrect" | "demosaic" | "denoiseprofile"
             | "lens" | "cacorrectrgb" | "exposure" | "colorin" | "channelmixerrgb" | "colorbalancergb"
             | "sigmoid" | "rgbcurve" | "finalscale" => {}
             "colorout" => break,
@@ -1181,9 +1182,12 @@ fn prepare_gpu_with_mosaic(
     if planned_crop && input.filters != 9 && demo.demosaicing_method != demosaic::method::RCD {
         return Err("planned GPU crop requires RCD demosaic".into());
     }
+    // Fitted after the turn, and read from the far edge where the turn reverses
+    // an axis. That edge is the rounded size, which can be one pixel larger.
+    let turned = fitting && orientation != 0;
     let output = if let Some([x, y, w, h]) = window {
         demosaic::Roi::new(x.into(), y.into(), w.into(), h.into())
-    } else if planned_crop || rotate_on || warped {
+    } else if planned_crop || rotate_on || warped || turned {
         super::bayer::fit_roi(
             [geometry.after_crop.width as u32, geometry.after_crop.height as u32],
             fit,
@@ -1206,7 +1210,7 @@ fn prepare_gpu_with_mosaic(
         }
         glow_window_key=Some(key);
     }
-    let planned_camera = if planned_crop || window.is_some() || rotate_on || warped {
+    let planned_camera = if planned_crop || window.is_some() || rotate_on || warped || turned {
         let output_roi = lx_op_finalscale::Roi::new(
             output.x as i32, output.y as i32, output.width as i32, output.height as i32, output.scale,
         );
@@ -1376,6 +1380,7 @@ fn prepare_gpu_with_mosaic(
         )
         .map_err(map_error)?;
     }
+    pipe.hot_pixels = super::hot_settings(history)?;
     pipe.attach_ai_camera(history.ai_camera.clone());
     pipe.set_sensor_key(sensor_key);
     pipe.set_native_cache_keys(camera_key, prefix_key);
@@ -1528,7 +1533,7 @@ fn prepare_gpu_with_mosaic(
         }
         require_unblended(&state, instance)?;
         match op {
-            "rawprepare" | "temperature" | "highlights" | "cacorrect" | "cacorrectrgb" | "demosaic" | "colorin" | "finalscale"
+            "rawprepare" | "temperature" | "highlights" | "hotpixels" | "cacorrect" | "cacorrectrgb" | "demosaic" | "colorin" | "finalscale"
             | "flip" | "crop" | "ashift" => {}
             "denoiseprofile" => {
                 pipe.set_native_denoiseprofile(Some(commit_denoise(

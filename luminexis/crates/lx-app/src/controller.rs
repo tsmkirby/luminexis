@@ -103,7 +103,7 @@ struct Inner {
 pub struct Controller {
     ui: slint::Weak<MainWindow>,
     rows: Rc<VecModel<RowData>>,
-    rendering_rows: Rc<VecModel<RowData>>,
+    rendering_rows: Rc<VecModel<crate::MapperRow>>,
     mixer_rows: Rc<VecModel<RowData>>,
     mixer_auto: mixer_auto::Panel,
     auto_wb: auto_wb::Panel,
@@ -171,6 +171,7 @@ fn same_picture(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
+        && a.hot_pixels() == b.hot_pixels()
         && a.chromatic_aberration() == b.chromatic_aberration()
         && a.geometry() == b.geometry()
         && a.mask_layers == b.mask_layers
@@ -328,7 +329,7 @@ impl Controller {
             std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
         });
         let rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
-        let rendering_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
+        let rendering_rows = Rc::new(VecModel::from(Vec::<crate::MapperRow>::new()));
         let mixer_rows = Rc::new(VecModel::from(Vec::<RowData>::new()));
         let grade_handles = Rc::new(VecModel::from(Vec::<GradeHandle>::new()));
         let band_dots = Rc::new(VecModel::from(Vec::<BandDot>::new()));
@@ -1461,7 +1462,7 @@ impl Controller {
                 Msg::AiMissing(sensor, tier) => {
                     if sensor.ptr_eq(&self.auto_wb.sensor.borrow())
                         && sensor.upgrade().is_some_and(|s| {
-                            let key = crate::ai_denoise::PairKey::new(&s, tier, self.inner.borrow().state.chromatic_aberration().raw);
+                            let key = crate::ai_denoise::PairKey::new(&s, tier, self.inner.borrow().state.sensor_corrections());
                             crate::ai_denoise::lookup(&s, key).is_none()
                         }) {
                         self.restore_ai_noise(tier);

@@ -144,12 +144,16 @@ component RenderingAction inherits Rectangle {
     }
 }
 
+export struct MapperRow {
+    data: RowData, basic: bool, shown: bool, heading: string, choices: [string],
+}
 component RenderingRow inherits CtlRow {
     in property <int> focus-target: -1;
     in property <int> focus-generation;
-    label-width: 112px;
-    value-width: root.discrete ? 122px : 65px;
-    discrete: root.idx == 2 || root.idx == 4;
+    label-width: 120px;
+    value-width: root.discrete ? 158px : 71px;
+    discrete: root.choices.length > 0;
+    auto-shift: false;
     changed focus-generation => { if (root.focus-target == root.idx) { root.focus-slider(); } }
     init => { if (root.focus-target == root.idx) { root.focus-slider(); } }
 }
@@ -535,6 +539,17 @@ export component MainWindow inherits Window {
     callback geometry-reset();
     callback geometry-pointer(int, int, float, float);
     in property <int> defringe-changed;
+    in property <bool> defringe-enabled;
+    in-out property <bool> defringe-more;
+    callback toggle-defringe(bool);
+    in property <string> hot-reason;
+    in property <int> hot-mode;
+    callback hot-selected(int);
+    out property <float> hot-x: hot-row.absolute-position.x / 1px;
+    out property <float> hot-y: hot-row.absolute-position.y / 1px;
+    out property <float> hot-width: hot-row.width / 1px;
+    out property <float> defringe-x: fringe-switch.absolute-position.x / 1px;
+    out property <float> defringe-y: fringe-switch.absolute-position.y / 1px;
     out property <bool> defringe-dragging;
     in-out property <bool> defringe-picking;
     callback defringe-live(int, float);
@@ -998,7 +1013,9 @@ export component MainWindow inherits Window {
 
     in property <string> character-name: "Sigmoid";
     in property <int> character-index: 1;
-    in property <[RowData]> rendering-rows;
+    in property <[MapperRow]> rendering-rows;
+    in-out property <bool> basic-open: true;
+    callback reset-character();
     in property <[string]> sigmoid-processing-choices;
     in property <[string]> sigmoid-primaries-choices;
     in-out property <bool> rendering-open;
@@ -2184,51 +2201,33 @@ export component MainWindow inherits Window {
                                 label: root.compare-open ? "Close comparison (Shift+R)" : "Compare characters (Shift+R)";
                                 enabled: root.has-image; activated => { root.compare-open-requested(); }
                             }
-                            Disclosure {
-                                label: "Advanced"; open: root.advanced-open; reduce-motion: root.reduce-motion;
-                                activated => { root.advanced-open = !root.advanced-open; }
+                            RenderingAction {
+                                label: "Reset character"; enabled: root.has-image;
+                                activated => { root.reset-character(); }
                             }
-                            if root.rendering-open && root.advanced-open && root.character-index != 1: Text {
-                                text: "Full controls coming"; height: Tokens.row-h;
-                                color: Tokens.text-dim; vertical-alignment: center;
-                            }
-                            if root.rendering-open && root.advanced-open && root.character-index == 1: VerticalLayout {
-                                for n in 4: RenderingRow {
-                                    idx: n + 0; d: root.rendering-rows[self.idx];
-                                    choices: self.idx == 2 ? root.sigmoid-processing-choices : [];
-                                    focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
-                                    c-live(i, v) => { root.rendering-live(i, v); }
-                                    c-committed(i, v) => { root.rendering-commit(i, v); }
-                                    c-reset(i) => { root.rendering-reset(i); }
-                                    c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
-                                }
-                                Disclosure {
-                                    label: "Primaries"; open: root.primaries-open; reduce-motion: root.reduce-motion;
-                                    activated => { root.primaries-open = !root.primaries-open; }
-                                }
-                                if root.primaries-open: VerticalLayout {
-                                    for n in 8: RenderingRow {
-                                        idx: n + 4; d: root.rendering-rows[self.idx];
-                                        choices: self.idx == 4 ? root.sigmoid-primaries-choices : [];
-                                        focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
-                                        c-live(i, v) => { root.rendering-live(i, v); }
-                                        c-committed(i, v) => { root.rendering-commit(i, v); }
-                                        c-reset(i) => { root.rendering-reset(i); }
-                                        c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                            for fold in 2: VerticalLayout {
+                                if fold == 0 || root.character-index != 3: Disclosure {
+                                    label: (fold == 0 ? "Basic" : "Advanced") + (root.rendering-profile-curve-note == "" ? "" : " · Profile curve active");
+                                    open: fold == 0 ? root.basic-open : root.advanced-open;
+                                    reduce-motion: root.reduce-motion;
+                                    activated => {
+                                        if (fold == 0) { root.basic-open = !root.basic-open; }
+                                        else { root.advanced-open = !root.advanced-open; }
                                     }
                                 }
-                                Disclosure {
-                                    label: "Display luminance"; open: root.luminance-open; reduce-motion: root.reduce-motion;
-                                    activated => { root.luminance-open = !root.luminance-open; }
-                                }
-                                if root.luminance-open: VerticalLayout {
-                                    for n in 2: RenderingRow {
-                                        idx: n + 12; d: root.rendering-rows[self.idx];
-                                        focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
-                                        c-live(i, v) => { root.rendering-live(i, v); }
-                                        c-committed(i, v) => { root.rendering-commit(i, v); }
-                                        c-reset(i) => { root.rendering-reset(i); }
-                                        c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                                if root.rendering-open && (fold == 0 ? root.basic-open : root.advanced-open) && root.rendering-profile-curve-note == "": VerticalLayout {
+                                    for row[n] in root.rendering-rows: VerticalLayout {
+                                        if row.shown && row.basic == (fold == 0): VerticalLayout {
+                                            if row.heading != "": Text { text: row.heading; color: Tokens.text; height: Tokens.row-h; vertical-alignment: center; }
+                                            RenderingRow {
+                                                idx: n; d: row.data; choices: row.choices;
+                                                focus-target: root.rendering-focus; focus-generation: root.rendering-focus-generation;
+                                                c-live(i, v) => { root.rendering-live(i, v); }
+                                                c-committed(i, v) => { root.rendering-commit(i, v); }
+                                                c-reset(i) => { root.rendering-reset(i); }
+                                                c-typed(i, t) => { root.rendering-typed(i, t); self.focus-slider(); }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2240,7 +2239,7 @@ export component MainWindow inherits Window {
                             move-panel(delta) => { root.panel-key-move(4, delta); }
                             drag-panel(phase, y) => { root.panel-drag(4, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
-                            label: "Detail"; summary: root.sharpening-summary; count: root.sharpening-changed;
+                            label: "Detail"; summary: root.sharpening-summary; count: root.sharpening-changed + (root.hot-mode == 0 ? 0 : 1);
                             open: root.detail-open; reduce-motion: root.reduce-motion;
                             activated => { root.detail-open = !root.detail-open; }
                             sharpen-amount := CtlRow {
@@ -2279,6 +2278,16 @@ export component MainWindow inherits Window {
                                 pointer-drag(active) => { root.sharpening-dragging = active; if (!active) { root.sharpening-preview(-1); } }
                                 preview-modifier(alt) => { root.sharpening-preview(alt ? self.idx : -1); }
                             }
+                            Text { text: "Hot pixels"; color: Tokens.text; height: 22px; vertical-alignment: center; }
+                            hot-row := HorizontalLayout {
+                                spacing: 3px; height: Tokens.row-h;
+                                for name[i] in ["Off","Normal","Aggressive"]: Pill {
+                                    label: name; selected: root.hot-mode == i; rounded: false;
+                                    enabled: root.has-image && root.hot-reason == "";
+                                    activated => { root.hot-selected(i); }
+                                }
+                            }
+                            if root.hot-reason != "": Text { text: root.hot-reason; color: Tokens.text-dim; font-size: 11px; }
                         }
                         effects-card := Card {
                             x: 0px; width: panel-stack.width; y: root.panel-preview-top(10);
@@ -2676,9 +2685,26 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            Text { text: "Defringe"; color: Tokens.text; height: 24px; vertical-alignment: center; }
-                            for row[index] in root.defringe-rows: CtlRow {
-                                idx: index; d: row; enabled: root.has-image; label-width: 119px;
+                            fringe-switch := CheckLine {
+                                label: "Defringe"; checked: root.defringe-enabled; enabled: root.has-image;
+                                toggled => { root.defringe-picking = false; root.toggle-defringe(!root.defringe-enabled); }
+                            }
+                            if root.defringe-enabled: VerticalLayout {
+                            for index in 2: CtlRow {
+                                auto-shift: false; idx: index + 6; d: root.defringe-rows[self.idx]; enabled: root.has-image; label-width: 119px;
+                                c-live(i, v) => { root.defringe-live(i, v); }
+                                c-committed(i, v) => { root.defringe-commit(i, v); }
+                                c-reset(i) => { root.defringe-reset(i); }
+                                c-typed(i, t) => { root.defringe-typed(i, t); self.focus-slider(); }
+                                pointer-drag(active) => { root.defringe-dragging = active; }
+                            }
+                            Disclosure {
+                                label: "More"; open: root.defringe-more; reduce-motion: root.reduce-motion;
+                                activated => { root.defringe-more = !root.defringe-more; root.defringe-picking = false; }
+                            }
+                            if root.defringe-more: VerticalLayout {
+                            for index in 6: CtlRow {
+                                auto-shift: false; idx: index; d: root.defringe-rows[self.idx]; enabled: root.has-image; label-width: 119px;
                                 c-live(i, v) => { root.defringe-live(i, v); }
                                 c-committed(i, v) => { root.defringe-commit(i, v); }
                                 c-reset(i) => { root.defringe-reset(i); }
@@ -2689,6 +2715,8 @@ export component MainWindow inherits Window {
                                 label: root.defringe-picking ? "Cancel hue sampling" : "Sample fringe hue";
                                 selected: root.defringe-picking; enabled: root.has-image;
                                 activated => { root.defringe-picking = !root.defringe-picking; }
+                            }
+                            }
                             }
                         }
                         if root.panel-dragging: Rectangle {

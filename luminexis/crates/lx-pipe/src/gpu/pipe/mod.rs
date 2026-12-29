@@ -17,6 +17,7 @@ mod gamma;
 mod finalscale;
 mod bayer;
 mod rcd;
+mod hotpixels;
 mod glow;
 mod lmmse;
 mod amaze;
@@ -272,6 +273,8 @@ pub struct GpuPipe {
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
     glow_pipe: StagePipe,
+    pub(crate) hot_pixels: Option<(f32,bool)>,
+    hot_pipe: StagePipe,
     fringe_pipes: [StagePipe; 2],
     glow:Option<glow::Glow>,
     grain_pipe: StagePipe,
@@ -414,6 +417,8 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let hot_pipe = build_stage_cached(device,"hot pixels",include_str!("../hotpixels.wgsl"),"cs",
+            &[(0,true),(1,true),(2,false)],false,core.pipeline_cache.clone());
         let fringe_pipes = ["cs", "blur"].map(|entry| build_stage_cached(device, "colour fringes",
             include_str!("../fringes.wgsl"), entry,
             &[(0, true), (1, false), (2, false), (3, false), (4, false)], false, core.pipeline_cache.clone()));
@@ -499,6 +504,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
+            hot_pixels: None, hot_pipe,
             glow_pipe,fringe_pipes,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,
             curve_pipe, curve: None,

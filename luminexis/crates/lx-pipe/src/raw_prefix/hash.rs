@@ -111,6 +111,7 @@ pub fn through_camera(name: &str) -> bool {
         "rawprepare"
             | "temperature"
             | "highlights"
+            | "hotpixels"
             | "cacorrect"
             | "demosaic"
             | "denoiseprofile"
@@ -144,7 +145,7 @@ mod tests {
         // Each of these runs before the colour-in checkpoint. One missing from the
         // key serves another edit's picture: Dehaze +100 was shown again at -100.
         for name in [
-            "rawprepare", "temperature", "highlights", "cacorrect", "demosaic", "denoiseprofile",
+            "rawprepare", "temperature", "highlights", "cacorrect", "hotpixels", "demosaic", "denoiseprofile",
             "rotatepixels", "lens", "cacorrectrgb", "ashift", "flip", "exposure", "toneequal", "hazeremoval", "crop",
         ] {
             assert!(through_crop(name), "{name} is missing from the colour-in cache key");

@@ -503,9 +503,7 @@ impl Hybrid {
         if defringe || crate::masks::active(&state.mask_layers) || (mask_core.is_some() && crate::masks::has_brush(&state.mask_layers)) {
             let mut global = state.clone();
             global.mask_layers.clear();
-            for id in lx_semantic::defringe::Control::ALL {
-                global.set_defringe(id, lx_semantic::defringe::Values::default().get(id));
-            }
+            global.clear_defringe();
             let guide = match self.mask_base.as_ref() {
                 Some((size, previous, frame)) if *size == fit
                     && crate::controller::same_edit(previous, &global)

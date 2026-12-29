@@ -7,12 +7,26 @@ use lx_semantic::{
 #[test]
 #[ignore = "Offscreen. Set LX_CA_PHOTO, optionally LX_CA_GPU=1 outside sandbox."]
 fn ca_drag_benchmark() {
+    drag_cases(false);
+}
+
+#[test]
+#[ignore = "Offscreen additions. Set LX_CA_PHOTO and optionally LX_CA_GPU and LX_CA_STEPS."]
+fn additions_drag_benchmark() {
+    drag_cases(true);
+}
+
+fn drag_cases(additions: bool) {
     let shared = std::env::var_os("LX_CA_GPU").is_some();
     // Every row gets a new device, pool, document and settings directory.
     let Ok(case) = std::env::var("LX_CA_CASE") else {
         for view in ["fit", "detail"] {
-            for axis in ["Bayer", "Remaining", "Exposure", "Clarity", "Mixer"] {
+            let axes: &[&str] = if additions {
+                &["Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Base","Amount","Radius","Threshold","Hot"]
+            } else { &["Bayer","Remaining","Exposure","Clarity","Mixer"] };
+            for &axis in axes {
                 for enabled in [false, true] {
+                    if additions && axis != "Exposure" && !enabled { continue; }
                     if axis == "Bayer" && !enabled {
                         continue;
                     }
@@ -53,7 +67,8 @@ fn ca_drag_benchmark() {
             }
             let mut times = Vec::new();
             let mut texture = false;
-            let steps = std::env::var("LX_CA_STEPS").ok().and_then(|n| n.parse().ok()).unwrap_or(8);
+            let steps = std::env::var("LX_CA_STEPS").ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(8);
+            let steps = if additions { steps.max(100) } else { steps };
             let count = if phase == "drag" { steps } else { 1 };
             let mut first_ms = 0.;
             for step in 0..count {
@@ -61,17 +76,51 @@ fn ca_drag_benchmark() {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                 }
                 let mut state = doc.baseline.clone();
+                if additions && phase != "baseline" {
+                    use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
+                    let n = if phase == "drag" {(step % 40) as u8} else {0};
+                    match axis {
+                        "Hot" => state.set_hot_pixels(1+n%2),
+                        "Exposure" => state.set_hot_pixels(u8::from(enabled)),
+                        "Amount"|"Radius"|"Threshold" => {
+                            state.enable_defringe(true);
+                            let (id,value) = match axis {
+                                "Radius" => (F::Radius,0.7+f32::from(n)/10.),
+                                "Threshold" => (F::Threshold,1.+f32::from(n)),
+                                _ => (F::PurpleAmount,45.+f32::from(n)),
+                            };
+                            state.set_defringe(id,value);
+                        }
+                        _ => {
+                            let (c,field) = match axis {
+                                "ExposureAgX" => (C::AgX,""),
+                                "ExposureFilmic" => (C::Filmic,""),
+                                "ExposureBase" => (C::BaseCurve,""),
+                                "AgX" => (C::AgX,"curve_contrast_around_pivot"),
+                                "Sigmoid" => (C::Sigmoid,"middle_grey_contrast"),
+                                "Filmic" => (C::Filmic,"contrast"),
+                                "Base" => (C::BaseCurve,"exposure_stops"),
+                                _ => panic!("unknown additions axis"),
+                            };
+                            state.set_character(c);
+                            if c==C::BaseCurve { state.set_rendering(c.param("exposure_fusion").unwrap(),1.); }
+                            if field.is_empty() { state.set(ControlId::Exposure, f64::from(n + 1) / 20.); }
+                            else { state.set_rendering(c.param(field).unwrap(),1.+f64::from(n)/40.); }
+                        }
+                    }
+                } else if !additions {
                 state.set_chromatic_aberration(ChromaticAberration {
                     raw: phase != "baseline" && enabled && std::env::var_os("LX_CA_NO_RAW").is_none(),
                     amount: if phase == "baseline" || !enabled || axis == "Bayer" || std::env::var_os("LX_CA_NO_RGB").is_some() {
                         0
                     } else if phase == "drag" && axis == "Remaining" {
-                        45 + step % 40
+                        45 + (step % 40) as u8
                     } else {
                         50
                     },
                     ..Default::default()
                 });
+                }
                 if phase == "drag" {
                     match axis {
                         "Exposure" => state.set(ControlId::Exposure, f64::from(step % 40 + 1) / 20.),
@@ -174,6 +223,49 @@ fn close(a: &ImageF32, b: &ImageF32, label: &str) {
 #[test]
 #[ignore = "offscreen camera checks with LX_CA_PHOTO, LX_PICK_LENS and LX_LIBRARY_STORE for a lens"]
 fn ca_camera_routes() {
+    camera_routes(None);
+}
+
+#[test]
+#[ignore = "LX_CA_PHOTO, LX_ADDITION, optional LX_CA_CASE. Run in isolation."]
+fn additions_camera_routes() {
+    let axis=std::env::var("LX_ADDITION").unwrap();
+    camera_routes(Some(&axis));
+}
+
+fn additions_close(a: &ImageF32, b: &ImageF32, label: &str) {
+    use lx_chroma::colour::{D65, linear_rec2020_to_xyz, xyz_to_cielab};
+    assert_eq!((a.w,a.h,a.channels),(b.w,b.h,b.channels),"{label}");
+    assert_eq!(a.channels,4);
+    let lab = |p: &[f32]| xyz_to_cielab(linear_rec2020_to_xyz([p[0],p[1],p[2]]),D65);
+    let (mut max, mut peak)=(0f32,0f32);
+    let mut visible=[0usize;3];
+    for (p,q) in a.data.chunks_exact(4).zip(b.data.chunks_exact(4)) {
+        let mut d=0f32;
+        for c in 0..3 {
+            let diff=(p[c]-q[c]).abs();
+            assert!(diff.is_finite(),"{label}");
+            d=d.max(diff);
+        }
+        max=max.max(d);
+        if d>1e-5 {
+            let de=super::super::p837_export_gpu::delta_e_2000(lab(p),lab(q));
+            assert!(de.is_finite(),"{label}");
+            peak=peak.max(de);
+            for (n,limit) in visible.iter_mut().zip([0.5,1.,2.]) { *n+=usize::from(de>limit); }
+        }
+    }
+    eprintln!("{label} {}x{} max {max:e}, peak DE above 1e-5 {peak}, over 0.5/1/2 {visible:?}",a.w,a.h);
+    // Defringe and Filmic reconstruction decide pixel by pixel with a threshold.
+    // The CPU jumps by the same amounts when its input moves by one rounding
+    // step (`additions_conditioning`). Up to 1 pixel in 100,000 may differ.
+    let split = matches!(std::env::var("LX_ADDITION").as_deref(), Ok("defringe" | "reconstruct"));
+    let few = split && visible[0] as f64 <= 1e-5 * (a.w * a.h) as f64 + 2.;
+    assert!(peak < 0.5 || few || std::env::var_os("LX_CA_SURVEY").is_some(), "{label} peak DE {peak}");
+}
+
+fn camera_routes(addition: Option<&str>) {
+    let compare: fn(&ImageF32,&ImageF32,&str) = if addition.is_some() { additions_close } else { close };
     use crate::export::{Settings, Size};
     use lx_semantic::masks::{Component, Layer, Source};
     let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
@@ -203,6 +295,30 @@ fn ca_camera_routes() {
             amount: if on("LX_CA_NO_RGB") { 0 } else { 60 },
             ..Default::default()
         });
+        if let Some(axis) = addition {
+            use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
+            if case != "all" { s.set_chromatic_aberration(Default::default()); }
+            match axis {
+                "hot" => s.set_hot_pixels(1),
+                "aggressive" => s.set_hot_pixels(2),
+                "reconstruct" => {
+                    s.set_character(C::Filmic);
+                    s.set_rendering(C::Filmic.param("enable_highlight_reconstruction").unwrap(),1.);
+                    s.set_rendering(C::Filmic.param("reconstruct_threshold").unwrap(),-2.);
+                }
+                "defringe" => {
+                    s.enable_defringe(true);
+                    s.set_defringe(F::Radius,5.);
+                    s.set_defringe(F::Threshold,7.);
+                }
+                _ => {
+                    let c=C::ALL.into_iter().find(|c| c.module()==axis).unwrap();
+                    s.set_character(c);
+                    let p=c.visible_params().find(|p| p.basic()).unwrap();
+                    s.set_rendering(p,if c==C::AgX {5.} else {2.});
+                }
+            }
+        }
         s.set(ControlId::Exposure, 0.3);
         let mut geometry = s.geometry();
         if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
@@ -234,12 +350,12 @@ fn ca_camera_routes() {
             s.set_effects(e);
         }
         let req = RenderReq { rev: 1, full: false };
-        // A quarter turn fits before turning, so its sizes round differently.
-        for box_ in [(1280, 800), (2417, 1501)].into_iter().filter(|_| case != "turn") {
+        for _ in 0..if addition.is_some() {2} else {1} {
+        for box_ in [(1280, 800), (2417, 1501)] {
             let frame = doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, box_).unwrap();
             let photo = frame.photo.linear();
             let cpu = doc.frame(&s, req, &lut, box_).unwrap().photo.linear();
-            close(&cpu, &photo, &format!("{case}: Fit gpu={}", frame.info.gpu));
+            compare(&cpu, &photo, &format!("{case}: Fit gpu={}", frame.info.gpu));
         }
         let whole = doc.full(&s).unwrap().linear();
         for (loupe, center) in [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2])] {
@@ -250,7 +366,7 @@ fn ca_camera_routes() {
                 let photo = photo.linear();
                 let label = format!("{case}: 100 % gpu={device} texture={} loupe={}", texture.is_some(), loupe.is_some());
                 let Some(region) = region else {
-                    close(&photo, &whole, &label);
+                    compare(&photo, &whole, &label);
                     continue;
                 };
                 assert_eq!(region.extent, [whole.w, whole.h]);
@@ -260,7 +376,7 @@ fn ca_camera_routes() {
                     let start = ((row + y) * whole.w as usize + x) * 4;
                     whole.data[start..start + photo.w as usize * 4].iter().copied()
                 }).collect();
-                close(&photo, &ImageF32 { w: photo.w, h: photo.h, channels: 4, data }, &label);
+                compare(&photo, &ImageF32 { w: photo.w, h: photo.h, channels: 4, data }, &label);
             }
         }
         for size in [Size::Original, Size::Percent(50.), Size::LongEdge(2048)] {
@@ -271,7 +387,8 @@ fn ca_camera_routes() {
             unsafe { std::env::set_var("LX_GPU", "off") };
             let (host, _) = doc.export_opened(Some(&s), &settings, None).unwrap();
             unsafe { std::env::remove_var("LX_GPU") };
-            close(&device, &host, &format!("{case}: export {size:?}"));
+            compare(&device, &host, &format!("{case}: export {size:?}"));
+        }
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
@@ -310,4 +427,110 @@ fn noise_export_after_views_and_device_change() {
         worst = worst.max((got / want - 1.).abs());
     }
     assert!(worst < 1e-3);
+}
+
+/// A copied edit may carry sensor corrections to a file without a mosaic.
+/// It must open there as it did before, on both engines.
+#[test]
+#[ignore = "LX_CA_LIST, one photo path per line"]
+fn sensor_corrections_on_every_kind_of_file() {
+    let list = std::fs::read_to_string(std::env::var_os("LX_CA_LIST").unwrap()).unwrap();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let lut = EncodeLut::new();
+    let mut failed = 0;
+    for path in list.lines().map(std::path::Path::new) {
+        let mut hybrid = Hybrid::new();
+        let mut doc = Document::open(path).unwrap();
+        let mosaic = lx_pipe::raw_prefix::supports_bayer_ca(&doc.source) || doc.source.input.xtrans.is_some();
+        let plain = doc.baseline.clone();
+        let mut edit = plain.clone();
+        edit.set_hot_pixels(2);
+        edit.set_chromatic_aberration(ChromaticAberration { raw: true, ..Default::default() });
+        let req = RenderReq { rev: 1, full: false };
+        let mut pictures = Vec::new();
+        for state in [&plain, &edit] {
+            let host = doc.frame(state, req, &lut, (900, 600)).map(|f| f.photo.linear());
+            let device = doc.canvas(&mut hybrid, Some(&mut gpu), state, req, &lut, (900, 600)).map(|f| f.photo.linear());
+            pictures.extend([host, device]);
+        }
+        let name = path.file_name().unwrap().to_string_lossy();
+        let far = |a: &ImageF32, b: &ImageF32| a.data.iter().zip(&b.data).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+        match &pictures[..] {
+            [Ok(a), Ok(b), Ok(c), Ok(d)] => {
+                let ok = mosaic || (a.data == c.data && b.data == d.data);
+                let sized = (a.w, a.h) == (b.w, b.h) && (c.w, c.h) == (d.w, d.h);
+                // A diagonal sensor is turned and scaled in one step on the CPU.
+                let near = far(a, b) < if doc.source.input.rotatepixels_defaults().1 { 0.05 } else { 1e-4 };
+                let ok = ok && sized && near;
+                failed += i32::from(!ok);
+                eprintln!("KIND {ok} mosaic={mosaic} {name}: CPU changed {:e}, GPU {:e}, CPU to GPU {:e}, unedited {:e}", far(a, c), far(b, d), far(c, d), far(a, b));
+            }
+            all => {
+                failed += 1;
+                eprintln!("KIND false mosaic={mosaic} {name}: {:?}", all.iter().map(|p| p.as_ref().err()).collect::<Vec<_>>());
+            }
+        }
+    }
+    assert_eq!(failed, 0);
+}
+
+/// Fit of a turned photo on the GPU lands on the same pixels as on the CPU.
+/// A turn that reverses an axis starts at the far edge of the rounded size.
+#[test]
+#[ignore = "LX_CA_PHOTO, one photo in all eight orientations"]
+fn turned_fit_in_every_orientation() {
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let lut = EncodeLut::new();
+    let mut doc = Document::open(&path).unwrap();
+    let mut hybrid = Hybrid::new();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let req = RenderReq { rev: 1, full: false };
+    for n in (0..8).chain([0, 5]) {
+        let mut s = doc.baseline.clone();
+        let mut g = s.geometry();
+        (g.quarter_turns, g.mirror) = (n % 4, n > 3);
+        s.set_geometry(g);
+        for size in [(1280, 800), (2417, 1501), (1002, 1500), (1777, 1333)] {
+            let frame = doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, size).unwrap();
+            assert!(frame.info.gpu);
+            let cpu = doc.frame(&s, req, &lut, size).unwrap().photo.linear();
+            additions_close(&frame.photo.linear(), &cpu, &format!("orientation {n} {size:?}"));
+        }
+    }
+}
+
+/// How far the CPU itself moves when its input changes by one rounding step.
+/// The GPU cannot agree more closely than this.
+#[test]
+#[ignore = "LX_CA_PHOTO"]
+fn additions_conditioning() {
+    use lx_semantic::{RenderingCharacter as C, defringe::Control as F};
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let mut s = doc.baseline.clone();
+    s.set(ControlId::Exposure, 0.3);
+    s.set(ControlId::Clarity, 24.);
+    let base = doc.full(&s).unwrap().linear();
+    let mut moved = (*base).clone();
+    for (i, v) in moved.data.iter_mut().enumerate() {
+        if i % 4 < 3 && *v > 0. {
+            *v = f32::from_bits(if (i / 4) % 2 == 0 { v.to_bits() + 1 } else { v.to_bits() - 1 });
+        }
+    }
+    s.enable_defringe(true);
+    s.set_defringe(F::Radius, 5.);
+    s.set_defringe(F::Threshold, 7.);
+    // SAFETY: the only test of this process.
+    unsafe { std::env::set_var("LX_CA_SURVEY", "1") };
+    let run = |image: &ImageF32| crate::masks::apply_defringe(image, &s, 1., &mut Default::default()).unwrap();
+    additions_close(&run(&base), &run(&moved), "one step: Defringe");
+    let c = C::Filmic;
+    let mut s = doc.baseline.clone();
+    s.set_character(c);
+    s.set_rendering(c.param("enable_highlight_reconstruction").unwrap(), 1.);
+    s.set_rendering(c.param("reconstruct_threshold").unwrap(), -2.);
+    s.set(ControlId::Exposure, 0.3);
+    let base = doc.full(&s).unwrap().linear();
+    s.set(ControlId::Exposure, 0.3 + 2e-7);
+    additions_close(&base, &doc.full(&s).unwrap().linear(), "one step: reconstruction");
 }

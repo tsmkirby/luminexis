@@ -3446,6 +3446,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-hotpixels"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+]
+
+[[package]]
 name = "lx-op-lens"
 version = "0.1.0"
 dependencies = [
@@ -3563,6 +3570,7 @@ dependencies = [
  "lx-op-gamma",
  "lx-op-hazeremoval",
  "lx-op-highlights",
+ "lx-op-hotpixels",
  "lx-op-lens",
  "lx-op-rawprepare",
  "lx-op-rgbcurve",

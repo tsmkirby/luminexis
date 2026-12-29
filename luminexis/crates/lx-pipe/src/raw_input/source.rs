@@ -318,15 +318,10 @@ fn rawspeed_metadata(bytes: &[u8], image: &RawImage) -> (ImageMetadata, Option<f
             })
             .unwrap_or(0.0);
         if metadata.make.eq_ignore_ascii_case("Fujifilm") {
-            // common/exif.cc reads DevelopmentDynamicRange first. Exiv2
-            // 0.27.7 also uses this tag for the archived export reference.
-            let development_range =
-                maker_entry(root, MakerNote::Fujifilm, 0x1403).and_then(|entry| entry.get_u32(0).ok());
-            metadata.highlight_preservation_ev = match development_range {
-                Some(200) => 1.0,
-                Some(400) => 2.0,
-                _ => 0.0,
-            };
+            let tag = |id| maker_entry(root,MakerNote::Fujifilm,id)
+                .and_then(|entry| entry.get_u32(0).ok());
+            metadata.highlight_preservation_ev = fuji_preservation(tag(0x1403),
+                bytes.starts_with(b"FUJIFILMCCD-RAW ").then(|| tag(0x140b)).flatten());
         }
         metadata.lens = text(TiffTag(0xa434)).unwrap_or_default();
         if let Some(ifd) = root.sub_ifds().first() {
@@ -379,12 +374,6 @@ fn export_highlight_override(root: &TiffIfd<'_>, maker: &str) -> Option<f32> {
         // the first Undefined byte, including multi-digit byte values.
         let first = entry.get_byte(0).ok()?;
         return Some(f32::from(u8::from(matches!(first, 1 | 10..=19 | 100..=199))));
-    }
-    if maker.eq_ignore_ascii_case("Fujifilm")
-        && maker_entry(root, MakerNote::Fujifilm, 0x1403).is_none()
-        && maker_entry(root, MakerNote::Fujifilm, 0x140b).is_some()
-    {
-        return Some(0.0); // Exiv2 0.27.7 omits AutoDynamicRange.
     }
     None
 }
@@ -506,4 +495,57 @@ fn tiff_payload(bytes: &[u8]) -> Option<&[u8]> {
         markers = markers.get(end..)?;
     }
     None
+}
+
+
+// common/exif.cc:1179–1187. Manual DR100 also takes priority over Auto.
+fn fuji_preservation(manual: Option<u32>, automatic: Option<u32>) -> f32 {
+    match manual.or(automatic) {
+        Some(200) => 1.,
+        Some(400) => 2.,
+        _ => 0.,
+    }
+}
+
+#[test]
+fn fuji_dynamic_range_precedence() {
+    for (manual,auto,ev) in [
+        (None,None,0.),(None,Some(100),0.),(None,Some(200),1.),(None,Some(400),2.),
+        (Some(100),Some(400),0.),(Some(200),Some(400),1.),(Some(400),Some(200),2.)
+    ] {
+        assert_eq!(fuji_preservation(manual,auto),ev);
+    }
+}
+
+#[test]
+#[ignore="Set LX_RAF_CORPUS to a directory of RAF files"]
+fn fuji_dynamic_range_corpus() {
+    use sha2::{Digest,Sha256};
+    fn check(dir:&Path, count:&mut usize) {
+        for item in std::fs::read_dir(dir).unwrap() {
+            let path=item.unwrap().path();
+            if path.is_dir() {check(&path,count); continue;}
+            if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("raf")) {continue}
+            *count+=1;
+            let bytes=std::fs::read(&path).unwrap();
+            let before=Sha256::digest(&bytes);
+            let tiff=TiffRoot::parse(Buffer::new(tiff_payload(&bytes).unwrap()).unwrap()).unwrap();
+            let tag=|id|maker_entry(&tiff.ifd,MakerNote::Fujifilm,id).and_then(|v|v.get_u32(0).ok());
+            let (manual,auto)=(tag(0x1403),tag(0x140b));
+            let ev=fuji_preservation(manual,auto);
+            let name=path.file_name().unwrap().to_string_lossy();
+            eprintln!("RAF {name} manual={manual:?} auto={auto:?} delta={}",ev-fuji_preservation(manual,None));
+            if name.contains("X100T") || ev!=fuji_preservation(manual,None) {
+                let source=open(&path,32).unwrap();
+                assert_eq!(source.metadata.highlight_preservation_ev,ev);
+                assert_eq!(source.export_highlight_bias(ev),ev);
+                if name.contains("X100T") {assert_eq!(ev,1.);}
+            }
+            assert_eq!(before,Sha256::digest(std::fs::read(&path).unwrap()));
+        }
+    }
+    let mut count=0;
+    check(Path::new(&std::env::var_os("LX_RAF_CORPUS").unwrap()),&mut count);
+    assert!(count>0);
+    eprintln!("{count} RAF originals verified");
 }
