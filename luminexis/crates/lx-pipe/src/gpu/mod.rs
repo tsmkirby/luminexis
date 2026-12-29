@@ -40,6 +40,7 @@ pub use device::{Core, SMALL_BUDGET};
 pub use display_ref::{encode_rgba8, EncodeLut, REC2020_TO_SRGB};
 pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdit, AnalysisMixerParams};
 pub use pipe::DefringeGpu;
+pub(crate) use pipe::{FringeWindow, Fringes};
 pub use metrics::{compare_display, compare_linear, ErrorStats};
 pub use pipe::{BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, MaskedExposure, NativeExposureLayer, NativeExposureMask, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
 pub use plan::Stage;

@@ -1,6 +1,29 @@
 //! CPU source stages for the native pixelpipe, through the camera RGB boundary.
 mod bayer;
+mod cacorrect;
+pub fn supports_bayer_ca(source: &RawSource) -> bool {
+    cacorrect::phase(source, source.input.filters).is_some()
+}
+
+/// The AI network and its unfiltered comparison must start from the very
+/// same full-resolution, highlight-recovered and corrected Bayer samples.
+pub fn corrected_ai_mosaic(source: &RawSource, history: &History, mut raw: RawPrefix)
+    -> Result<Arc<Vec<f32>>, String>
+{
+    let phase = cacorrect::phase(source, raw.filters).ok_or("AI correction needs RGB Bayer")?;
+    let full = lx_op_demosaic_rcd::Roi::new(0, 0, raw.width.into(), raw.height.into());
+    cacorrect::apply(source, history, &mut raw, phase, &full, 1,
+        &mut lx_op_highlights::opposed::OpposedCache::cold(), |_| {})?;
+    Ok(raw.pixels)
+}
 pub(crate) use bayer::fit_sensor_roi;
+
+/// Complete 112-pixel RCD tiles on their 92-pixel lattice, including the border.
+pub(crate) fn rcd_cover(start: i64, len: i64, bound: u32) -> (i64, i64) {
+    let first = (start - 10).max(0) / 92 * 92;
+    let end = ((start + len + 91) / 92 * 92 + 20).min(i64::from(bound));
+    (first, end - first)
+}
 pub(crate) use bayer::{ai_camera, ai_planes};
 mod cache;
 mod hash;
@@ -401,7 +424,7 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, &mut Vec::new(), observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, None, &mut Vec::new(), observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -432,6 +455,7 @@ fn pre_color_suffix(
     mut masks: Option<&mut HistoryMasks>,
     camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
     mut presence: Option<&mut stock::PresenceReplay<'_>>,
+    mut fringes: Option<&mut cacorrect::Fringes>,
     spare: &mut Vec<Vec<f32>>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
@@ -465,6 +489,16 @@ fn pre_color_suffix(
             continue;
         }
         if instance.operation == "flip" && geometry::flip_orientation(source, &state)?.is_none() {
+            continue;
+        }
+        if instance.operation == "cacorrectrgb" {
+            require_unblended(&state, instance)?;
+            let mut local = cacorrect::Fringes::default();
+            let work = fringes.as_deref_mut().unwrap_or(&mut local);
+            let mut out = overwrite_buffer(spare, frame.pixels.len());
+            work.process(frame, &state.params, dimensions.map(|d| d.prepared), None, &mut out, export)?;
+            frame.replace_pixels(out);
+            observe("cacorrectrgb", frame);
             continue;
         }
         if instance.operation == "toneequal" {
@@ -628,7 +662,7 @@ fn noise_key(source: &RawSource, history: &History) -> Result<u64, String> {
     for id in history.order().entries().iter().filter(|id| {
         matches!(
             id.operation.as_str(),
-            "rawprepare" | "temperature" | "highlights" | "demosaic"
+            "rawprepare" | "temperature" | "highlights" | "cacorrect" | "demosaic"
         )
     }) {
         let state = history.render_effective(id).map_err(|e| e.to_string())?;
@@ -863,6 +897,10 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
+            "cacorrect" if id.priority == 0 => {}
+            // The camera request brings its own support.
+            "cacorrectrgb" if id.priority == 0 && state.params.len() == 20
+                && cacorrect::halo(f32::from_bits(word(&state.params, 4)), word(&state.params, 16) != 0).is_some() => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}
@@ -899,6 +937,10 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
+            "cacorrect" if id.priority == 0 => {}
+            // The camera request brings its own support.
+            "cacorrectrgb" if id.priority == 0 && state.params.len() == 20
+                && cacorrect::halo(f32::from_bits(word(&state.params, 4)), word(&state.params, 16) != 0).is_some() => {}
             "rawprepare" | "temperature" | "highlights" | "exposure" | "colorin"
             | "channelmixerrgb" | "colorbalancergb" | "sigmoid" | "rgbcurve"
             | "finalscale" => {}

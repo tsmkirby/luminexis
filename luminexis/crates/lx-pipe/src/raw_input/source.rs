@@ -21,6 +21,7 @@ fn next_source_id() -> u64 {
 }
 
 pub struct RawSource {
+    pub(crate) corrected_mosaic: std::sync::Mutex<Option<(u64, Arc<Vec<f32>>)>>,
     pub(crate) cache_id: u64,
     pub(crate) noise_stats: std::sync::Mutex<Option<(u64,lx_op_denoiseprofile::Statistics)>>,
     pub input: RawInput,
@@ -69,6 +70,7 @@ impl RawSource {
             },
             cache_id: next_source_id(),
             noise_stats: Default::default(),
+            corrected_mosaic: Default::default(),
             export_highlight_override: None,
             lens_data: None,
             raster_profile: icc,
@@ -155,6 +157,7 @@ impl RawSource {
             },
             cache_id: next_source_id(),
             noise_stats: Default::default(),
+            corrected_mosaic: Default::default(),
             export_highlight_override: None,
             lens_data: None,
             raster_profile: None,
@@ -223,6 +226,7 @@ pub fn open(path: &Path, workers: usize) -> Result<RawSource> {
         metadata,
         cache_id: next_source_id(),
         noise_stats: Default::default(),
+        corrected_mosaic: Default::default(),
         export_highlight_override,
         lens_data: None,
         raster_profile: None,

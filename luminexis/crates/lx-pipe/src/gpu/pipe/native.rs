@@ -57,11 +57,14 @@ pub(super) struct NativeInput {
     linear_fit: bool,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
+    corrected_window: bool,
+    corrected: Option<(u64, [u32; 2], [u32; 2])>,
     pub(super) raw: Option<super::rawside::NativeRawState>,
     pub(super) shadhi: Option<super::native_lab::Shadhi>,
     pub(super) local_contrast: Option<super::native_lab::LocalContrast>,
     pub(super) lens: Option<super::native_lens::NativeLens>,
     haze: Option<lx_op_hazeremoval::Params>,
+    fringes: Option<super::Fringes>,
     denoiseprofile: Option<NativeDenoiseProfile>,
     ai_camera: Option<lx_history::AiCamera>,
     ai_denoised: Option<wgpu::Buffer>,
@@ -83,6 +86,9 @@ pub(super) struct GroupedCamera {
     pub(super) last_haze: Option<lx_op_hazeremoval::Params>,
     pub(super) ambient: Option<(u32, wgpu::Buffer)>,
     after_haze: bool,
+    /// The correction inside `last_haze` and `ambient`.
+    haze_fringes: Option<super::Fringes>,
+    fringes: Option<super::fringes::Prepared>,
     demosaic_key: Option<u64>,
     denoised: Option<wgpu::Buffer>,
     noise_sums: Option<wgpu::Buffer>,
@@ -372,9 +378,12 @@ impl GpuPipe {
             xtrans: None,
             options,
             raw: None,
+            corrected_window: false,
+            corrected: None,
             shadhi: None,
             local_contrast: None,
             lens: None,
+            fringes: None,
             haze: None,
             denoiseprofile: None,
             ai_camera: None,
@@ -447,6 +456,27 @@ impl GpuPipe {
         self.binds = None;
     }
 
+    pub(crate) fn corrected_key(&self) -> Option<u64> {
+        self.native.as_ref()?.corrected.map(|v| v.0)
+    }
+
+    pub(crate) fn mark_corrected(&mut self, key: u64, sensor: [u32; 2], crop: [u32; 2], clip: f32) {
+        let native = self.native.as_mut().unwrap();
+        native.corrected = Some((key, sensor, crop));
+        native.amaze_clip = clip;
+    }
+
+    pub(crate) fn set_corrected_window(&mut self, window: bool) {
+        self.native.as_mut().unwrap().corrected_window = window;
+    }
+
+    pub(crate) fn reset_corrected_view(&mut self) {
+        let native = self.native.as_mut().unwrap();
+        native.bayer_export_fit = None;
+        native.grouped_camera_key = None;
+        self.reset_native_history_controls();
+    }
+
     pub fn native_source_ready(&self) -> bool {
         self.native.as_ref().is_some_and(|native| native.raw.is_some())
     }
@@ -456,6 +486,14 @@ impl GpuPipe {
         self.plan.touch(Stage::Lens);
     }
 
+    pub(crate) fn set_native_fringes(&mut self, settings: Option<super::Fringes>) {
+        let native = self.native.as_mut().expect("native mosaic installed");
+        if native.fringes != settings {
+            native.fringes = settings;
+            self.plan.touch(Stage::Lens);
+        }
+    }
+
     /// Disable resume checkpoints for a one-shot render.
     pub(super) fn set_transient_frame(&mut self, on: bool) {
         self.transient_frame = on;
@@ -463,6 +501,8 @@ impl GpuPipe {
             self.set_native_cache_keys(0, 0);
             // A checkpoint from an earlier frame would only hold memory.
             self.release_ambient();
+            let planes = self.grouped_camera.as_mut().and_then(|camera| camera.fringes.take());
+            self.drop_fringes(planes);
             let held = [self.native_prefix.take().map(|prefix| prefix.buf), self.native_pre_tail.take(),
                 self.grouped_camera.as_mut().and_then(|camera|camera.denoised.take()),
                 self.grouped_camera.take().map(|camera| camera.pixels)];
@@ -1551,6 +1591,22 @@ impl GpuPipe {
             && native.demosaic_key.is_some()
             && self.native_camera_key != 0;
         let crop = native.denoiseprofile.as_ref().and_then(|s| s.crop);
+        // The prepared planes stand for every stage up to and including the lens.
+        if let Some(settings) = native.fringes {
+            let held = self.grouped_camera.as_mut()
+                .filter(|c| self.native_camera_key != 0 && !c.after_haze && c.key == self.native_camera_key
+                    && c.mosaic == native.mosaic && c.roi == demosaic_roi)
+                .and_then(|c| Some((c.fringes.take()?, c.scale)));
+            if let Some((held, scale)) = held {
+                let out = self.cached_fringes(&held, settings);
+                if out.is_some() {
+                    self.grouped_camera.as_mut().unwrap().fringes = Some(held);
+                } else {
+                    self.drop_fringes(Some(held));
+                }
+                if let Some((pixels, w, h)) = out { return Ok((self.camera_haze(native, pixels, [w, h], scale), w, h, scale)); }
+            }
+        }
         let hit = self
             .grouped_camera
             .as_ref()
@@ -1570,6 +1626,8 @@ impl GpuPipe {
             let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
             crate::cancel::check_gpu()?;
             self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
+            let planes = self.grouped_camera.as_mut().and_then(|slot| slot.fringes.take());
+            self.drop_fringes(planes);
             if let Some(slot) = self.grouped_camera.as_mut() {
                 if let Some(old) = slot.denoised.take() {
                     let bytes = old.size();
@@ -1633,11 +1691,25 @@ impl GpuPipe {
         let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
         crate::cancel::check_gpu()?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
-        let rgba = if let Some(params) = native.haze {
-            self.haze_runs += 1;
-            self.native_haze(rgba, [w, h], params, scale)
-        } else { rgba };
-        Ok((rgba, w, h, scale))
+        let (rgba, w, h) = if let Some(settings) = native.fringes {
+            let keep = self.native_camera_key != 0 && self.grouped_camera.is_some();
+            let (out, held) = self.run_fringes(rgba, [w, h], scale, settings, keep)?;
+            if let Some(slot) = self.grouped_camera.as_mut() {
+                let old = std::mem::replace(&mut slot.fringes, held);
+                self.drop_fringes(old);
+            }
+            self.trace_native_stage("cacorrectrgb", &out.0, [out.1, out.2, out.1, 4])?;
+            out
+        } else {
+            (rgba, w, h)
+        };
+        Ok((self.camera_haze(native, rgba, [w, h], scale), w, h, scale))
+    }
+
+    fn camera_haze(&mut self, native: &NativeInput, rgba: wgpu::Buffer, extent: [u32; 2], scale: f32) -> wgpu::Buffer {
+        let Some(params) = native.haze else { return rgba; };
+        self.haze_runs += 1;
+        self.native_haze(rgba, extent, params, scale)
     }
 
     fn camera_for_exposure(
@@ -1645,6 +1717,11 @@ impl GpuPipe {
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
         let Some(params) = native.haze.filter(|_| self.resident_display && self.native_camera_key != 0)
         else { return self.camera_before_exposure(native, roi, times); };
+        // The filtered picture and its ambient light belong to one correction.
+        if self.grouped_camera.as_ref().is_some_and(|c| c.haze_fringes != native.fringes) {
+            self.release_ambient();
+            self.grouped_camera.as_mut().unwrap().last_haze = None;
+        }
         let hit = self.grouped_camera.as_ref().filter(|c| c.after_haze && c.last_haze == Some(params)
             && c.key == self.native_camera_key && c.roi == roi && c.mosaic == native.mosaic);
         let (pixels, w, h, scale, retained) = if let Some(c) = hit {
@@ -1654,10 +1731,12 @@ impl GpuPipe {
             // Keep the demosaic during a strength drag. On the first repeat,
             // trade it for the filtered picture before allocating any tail work.
             let slot = self.grouped_camera.as_mut().expect("keyed camera");
+            slot.haze_fringes = native.fringes;
             let promote = slot.last_haze.replace(params) == Some(params);
             if promote {
                 let old = std::mem::replace(&mut slot.pixels, pixels.clone());
                 slot.after_haze = true;
+                let planes = slot.fringes.take();
                 if let Some(noise) = slot.denoised.take() {
                     let bytes = noise.size();
                     self.pool.recycle(noise, bytes, IMAGE);
@@ -1666,6 +1745,7 @@ impl GpuPipe {
                 slot.height = h;
                 let bytes = old.size();
                 self.pool.recycle(old, bytes, IMAGE);
+                self.drop_fringes(planes);
                 self.release_ambient();
             }
             (pixels, w, h, scale, promote)
@@ -1696,7 +1776,7 @@ impl GpuPipe {
         // Ashift reads its source without modifying it. A replay with no
         // intervening operation can bind the retained plane directly.
         let retained=self.grouped_camera.as_ref().filter(|c| {
-            native.ashift.is_some() && native.denoiseprofile.is_none() && native.haze.is_none()
+            native.ashift.is_some() && native.denoiseprofile.is_none() && native.haze.is_none() && native.fringes.is_none()
                 && native.rotatepixels.is_none() && !native.lens.as_ref().is_some_and(|l|l.enabled)
                 && !c.after_haze && self.native_camera_key!=0 && c.key==self.native_camera_key
                 && c.mosaic==native.mosaic && c.roi==demosaic_roi
@@ -1738,6 +1818,9 @@ impl GpuPipe {
                 let [left, top, ..] = raw.crop;
                 geometry.push(("rawprepare", MaskGeometry::RawPrepare { left, top }));
                 raw.sensor_dimensions
+            } else if let Some((_, dimensions, [left, top])) = native.corrected {
+                geometry.push(("rawprepare", MaskGeometry::RawPrepare { left, top }));
+                dimensions
             } else {
                 [native.width, native.height]
             };
@@ -1870,7 +1953,8 @@ impl GpuPipe {
             }
         }
         self.release_ambient();
-        if let Some(stale) = self.grouped_camera.take() {
+        if let Some(mut stale) = self.grouped_camera.take() {
+            self.drop_fringes(stale.fringes.take());
             if let Some(buf)=stale.denoised {
                 let bytes=buf.size();
                 self.pool.recycle(buf,bytes,IMAGE);
@@ -1893,6 +1977,8 @@ impl GpuPipe {
             last_haze: None,
             ambient: None,
             after_haze: false,
+            haze_fringes: None,
+            fringes: None,
             demosaic_key: native.demosaic_key,
             denoised: None,
             noise_sums: None,
@@ -2158,6 +2244,7 @@ impl GpuPipe {
         }
         let demosaiced = demosaiced?;
         elapsed += self.last_twin_time;
+
         if [w, h] == [ow, oh] && output_roi.scale == 1.0 {
             self.last_twin_time = elapsed;
             return Ok((demosaiced, ow, oh, output_roi.scale));
@@ -2179,12 +2266,24 @@ impl GpuPipe {
         native: &NativeInput,
         output_roi: Roi,
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
-        let input_roi = Self::sensor_roi(native,output_roi);
+        let mut input_roi = Self::sensor_roi(native,output_roi);
+        // Match camera_rgb_roi's RCD phase before trimming the visible area.
+        let mut trim = [0, 0];
+        if native.corrected_window && output_roi.scale == 1.0
+            && input_roi.x == output_roi.x && input_roi.y == output_roi.y
+            && input_roi.width == output_roi.width && input_roi.height == output_roi.height
+        {
+            let (left, width) = crate::raw_prefix::rcd_cover(input_roi.x.into(), input_roi.width.into(), native.width);
+            let (top, height) = crate::raw_prefix::rcd_cover(input_roi.y.into(), input_roi.height.into(), native.height);
+            trim = [input_roi.x - left as i32, input_roi.y - top as i32];
+            input_roi = Roi::new(left as i32, top as i32, width as i32, height as i32, 1.);
+
+        }
         let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
         let oh = output_roi.height as u32;
         let (x, y) = if native.raw.is_some() && self.sensor_key.is_none() { (0, 0) } else { (input_roi.x, input_roi.y) };
-        let filters = if native.raw.is_some() {
+        let filters = if native.raw.is_some() || native.corrected.is_some() {
             lx_op_rawprepare::shifted_filters(
                 native.filters,
                 input_roi.x.max(0) as usize,
@@ -2224,6 +2323,17 @@ impl GpuPipe {
         }
         let demosaiced = demosaiced?;
         elapsed += self.last_twin_time;
+        if native.corrected_window && std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+            eprintln!("CA GPU input {w}x{h} at {x},{y} trim {trim:?}");
+        }
+        if native.corrected_window && output_roi.scale == 1. && ([w,h] != [ow,oh] || trim != [0, 0]) {
+            let part = self.geometry_buffer(&demosaiced,
+                [w, h, ow, oh, 4, 0, trim[0] as u32, trim[1] as u32], w, ow);
+            let bytes = demosaiced.size();
+            self.pool.recycle(demosaiced, bytes, IMAGE);
+            self.last_twin_time += elapsed;
+            return Ok((part?, ow, oh, 1.0));
+        }
         if [w, h] == [ow, oh] && output_roi.scale == 1.0 {
             self.last_twin_time = elapsed;
             return Ok((demosaiced, ow, oh, output_roi.scale));

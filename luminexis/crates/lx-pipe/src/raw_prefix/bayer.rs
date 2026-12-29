@@ -128,6 +128,7 @@ pub(super) fn camera_rgb_roi(
     if input.channels != 1 || input.filters == 0 {
         return Err("camera RGB checkpoint requires a Bayer or X-Trans mosaic".into());
     }
+    let mut ca = None;
     for instance in history
         .order()
         .entries()
@@ -136,11 +137,18 @@ pub(super) fn camera_rgb_roi(
         .skip(1)
         .take_while(|instance| instance.operation != "demosaic")
     {
-        if history
-            .effective(instance)
-            .map_err(|error| error.to_string())?
-            .enabled
-        {
+        let stage = history.effective(instance).map_err(|error| error.to_string())?;
+        if stage.enabled {
+            if instance.operation == "cacorrect" && instance.priority == 0 {
+                if let Some(phase) = super::cacorrect::phase(source, input.filters) {
+                    if stage.params.as_slice() != [0,0,0,0,2,0,0,0] {
+                        return Err("unsupported non-default Bayer CA parameters".into());
+                    }
+                    super::require_unblended(&stage, instance)?;
+                    ca = Some(phase);
+                }
+                continue;
+            }
             return Err(format!(
                 "unsupported pre-demosaic stage {}",
                 instance.operation
@@ -191,22 +199,23 @@ pub(super) fn camera_rgb_roi(
         roi_in.height += dy;
         // A look can publish a bare region without a sharpening halo. Include
         // the complete 112-wide RCD tiles covering the requested interior.
-        if history.look.is_some() {
-            let cover=|start:i64,len:i64,bound:u32| {
-                let first=(start-10).max(0)/92*92;
-                let end=((start+len+91)/92*92+20).min(i64::from(bound));
-                (first,end-first)
-            };
+        if history.look.is_some() || ca.is_some() {
+            let cover = super::rcd_cover;
             (roi_in.x,roi_in.width)=cover(requested.x,requested.width,input.width);
             (roi_in.y,roi_in.height)=cover(requested.y,requested.height,input.height);
         }
     }
     let size_in = [roi_in.width as u32, roi_in.height as u32];
-    if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers, opposed)? {
+    let timing = (ca.is_some() && std::env::var_os("LX_PIPE_STAGE_MS").is_some())
+        .then(std::time::Instant::now);
+    if let Some(phase) = ca {
+        super::cacorrect::apply(source, history, &mut input, phase, &roi_in, reference_workers, opposed, observe_highlights)?;
+    } else if input.recover_mosaic_highlights(source, history, &roi_in, reference_workers, opposed)? {
         observe_highlights(&input);
     } else if size_in != [input.width, input.height] || roi_in.x != 0 || roi_in.y != 0 {
         return Err("cropped demosaic ROI requires the mosaic highlights stage".into());
     }
+    let recovered = timing.map(|t| t.elapsed());
     // pixelpipe_hb.c phases each RAW piece's CFA at its negotiated input origin.
     // Highlights uses the full mosaic's phase before supplying this ROI.
     let (left, top) = (roi_in.x as usize, roi_in.y as usize);
@@ -278,7 +287,13 @@ pub(super) fn camera_rgb_roi(
     }
     let pixels = Arc::new(pixels);
     observe_unscaled(&roi_in, &pixels);
-    resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum)
+    let demosaiced = timing.map(|t| t.elapsed());
+    let result = resize_camera_rgb(pixels, roi_in, roi_out, interpolation, input.processed_maximum);
+    if let (Some(start), Some(prefix), Some(rgb)) = (timing, recovered, demosaiced) {
+        eprintln!("CA camera {}x{} highlights+CA+crop {:?} demosaic {:?} resize {:?}",
+            roi_in.width, roi_in.height, prefix, rgb - prefix, start.elapsed() - rgb);
+    }
+    result
 }
 
 pub(crate) fn ai_planes(

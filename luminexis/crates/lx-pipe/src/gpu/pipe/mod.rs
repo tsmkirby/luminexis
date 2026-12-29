@@ -32,6 +32,8 @@ pub use rawside::RawBench;
 mod stages;
 mod capture_sharpen;
 mod defringe;
+mod fringes;
+pub(crate) use fringes::{FringeWindow, Fringes};
 pub use defringe::DefringeGpu;
 mod shadhi;
 mod lens;
@@ -270,6 +272,7 @@ pub struct GpuPipe {
     exposure_pipe: StagePipe,
     sigmoid_pipe: StagePipe,
     glow_pipe: StagePipe,
+    fringe_pipes: [StagePipe; 2],
     glow:Option<glow::Glow>,
     grain_pipe: StagePipe,
     grain_field: Option<([[f32;4];7], wgpu::Buffer, wgpu::Buffer)>,
@@ -411,6 +414,9 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let fringe_pipes = ["cs", "blur"].map(|entry| build_stage_cached(device, "colour fringes",
+            include_str!("../fringes.wgsl"), entry,
+            &[(0, true), (1, false), (2, false), (3, false), (4, false)], false, core.pipeline_cache.clone()));
         let glow_pipe=build_stage_cached(device,"glow",include_str!("../glow.wgsl"),"cs",&[(0,false),(1,true),(2,false),(3,false),(4,true)],false,core.pipeline_cache.clone());
         let grain_pipe=build_stage_cached(device,"grain",include_str!("../grain.wgsl"),"cs",&[(0,false),(1,true),(2,false)],true,core.pipeline_cache.clone());
         let vignette_pipe=build_stage_cached(device,"vignette",include_str!("../vignette.wgsl"),"cs",&[(0,false),(1,true),(2,true)],false,core.pipeline_cache.clone());
@@ -493,7 +499,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
-            glow_pipe,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
+            glow_pipe,fringe_pipes,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,
             curve_pipe, curve: None,
             display_pipe,

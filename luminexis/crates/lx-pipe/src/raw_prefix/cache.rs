@@ -26,6 +26,7 @@ pub struct StageFrame {
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
+    pub(super) fringes: super::cacorrect::Fringes,
     pub(super) glow_analysis: Option<Box<StockCache>>,
     pub(super) glow: Option<(u64,Arc<Vec<f32>>,[usize;3])>,
     source_id: u64,

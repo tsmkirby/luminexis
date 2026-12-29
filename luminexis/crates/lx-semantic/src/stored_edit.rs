@@ -55,6 +55,8 @@ struct StoredEdit<'a> {
     sharpening: Option<sharpening::Values>,
     #[serde(default, skip_serializing_if = "defringe::Values::is_default")]
     defringe: defringe::Values,
+    #[serde(default, skip_serializing_if = "ca::ChromaticAberration::is_default")]
+    ca: ca::ChromaticAberration,
     #[serde(default, skip_serializing_if = "geometry::Edit::is_default")]
     geometry: geometry::Edit,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -166,6 +168,7 @@ impl SemanticState {
             camera_profile_curve: self.camera_profile.map(|_| self.camera_profile_curve),
             sharpening: (self.sharpening != V2_SHARPENING).then_some(self.sharpening),
             defringe: self.defringe,
+            ca: self.ca,
             geometry: self.geometry,
             guides: self.guides.clone(),
             mask_layers: self.mask_layers.clone(),
@@ -267,6 +270,7 @@ impl SemanticState {
             mask_layers: edit.mask_layers,
             sharpening,
             defringe: defringe::Values::default(),
+            ca: edit.ca.normalized(),
             geometry: edit.geometry.normalized(),
             guides: edit.guides,
             sharpening_preview: None,

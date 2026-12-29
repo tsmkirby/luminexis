@@ -24,7 +24,7 @@ use super::{
 };
 
 // The shipped bridge scopes Export's highlights reduction to an eight-worker team.
-const EXPORT_REFERENCE_WORKERS: usize = 8;
+pub(super) const EXPORT_REFERENCE_WORKERS: usize = 8;
 
 /// Render the supported Bayer route for the offscreen app probe.
 pub fn render_stock(
@@ -526,6 +526,16 @@ fn render(
         && history.profiled_noise.is_some()
         && cache.as_ref().is_some_and(|c| c.retain_detail)
         && history.lens_profile.is_none();
+    // The fringe correction works on the camera picture. Everything behind
+    // it stays on the requested window.
+    let fringe = if window.is_some() { super::cacorrect::residual(history)? } else { None };
+    let fringe_inner = camera_roi;
+    if let Some(params) = &fringe {
+        let [x, y, w, h] = super::cacorrect::padded(params,
+            [camera_roi.x, camera_roi.y, camera_roi.width, camera_roi.height],
+            dimensions.prepared.map(|n| n as i32), source.input.filters == 9)?;
+        camera_roi = Roi::new(x, y, w, h, 1.);
+    }
     let noise_inner = camera_roi;
     let camera_roi = if noise_crop {
         let halo = 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1);
@@ -774,6 +784,42 @@ fn render(
             cache.noise_work = Default::default();
         }
     }
+    let mut fringed = false;
+    if let Some(params) = &fringe && later_hit.is_none() && kept.is_none() && color.is_none()
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        if lens.is_some() && !camera.lens_done {
+            return Err("colour fringes in a window need the corrected lens picture".into());
+        }
+        let mut remaining = consumed.take().unwrap_or_else(|| history.clone());
+        remaining.set_enabled("cacorrectrgb", false).map_err(|e| e.to_string())?;
+        let inner = demosaic_roi(fringe_inner);
+        let rect = [(inner.x - camera.roi.x) as usize, (inner.y - camera.roi.y) as usize,
+            inner.width as usize, inner.height as usize];
+        camera.pixels = cache.fringes.cached(&camera, params, dimensions.prepared, Some(rect))?;
+        camera.roi = inner;
+        consumed = Some(remaining);
+        observe("cacorrectrgb", &camera.pixels);
+        fringed = true;
+    }
+    // With only Exposure left, resume the fused strip walk from the corrected
+    // frame. Leave the ordered walk intact for geometry, masks and observers.
+    if !fringed && global && later_hit.is_none() && kept.is_none() && color.is_none()
+        && history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "cacorrectrgb")
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        let mut remaining = consumed.as_ref().unwrap_or(history).clone();
+        let id = Instance::base("cacorrectrgb");
+        let state = remaining.effective(&id).map_err(|e| e.to_string())?;
+        if state.enabled && state.params.len() == 20 {
+            remaining.set_enabled("cacorrectrgb", false).map_err(|e| e.to_string())?;
+            if strips::single_exposure(source, &remaining, false, camera.lens_done)?.is_some() {
+                super::require_unblended(&state, &id)?;
+                camera.pixels = cache.fringes.cached(&camera, &state.params, dimensions.prepared, None)?;
+                consumed = Some(remaining);
+            }
+        }
+    }
     // A planned crop is already an offset in the warp destination. For the
     // ordinary RAW drag keep both sides of the sampler and let the strip
     // walk consume Exposure directly from the transformed plane.
@@ -836,7 +882,7 @@ fn render(
     // Lens processing mutates its vignette scratch. The transport needs only the
     // committed geometry, which stays available across that processing call.
     let mask_lens = if needs_masks && lens.is_some() {
-        LensStage::commit(source, history, dimensions.prepared.map(|n| n as i32), camera_roi)?
+        LensStage::commit(source, history, dimensions.prepared.map(|n| n as i32), fringe_inner)?
     } else {
         None
     };
@@ -1000,6 +1046,7 @@ fn render(
                 masks.as_mut(),
                 if raster { Some(&working_profile) } else { camera_profile.as_ref() },
                 presence.as_deref_mut(),
+                cache.as_deref_mut().map(|cache| &mut cache.fringes),
                 &mut spare,
                 |_, _, _| {},
                 |name, frame| {

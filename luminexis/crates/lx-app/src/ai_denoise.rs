@@ -210,8 +210,24 @@ pub(crate) fn limit() -> u64 {
         .min(1000)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct PairKey {
+    tier: u8,
+    ca: bool,
+}
+
+impl PairKey {
+    pub(crate) fn new(source: &RawSource, tier: u8, ca: bool) -> Self {
+        Self { tier, ca: ca && raw_prefix::supports_bayer_ca(source) }
+    }
+}
+
+impl From<u8> for PairKey {
+    fn from(tier: u8) -> Self { Self { tier, ca: false } }
+}
+
 #[derive(Default)]
-pub(crate) struct Kept(Option<(u8, Arc<DenoisePair>)>);
+pub(crate) struct Kept(Option<(PairKey, Arc<DenoisePair>)>);
 
 pub(crate) fn wanted(noise: Noise) -> bool {
     noise.mode == NoiseMode::Ai && (noise.ai_luma != Some(0) || noise.ai_color != 0)
@@ -219,12 +235,13 @@ pub(crate) fn wanted(noise: Noise) -> bool {
 
 impl Kept {
     // This path also runs for samples, detail windows and history replays.
-    pub(crate) fn resolve(&mut self, source: &Arc<RawSource>, noise: Noise) -> Option<AiCamera> {
+    pub(crate) fn resolve(&mut self, source: &Arc<RawSource>, noise: Noise, ca: bool) -> Option<AiCamera> {
         if !wanted(noise) {
             return None;
         }
-        if self.0.as_ref().is_none_or(|(t, _)| *t != noise.tier) {
-            self.0 = lookup(source, noise.tier).map(|pair| (noise.tier, pair));
+        let key = PairKey::new(source, noise.tier, ca);
+        if self.0.as_ref().is_none_or(|(t, _)| *t != key) {
+            self.0 = lookup(source, key).map(|pair| (key, pair));
         }
         Some(AiCamera {
             pair: self.0.as_ref()?.1.clone(),
@@ -240,11 +257,13 @@ impl Kept {
         &mut self,
         source: &Arc<RawSource>,
         noise: Noise,
+        ca: bool,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(), String> {
-        if wanted(noise) && self.resolve(source, noise).is_none() {
-            let pair = prepare(source, noise.tier, None, cancel, &|_| {})?;
-            self.0 = Some((noise.tier, pair));
+        if wanted(noise) && self.resolve(source, noise, ca).is_none() {
+            let key = PairKey::new(source, noise.tier, ca);
+            let pair = prepare(source, key, None, cancel, &|_| {})?;
+            self.0 = Some((key, pair));
         }
         Ok(())
     }
@@ -252,10 +271,10 @@ impl Kept {
 
 // Only the open photo publishes here. Never hold this lock for I/O, inference,
 // RAM queries or destruction of a sensor-sized allocation.
-type Handoff = (std::sync::Weak<RawSource>, Vec<(u8, Arc<DenoisePair>)>);
+type Handoff = (std::sync::Weak<RawSource>, Vec<(PairKey, Arc<DenoisePair>)>);
 static LAST: Mutex<Handoff> = Mutex::new((std::sync::Weak::new(), Vec::new()));
 
-pub(crate) fn lookup(source: &Arc<RawSource>, tier: u8) -> Option<Arc<DenoisePair>> {
+pub(crate) fn lookup(source: &Arc<RawSource>, tier: PairKey) -> Option<Arc<DenoisePair>> {
     let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if !last.0.ptr_eq(&Arc::downgrade(source)) {
         return None;
@@ -266,7 +285,8 @@ pub(crate) fn lookup(source: &Arc<RawSource>, tier: u8) -> Option<Arc<DenoisePai
         .map(|(_, pair)| pair.clone())
 }
 
-pub(crate) fn publish(source: &Arc<RawSource>, tier: u8, pair: Arc<DenoisePair>) {
+pub(crate) fn publish(source: &Arc<RawSource>, tier: impl Into<PairKey>, pair: Arc<DenoisePair>) {
+    let tier = tier.into();
     let bytes = (pair.plain.len() + pair.network.len()) as u64 * 4;
     let capacity = if lx_ai::ram::available().is_some_and(|free| free > bytes + (512 << 20)) {
         2
@@ -329,7 +349,7 @@ fn pattern(raw: &raw_prefix::RawPrefix) -> Result<CfaPattern, String> {
 
 pub(crate) fn prepare(
     source: &Arc<RawSource>,
-    t: u8,
+    variant: impl Into<PairKey>,
     consent: Option<&str>,
     cancel: &Arc<AtomicBool>,
     status: &dyn Fn(String),
@@ -346,17 +366,24 @@ pub(crate) fn prepare(
     if source.input.filters == 0 || source.metadata.four_bayer {
         return Err("AI needs a Bayer or X-Trans RAW".into());
     }
-    if let Some(pair) = lookup(source, t) {
+    let variant = variant.into();
+    let t = variant.tier;
+    if let Some(pair) = lookup(source, variant) {
         return Ok(pair);
     }
-    let need = source.input.width as u64 * source.input.height as u64 * 48 + (512 << 20);
+    let need = source.input.width as u64 * source.input.height as u64
+        * if variant.ca { 60 } else { 48 } + (512 << 20);
     if lx_ai::ram::available().is_some_and(|free| free < need) {
         return Err("Not enough memory for AI denoise".into());
     }
     let started = Instant::now();
-    let history = source
+    let mut history = source
         .history(Default::default())
         .map_err(|e| e.to_string())?;
+    if variant.ca {
+        history.add_module("cacorrect").map_err(|e| e.to_string())?;
+        history.set_enabled("cacorrect", true).map_err(|e| e.to_string())?;
+    }
     let mut normalized = None;
     let raw = raw_prefix::process(source, &history, |op, r| {
         if op == "rawprepare" {
@@ -372,6 +399,7 @@ pub(crate) fn prepare(
     let hashing = Instant::now();
     let mut hash = Sha256::new();
     hash.update(b"LX-AI-camera-v3");
+    if variant.ca { hash.update(b"cacorrect-v2-two-passes"); }
     hash.update(m.id);
     hash.update(format!(
         "{:?}/{:?}/{:?}",
@@ -415,14 +443,16 @@ pub(crate) fn prepare(
     let maximum = raw.processed_maximum;
     // The network reads the mosaic the ordinary demosaic reads, with blown
     // samples already recovered. Raw clipped samples come out pink and green.
-    let mut recovered = Arc::clone(&raw.pixels);
+    let mut recovered = if variant.ca {
+        raw_prefix::corrected_ai_mosaic(source, &history, raw.clone())?
+    } else { Arc::clone(&raw.pixels) };
     let rgba = raw_prefix::camera_rgb(
         source,
         &history,
         raw,
         None,
         lx_op_finalscale::Interpolator::FRESH_CONFIG,
-        |r| recovered = r.pixels.clone(),
+        |r| if !variant.ca { recovered = r.pixels.clone() },
     )?
     .pixels;
     let mut plain = vec![0.; rgba.len() / 4 * 3];

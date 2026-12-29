@@ -830,7 +830,8 @@ struct Applier {
     loaded_shadhi: Option<[f64; 2]>,
 }
 
-const ADDED_MODULES: [&str; 6] = [
+const ADDED_MODULES: [&str; 8] = [
+    "cacorrect", "cacorrectrgb",
     "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
 ];
 
@@ -954,6 +955,7 @@ impl Applier {
         regular.set(ControlId::Shadows, 0.0);
         regular.set(ControlId::Highlights, 0.0);
         let req = regular.required_modules();
+        let ca = st.chromatic_aberration();
         if self.active_mapper != Some(st.character()) {
             // Clear the cache before editing so a partial failure can be retried.
             self.active_mapper = None;
@@ -968,7 +970,11 @@ impl Applier {
             if self.loaded_enabled.contains(&m) {
                 continue;
             }
-            let enable = req.contains(&m) || (m == "shadhi" && shadhi_active);
+            let enable = match m {
+                "cacorrect" => ca.raw,
+                "cacorrectrgb" => ca.amount != 0,
+                _ => req.contains(&m) || (m == "shadhi" && shadhi_active),
+            };
             if let Some((_, enabled)) = self.added.iter_mut().find(|(module, _)| *module == m) {
                 if *enabled != Some(enable) {
                     *enabled = None;
@@ -983,6 +989,14 @@ impl Applier {
             }
         }
         let mut writes = regular.compose_restoring(&mut self.applied);
+        if ca.amount != 0 {
+            for (field, value) in [
+                ("strength", ca.strength()), ("radius", f64::from(ca.radius)),
+                ("guide_channel", f64::from(ca.guide)), ("mode", f64::from(ca.mode)),
+            ] {
+                writes.push(lx_semantic::NativeWrite { module: "cacorrectrgb", field, value });
+            }
+        }
         if shadhi_active || (self.loaded_shadhi.is_some() && self.written.iter().any(|w| w.module == "shadhi")) {
             let baseline = self.loaded_shadhi.unwrap_or([0.0; 2]);
             writes.extend(["shadows", "highlights"].into_iter().enumerate().map(|(i, field)| {

@@ -224,6 +224,12 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
         }
         return "Edit mask".into();
     }
+    let ca = after.chromatic_aberration();
+    if ca != before.chromatic_aberration() {
+        return if ca.raw != before.chromatic_aberration().raw {
+            format!("Remove chromatic aberration {}", if ca.raw { "on" } else { "off" })
+        } else { format!("Remaining fringes {}", ca.amount) };
+    }
     let defringe = after.defringe();
     if let Some(id) = lx_semantic::defringe::Control::ALL.into_iter()
         .find(|&id| before.defringe().get(id) != defringe.get(id))

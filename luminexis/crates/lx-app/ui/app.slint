@@ -494,6 +494,19 @@ export component MainWindow inherits Window {
     in-out property <bool> detail-open;
     in-out property <bool> optics-open;
     in property <[RowData]> defringe-rows;
+    in property <bool> ca-raw;
+    in property <string> ca-reason;
+    in property <int> ca-amount;
+    in property <int> ca-radius;
+    in property <int> ca-guide;
+    in property <int> ca-mode;
+    in-out property <bool> ca-more;
+    callback ca-adjust(int, float, bool);
+    callback ca-cancel();
+    out property <length> ca-x: ca-switch.absolute-position.x;
+    out property <length> ca-y: ca-switch.absolute-position.y;
+    out property <length> ca-slider-x: ca-strength.slider-x;
+    out property <length> ca-slider-y: ca-strength.slider-y;
     in-out property <bool> geometry-open;
     in-out property <bool> straightening;
     in-out property <bool> perspective-open;
@@ -2604,9 +2617,66 @@ export component MainWindow inherits Window {
                             move-panel(delta) => { root.panel-key-move(6, delta); }
                             drag-panel(phase, y) => { root.panel-drag(6, phase, y); }
                             cancel-panel-drag => { root.panel-drag-id = -1; }
-                            label: "Optics"; summary: "Defringe"; count: root.defringe-changed;
+                            label: "Optics"; summary: "Chromatic aberration · Defringe"; count: root.defringe-changed;
                             open: root.optics-open; reduce-motion: root.reduce-motion;
                             activated => { root.optics-open = !root.optics-open; }
+                            Text { text: "Chromatic aberration"; color: Tokens.text; height: 24px; vertical-alignment: center; }
+                            ca-switch := CheckLine {
+                                label: "Remove chromatic aberration"; checked: root.ca-raw;
+                                enabled: root.has-image && root.ca-reason == "";
+                                toggled => { root.ca-adjust(0, root.ca-raw ? 0 : 1, true); }
+                            }
+                            if root.ca-reason != "": Text {
+                                text: root.ca-reason; font-size: 11px; color: Tokens.text-dim;
+                                height: 20px; overflow: elide; vertical-alignment: center;
+                            }
+                            ca-strength := ParamRow {
+                                label: "Remaining fringes"; label-width: 119px; enabled: root.has-image;
+                                minimum: 0; maximum: 100; step: 1; discrete: true;
+                                value: root.ca-amount; text: "" + root.ca-amount; changed: self.value != 0;
+                                accessible-role: slider; accessible-label: self.label; accessible-value: self.value;
+                                accessible-action-increment => { root.ca-adjust(1, self.value+1, true); }
+                                accessible-action-decrement => { root.ca-adjust(1, self.value - 1, true); }
+                                live(v) => { root.ca-adjust(1, v, false); }
+                                committed(v) => { root.ca-adjust(1, v, true); }
+                                typed(t) => { if (t.is-float()) { root.ca-adjust(1,t.to-float(),true); } self.focus-slider(); }
+                                pointer-drag(active) => { root.defringe-dragging = active; }
+                                cancellable: true; cancel-drag => { root.ca-cancel(); }
+                                reset => { root.ca-adjust(1, 0, true); }
+                            }
+                            Disclosure {
+                                label: "More"; open: root.ca-more; reduce-motion: root.reduce-motion;
+                                accessible-role: button; accessible-label: "More chromatic aberration controls";
+                                activated => { root.ca-more = !root.ca-more; }
+                            }
+                            if root.ca-more: VerticalLayout {
+                                ParamRow {
+                                    label: "Radius"; label-width: 119px; enabled: root.has-image;
+                                    minimum: 1; maximum: 10; neutral: 5; step: 1; discrete: true;
+                                    value: root.ca-radius; text: "" + root.ca-radius; changed: self.value != 5;
+                                    accessible-role: slider; accessible-label: "Chromatic aberration radius"; accessible-value: self.value;
+                                    accessible-action-increment => { root.ca-adjust(2, self.value+1, true); }
+                                    accessible-action-decrement => { root.ca-adjust(2, self.value - 1, true); }
+                                    live(v) => { root.ca-adjust(2, v, false); }
+                                    committed(v) => { root.ca-adjust(2, v, true); }
+                                    typed(t) => { if (t.is-float()) { root.ca-adjust(2,t.to-float(),true); } self.focus-slider(); }
+                                    pointer-drag(active) => { root.defringe-dragging = active; }
+                                    cancellable: true; cancel-drag => { root.ca-cancel(); }
+                                    reset => { root.ca-adjust(2, 5, true); }
+                                }
+                                for name[i] in ["Guide", "Mode"]: HorizontalLayout {
+                                    spacing: 3px; height: 30px;
+                                    Text { width: 44px; text: name; color: Tokens.text; vertical-alignment: center; }
+                                    for option[j] in (i == 0 ? ["Green","Red","Blue"] : ["Standard","Darken","Brighten"]): Pill {
+                                        label: option; compact: true; center-label: true; enabled: root.has-image;
+                                        selected: (i == 0 ? root.ca-guide : root.ca-mode) == j;
+                                        accessible-role: button; accessible-label: "Chromatic aberration " + name + " " + option;
+                                        accessible-value: self.selected ? "Selected" : "";
+                                        activated => { root.ca-adjust(i+3, j, true); }
+                                    }
+                                }
+                            }
+                            Text { text: "Defringe"; color: Tokens.text; height: 24px; vertical-alignment: center; }
                             for row[index] in root.defringe-rows: CtlRow {
                                 idx: index; d: row; enabled: root.has-image; label-width: 119px;
                                 c-live(i, v) => { root.defringe-live(i, v); }

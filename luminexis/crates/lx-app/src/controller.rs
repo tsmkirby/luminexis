@@ -171,6 +171,7 @@ fn same_picture(a: &SemanticState, b: &SemanticState) -> bool {
         && a.same_transfer_bases(b)
         && a.sharpening() == b.sharpening()
         && a.defringe() == b.defringe()
+        && a.chromatic_aberration() == b.chromatic_aberration()
         && a.geometry() == b.geometry()
         && a.mask_layers == b.mask_layers
         && ALL.iter().all(|c| a.get(*c) == b.get(*c))
@@ -1459,7 +1460,10 @@ impl Controller {
                 Msg::MaskThumbnails { revision, thumbnails } => self.receive_mask_thumbnails(revision, thumbnails),
                 Msg::AiMissing(sensor, tier) => {
                     if sensor.ptr_eq(&self.auto_wb.sensor.borrow())
-                        && sensor.upgrade().is_some_and(|s| crate::ai_denoise::lookup(&s,tier).is_none()) {
+                        && sensor.upgrade().is_some_and(|s| {
+                            let key = crate::ai_denoise::PairKey::new(&s, tier, self.inner.borrow().state.chromatic_aberration().raw);
+                            crate::ai_denoise::lookup(&s, key).is_none()
+                        }) {
                         self.restore_ai_noise(tier);
                     }
                 }

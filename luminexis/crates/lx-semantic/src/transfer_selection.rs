@@ -24,6 +24,7 @@ pub enum SettingKind {
     Grading,
     Sharpening,
     Defringe,
+    ChromaticAberration,
     RenderingCharacter,
     Masks,
     CropGeometry,
@@ -154,6 +155,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
         for (i,label) in ["Vignette","Grain","Glow"].into_iter().enumerate() {
             out.push(SettingDescriptor { group: Group::Effects, label: label.into(), kind: SettingKind::Effect(i) });
         }
+        out.push(SettingDescriptor { group: Group::Optics, label: "Chromatic aberration".into(), kind: SettingKind::ChromaticAberration });
         out
     })
 }
@@ -197,7 +199,7 @@ impl TransferSelection {
     pub fn paste_previous() -> Self {
         let mut s = Self::empty();
         for (i, d) in catalog().iter().enumerate() {
-            if d.kind==SettingKind::Look || matches!(d.group, Group::Masks | Group::CropGeometry | Group::Effects) {
+            if matches!(d.kind, SettingKind::Look | SettingKind::ChromaticAberration) || matches!(d.group, Group::Masks | Group::CropGeometry | Group::Effects) {
                 continue;
             }
             if d.group.available() {

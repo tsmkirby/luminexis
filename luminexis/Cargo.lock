@@ -3312,6 +3312,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-op-cacorrect"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+ "lx-vmath",
+]
+
+[[package]]
 name = "lx-op-channelmixerrgb"
 version = "0.1.0"
 dependencies = [
@@ -3538,6 +3546,7 @@ dependencies = [
  "lx-op-atrous",
  "lx-op-basecurve",
  "lx-op-bilat",
+ "lx-op-cacorrect",
  "lx-op-channelmixerrgb",
  "lx-op-colorbalancergb",
  "lx-op-colorequal",

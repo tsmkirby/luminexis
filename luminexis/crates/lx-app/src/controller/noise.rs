@@ -272,6 +272,7 @@ impl Controller {
         ui.set_ai_running(true);
         ui.set_ai_note("Preparing RAW…".into());
         let tier = ui.get_ai_pending() as u8;
+        let key = ai::PairKey::new(&source, tier, self.inner.borrow().state.chromatic_aberration().raw);
         let stop = Arc::new(AtomicBool::new(false));
         let (send, progress) = mpsc::channel();
         let (finish, done) = mpsc::channel();
@@ -292,12 +293,12 @@ impl Controller {
                 }
             }
             drop(render);
-            let result = ai::prepare(&source, tier, consent.as_deref(), &stop, &|line| {
+            let result = ai::prepare(&source, key, consent.as_deref(), &stop, &|line| {
                 let _ = send.send(line);
             })
             .map(|pair| {
                 if !stop.load(Ordering::Relaxed) {
-                    ai::publish(&source, tier, pair);
+                    ai::publish(&source, key, pair);
                 }
             });
             let _ = finish.send(result);

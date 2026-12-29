@@ -1,0 +1,10 @@
+[package]
+name = "lx-op-cacorrect"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+lx-vmath = { path = "../lx-vmath" }
+lx-par = { path = "../lx-par" }

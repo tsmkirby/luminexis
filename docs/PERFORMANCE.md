@@ -208,6 +208,17 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   again at every step and needed 5.5 GB. A picture of 2048 px for the spread: 3 GB and 25 ms. [P8-88]
 - A last pass such as grain must work on whatever GPU frame comes out. Returning to the CPU for "special" cases (masks, Clarity, full
   quality) hides behind a fast benchmark of the plain case. [P8-88]
+- **A short drag after a pause measures the clock of the graphics card.** Eight steps after 1.5 s idle gave 10 to 14 ms, with every stage exactly
+  twice as slow, also stages the change does not touch. In a drag of 250 steps it is 3.9 ms after the first 20 steps, level with before. Use at
+  least 100 steps and print every tenth. [P8-89]
+- **An early return for a cache hit must still run the stages behind it.** A hit on the fringe correction returned before Dehaze, so Dehaze
+  disappeared on the second view. Test every new cached stage with the next stage switched on, and look at the second picture, not the first. [P8-89]
+- **Averaging grids start at the photo's corner,** also in a cropped photo. Starting them at the crop changed 40 % of the pixels visibly. [P8-89]
+- **Compare graphics devices by object, never with `==`.** wgpu compares numbers that repeat between instances, so a sensor buffer of one device
+  was used on another and the export came out black. [P8-89]
+- **A comparison with "the CPU" must say so.** An export called without a GPU opens one of its own. Set `LX_GPU=off`. [P8-89]
+- When a kernel compares a pixel with its own average, first measure how far the CPU moves if its input changes by one rounding step.
+  The GPU cannot agree more closely than that. [P8-89]
 
 ## 9. Checklist for each new module
 

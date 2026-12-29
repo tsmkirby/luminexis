@@ -65,7 +65,7 @@ impl Document {
         self.profile.attach(&self.source, &mut self.history, state);
         self.applier.apply_history(&mut self.history, state)?;
         let noise = state.noise();
-        let paired = self.ai.resolve(&self.source, noise);
+        let paired = self.ai.resolve(&self.source, noise, state.chromatic_aberration().raw);
         if self.history.ai_camera.is_some() != paired.is_some() {
             self.detail_curve_input = None;
             self.mask_base = None;
@@ -81,7 +81,7 @@ impl Document {
 
     pub(super) fn require_ai(&mut self, state: &SemanticState,
         cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
-        self.ai.require(&self.source, state.noise(), cancel)?;
+        self.ai.require(&self.source, state.noise(), state.chromatic_aberration().raw, cancel)?;
         Ok(())
     }
 
@@ -1951,6 +1951,10 @@ fn open_ldr(path: &Path) -> Result<RawSource, Box<dyn std::error::Error>> {
 #[cfg(test)]
 #[path = "ashift_tests.rs"]
 mod ashift_tests;
+
+#[cfg(test)]
+#[path = "ca_tests.rs"]
+mod ca_tests;
 
 #[cfg(test)]
 #[path = "effects_tests.rs"]
