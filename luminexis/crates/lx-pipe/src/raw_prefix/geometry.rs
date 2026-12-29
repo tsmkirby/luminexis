@@ -39,6 +39,17 @@ pub(super) struct Geometry {
     pub crop: Option<(crop::Data, crop::Pipe)>,
 }
 
+/// The sensor rectangle that a cropped photo is rendered from at unity. Its
+/// demosaic tiles start and end there, so every window has to use them too.
+/// None when the picture starts from the whole sensor or is warped.
+pub(super) fn cropped_sensor(source: &RawSource, history: &History, prepared: [u32; 2]) -> Result<Option<Roi>, String> {
+    let on = |op| history.effective(&Instance::base(op)).is_ok_and(|s| s.enabled);
+    if !on("crop") || on("ashift") || on("rotatepixels") { return Ok(None); }
+    let geometry = Geometry::commit(source, history, prepared, false)?;
+    let full = geometry.after_crop;
+    Ok(Some(geometry.plan(full).1))
+}
+
 impl Geometry {
     pub fn commit(source: &RawSource, history: &History, [width, height]: [u32; 2], export: bool) -> Result<Self, String> {
         let state = |operation| history.effective(&Instance::base(operation)).map_err(|error| error.to_string());

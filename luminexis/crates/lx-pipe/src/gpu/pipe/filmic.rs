@@ -24,7 +24,12 @@ struct FilmicGpu {
     matrices: [color::Mat; 5],
 }
 
-fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32) -> (FilmicGpu, Vec<f32>) {
+// Only scalar CRT samples are shared. Profile matrices and all curve
+// coefficients are packed afresh. Nonlinear profile LUTs stay private.
+type TableKey = [u32; 5];
+pub(super) struct Tables(TableKey, wgpu::Buffer, wgpu::Buffer);
+
+fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32, previous: Option<&Tables>) -> (FilmicGpu, TableKey, Vec<f32>) {
     let m = color::prepare_matrices(ctx.work, ctx.export);
     let (gamut_input, gamut_output, gamut_rows) = if m.use_output_profile {
         (
@@ -138,7 +143,6 @@ fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32) -> (FilmicGpu, Vec<f32>) {
             if count <= 50_331_648 {
                 gpu.log_base = base;
                 gpu.log_count = count;
-                lut.extend((base..base + count).map(|b| crt::log2(f32::from_bits(b))));
             }
         }
     }
@@ -149,9 +153,31 @@ fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32) -> (FilmicGpu, Vec<f32>) {
         if count <= 33_554_432 {
             gpu.pow_base = base;
             gpu.pow_count = count;
-            lut.extend((base..base + count).map(|b| crt::pow(f32::from_bits(b), d.output_power)));
         }
     }
+    // Contrast moves the start by a few float codes. Round storage
+    // outwards only, keeping the original shader branch limits exact.
+    let first = gpu.log_base & !0xfffff;
+    let span = gpu.log_base - first + gpu.log_count;
+    gpu.padding = [gpu.log_base - first, span];
+    let key = [first, span, gpu.pow_base, gpu.pow_count, d.output_power.to_bits()];
+    if gpu.modes[3] == 0 && previous.is_some_and(|old| old.0 == key) {
+        return (gpu, key, Vec::new());
+    }
+    let prefix = lut.len();
+    lut.reserve_exact(span as usize + gpu.pow_count as usize + 512);
+    lut.resize(prefix + span as usize + gpu.pow_count as usize, 0.);
+    let (logs, powers) = lut[prefix..].split_at_mut(span as usize);
+    lx_par::par_bands_mut(logs, 1, 16384, |start, band| {
+        for (i, v) in band.iter_mut().enumerate() {
+            *v = crt::log2(f32::from_bits(first + (start + i) as u32));
+        }
+    });
+    lx_par::par_bands_mut(powers, 1, 16384, |start, band| {
+        for (i, v) in band.iter_mut().enumerate() {
+            *v = crt::pow(f32::from_bits(gpu.pow_base + (start + i) as u32), d.output_power);
+        }
+    });
     // Exact binary anchors for the shader's reduced log1p series. Splitting
     // each f64 value keeps the storage buffer's existing f32 layout.
     for i in 0..128 {
@@ -161,7 +187,7 @@ fn pack(d: &Data, ctx: &Ctx<'_>, stride: u32) -> (FilmicGpu, Vec<f32>) {
             lut.extend([high, (value - f64::from(high)) as f32]);
         }
     }
-    (gpu, lut)
+    (gpu, key, lut)
 }
 
 pub(super) struct FilmicStage {
@@ -170,6 +196,7 @@ pub(super) struct FilmicStage {
     pub trc: wgpu::Buffer,
     packed: FilmicGpu,
     pub data: Data,
+    pub upstream: Option<u64>,
     work: Option<color::Profile>,
     roi_scale: f32,
     iscale: f32,
@@ -186,22 +213,30 @@ impl FilmicStage {
         d: &Data,
         ctx: &Ctx<'_>,
         stride: u32,
+        tables: &mut Option<Tables>,
     ) -> Self {
-        let (packed, lut) = pack(d, ctx, stride);
-        let params = param_buffer(
-            device,
-            "filmic-params",
-            std::mem::size_of::<FilmicGpu>() as u64,
-        );
-        let trc = param_buffer(device, "filmic-trc", (lut.len() * 4) as u64);
+        let (packed, key, lut) = pack(d, ctx, stride, tables.as_ref());
+        let (params, trc) = if lut.is_empty() {
+            let cached = tables.as_ref().unwrap();
+            (cached.1.clone(), cached.2.clone())
+        } else {
+            *tables = None;
+            let params = param_buffer(device, "filmic-params", std::mem::size_of::<FilmicGpu>() as u64);
+            let trc = param_buffer(device, "filmic-trc", (lut.len() * 4) as u64);
+            queue.write_buffer(&trc, 0, bytemuck::cast_slice(&lut));
+            if packed.modes[3] == 0 {
+                *tables = Some(Tables(key, params.clone(), trc.clone()));
+            }
+            (params, trc)
+        };
         queue.write_buffer(&params, 0, bytemuck::bytes_of(&packed));
-        queue.write_buffer(&trc, 0, bytemuck::cast_slice(&lut));
         Self {
             pipe,
             params,
             trc,
             packed,
             data: *d,
+            upstream: None,
             work: ctx.work.cloned(),
             export: ctx.export.cloned(),
             roi_scale: ctx.roi_scale,
@@ -288,6 +323,7 @@ impl GpuPipe {
             d,
             ctx,
             self.stride,
+            &mut self.filmic_tables,
         ));
         self.plan.touch(if switching {
             super::Stage::Sigmoid
@@ -297,6 +333,17 @@ impl GpuPipe {
         self.binds = None;
         Ok(())
     }
+    pub(crate) fn filmic_input_key(&mut self, key: u64) {
+        if let Some(stage) = &mut self.filmic {
+            stage.upstream = Some(key);
+        }
+    }
+
+    pub(crate) fn retire_filmic(&mut self, active: bool, reconstruct: bool) {
+        if !active { self.filmic_tables = None; }
+        if !reconstruct { self.filmic_recon = None; }
+    }
+
     pub fn disable_filmic(&mut self) {
         if self.filmic.take().is_some() {
             self.binds = None;
@@ -323,6 +370,7 @@ impl GpuPipe {
             d,
             ctx,
             stride,
+            &mut None,
         );
         if d.enable_highlight_reconstruction != 0 && !ctx.fast_pipe {
             let recon = self

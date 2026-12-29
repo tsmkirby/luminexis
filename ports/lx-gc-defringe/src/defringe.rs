@@ -525,13 +525,23 @@ impl Prepared {
     }
 }
 
-/// Compute the shared, deterministic detection stage.
-pub fn prepare<const CHANNELS: usize>(
-    data: &[f32],
+/// Whole-frame statistics and signed deviations before the user threshold.
+/// The radius affects both the blur and mean. Hue windows do not.
+pub struct Detection {
     width: usize,
     height: usize,
-    options: &DefringeOptions,
-) -> Option<Prepared> {
+    sigma: f32,
+    chroma_a: Vec<f32>,
+    chroma_b: Vec<f32>,
+    da: Vec<f32>,
+    db: Vec<f32>,
+    deviation: Vec<f32>,
+    mean: f32,
+}
+
+pub fn detect<const CHANNELS: usize>(
+    data: &[f32], width: usize, height: usize, options: &DefringeOptions,
+) -> Option<Detection> {
     let sigma = options.sigma();
     assert!(CHANNELS == 3 || CHANNELS == 4);
     assert_eq!(data.len(), width * height * CHANNELS);
@@ -558,33 +568,79 @@ pub fn prepare<const CHANNELS: usize>(
             }
         });
 
-    // Each pixel's chroma less its local mean's, kept signed: the
-    // length of it is what the threshold tests, and the direction of
-    // it is what the hue windows read.
-    let mut da = chroma_a.clone();
-    gaussian_blur(&mut da, width, height, sigma);
-    da.par_iter_mut()
-        .zip(chroma_a.par_iter())
-        .for_each(|(m, v)| *m = v - *m);
-    let mut db = chroma_b.clone();
-    gaussian_blur(&mut db, width, height, sigma);
-    db.par_iter_mut()
-        .zip(chroma_b.par_iter())
-        .for_each(|(m, v)| *m = v - *m);
-    let mut deviation: Vec<f32> = da
-        .par_iter()
-        .zip(db.par_iter())
-        .map(|(x, y)| sq(*x) + sq(*y))
-        .collect();
+    let mut detection = Detection {
+        width, height, sigma, chroma_a, chroma_b, da: vec![0.; n], db: vec![0.; n],
+        deviation: vec![0.; n], mean: 0.,
+    };
+    detection.update_radius(options).then_some(detection)
+}
 
-    // Double for the sum, as the reference has it: a 45 MP frame is
-    // more terms than an f32 accumulator keeps honest. In a fixed order,
-    // so the threshold does not move with how the threads shared it.
-    let mean = (super::sum::sum_f64(&deviation, |&v| v as f64) / n as f64) as f32;
-    if mean <= 0.0 || !mean.is_finite() {
-        return None;
+impl Detection {
+    pub fn sigma(&self) -> f32 { self.sigma }
+
+    /// Both blurs borrow the deviation plane before its final write.
+    pub fn update_radius(&mut self, options: &DefringeOptions) -> bool {
+        self.sigma = options.sigma();
+        let (w,h) = (self.width,self.height);
+        gaussian_blur(&self.chroma_a, &mut self.da, &mut self.deviation, w,h,self.sigma);
+        gaussian_blur(&self.chroma_b, &mut self.db, &mut self.deviation, w,h,self.sigma);
+        self.deviation.par_iter_mut().zip(self.da.par_iter_mut()).zip(self.db.par_iter_mut())
+            .zip(self.chroma_a.par_iter()).zip(self.chroma_b.par_iter())
+            .for_each(|((((d,x),y),a),b)| {
+                *x = a - *x;
+                *y = b - *y;
+                *d = sq(*x) + sq(*y);
+            });
+        self.mean = (super::sum::sum_f64(&self.deviation, |&v| v as f64) / (w*h) as f64) as f32;
+        self.mean > 0. && self.mean.is_finite()
     }
 
+    /// The input is the requested rectangle. Neighbours and the decision
+    /// threshold always come from the complete source, even at a pan seam.
+    pub fn correct(&self, data: &mut [f32], [left, top, width, height]: [usize; 4],
+                   options: &DefringeOptions) {
+        assert_eq!(self.sigma, options.sigma());
+        assert!(left + width <= self.width && top + height <= self.height);
+        assert_eq!(data.len(), width * height * 4);
+        let ok = Oklab::for_working_space();
+        let threshold = options.threshold_for(self.mean);
+        let half = options.window();
+        data.par_chunks_exact_mut(width * 4).enumerate().for_each(|(dy, row)| {
+            let y = top + dy;
+            for (dx, pixel) in row.chunks_exact_mut(4).enumerate() {
+                let x = left + dx;
+                let i = y * self.width + x;
+                if self.deviation[i] <= threshold { continue; }
+                let g = options.weight(hue_of(self.da[i], self.db[i]));
+                if g <= 0. { continue; }
+                let (mut a, mut b, mut norm) = (0., 0., 0.);
+                for yy in y.saturating_sub(half - 1)..(y + half).min(self.height) {
+                    let base = yy * self.width;
+                    for k in base + x.saturating_sub(half - 1)..base + (x + half).min(self.width) {
+                        let weight = 1. / (self.deviation[k] + self.mean);
+                        a += weight * self.chroma_a[k];
+                        b += weight * self.chroma_b[k];
+                        norm += weight;
+                    }
+                }
+                let lab = ok.of([pixel[0], pixel[1], pixel[2]]);
+                let mix = |old, new| if g >= 1. { new } else { old + g * (new - old) };
+                pixel[..3].copy_from_slice(&ok.to_rgb([lab[0], mix(lab[1], a/norm), mix(lab[2], b/norm)]));
+            }
+        });
+    }
+}
+
+/// Compute the shared, deterministic detection stage.
+pub fn prepare<const CHANNELS: usize>(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    options: &DefringeOptions,
+) -> Option<Prepared> {
+    let Detection { chroma_a, chroma_b, mut da, db, mut deviation, mean, .. } =
+        detect::<CHANNELS>(data, width, height, options)?;
+    let n = width * height;
     let threshold = options.threshold_for(mean);
     // How much of the pass each pixel gets: none below the threshold,
     // none outside both windows, the window's amount inside it. Over

@@ -10,6 +10,14 @@ pub(super) struct LensStage {
     pub output: Roi,
 }
 
+/// [`super::geometry::cropped_sensor`] as the demosaic sees it: a lens profile
+/// reads a slightly different rectangle.
+pub(super) fn cropped_mosaic(source: &RawSource, history: &History, prepared: [u32; 2]) -> Result<Option<Roi>, String> {
+    let Some(sensor) = super::geometry::cropped_sensor(source, history, prepared)? else { return Ok(None) };
+    let lens = LensStage::commit(source, history, prepared.map(|n| n as i32), sensor)?;
+    Ok(Some(lens.map_or(sensor, |lens| lens.input)))
+}
+
 /// The committed lens correction of a photo, for placing mask shapes.
 pub struct LensGeometry(LensStage);
 

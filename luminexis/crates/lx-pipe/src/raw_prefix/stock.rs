@@ -531,10 +531,13 @@ fn render(
     let fringe = if window.is_some() { super::cacorrect::residual(history)? } else { None };
     let fringe_inner = camera_roi;
     if let Some(params) = &fringe {
+        let [w, h] = dimensions.prepared.map(|n| n as i32);
+        let whole = super::geometry::cropped_sensor(source, history, dimensions.prepared)?
+            .unwrap_or(Roi::new(0, 0, w, h, 1.));
         let [x, y, w, h] = super::cacorrect::padded(params,
-            [camera_roi.x, camera_roi.y, camera_roi.width, camera_roi.height],
-            dimensions.prepared.map(|n| n as i32), source.input.filters == 9)?;
-        camera_roi = Roi::new(x, y, w, h, 1.);
+            [camera_roi.x - whole.x, camera_roi.y - whole.y, camera_roi.width, camera_roi.height],
+            [whole.width, whole.height], source.input.filters == 9)?;
+        camera_roi = Roi::new(whole.x + x, whole.y + y, w, h, 1.);
     }
     let noise_inner = camera_roi;
     let camera_roi = if noise_crop {
@@ -620,7 +623,9 @@ fn render(
                 .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));
             let key = super::cache_hash(history, None, |op| super::through_camera(op) && op != "ashift")?;
             let reusable = cache.as_deref().and_then(|c| {
-                if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
+                // A crop is demosaiced on its own tiles, not cut from the sensor.
+                if geometry.crop.is_some() && geometry.warp.is_none() { None }
+                else if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
                     && [requested.width as u32, requested.height as u32] == dimensions.prepared)
                 {
                     c.sensor_window(key, requested, dimensions.prepared)

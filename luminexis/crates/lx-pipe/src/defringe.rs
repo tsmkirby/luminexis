@@ -3,7 +3,7 @@
 use lx_blend::{BlendMode, MaskPlane, scene};
 use lx_core::ImageF32;
 pub use lx_gc_defringe::{
-    DEFAULT_RADIUS, DefringeOptions, DefringeStats, HueWindow, nearer_window, sample_hue,
+    detect, Detection, DEFAULT_RADIUS, DefringeOptions, DefringeStats, HueWindow, nearer_window, sample_hue,
 };
 
 pub fn process(image: &mut ImageF32, options: &DefringeOptions) -> DefringeStats {

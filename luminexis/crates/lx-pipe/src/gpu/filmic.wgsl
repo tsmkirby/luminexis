@@ -187,7 +187,7 @@ fn log64(x:f32)->vec2<f32> {
     // Reduce the mantissa using 128 exact binary anchors. The table holds
     // double-precision log2(anchor) and 1/anchor as pairs of f32 values.
     let j=(b&0x7fffffu)>>16u;
-    let offset=2048u+3u*p.lutsize+p.log_count+p.pow_count+4u*j;
+    let offset=2048u+3u*p.lutsize+p.padding1+p.pow_count+4u*j;
     let anchor=1.0+f32(j)*0.0078125;
     let base=vec2<f32>(trc[offset], trc[offset+1u]);
     let inv=vec2<f32>(trc[offset+2u], trc[offset+3u]);
@@ -207,14 +207,14 @@ fn log64(x:f32)->vec2<f32> {
 fn log_matched(x:f32)->f32 {
     let b=bitcast<u32>(x);
     if b>=p.log_base && b-p.log_base<p.log_count {
-        return trc[2048u+3u*p.lutsize+b-p.log_base];
+        return trc[2048u+3u*p.lutsize+p.padding0+b-p.log_base];
     }
     return filmic_df_to(log64(x));
 }
 fn scalar_pow(x:f32,y:f32)->f32 {
     let bits=bitcast<u32>(x);
     if y==p.power && bits>=p.pow_base && bits-p.pow_base<p.pow_count {
-        return trc[2048u+3u*p.lutsize+p.log_count+bits-p.pow_base];
+        return trc[2048u+3u*p.lutsize+p.padding1+bits-p.pow_base];
     }
     if x==0.0 {return select(0.0,1.0,y==0.0);}
     if y==1.0 {return x;}

@@ -168,6 +168,16 @@ pub(super) fn camera_rgb_roi(
     let requested = fit_sensor_roi(roi_out, [input.width,input.height],
         roi_out.scale < 1. && input.filters != 9 && history.effective(&Instance::base("ashift")).is_ok_and(|m| m.enabled));
     let mut roi_in = requested;
+    // Match the tile phase of the complete crop and clamp the last tile to
+    // its border.
+    let mut base = [0i64; 2];
+    let mut limit = [input.width, input.height];
+    if detail_window && requested.scale == 1.
+        && let Some(sensor) = super::lens::cropped_mosaic(source, history, limit)?
+    {
+        base = [sensor.x.into(), sensor.y.into()];
+        limit = [(sensor.x + sensor.width) as u32, (sensor.y + sensor.height) as u32];
+    }
     // The CPU Markesteijn tile step differs from the GPU band grid. Preserve
     // the full-frame tile phase and scalar tail on both axes. The CFA is phased
     // to this origin below, so any whole tile step will do. The caller's halo
@@ -179,13 +189,14 @@ pub(super) fn camera_rgb_roi(
             _ => None,
         };
         if let Some((stride, border)) = step {
-            let align = |start: i64, size: i64, bound: u32| {
+            let align = |start: i64, size: i64, bound: u32, origin: i64| {
+                let start = start - origin;
                 let first = start.div_euclid(stride) * stride;
-                let last = ((start + size + stride - 1) / stride * stride + border).min(i64::from(bound));
-                (first, last - first)
+                let last = ((start + size + stride - 1) / stride * stride + border).min(i64::from(bound) - origin);
+                (origin + first, last - first)
             };
-            (roi_in.x, roi_in.width) = align(requested.x, requested.width, input.width);
-            (roi_in.y, roi_in.height) = align(requested.y, requested.height, input.height);
+            (roi_in.x, roi_in.width) = align(requested.x, requested.width, limit[0], base[0]);
+            (roi_in.y, roi_in.height) = align(requested.y, requested.height, limit[1], base[1]);
         }
     }
     // A CPU Mixer window starts on the sharpening grid. Expand only the
@@ -193,8 +204,8 @@ pub(super) fn camera_rgb_roi(
     if detail_window && input.filters != 9 && requested.scale == 1.0 && requested == roi_out
         && params.demosaicing_method == demosaic::method::RCD
     {
-        let dx = requested.x.rem_euclid(92);
-        let dy = requested.y.rem_euclid(92);
+        let dx = (requested.x - base[0]).rem_euclid(92);
+        let dy = (requested.y - base[1]).rem_euclid(92);
         roi_in.x -= dx;
         roi_in.y -= dy;
         roi_in.width += dx;
@@ -203,8 +214,12 @@ pub(super) fn camera_rgb_roi(
         // the complete 112-wide RCD tiles covering the requested interior.
         if history.look.is_some() || ca.is_some() || hot {
             let cover = super::rcd_cover;
-            (roi_in.x,roi_in.width)=cover(requested.x,requested.width,input.width);
-            (roi_in.y,roi_in.height)=cover(requested.y,requested.height,input.height);
+            let axis = |x: i64, n: i64, i: usize| {
+                let (first, n) = cover(x - base[i], n, (i64::from(limit[i]) - base[i]) as u32);
+                (base[i] + first, n)
+            };
+            (roi_in.x,roi_in.width)=axis(requested.x,requested.width,0);
+            (roi_in.y,roi_in.height)=axis(requested.y,requested.height,1);
         }
     }
     let size_in = [roi_in.width as u32, roi_in.height as u32];

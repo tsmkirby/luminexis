@@ -181,15 +181,15 @@ fn native_adjustments(state: &SemanticState) -> bool {
 /// A view can be published as a rectangle even when a global filter needs
 /// the whole image. The RAW planner separately checks the processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
-    (!state.geometry().changes_pixels() || (state.geometry().warped()
-        && !crate::masks::active(&state.mask_layers) && !lx_semantic::presence::active(state)
+    (!state.geometry().changes_pixels() || (!crate::masks::active(&state.mask_layers) && !lx_semantic::presence::active(state)
         && state.get(ControlId::Texture)==0.))
         && ((state.get(lx_semantic::ControlId::Clarity) == 0.
             && state.get(lx_semantic::ControlId::Dehaze) == 0.)
             || native::Document::resident_presence(state))
         && !crate::masks::native::needed(&state.mask_layers)
         && (!crate::masks::active(&state.mask_layers) || crate::masks::window_supported(&state.mask_layers))
-        && !crate::masks::has_defringe(state)
+        && (!crate::masks::has_defringe(state) || (state.mask_layers.is_empty()
+            && !lx_semantic::presence::active(state)))
 }
 
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
@@ -1759,7 +1759,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
                         let view = view.filter(|v| {
-                            v.scale < 1. || ((state.geometry().warped() || doc.source.metadata.orientation <= 0) && detail_region_eligible(&state))
+                            v.scale < 1. || detail_region_eligible(&state)
                         });
                         let (photo, region, resident) = if let Some(view) = view {
                             if let Some(gpu) = &mut gpu { gpu.pipe.swap_detail_camera(); }

@@ -321,6 +321,7 @@ pub struct GpuPipe {
     capture_sharpen: capture_sharpen::Pipelines,
     sharpening: Option<capture_sharpen::Settings>,
     filmic: Option<filmic::FilmicStage>,
+    filmic_tables: Option<filmic::Tables>,
     filmic_pipelines: [Option<StagePipe>; 2],
     filmic_recon: Option<filmic_recon::ReconPipes>,
     raw: rawside::RawTwins,
@@ -541,6 +542,7 @@ impl GpuPipe {
             capture_sharpen: Default::default(),
             sharpening: None,
             filmic: None,
+            filmic_tables: None,
             filmic_pipelines: [None,None],
             filmic_recon: None,
             raw,
@@ -1027,6 +1029,7 @@ impl GpuPipe {
         let mut query_index = 0u32;
         let profile = self.profile_native_submission();
         let mut timed_here = Vec::new();
+        let mut reconstructed = None;
         for stage in work {
             let stamp = profile && timed.contains(stage) && self.timestamps.is_some();
             let (begin, end) = if stamp {
@@ -1046,7 +1049,7 @@ impl GpuPipe {
                 let images=self.images.as_ref().unwrap();
                 self.encode_copy(&mut encoder,&images.exposure,images.ping.as_ref().unwrap(),None,None);
             } else {
-                self.encode(&mut encoder, *stage, begin, end);
+                self.encode(&mut encoder, *stage, begin, end, &mut reconstructed);
             }
             if self.native_running && *stage==if self.filmic.is_some(){Stage::Filmic}else{Stage::Agx}
                 && let Some((_,_,params,cells))=&self.creative {
@@ -1093,6 +1096,9 @@ impl GpuPipe {
         }
         let t0 = Instant::now();
         let submission = self.core.queue.submit([encoder.finish()]);
+        if let Some(frame) = reconstructed {
+            *self.filmic_recon.as_ref().unwrap().kept.lock().unwrap() = Some(frame);
+        }
         // Native intermediates stay on this queue. The terminal readback
         // or presentation fence still observes completion and device loss.
         if !profile { return Ok((t0.elapsed(), Vec::new())); }
@@ -1393,11 +1399,15 @@ impl GpuPipe {
 
     /// Retire the cheapest scratch before dropping checkpoints on failure.
     pub fn drop_idle_buffers(&mut self) {
+        self.filmic_tables = None;
+        if let Some(recon) = &self.filmic_recon { recon.kept.lock().unwrap().take(); }
         self.pool.drop_idle();
     }
 
     /// Destroy idle buffers and wait until the device has released them.
     pub fn reclaim_idle(&mut self) {
+        self.filmic_tables = None;
+        if let Some(recon) = &self.filmic_recon { recon.kept.lock().unwrap().take(); }
         self.clear_ai_inputs();
         self.capture_sharpen.release();
         self.linear_readback.clear();
@@ -1604,7 +1614,7 @@ impl GpuPipe {
         if let Some(seed) = seed {
             warmup.copy_buffer_to_buffer(source, 0, seed, 0, images.f32_bytes);
         }
-        self.encode(&mut warmup, stage, None, None);
+        self.encode(&mut warmup, stage, None, None, &mut None);
         self.core.queue.submit([warmup.finish()]);
         self.core.wait();
         if stage == Stage::ColorEqual {
@@ -1619,7 +1629,7 @@ impl GpuPipe {
         let start = std::time::Instant::now();
         let mut encoder = self.core.device.create_command_encoder(&Default::default());
         for _ in 0..repeats {
-            self.encode(&mut encoder, stage, None, None);
+            self.encode(&mut encoder, stage, None, None, &mut None);
         }
         self.core.queue.submit([encoder.finish()]);
         self.core.wait();
@@ -1888,6 +1898,7 @@ impl GpuPipe {
         stage: Stage,
         begin: Option<u32>,
         end: Option<u32>,
+        save: &mut Option<(filmic_recon::Key, wgpu::Buffer)>,
     ) {
         if matches!(stage, Stage::RawPrepare | Stage::Temperature | Stage::Highlights | Stage::ColorIn) {
             self.encode_raw_stage(encoder, stage, begin, end);
@@ -1980,13 +1991,19 @@ impl GpuPipe {
             if let Some(filmic)=self.filmic.as_ref().filter(|f|f.reconstructs()) {
                 let images=self.images.as_ref().expect("frame");
                 let context=filmic.context(self.width,self.height);
-                let reconstructed=self.filmic_recon.as_ref().expect("reconstruction pipes").encode(
+                let recon = self.filmic_recon.as_ref().expect("reconstruction pipes");
+                let key = filmic.upstream.filter(|_| self.native_running)
+                    .map(|k| filmic_recon::Key::new(k, &filmic.data, &context, self.stride));
+                let hit = recon.kept.lock().unwrap().take().filter(|(old, _)| Some(*old) == key);
+                let reused = hit.is_some();
+                let reconstructed = hit.map(|(_, b)| b).unwrap_or_else(|| recon.encode(
                     &self.core.device,encoder,images.sigmoid.as_ref().expect("Filmic input"),&filmic.data,&context,self.stride,
                     begin.zip(self.timestamps.as_ref()).map(|(index,ts)|(&ts.set,index)),
-                );
+                ));
+                *save = key.map(|k| (k, reconstructed.clone()));
                 let group=bind_n(&self.core.device,&filmic.pipe.layout,&[&reconstructed,images.ping.as_ref().expect("Filmic output"),&filmic.params,&filmic.trc]);
                 let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label:Some("filmic tone"),timestamp_writes:end.zip(self.timestamps.as_ref()).map(|(index,ts)|wgpu::ComputePassTimestampWrites {query_set:&ts.set,beginning_of_pass_write_index:None,end_of_pass_write_index:Some(index)}),
+                    label:Some("filmic tone"),timestamp_writes:end.zip(self.timestamps.as_ref()).map(|(index,ts)|wgpu::ComputePassTimestampWrites {query_set:&ts.set,beginning_of_pass_write_index:if reused {begin} else {None},end_of_pass_write_index:Some(index)}),
                 });
                 pass.set_pipeline(&filmic.pipe.pipeline);pass.set_bind_group(0,&group,&[]);
                 pass.dispatch_workgroups(self.width.div_ceil(16),self.height.div_ceil(16),1);

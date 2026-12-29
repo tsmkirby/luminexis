@@ -18,7 +18,8 @@ pub(crate) fn blur_kernel(sigma: f32) -> Vec<f32> {
 }
 
 /// Separable Gaussian blur, edges clamped.
-pub(crate) fn gaussian_blur(data: &mut [f32], width: usize, height: usize, sigma: f32) {
+pub(crate) fn gaussian_blur(input: &[f32], data: &mut [f32], tmp: &mut [f32],
+                            width: usize, height: usize, sigma: f32) {
     let kernel = blur_kernel(sigma);
     let radius = kernel.len() - 1;
     let taps = |i: isize, n: usize| i.clamp(0, n as isize - 1) as usize;
@@ -36,9 +37,8 @@ pub(crate) fn gaussian_blur(data: &mut [f32], width: usize, height: usize, sigma
         acc
     };
 
-    let mut tmp = vec![0.0f32; width * height];
     tmp.par_chunks_mut(width)
-        .zip(data.par_chunks(width))
+        .zip(input.par_chunks(width))
         .for_each(|(dst, src)| {
             own_row(dst, |dst| {
                 if width < 2 * radius + 1 {
@@ -50,15 +50,18 @@ pub(crate) fn gaussian_blur(data: &mut [f32], width: usize, height: usize, sigma
                 for (x, d) in dst.iter_mut().enumerate().take(radius) {
                     *d = clamped(src, x);
                 }
-                for (d, win) in dst[radius..width - radius]
-                    .iter_mut()
-                    .zip(src.windows(2 * radius + 1))
-                {
-                    let mut acc = kernel[0] * win[radius];
-                    for (k, &w) in kernel.iter().enumerate().skip(1) {
-                        acc += w * (win[radius - k] + win[radius + k]);
+                // Process contiguous spans at each tap. The order for any
+                // one pixel remains centre, then pairs from near to far.
+                let middle = &mut dst[radius..width-radius];
+                for (d, &v) in middle.iter_mut().zip(&src[radius..]) {
+                    *d = kernel[0] * v;
+                }
+                for (k, &w) in kernel.iter().enumerate().skip(1) {
+                    let left = &src[radius-k..];
+                    let right = &src[radius+k..];
+                    for ((d, &l), &r) in middle.iter_mut().zip(left).zip(right) {
+                        *d += w * (l + r);
                     }
-                    *d = acc;
                 }
                 for (x, d) in dst.iter_mut().enumerate().skip(width - radius) {
                     *d = clamped(src, x);

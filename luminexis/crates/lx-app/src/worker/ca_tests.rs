@@ -20,9 +20,10 @@ fn drag_cases(additions: bool) {
     let shared = std::env::var_os("LX_CA_GPU").is_some();
     // Every row gets a new device, pool, document and settings directory.
     let Ok(case) = std::env::var("LX_CA_CASE") else {
-        for view in ["fit", "detail"] {
+        for view in ["fit", "detail", "portrait"] {
+            if view == "portrait" && !additions { continue; }
             let axes: &[&str] = if additions {
-                &["Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Base","Amount","Radius","Threshold","Hot"]
+                &["Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Reconstruct","ExposureReconstruct","BasePlain","ExposureBasePlain","Base","Amount","Radius","Threshold","Hot"]
             } else { &["Bayer","Remaining","Exposure","Clarity","Mixer"] };
             for &axis in axes {
                 for enabled in [false, true] {
@@ -49,7 +50,7 @@ fn drag_cases(additions: bool) {
     let [view, axis, enabled] = parts[..] else {
         panic!("invalid CA case")
     };
-    let zoom = view == "detail";
+    let zoom = matches!(view, "detail" | "portrait");
     let enabled = enabled == "true";
     let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
     let hash = lx_library::hash_file(&path).unwrap();
@@ -76,6 +77,11 @@ fn drag_cases(additions: bool) {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                 }
                 let mut state = doc.baseline.clone();
+                if view == "portrait" {
+                    let mut geometry = state.geometry();
+                    geometry.quarter_turns = 1;
+                    state.set_geometry(geometry);
+                }
                 if additions && phase != "baseline" {
                     use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
                     let n = if phase == "drag" {(step % 40) as u8} else {0};
@@ -94,17 +100,22 @@ fn drag_cases(additions: bool) {
                         _ => {
                             let (c,field) = match axis {
                                 "ExposureAgX" => (C::AgX,""),
-                                "ExposureFilmic" => (C::Filmic,""),
-                                "ExposureBase" => (C::BaseCurve,""),
+                                "ExposureFilmic" | "ExposureReconstruct" => (C::Filmic,""),
+                                "ExposureBase" | "ExposureBasePlain" => (C::BaseCurve,""),
                                 "AgX" => (C::AgX,"curve_contrast_around_pivot"),
                                 "Sigmoid" => (C::Sigmoid,"middle_grey_contrast"),
-                                "Filmic" => (C::Filmic,"contrast"),
+                                "Filmic" | "Reconstruct" => (C::Filmic,"contrast"),
+                                "BasePlain" => (C::BaseCurve,"preserve_colors"),
                                 "Base" => (C::BaseCurve,"exposure_stops"),
                                 _ => panic!("unknown additions axis"),
                             };
                             state.set_character(c);
-                            if c==C::BaseCurve { state.set_rendering(c.param("exposure_fusion").unwrap(),1.); }
+                            if axis.ends_with("Reconstruct") {
+                                state.set_rendering(c.param("enable_highlight_reconstruction").unwrap(),1.);
+                            }
+                            if matches!(axis, "Base" | "ExposureBase") { state.set_rendering(c.param("exposure_fusion").unwrap(),1.); }
                             if field.is_empty() { state.set(ControlId::Exposure, f64::from(n + 1) / 20.); }
+                            else if axis == "BasePlain" { state.set_rendering(c.param(field).unwrap(),f64::from(n % 7)); }
                             else { state.set_rendering(c.param(field).unwrap(),1.+f64::from(n)/40.); }
                         }
                     }
@@ -282,7 +293,7 @@ fn camera_routes(addition: Option<&str>) {
     let lut = EncodeLut::new();
     let mut hybrid = Hybrid::new();
     let only = std::env::var("LX_CA_CASE").ok();
-    for case in ["plain", "crop", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
+    for case in ["plain", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
         "texture", "mixer", "noise", "noise lens", "effects", "all"] {
         if only.as_deref().is_some_and(|c| c != case) || (case.contains("lens") && lens.is_none()) {
             continue;
@@ -301,6 +312,10 @@ fn camera_routes(addition: Option<&str>) {
             match axis {
                 "hot" => s.set_hot_pixels(1),
                 "aggressive" => s.set_hot_pixels(2),
+                "fusion" => {
+                    s.set_character(C::BaseCurve);
+                    s.set_rendering(C::BaseCurve.param("exposure_fusion").unwrap(),1.);
+                }
                 "reconstruct" => {
                     s.set_character(C::Filmic);
                     s.set_rendering(C::Filmic.param("enable_highlight_reconstruction").unwrap(),1.);
@@ -326,7 +341,11 @@ fn camera_routes(addition: Option<&str>) {
         if is("straight") { geometry.angle = 3.3; }
         if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
         s.set_geometry(geometry);
-        if is("lens") { s.set_lens_profile(lens); }
+        if is("lens") {
+            // Chosen by hand: some of the files do not name their lens.
+            s.set_lens_options(lx_semantic::LensOptions { manual: true, ..s.lens_options });
+            s.set_lens_profile(lens);
+        }
         if is("mask") {
             let mut layer = Layer::new(1);
             layer.adjustments.exposure = 0.45;
@@ -358,7 +377,10 @@ fn camera_routes(addition: Option<&str>) {
             compare(&cpu, &photo, &format!("{case}: Fit gpu={}", frame.info.gpu));
         }
         let whole = doc.full(&s).unwrap().linear();
-        for (loupe, center) in [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2])] {
+        assert_eq!(doc.history.lens_profile.is_some(), is("lens") && lens.is_some(), "{case}: lens profile");
+        // The corners matter most to a crop, whose tiles start and end there.
+        let views = [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2]), (None, [0.; 2]), (None, [1.; 2])];
+        for (loupe, center) in views.into_iter().take(if is("crop") || is("turn") { 5 } else { 3 }) {
             let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
             for device in [false, true] {
                 let (photo, region, texture) = doc
@@ -533,4 +555,80 @@ fn additions_conditioning() {
     let base = doc.full(&s).unwrap().linear();
     s.set(ControlId::Exposure, 0.3 + 2e-7);
     additions_close(&base, &doc.full(&s).unwrap().linear(), "one step: reconstruction");
+}
+
+#[test]
+#[ignore = "Offscreen with LX_CA_PHOTO"]
+fn fringe_input_dependencies() {
+    use lx_semantic::{RenderingCharacter as C, defringe::Control as F};
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let mut s = doc.baseline.clone();
+    s.set_character(C::AgX);
+    s.enable_defringe(true);
+    let fit = Some((1201,801));
+    let mut check = |s: &SemanticState| {
+        let reference = doc.render_base(s, fit, false).unwrap().linear();
+        let image = doc.fringe_preview(s, fit, None).unwrap().linear();
+        assert_eq!(reference.data, image.data);
+        doc.fringe[0].as_ref().unwrap().image.clone()
+    };
+    let first = check(&s);
+    for (control,value) in [(F::Radius,4.),(F::Threshold,8.),(F::PurpleAmount,33.)] {
+        s.set_defringe(control,value);
+        assert!(Arc::ptr_eq(&first, &check(&s)));
+    }
+    let saved = s.clone();
+    s.set_rendering(C::AgX.param("curve_contrast_around_pivot").unwrap(), 1.7);
+    let contrast = check(&s);
+    assert!(!Arc::ptr_eq(&first, &contrast));
+    s.set_character(C::Filmic);
+    let filmic = check(&s);
+    assert!(!Arc::ptr_eq(&contrast, &filmic));
+    s.set_camera_profile(Some([77;32]));
+    assert!(!Arc::ptr_eq(&filmic, &check(&s)));
+    assert_eq!(first.data, check(&saved).data);
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+#[test]
+#[ignore = "Offscreen with LX_CA_PHOTO, run on Bayer and X-Trans"]
+fn turned_detail_in_every_orientation() {
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut hybrid = Hybrid::new();
+    let lut = EncodeLut::new();
+    for n in (0..8).chain([0]) {
+        let mut s = doc.baseline.clone();
+        let mut geom = s.geometry();
+        (geom.quarter_turns, geom.mirror) = (n % 4, n >= 4);
+        geom.crop = [0.071, 0.119, 0.931, 0.887];
+        s.set_geometry(geom);
+        s.set(ControlId::Exposure, 0.3);
+        s.set_effects(lx_semantic::effects::Values { grain_amount: 35., vignette_amount: -30., ..Default::default() });
+        let whole = doc.full(&s).unwrap().linear();
+        for center in [[0.51,0.47],[0.51,0.47],[0.02,0.99]] {
+            let view = DetailView { scale: 1., stage: [901.,641.], center, loupe: None, zooming: false };
+            for device in [false,true] {
+                let (frame, region, texture) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
+                let region = region.expect("detail fell back to whole");
+                assert_eq!(device, texture.is_some());
+                assert_eq!(region.extent, [whole.w,whole.h]);
+                let image = frame.linear();
+                assert!(image.w < whole.w && image.h < whole.h);
+                let x = (region.norm[0] * whole.w as f32).round() as usize;
+                let y = (region.norm[1] * whole.h as f32).round() as usize;
+                let data = (0..image.h as usize).flat_map(|row| {
+                    let start = ((row + y) * whole.w as usize + x) * 4;
+                    whole.data[start..start + image.w as usize * 4].iter().copied()
+                }).collect();
+                additions_close(&image, &ImageF32 { w:image.w,h:image.h,channels:4,data },
+                    &format!("turn {n} gpu={device} center={center:?}"));
+            }
+        }
+    }
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
 }

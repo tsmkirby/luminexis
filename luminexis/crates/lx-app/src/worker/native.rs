@@ -5,7 +5,26 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::time::Instant;
 
+// Owned by a single decoded document. Fit and unity alternate while
+// instruments refresh, so each has its own input and whole-frame mean.
+struct FringeInput {
+    fit: Option<FitBounds>,
+    plain: SemanticState,
+    profile: profiles::Chosen,
+    image: Arc<ImageF32>,
+    detection: Option<lx_pipe::defringe::Detection>,
+}
+
+impl FringeInput {
+    fn matches(&self, plain: &SemanticState, fit: Option<FitBounds>) -> bool {
+        self.fit == fit && self.profile == profiles::Chosen::new(plain)
+            && self.plain.sharpening_preview() == plain.sharpening_preview()
+            && crate::controller::same_edit(&self.plain, plain)
+    }
+}
+
 pub(super) struct Document {
+    fringe: [Option<FringeInput>; 2],
     pub source: Arc<RawSource>,
     history: History,
     ai: crate::ai_denoise::Kept,
@@ -52,6 +71,7 @@ impl Document {
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
+            fringe: Default::default(),
             grain_fields:Default::default(),
             notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
@@ -69,6 +89,7 @@ impl Document {
         if self.history.ai_camera.is_some() != paired.is_some() {
             self.detail_curve_input = None;
             self.mask_base = None;
+            self.fringe = Default::default();
             self.auto_result = None;
         }
         self.history.ai_camera = paired;
@@ -106,11 +127,12 @@ impl Document {
     pub(super) fn grain_seed(&self) -> u32 { self.source.grain_seed() }
 
     pub(super) fn holds_spare_frames(&self) -> bool {
-        !self.recycler.is_empty() || !self.detail_recycler.is_empty()
+        self.fringe.iter().any(Option::is_some) || !self.recycler.is_empty() || !self.detail_recycler.is_empty()
             || self.curve_cache.holds_noise_work() || self.stock_cache.holds_noise_work() || self.detail_cache.holds_noise_work()
     }
 
     pub(super) fn release_spare_frames(&mut self) {
+        self.fringe = Default::default();
         self.detail_curve_input = None;
         self.detail_sharp = Vec::new();
         self.detail_input = Vec::new();
@@ -167,7 +189,7 @@ impl Document {
         let started = Instant::now();
         // Borrow the applied history on the common Fit path. Cloning it on every
         // drag was the P8-31 `into_owned` cost; a naive Cow borrow hit E0502.
-        let image = if fit.is_none() && !state.geometry().changes_pixels() && detail_region_eligible(state) && state.live_grade().is_identity()
+        let image = if fit.is_none() && !crate::masks::has_defringe(state) && !state.geometry().changes_pixels() && detail_region_eligible(state) && state.live_grade().is_identity()
             && !crate::masks::active(&state.mask_layers) && !lx_semantic::presence::active(state)
             && raw_prefix::supports_detail_window(&self.source, &self.history)
         {
@@ -215,7 +237,10 @@ impl Document {
     }
 
     fn render(&mut self,state:&SemanticState,fit:Option<FitBounds>,export:bool)->Result<PhotoFrame,String> {
-        let photo=self.render_base(state,fit,export)?;
+        let photo = if !export && fit.is_some() && state.defringe().active()
+            && state.mask_layers.is_empty() && !lx_semantic::presence::active(state) {
+            self.fringe_preview(state, fit, None)?
+        } else { self.render_base(state,fit,export)? };
         if state.effects().grain_amount==0. { self.grain_fields=Default::default(); }
         if export || state.effects().grain_amount==0. {return Ok(photo);}
         let linear=photo.linear();
@@ -310,6 +335,53 @@ impl Document {
         let mut photo = PhotoFrame::native(image, Some(source));
         photo.mask_coverage = Some(coverage);
         Ok(photo)
+    }
+
+    fn fringe_preview(&mut self, state: &SemanticState, fit: Option<FitBounds>,
+                      rect: Option<[u32; 4]>) -> Result<PhotoFrame, String> {
+        use lx_semantic::defringe::Control;
+        let slot = usize::from(fit.is_none());
+        let plain = crate::masks::without_defringe(state);
+        self.apply_edit(&plain)?;
+        if !self.fringe[slot].as_ref().is_some_and(|f| f.matches(&plain, fit)) {
+            self.fringe[slot] = None;
+            let image = self.render_base(&plain, fit, false)?.linear();
+            self.fringe[slot] = Some(FringeInput {
+                fit, profile: profiles::Chosen::new(&plain), plain, image, detection: None,
+            });
+        }
+        let source = self.fringe[slot].as_ref().unwrap().image.clone();
+        let mut options = crate::masks::fringe_options(state, self.scale(&source, state));
+        options.radius = state.defringe().get(Control::Radius);
+        options.threshold = state.defringe().get(Control::Threshold);
+        let cache = self.fringe[slot].as_mut().unwrap();
+        if let Some(d) = &mut cache.detection {
+            if d.sigma() != options.sigma() && !d.update_radius(&options) {
+                cache.detection = None;
+            }
+        } else {
+            cache.detection = lx_pipe::defringe::detect::<4>(&source.data, source.w as usize,
+                source.h as usize, &options);
+        }
+        let [x,y,w,h] = rect.unwrap_or([0,0,source.w,source.h]);
+        if x+w > source.w || y+h > source.h { return Err("invalid Defringe region".into()); }
+        let copy = |src: &ImageF32, x: u32, y: u32| {
+            let stride = w as usize * 4;
+            let mut data = vec![0.; stride * h as usize];
+            lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
+                for (dy, row) in rows.chunks_exact_mut(stride).enumerate() {
+                    let at = ((y as usize + first + dy) * src.w as usize + x as usize) * 4;
+                    row.copy_from_slice(&src.data[at..at+stride]);
+                }
+            });
+            ImageF32 { w, h, channels: 4, data }
+        };
+        let guide = if rect.is_some() { Arc::new(copy(&source,x,y)) } else { source };
+        let mut image = copy(&guide,0,0);
+        if let Some(d) = &cache.detection {
+            d.correct(&mut image.data, [x,y,w,h].map(|v| v as usize), &options);
+        }
+        Ok(PhotoFrame::native(image, Some(guide)))
     }
 
     /// CPU stock checkpoint immediately before defringe. The GPU graph is
@@ -826,9 +898,20 @@ impl Document {
         }
         let extent = raw_prefix::detail_extent(&self.source, &history, [fw, fh])?;
         let warped = state.geometry().warped();
-        let [fw, fh] = if warped { extent } else { [fw, fh] };
+        // Plan and publish in final image coordinates. Geometry::plan in
+        // both renderers inverts crop then flip against the full rounded
+        // extent, before the sensor backend expands to its tile grid.
+        let mapped = !warped && (state.geometry().changes_pixels() || self.source.metadata.orientation > 0);
+        let [fw, fh] = extent;
+        // Full previews measure capture sharpening against the uncropped
+        // long edge. A unity crop must use that same radius on both devices.
+        let mut display = Self::display_controls(state);
+        display.scale = if mapped {
+            raw_prefix::NativeGpuDisplay::photo_scale((fw, fh), self.extent())
+        } else { 1. };
         let visible = view.visible(extent.map(|n| n as f32));
-        let overlap = raw_prefix::zoom_halo(&self.source, &history);
+        let plan = raw_prefix::detail_halo(&self.source, &history);
+        let overlap = plan.map(|(halo, _)| halo);
         // CPU expands only the camera input. The device needs the support
         // in its dispatch rectangle as well.
         let extra = if gpu.is_none() && history.profiled_noise.is_some() {
@@ -853,7 +936,7 @@ impl Document {
                 inner[axis+2]=span;
             }
             (work,inner)
-        } else if warped {
+        } else if warped || mapped {
             // Geometry aligns the inverse sensor footprint. The destination
             // only needs the capture sharpener's block grid and overlap.
             aligned_detail(visible, [fw,fh], 32, 48 + extra, view.loupe.is_some())
@@ -865,6 +948,26 @@ impl Document {
             detail_rects(visible, [fw, fh])
         };
         let mut window = window;
+        let mut inner = inner;
+        // Keep a short pan margin for expensive point mappers. Only the
+        // demosaic needs sensor tile alignment on the CPU.
+        if gpu.is_none() && !mapped && !warped && view.loupe.is_none() && overlap == Some(0)
+            && state.mask_layers.is_empty() && !crate::masks::has_defringe(state)
+            && matches!(state.character(), lx_semantic::RenderingCharacter::AgX
+                | lx_semantic::RenderingCharacter::Filmic | lx_semantic::RenderingCharacter::BaseCurve)
+        {
+            for axis in 0..2 {
+                let n = extent[axis];
+                let lo = (visible[axis] * n as f32).floor() as u32;
+                let hi = ((visible[axis] + visible[axis+2]) * n as f32).ceil() as u32;
+                let start = lo.saturating_sub(16);
+                let end = (hi + 16).min(n);
+                inner[axis] = start;
+                inner[axis+2] = end - start;
+                window[axis] = start.saturating_sub(64) / 32 * 32;
+                window[axis+2] = (end + 64).min(n) - window[axis];
+            }
+        }
         let masked = crate::masks::active(&state.mask_layers);
         let margin = if masked { crate::masks::support(&state.mask_layers, [fw, fh]) }
             else { 0 };
@@ -888,7 +991,7 @@ impl Document {
                 window[axis + 2] = end.min(n) - window[axis];
             }
         }
-        if gpu.is_none() && (extra >= 64 || history.ai_camera.is_some() || history.profiled_noise.is_some() || state.get(lx_semantic::ControlId::Dehaze) != 0.)
+        if !mapped && gpu.is_none() && (extra >= 64 || history.ai_camera.is_some() || history.profiled_noise.is_some() || state.get(lx_semantic::ControlId::Dehaze) != 0.)
             && self.source.input.filters != 9
         {
             // Leave the published margin alone. Only the demosaic needs the
@@ -903,13 +1006,42 @@ impl Document {
                 window[axis] = origin;
             }
         }
+        if mapped && gpu.is_some() {
+            // RCD and Markesteijn start at the first sensor site of the
+            // complete crop. After a reflection this is the high edge.
+            let edit = state.geometry();
+            let orientation = raw_prefix::compose_orientation(self.source.metadata.orientation,
+                edit.quarter_turns, edit.mirror);
+            let step = if self.source.input.filters == 9 { 96 } else { 92 };
+            for axis in 0..2 {
+                let sensor_axis = axis ^ usize::from(orientation & 4 != 0);
+                if orientation & [2,1][sensor_axis] != 0 {
+                    let gap = extent[axis] - window[axis] - window[axis+2];
+                    window[axis+2] += gap % step;
+                } else {
+                    let delta = window[axis] % (if step == 92 { 736 } else { 96 });
+                    window[axis] -= delta;
+                    window[axis+2] += delta;
+                }
+            }
+        }
+        if matches!(plan, Some((_, true))) {
+            // Anchor each coarsest sample at the same site as on the full frame.
+            for axis in 0..2 {
+                let delta = window[axis] % 128;
+                window[axis] -= delta;
+                window[axis + 2] += delta;
+            }
+        }
         if std::env::var_os("LX_ADVICE_PROFILE").is_some() {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
         let texture = state.get(lx_semantic::ControlId::Texture) != 0.;
         let warp_window = warped && !masked && !texture && !lx_semantic::presence::active(state)
             && !crate::masks::has_defringe(state) && history.profiled_noise.is_none();
-        let can_window = extent == [fw, fh] && (warp_window || self.source.metadata.orientation <= 0)
+        let can_window = !(mapped && matches!(plan, Some((_, true)))) && !crate::masks::has_defringe(state)
+            && (!mapped || (!masked && !lx_semantic::presence::active(state)
+                && history.profiled_noise.is_none() && !texture))
             && (!texture || window[2].min(window[3]) >= 1024)
             && (warp_window || (!warped && detail_region_eligible(state))) && overlap.is_some()
             && (warp_window || margin != 0 || window != [0, 0, fw, fh]);
@@ -938,8 +1070,24 @@ impl Document {
             && state.get(lx_semantic::ControlId::Dehaze) != 0. && state.live_grade().is_identity()
             && self.source.metadata.orientation <= 0 && Self::resident_presence(state)
             && raw_prefix::zoom_halo(&self.source, &self.history) == Some(0);
-        let whole_presence = !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity || cpu_haze)
+        let whole_presence = !mapped && !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity || cpu_haze)
             && Self::resident_presence(state);
+        if state.defringe().active() && state.mask_layers.is_empty()
+            && !lx_semantic::presence::active(state) && extent == [fw,fh]
+            && inner != [0,0,fw,fh] && u64::from(fw)*u64::from(fh) <= 50_000_000
+        {
+            let [x,y,w,h] = inner;
+            let photo = self.fringe_preview(state, None, Some(inner))?;
+            let norm = [x as f32/fw as f32, y as f32/fh as f32, w as f32/fw as f32, h as f32/fh as f32];
+            let region = DetailRegion { norm, visible, extent, scaled: None };
+            let photo = if state.effects().grain_amount > 0. {
+                let mut image = Arc::unwrap_or_clone(photo.linear());
+                lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),extent,[x,y])
+                    .preview(&mut image.data,w as usize,&mut self.grain_fields[1]);
+                PhotoFrame::native(image,None)
+            } else { photo };
+            return Ok((Arc::new(photo),Some(region),None));
+        }
         if !can_window && !whole_presence {
             return Ok((self.develop_full(gpu, state)?, None, None));
         }
@@ -957,7 +1105,7 @@ impl Document {
         let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::resident_presence(state))).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
             self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, work, inner,
-                Self::display_controls(state)).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
+                display).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
         });
         lx_pipe::cancel::check()?;
         if gpu.is_some() { crate::library_viewport::check_shared_device()?; }
@@ -1052,7 +1200,7 @@ impl Document {
                     Arc::new(ImageF32 { w: width, h: height, channels: 4, data })
                 } else { stock };
                 if edit.active() {
-                    let result = edit.develop_into(&stock, 1.0, upstream_grade, std::mem::take(&mut self.detail_sharp));
+                    let result = edit.develop_into(&stock, display.scale, upstream_grade, std::mem::take(&mut self.detail_sharp));
                     if cpu_clarity && let Ok(input) = Arc::try_unwrap(stock) { self.detail_input = input.data; }
                     Arc::new(result)
                 } else { stock }
@@ -1277,6 +1425,14 @@ impl Document {
         &mut self, mut pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
         fit: Option<FitBounds>,
     ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        // Dehaze alone can cross the fringe threshold on the GPU input.
+        // Keep Clarity and Texture drags on their existing resident prefix.
+        if fit.is_some() && pipe.is_some() && state.defringe().active() && state.mask_layers.is_empty()
+            && state.get(ControlId::Dehaze) != 0. && state.get(ControlId::Clarity) == 0.
+            && state.get(ControlId::Texture) == 0.
+        {
+            return self.fringe_preview(state, fit, None).map(|photo| Some((Arc::new(photo), 0)));
+        }
         if lx_semantic::presence::active(state) && (!state.geometry().changes_pixels() || state.geometry().warped())
             && !crate::masks::native::needed(&state.mask_layers)
             && let Some(pipe) = pipe.as_deref_mut()
@@ -1531,6 +1687,9 @@ impl Document {
             }
         }
         if crate::masks::has_defringe(state) {
+            if fit.is_some() && state.mask_layers.is_empty() {
+                return self.fringe_preview(state, fit, None).map(|photo| Some(Arc::new(photo)));
+            }
             let masked = self.uses_mask_history(state)?;
             let image = self.cpu_defringe_checkpoint(state, fit, false)?;
             if masked {

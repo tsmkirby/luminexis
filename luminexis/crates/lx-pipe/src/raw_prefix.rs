@@ -837,18 +837,37 @@ pub fn detail_extent(source: &RawSource, history: &History, prepared: [u32; 2]) 
 /// Only point operations may follow a windowed RCD replay. The app supplies
 /// the halo for its separate capture sharpener and aligns its block grid.
 pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
-    supports_window(source, history, false)
+    supports_window(source, history, false, false)
+}
+
+/// At unity the eight-level fusion pyramid has seven reductions and
+/// expansions with five taps each, plus the initial Laplacian weight.
+/// Keep its sampling phase in the caller. Export has a separate band plan.
+pub fn detail_halo(source: &RawSource, history: &History) -> Option<(u32, bool)> {
+    let fusion = history.render_effective(&Instance::base("basecurve")).ok()
+        .filter(|s| s.enabled).and_then(|s| edit_params::basecurve(&s.params).ok())
+        .is_some_and(|p| p.exposure_fusion > 0);
+    if fusion {
+        let mut plain = history.clone();
+        plain.set_enabled("basecurve", false).ok()?;
+        return window_halo(source, &plain, true).map(|halo| (halo + 4 * 127 + 4, true));
+    }
+    window_halo(source, history, true).map(|halo| (halo, false))
 }
 
 /// Interactive windows supply additional Mixer overlap. Export bands and
 /// whole-photo rendering keep their original, point-only eligibility.
 pub fn zoom_halo(source: &RawSource, history: &History) -> Option<u32> {
+    window_halo(source, history, false)
+}
+
+fn window_halo(source: &RawSource, history: &History, interactive: bool) -> Option<u32> {
     if history.profiled_noise.is_some() && history.lens_profile.is_none() {
         let mut plain = history.clone();
         plain.profiled_noise = None;
-        return zoom_halo(source, &plain).map(|n| n + 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1));
+        return window_halo(source, &plain, interactive).map(|n| n + 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1));
     }
-    if !supports_window(source, history, true) { return None; }
+    if !supports_window(source, history, true, interactive) { return None; }
     let mut halo = 0;
     // Each of at most eight à trous levels reaches two samples at
     // spacing 2^i. Reconstruction is pointwise. The caller checks that
@@ -873,11 +892,11 @@ pub fn zoom_halo(source: &RawSource, history: &History) -> Option<u32> {
     Some(halo)
 }
 
-fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
+fn supports_window(source: &RawSource, history: &History, mixer: bool, interactive: bool) -> bool {
     use lx_op_demosaic_rcd as rcd;
     if source.input.filters == 9 {
         // Only modes with matching CPU and GPU window implementations.
-        return supports_xtrans_window(source, history, mixer)
+        return supports_xtrans_window(source, history, mixer, interactive)
             && history.effective(&Instance::base("demosaic")).ok()
                 .filter(|state| state.enabled)
                 .and_then(|state| rcd::Params::from_bytes(&state.params))
@@ -897,6 +916,11 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
+            "agx" | "flip" | "crop" if interactive && id.priority == 0 => {}
+            "filmicrgb" if interactive && edit_params::filmic(&state.params)
+                .is_ok_and(|p| p.enable_highlight_reconstruction == 0) => {}
+            "basecurve" if interactive && edit_params::basecurve(&state.params)
+                .is_ok_and(|p| p.exposure_fusion == 0) => {}
             "cacorrect" | "hotpixels" if id.priority == 0 => {}
             // The camera request brings its own support.
             "cacorrectrgb" if id.priority == 0 && state.params.len() == 20
@@ -921,10 +945,10 @@ fn supports_window(source: &RawSource, history: &History, mixer: bool) -> bool {
 /// opposed highlights, an identity flip, and a GPU X-Trans demosaic are in
 /// force. Rotated Fuji sensors stay on the unbanded path.
 pub fn supports_xtrans_sensor_bands(source: &RawSource, history: &History) -> bool {
-    supports_xtrans_window(source, history, false)
+    supports_xtrans_window(source, history, false, false)
 }
 
-fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) -> bool {
+fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool, interactive: bool) -> bool {
     use lx_op_demosaic_rcd as rcd;
     if source.input.filters != 9 || source.metadata.four_bayer { return false; }
     let Ok(hl) = history.effective(&Instance::base("highlights")) else { return false };
@@ -937,6 +961,11 @@ fn supports_xtrans_window(source: &RawSource, history: &History, mixer: bool) ->
             "colorout" => return true,
             "lens" if history.lens_profile.is_some() && id.priority == 0 => {}
             "colorequal" | "atrous" if mixer => {}
+            "agx" | "flip" | "crop" if interactive && id.priority == 0 => {}
+            "filmicrgb" if interactive && edit_params::filmic(&state.params)
+                .is_ok_and(|p| p.enable_highlight_reconstruction == 0) => {}
+            "basecurve" if interactive && edit_params::basecurve(&state.params)
+                .is_ok_and(|p| p.exposure_fusion == 0) => {}
             "cacorrect" | "hotpixels" if id.priority == 0 => {}
             // The camera request brings its own support.
             "cacorrectrgb" if id.priority == 0 && state.params.len() == 20

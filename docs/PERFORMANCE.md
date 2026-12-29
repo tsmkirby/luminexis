@@ -229,6 +229,17 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   stages over the list of camera files, not over three photos. [P8-90]
 - **Measure a slider at Fit and at 100 %, on both devices, before calling it done.** AgX takes 4 ms at Fit and 289 at 100 %, because its 100 % view
   renders the whole photo. [P8-90]
+- **Time the preparation on the CPU apart from the GPU work.** Filmic at Fit took 220 ms on the GPU and 74 on the CPU. 156 ms of it was a lookup
+  table rebuilt for every step because its start moved by a few float codes. Round the stored range outwards, keep the shader's limits exact and
+  reuse the table: 9 ms. [P8-92]
+- **Point operations need only the window.** AgX, plain Filmic and plain Base curve were missing from the list of stages a 100 % window accepts, so
+  each step rendered the whole photo: 289 to 498 ms, now 7. Check that list when a stage gets sliders. [P8-92]
+- **Keep what a slider does not change.** Defringe measured the whole photo again for a change of amount. With its input, its blurs and its average
+  kept, a step takes 27 to 33 ms instead of 1,500. [P8-92]
+- **A window of a cropped photo sharpens at the scale of the whole photo.** Assuming scale 1 gave a visible difference (0.94) although all sizes
+  agreed. [P8-92]
+- **Test windows of a crop at its corners, after an uncropped view, and with every sensor correction.** The middle of a crop hides a wrong tile grid,
+  and a fresh document hides a wrongly reused sensor picture. [P8-92]
 
 ## 9. Checklist for each new module
 

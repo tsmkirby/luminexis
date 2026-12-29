@@ -57,7 +57,7 @@ pub(super) struct NativeInput {
     linear_fit: bool,
     pub(super) xtrans: Option<(XTrans, XTransMode)>,
     pub(super) options: NativeOptions,
-    corrected_window: bool,
+    corrected_window: Option<Roi>,
     corrected: Option<(u64, [u32; 2], [u32; 2])>,
     pub(super) raw: Option<super::rawside::NativeRawState>,
     pub(super) shadhi: Option<super::native_lab::Shadhi>,
@@ -378,7 +378,7 @@ impl GpuPipe {
             xtrans: None,
             options,
             raw: None,
-            corrected_window: false,
+            corrected_window: None,
             corrected: None,
             shadhi: None,
             local_contrast: None,
@@ -466,7 +466,7 @@ impl GpuPipe {
         native.amaze_clip = clip;
     }
 
-    pub(crate) fn set_corrected_window(&mut self, window: bool) {
+    pub(crate) fn set_corrected_window(&mut self, window: Option<Roi>) {
         self.native.as_mut().unwrap().corrected_window = window;
     }
 
@@ -2276,15 +2276,19 @@ impl GpuPipe {
         let mut input_roi = Self::sensor_roi(native,output_roi);
         // Match camera_rgb_roi's RCD phase before trimming the visible area.
         let mut trim = [0, 0];
-        if native.corrected_window && output_roi.scale == 1.0
+        if let Some(whole) = native.corrected_window && output_roi.scale == 1.0
             && input_roi.x == output_roi.x && input_roi.y == output_roi.y
             && input_roi.width == output_roi.width && input_roi.height == output_roi.height
         {
-            let (left, width) = crate::raw_prefix::rcd_cover(input_roi.x.into(), input_roi.width.into(), native.width);
-            let (top, height) = crate::raw_prefix::rcd_cover(input_roi.y.into(), input_roi.height.into(), native.height);
-            trim = [input_roi.x - left as i32, input_roi.y - top as i32];
-            input_roi = Roi::new(left as i32, top as i32, width as i32, height as i32, 1.);
-
+            // Tiles start and end with the complete crop.
+            let axis = |at: i32, n: i32, origin: i32, extent: i32| {
+                let (first, n) = crate::raw_prefix::rcd_cover((at - origin).into(), n.into(), extent as u32);
+                (origin + first as i32, n as i32)
+            };
+            let (left, width) = axis(input_roi.x, input_roi.width, whole.x, whole.width);
+            let (top, height) = axis(input_roi.y, input_roi.height, whole.y, whole.height);
+            trim = [input_roi.x - left, input_roi.y - top];
+            input_roi = Roi::new(left, top, width, height, 1.);
         }
         let [w, h] = [input_roi.width as u32, input_roi.height as u32];
         let ow = output_roi.width as u32;
@@ -2330,10 +2334,10 @@ impl GpuPipe {
         }
         let demosaiced = demosaiced?;
         elapsed += self.last_twin_time;
-        if native.corrected_window && std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+        if native.corrected_window.is_some() && std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
             eprintln!("CA GPU input {w}x{h} at {x},{y} trim {trim:?}");
         }
-        if native.corrected_window && output_roi.scale == 1. && ([w,h] != [ow,oh] || trim != [0, 0]) {
+        if native.corrected_window.is_some() && output_roi.scale == 1. && ([w,h] != [ow,oh] || trim != [0, 0]) {
             let part = self.geometry_buffer(&demosaiced,
                 [w, h, ow, oh, 4, 0, trim[0] as u32, trim[1] as u32], w, ow);
             let bytes = demosaiced.size();

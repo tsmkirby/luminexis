@@ -501,7 +501,7 @@ impl NativeGpuSourceCache {
         prepare_gpu_with_mosaic(pipe, source, history, None, Some(&mut self.mosaic),
             gpu_masks, Some(rect))?;
         if uploaded && self.mosaic.is_some() { self.mosaic_uploads += 1; }
-        display.scale = 1.0;
+        if display.scale == NativeGpuDisplay::PHOTO_SCALE { display.scale = 1.0; }
         apply_native_display(pipe, display)
     }
 
@@ -1230,8 +1230,13 @@ fn prepare_gpu_with_mosaic(
             return Err("colour fringes on a rotated sensor need the whole picture".into());
         }
         let extent = [call.width as u32, call.height as u32];
+        // The complete crop starts and ends at its own border, not the sensor's.
+        let whole = geometry::cropped_sensor(source, history, extent)?
+            .unwrap_or(lx_op_finalscale::Roi::new(0, 0, call.width as i32, call.height as i32, 1.));
         let [x, y, w, h] = super::cacorrect::padded(params,
-            [inner.x, inner.y, inner.width, inner.height], extent.map(|n| n as i32), input.filters == 9)?;
+            [inner.x - whole.x, inner.y - whole.y, inner.width, inner.height],
+            [whole.width, whole.height], input.filters == 9)?;
+        let [x, y] = [whole.x + x, whole.y + y];
         camera_request = Some(lx_op_finalscale::Roi::new(x, y, w, h, inner.scale));
         fringe_window = Some(crate::gpu::FringeWindow {
             whole: extent,
@@ -1360,7 +1365,12 @@ fn prepare_gpu_with_mosaic(
             pipe.mark_corrected(key, [input.width, input.height], [raw.crop[0], raw.crop[1]],
                 demosaic::processed_minimum(&hl_context.processed_maximum));
         }
-        pipe.set_corrected_window(window.is_some());
+        let whole = lx_op_finalscale::Roi::new(0, 0, call.width as i32, call.height as i32, 1.);
+        pipe.set_corrected_window(match window {
+            Some(_) => Some(super::lens::cropped_mosaic(source, history, [call.width as u32, call.height as u32])?
+                .unwrap_or(whole)),
+            None => None,
+        });
     } else if reuse {
         pipe.reset_native_optional_controls();
         pipe.set_native_options(options).map_err(map_error)?;
@@ -1433,6 +1443,9 @@ fn prepare_gpu_with_mosaic(
     if effective("filmicrgb")?.enabled && (sigmoid || effective("agx")?.enabled) {
         return Err("native GPU Filmic requires an exclusive tone mapper".into());
     }
+    let filmic = effective("filmicrgb")?;
+    pipe.retire_filmic(filmic.enabled, filmic.enabled &&
+        edit_params::filmic(&filmic.params)?.enable_highlight_reconstruction != 0);
     pipe.set_native_history_sigmoid(sigmoid);
     let effect_size=if window.is_some(){effect_extent}else if orientation&4!=0 && planned_camera.is_none(){[height as u32,width as u32]}else{[output.width as u32,output.height as u32]};
     let glow=history.effects.selected_glow();
@@ -1646,6 +1659,14 @@ fn prepare_gpu_with_mosaic(
                 };
                 pipe.set_filmic_with_context(&lx_op_filmicrgb::commit_params(&params), &context)
                     .map_err(map_error)?;
+                // A single native full or Fit frame, never a band or a masked replay.
+                if params.enable_highlight_reconstruction != 0 && window.is_none()
+                    && !gpu_masks && history.active_forms().is_empty() && history.profiled_noise.is_none()
+                {
+                    use super::hash::{cache_hash, mix_u64};
+                    let key = cache_hash(history, fit, |op| op != "filmicrgb")?;
+                    pipe.filmic_input_key(mix_u64(key, source.cache_id));
+                }
             }
             "shadhi" => {
                 let params = lx_op_shadhi::params_from_history(5, &state.params)

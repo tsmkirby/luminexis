@@ -87,7 +87,23 @@ fn recon_wgsl(device: &wgpu::Device) -> String {
     )
 }
 
+// All committed fields read by encode, independent of the downstream spline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Key(u64, [u32; 15]);
+impl Key {
+    pub fn new(input: u64, d: &Data, ctx: &Ctx<'_>, stride: u32) -> Self {
+        Self(input, [ctx.roi_width as u32, ctx.roi_height as u32, stride,
+            ctx.roi_scale.to_bits(), ctx.iscale.to_bits(),
+            get_scales(ctx.roi_scale, ctx.iscale, ctx.buf_w, ctx.buf_h) as u32,
+            d.normalize.to_bits(), d.reconstruct_threshold.to_bits(), d.reconstruct_feather.to_bits(),
+            d.noise_level.to_bits(), d.noise_distribution as u32, d.high_quality_reconstruction as u32,
+            d.reconstruct_structure_vs_texture.to_bits(), d.reconstruct_grey_vs_color.to_bits(),
+            d.reconstruct_bloom_vs_details.to_bits()])
+    }
+}
+
 pub(super) struct ReconPipes {
+    pub kept: std::sync::Mutex<Option<(Key, wgpu::Buffer)>>,
     table: wgpu::Buffer,
     mask: StagePipe,
     inpaint: StagePipe,
@@ -102,7 +118,7 @@ pub(super) struct ReconPipes {
 }
 impl ReconPipes {
     pub fn auxiliary_bytes(&self) -> u64 {
-        self.table.size()
+        self.table.size() + self.kept.lock().unwrap().as_ref().map_or(0, |(_, b)| b.size())
     }
     pub fn new(device: &wgpu::Device) -> Self {
         let code = recon_wgsl(device);
@@ -116,6 +132,7 @@ impl ReconPipes {
         });
         Self {
             table,
+            kept: Default::default(),
             mask: make(
                 "clipped_mask",
                 &[(0, true), (4, false), (6, false), (7, true), (8, true)],
@@ -380,4 +397,32 @@ impl ReconPipes {
         }
         acc
     }
+}
+
+#[test]
+fn reconstruction_dependencies() {
+    let ctx = Ctx { roi_width: 320, roi_height: 240, roi_scale: 1., iscale: 1.,
+        buf_w: 320, buf_h: 240, fast_pipe: false, work: None, export: None };
+    let d = lx_op_filmicrgb::commit_params(&Default::default());
+    let key = Key::new(1, &d, &ctx, 320);
+    assert_ne!(key, Key::new(2, &d, &ctx, 320));
+    assert_ne!(key, Key::new(1, &d, &ctx, 384));
+    macro_rules! changes {
+        ($($field:ident),*) => { $({
+            let mut changed = d;
+            changed.$field += 1.;
+            assert_ne!(key, Key::new(1, &changed, &ctx, 320), stringify!($field));
+        })* };
+    }
+    changes!(normalize, reconstruct_threshold, reconstruct_feather, noise_level,
+        reconstruct_structure_vs_texture, reconstruct_grey_vs_color, reconstruct_bloom_vs_details);
+    let mut changed = d;
+    changed.high_quality_reconstruction += 1;
+    assert_ne!(key, Key::new(1, &changed, &ctx, 320));
+    changed = d;
+    changed.noise_distribution += 1;
+    assert_ne!(key, Key::new(1, &changed, &ctx, 320));
+    changed = d;
+    changed.output_power += 1.;
+    assert_eq!(key, Key::new(1, &changed, &ctx, 320));
 }

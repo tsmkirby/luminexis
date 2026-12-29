@@ -54,6 +54,15 @@ pub(crate) fn without_defringe(state: &lx_semantic::SemanticState) -> lx_semanti
     plain
 }
 
+pub(crate) fn fringe_options(state: &lx_semantic::SemanticState, scale: f32) -> defringe::DefringeOptions {
+    let window = |[amount, center, width]: [f32; 3]| {
+        defringe::HueWindow { amount: amount / 100.0, center, width }
+    };
+    let [purple, green] = state.defringe().windows().map(window);
+    defringe::DefringeOptions { purple, green, ..Default::default() }
+        .at_pixels_per_site(scale.max(0.1))
+}
+
 /// Register every combined layer raster at the packed working checkpoint.
 /// Each defringe instance consumes its own plane in catalogue layer order.
 pub(crate) fn apply_defringe(
@@ -73,12 +82,7 @@ pub(crate) fn apply_defringe_on(
     cache: &mut CoverageCache,
     gpu: Option<&Core>,
 ) -> Result<ImageF32, String> {
-    let window = |[amount, center, width]: [f32; 3]| {
-        defringe::HueWindow { amount: amount / 100.0, center, width }
-    };
-    let [purple, green] = state.defringe().windows().map(window);
-    let options = defringe::DefringeOptions { purple, green, ..Default::default() }
-        .at_pixels_per_site(scale.max(0.1));
+    let options = fringe_options(state, scale);
     let mut result = source.clone();
     let global = state.defringe();
     if global.active() {
