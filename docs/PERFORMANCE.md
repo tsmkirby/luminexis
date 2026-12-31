@@ -240,6 +240,13 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   agreed. [P8-92]
 - **Test windows of a crop at its corners, after an uncropped view, and with every sensor correction.** The middle of a crop hides a wrong tile grid,
   and a fresh document hides a wrongly reused sensor picture. [P8-92]
+- **A guide made from the whole photo needs one slot per view.** With one slot, Fit and 100 % threw out each other's guide at every switch. Two slots
+  keep both. [P8-91]
+- **Time the sliders around a new stage, not only its own.** Structure's own drag was fast while Exposure took 343 ms, because its guide was built after
+  Exposure. Moving the gain behind the guide gives 9 ms. Then check every stage in between: Blacks and Whites depend on exposure too. [P8-91]
+- **A stage that cuts the picture must pass on where the part lies.** Dehaze filters the whole photo and hands on the visible part. Structure, Vignette and
+  Glow took that part for the top left corner. Ask of each new stage: does it need its place in the photo, and who tells it? [P8-91]
+- **Test pairs of edits, not only each edit alone and all together.** "All" switched the shortcut off that was wrong with two edits. [P8-91]
 
 ## 9. Checklist for each new module
 

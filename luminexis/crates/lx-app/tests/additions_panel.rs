@@ -247,3 +247,252 @@ fn real_hot_samples() {
     }
     assert_eq!(original, lx_library::hash_file(&path).unwrap());
 }
+
+#[test]
+fn structure_panel_pixels() {
+    use lx_semantic::{
+        ControlId::Structure,
+        SemanticState,
+        transfer_selection::{SettingKind, TransferSelection, catalog},
+    };
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    let source =
+        std::env::var_os("LX_STRUCTURE_PHOTO").unwrap_or_else(|| lx_app::DEFAULT_RAW.into());
+    let copy = common::CopiedRaw::new(source);
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(copy.path(), test_support::COMPLETION)
+        .unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    ui.set_profile_open(false);
+    ui.set_light_open(true);
+    h.resize(1920, 1200);
+    h.repaint();
+    h.scroll(1810., 900., 800. - ui.get_structure_slider_y());
+    h.repaint();
+    let before = settled(&mut h);
+    let x = ui.get_structure_slider_x() + ui.get_structure_slider_w() * 0.5;
+    let y = ui.get_structure_slider_y() + 14.;
+    drag(&ui, x, y, ui.get_structure_slider_w() * 0.3);
+    let value = h.ctrl.state().get(Structure);
+    assert!(value > 0., "Structure at {x},{y}");
+    let changed = settled(&mut h);
+    assert_ne!(before, changed);
+    let encoded = h.ctrl.state().encode_edit(None).unwrap();
+    let loaded = SemanticState::decode_edit(&encoded, None).unwrap();
+    assert_eq!(loaded.get(Structure), value);
+    let mut target = SemanticState::default();
+    let mut selection = TransferSelection::empty();
+    let slot = catalog()
+        .iter()
+        .position(|d| d.kind == SettingKind::Control(Structure))
+        .unwrap();
+    assert!(!selection.get(slot));
+    selection.set(slot, true);
+    target.transfer_from(&loaded, selection, None);
+    assert_eq!(target.get(Structure), value);
+    h.ctrl.undo();
+    assert_eq!(settled(&mut h), before);
+    h.ctrl.redo();
+    assert_eq!(settled(&mut h), changed);
+    h.repaint();
+    for _ in 0..2 {
+        h.pointer_down(x, y);
+        h.pointer_up(x, y);
+    }
+    assert_eq!(h.ctrl.state().get(Structure), 0.);
+    assert_eq!(settled(&mut h), before);
+    if let Some(dir) = std::env::var_os("LX_PANEL_SHOTS") {
+        std::fs::create_dir_all(&dir).unwrap();
+        for scale in [1., 1.5] {
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            ui.set_device_scale(scale);
+            let (w, height) = ((1920. * scale) as u32, (1200. * scale) as u32);
+            h.resize(w, height);
+            for n in [-100, 0, 100] {
+                h.ctrl
+                    .control_commit(lx_app::controller::control_index(Structure), n as f64);
+                settled(&mut h);
+                let frame = image::RgbImage::from_raw(w, height, h.render()).unwrap();
+                frame
+                    .save(Path::new(&dir).join(format!(
+                        "{}-{}-{n}.png",
+                        if std::env::var_os("LX_STRUCTURE_PHOTO").is_some() {
+                            "landscape"
+                        } else {
+                            "light"
+                        },
+                        (scale * 100.) as u32
+                    )))
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn wheel_pointer_constraints() {
+    use slint::platform::Key;
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    let copy = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(copy.path(), test_support::COMPLETION)
+        .unwrap();
+    h.wait(test_support::COMPLETION, |h| h.ui.get_instruments_ready())
+        .unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    let handle = || ui.get_grade_handles().row_data(1).unwrap();
+    for scale in [1., 1.5] {
+        ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        ui.set_device_scale(scale);
+        let (w, height) = ((1100. * scale) as u32, (640. * scale) as u32);
+        h.resize(w, height);
+        h.repaint();
+        let before = settled(&mut h);
+        let shot = |h: &mut Headless, name: &str| {
+            if let Some(dir) = std::env::var_os("LX_PANEL_SHOTS") {
+                std::fs::create_dir_all(&dir).unwrap();
+                image::RgbImage::from_raw(w, height, h.render())
+                    .unwrap()
+                    .save(
+                        Path::new(&dir).join(format!("wheel-{}-{name}.png", (scale * 100.) as u32)),
+                    )
+                    .unwrap();
+            }
+        };
+        let (x, y) = (ui.get_wheel_x() + 122., ui.get_wheel_y() + 60.);
+        let click = |h: &Headless, x, y| {
+            h.pointer_move(x, y);
+            h.pointer_down(x, y);
+            h.pointer_up(x, y);
+        };
+        shot(&mut h, "small");
+        click(&h, x, y);
+        h.repaint();
+        assert!(ui.get_wheel_large(), "dial at {x},{y}");
+        let size = ui.get_large_size();
+        let (left, top) = (ui.get_large_x(), ui.get_large_y());
+        assert!(
+            size > 244. && left >= 0. && top >= 0. && left + size <= 1100. && top + size <= 640.
+        );
+        shot(&mut h, "large");
+        let (cx, cy, r) = (left + size / 2., top + size / 2., size / 2.44);
+        h.pointer_move(cx, cy);
+        h.pointer_down(cx, cy);
+        h.key_special(Key::Shift, true);
+        h.pointer_move(cx + 0.3 * r, cy - 0.4 * r);
+        let hue = handle().degrees;
+        assert!((hue - 36.8699).abs() < 0.01, "first direction {hue}");
+        for i in 0..101 {
+            h.pointer_move(cx + r * (0.3 + i as f32 / 200.), cy - r * 0.45);
+            assert!((handle().degrees - hue).abs() < 0.01);
+        }
+        shot(&mut h, "shift");
+        h.key_special(Key::Control, true);
+        h.pointer_move(cx + 0.45 * r, cy - 0.35 * r);
+        assert!((handle().degrees - hue).abs() < 0.01);
+        h.key_special(Key::Shift, false);
+        let strength = handle().strength;
+        for i in 0..101 {
+            h.pointer_move(
+                cx + r * (0.45 - i as f32 / 150.),
+                cy + r * (-0.35 + i as f32 / 200.),
+            );
+            assert!((handle().strength - strength).abs() < 0.0001);
+        }
+        assert!((handle().degrees - hue).abs() > 10.);
+        shot(&mut h, "ctrl");
+        h.key_special(Key::Control, false);
+        let (ex, ey) = (cx + r * (0.45 - 100. / 150.), cy + r * 0.15);
+        let locked = handle();
+        h.pointer_move(ex + 0.01, ey);
+        assert!((handle().strength - locked.strength).abs() < 0.001);
+        h.pointer_up(ex + 0.01, ey);
+        assert_ne!(settled(&mut h), before);
+        h.ctrl.undo();
+        assert_eq!(settled(&mut h), before);
+        h.key_special(Key::Escape, true);
+        h.key_special(Key::Escape, false);
+        assert!(!ui.get_wheel_large());
+        click(&h, x, y);
+        h.repaint();
+        assert!(ui.get_wheel_large());
+        click(&h, 20., 150.);
+        assert!(!ui.get_wheel_large());
+        click(&h, x, y);
+        h.repaint();
+        click(&h, cx, cy - 0.65 * r);
+        assert!(!ui.get_wheel_large());
+    }
+}
+
+#[test]
+fn mask_wheel_pointer_constraints() {
+    use slint::platform::Key;
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off");
+    }) {
+        return;
+    }
+    let copy = common::CopiedRaw::new(lx_app::DEFAULT_RAW);
+    let mut h = Headless::new().unwrap();
+    h.load_and_wait(copy.path(), test_support::COMPLETION)
+        .unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    h.resize(1100, 640);
+    ui.set_masks_open(true);
+    ui.invoke_mask_action("new".into(), 0);
+    ui.invoke_mask_action("add".into(), 4);
+    ui.invoke_mask_pointer(0, 0.5, 0.5);
+    ui.invoke_mask_pointer(2, 0.73, 0.6);
+    ui.invoke_mask_action("overlay".into(), 0);
+    ui.invoke_mask_action("adjustments".into(), 4);
+    let before = settled(&mut h);
+    let handle = || ui.get_mask_grade_handles().row_data(1).unwrap();
+    let global = h.ctrl.state().live_grade();
+    ui.set_wheel_large(true);
+    h.repaint();
+    let r = ui.get_large_size() / 2.44;
+    let x = ui.get_large_x() + ui.get_large_size() / 2.;
+    let y = ui.get_large_y() + ui.get_large_size() / 2.;
+    h.pointer_move(x, y);
+    h.pointer_down(x, y);
+    h.pointer_move(x + 0.3 * r, y - 0.25 * r);
+    let hue = handle().degrees;
+    h.key_special(Key::Shift, true);
+    for n in 0..100 {
+        h.pointer_move(x + r * 0.5, y - r * (0.15 + 0.003 * n as f32));
+        assert!((handle().degrees - hue).abs() < 0.01);
+    }
+    h.key_special(Key::Shift, false);
+    h.key_special(Key::Control, true);
+    let strength = handle().strength;
+    assert!(strength > 0.4, "mask strength {strength} hue {hue}");
+    for n in 0..100 {
+        h.pointer_move(x + r * (0.5 - 0.008 * n as f32), y - r * 0.45);
+        assert!((handle().strength - strength).abs() < 0.0001);
+    }
+    h.pointer_up(x - r * 0.292, y - r * 0.45);
+    h.key_special(Key::Control, false);
+    assert_ne!(settled(&mut h), before);
+    assert_eq!(global, h.ctrl.state().live_grade());
+    h.ctrl.undo();
+    assert_eq!(settled(&mut h), before);
+}

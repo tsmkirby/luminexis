@@ -835,6 +835,20 @@ const ADDED_MODULES: [&str; 9] = [
     "exposure", "channelmixerrgb", "toneequal", "colorbalancergb", "colorequal", "shadhi",
 ];
 
+/// The user exposure as Structure sees it: what it multiplies its result by,
+/// and what its input already contains. Structure judges tones before the user
+/// exposure, so applying it afterwards keeps the guide during an Exposure drag.
+/// Blacks and Whites run between the two and depend on the exposure, so with
+/// either on, also in a mask, it stays where it is and Structure divides it out.
+pub(crate) fn structure_exposure(st: &SemanticState) -> [f32; 2] {
+    if st.get(ControlId::Structure) == 0. { return [1.; 2]; }
+    let gain = (st.get(ControlId::Exposure) as f32).exp2();
+    let between = [ControlId::Blacks, ControlId::Whites];
+    let first = between.iter().any(|&id| st.get(id) != 0.
+        || st.mask_layers.iter().any(|l| l.adjustments.local_value(lx_semantic::spec(id).key) != 0.));
+    if first { [1., gain] } else { [gain, 1.] }
+}
+
 trait EditHistory {
     fn module_rows(&self) -> Result<Vec<(String, bool)>, String>;
     fn get_param(&self, module: &str, field: &str) -> Result<f64, String>;
@@ -952,6 +966,11 @@ impl Applier {
         // Preserve the existing Blacks and Whites bands, with Shadows and
         // Highlights owned by the display-referred module on this path.
         let mut regular = st.clone();
+        // GreyCard applies the user exposure at finish, after Structure.
+        // Keep the camera's baseline and bias in the existing exposure module.
+        if structure_exposure(st)[0] != 1. {
+            regular.set(ControlId::Exposure, 0.);
+        }
         regular.set(ControlId::Shadows, 0.0);
         regular.set(ControlId::Highlights, 0.0);
         let req = regular.required_modules();

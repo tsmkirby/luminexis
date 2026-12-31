@@ -154,6 +154,12 @@ pub struct AiCamera {
 pub struct History {
     pub ai_camera: Option<AiCamera>,
     /// Primary adjustments followed by three output rows in percent.
+    pub structure: f32,
+    /// The user exposure, applied by Structure to its result.
+    pub structure_gain: f32,
+    /// The user exposure already in Structure's input, see `structure_exposure`
+    /// in lx-app. One of the two is always 1.
+    pub structure_input: f32,
     pub calibration: Option<[i16; 15]>,
     pub effects: lx_gc_effects::Values,
     /// Transient Develop request. Never persisted or used by export.
@@ -245,6 +251,9 @@ impl History {
 
         let mut history = Self {
             ai_camera: None,
+            structure: 0.,
+            structure_gain: 1.,
+            structure_input: 1.,
             calibration: None,
             effects: Default::default(),
             geometry_drag: false,

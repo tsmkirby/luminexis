@@ -23,7 +23,7 @@ fn drag_cases(additions: bool) {
         for view in ["fit", "detail", "portrait"] {
             if view == "portrait" && !additions { continue; }
             let axes: &[&str] = if additions {
-                &["Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Reconstruct","ExposureReconstruct","BasePlain","ExposureBasePlain","Base","Amount","Radius","Threshold","Hot"]
+                &["Structure","ExposureStructure","ClarityStructure","Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Reconstruct","ExposureReconstruct","BasePlain","ExposureBasePlain","Base","Amount","Radius","Threshold","Hot"]
             } else { &["Bayer","Remaining","Exposure","Clarity","Mixer"] };
             for &axis in axes {
                 for enabled in [false, true] {
@@ -86,6 +86,13 @@ fn drag_cases(additions: bool) {
                     use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
                     let n = if phase == "drag" {(step % 40) as u8} else {0};
                     match axis {
+                        "Structure" => state.set(ControlId::Structure, 20.+f64::from(n)),
+                        "ExposureStructure" | "ClarityStructure" | "DehazeStructure" => {
+                            state.set(ControlId::Structure, 60.);
+                            if axis == "ExposureStructure" { state.set(ControlId::Exposure, f64::from(n+1)/20.); }
+                            else if axis == "DehazeStructure" { state.set(ControlId::Dehaze, 20.+f64::from(n)); }
+                            else { state.set(ControlId::Clarity, 20.+f64::from(n)); }
+                        }
                         "Hot" => state.set_hot_pixels(1+n%2),
                         "Exposure" => state.set_hot_pixels(u8::from(enabled)),
                         "Amount"|"Radius"|"Threshold" => {
@@ -293,124 +300,151 @@ fn camera_routes(addition: Option<&str>) {
     let lut = EncodeLut::new();
     let mut hybrid = Hybrid::new();
     let only = std::env::var("LX_CA_CASE").ok();
-    for case in ["plain", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
-        "texture", "mixer", "noise", "noise lens", "effects", "all"] {
+    for case in ["plain", "tones", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
+        "clarity effects", "dehaze effects", "clarity dehaze", "texture", "mixer", "noise", "noise lens", "effects", "all"] {
         if only.as_deref().is_some_and(|c| c != case) || (case.contains("lens") && lens.is_none()) {
             continue;
         }
-        let is = |name: &str| case == "all" || case.split(' ').any(|c| c == name);
-        let mut s = doc.baseline.clone();
-        let on = |name| std::env::var(name).is_ok();
-        s.set_chromatic_aberration(ChromaticAberration {
-            raw: !on("LX_CA_NO_RAW"),
-            amount: if on("LX_CA_NO_RGB") { 0 } else { 60 },
-            ..Default::default()
-        });
-        if let Some(axis) = addition {
-            use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
-            if case != "all" { s.set_chromatic_aberration(Default::default()); }
-            match axis {
-                "hot" => s.set_hot_pixels(1),
-                "aggressive" => s.set_hot_pixels(2),
-                "fusion" => {
-                    s.set_character(C::BaseCurve);
-                    s.set_rendering(C::BaseCurve.param("exposure_fusion").unwrap(),1.);
-                }
-                "reconstruct" => {
-                    s.set_character(C::Filmic);
-                    s.set_rendering(C::Filmic.param("enable_highlight_reconstruction").unwrap(),1.);
-                    s.set_rendering(C::Filmic.param("reconstruct_threshold").unwrap(),-2.);
-                }
-                "defringe" => {
-                    s.enable_defringe(true);
-                    s.set_defringe(F::Radius,5.);
-                    s.set_defringe(F::Threshold,7.);
-                }
-                _ => {
-                    let c=C::ALL.into_iter().find(|c| c.module()==axis).unwrap();
-                    s.set_character(c);
-                    let p=c.visible_params().find(|p| p.basic()).unwrap();
-                    s.set_rendering(p,if c==C::AgX {5.} else {2.});
+        let variants: &[(f64,bool)] = if addition == Some("structure") {
+            &[(-100.,false),(60.,false),(100.,false),(-100.,true),(60.,true),(100.,true)]
+        } else { &[(0., false)] };
+        for &(amount, combined) in variants {
+            if addition == Some("structure") {
+                eprintln!("Structure {case} amount {amount} combined {combined}");
+            }
+            let is = |name: &str| (combined && matches!(name, "clarity"|"texture"|"dehaze")) || case == "all" || case.split(' ').any(|c| c == name);
+            let mut s = doc.baseline.clone();
+            let on = |name| std::env::var(name).is_ok();
+            s.set_chromatic_aberration(ChromaticAberration {
+                raw: !on("LX_CA_NO_RAW"),
+                amount: if on("LX_CA_NO_RGB") { 0 } else { 60 },
+                ..Default::default()
+            });
+            if let Some(axis) = addition {
+                use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
+                if case != "all" { s.set_chromatic_aberration(Default::default()); }
+                match axis {
+                    "structure" => {
+                        s.set(ControlId::Structure, amount);
+                        if is("crop") {
+                            s.set_hot_pixels(1);
+                            s.set_chromatic_aberration(ChromaticAberration {raw:true, ..s.chromatic_aberration()});
+                        }
+                    }
+                    "hot" => s.set_hot_pixels(1),
+                    "aggressive" => s.set_hot_pixels(2),
+                    "fusion" => {
+                        s.set_character(C::BaseCurve);
+                        s.set_rendering(C::BaseCurve.param("exposure_fusion").unwrap(),1.);
+                    }
+                    "reconstruct" => {
+                        s.set_character(C::Filmic);
+                        s.set_rendering(C::Filmic.param("enable_highlight_reconstruction").unwrap(),1.);
+                        s.set_rendering(C::Filmic.param("reconstruct_threshold").unwrap(),-2.);
+                    }
+                    "defringe" => {
+                        s.enable_defringe(true);
+                        s.set_defringe(F::Radius,5.);
+                        s.set_defringe(F::Threshold,7.);
+                    }
+                    _ => {
+                        let c=C::ALL.into_iter().find(|c| c.module()==axis).unwrap();
+                        s.set_character(c);
+                        let p=c.visible_params().find(|p| p.basic()).unwrap();
+                        s.set_rendering(p,if c==C::AgX {5.} else {2.});
+                    }
                 }
             }
-        }
-        s.set(ControlId::Exposure, 0.3);
-        let mut geometry = s.geometry();
-        if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
-        if is("turn") { geometry.quarter_turns = 1; geometry.mirror = true; }
-        if is("straight") { geometry.angle = 3.3; }
-        if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
-        s.set_geometry(geometry);
-        if is("lens") {
-            // Chosen by hand: some of the files do not name their lens.
-            s.set_lens_options(lx_semantic::LensOptions { manual: true, ..s.lens_options });
-            s.set_lens_profile(lens);
-        }
-        if is("mask") {
-            let mut layer = Layer::new(1);
-            layer.adjustments.exposure = 0.45;
-            layer.components.push(Component::new(Source::Geometry {
-                shape: lx_mask::Shape::Radial { center: [0.5; 2], radius: [0.4, 0.3], angle: 0.2, feather: 0.7 },
-            }));
-            s.mask_layers.push(layer);
-        }
-        if is("clarity") { s.set(ControlId::Clarity, 24.); }
-        if is("dehaze") { s.set(ControlId::Dehaze, 20.); }
-        if is("texture") { s.set(ControlId::Texture, 20.); }
-        if is("mixer") { s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), 25.); }
-        if is("noise") {
-            let mut noise = s.noise();
-            noise.mode = lx_semantic::NoiseMode::Profiled;
-            s.set_noise(noise);
-        }
-        if is("effects") {
-            let mut e = lx_semantic::effects::Values { grain_amount: 40., vignette_amount: -30., ..Default::default() };
-            e.glow[0].amount = 40.;
-            s.set_effects(e);
-        }
-        let req = RenderReq { rev: 1, full: false };
-        for _ in 0..if addition.is_some() {2} else {1} {
-        for box_ in [(1280, 800), (2417, 1501)] {
-            let frame = doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, box_).unwrap();
-            let photo = frame.photo.linear();
-            let cpu = doc.frame(&s, req, &lut, box_).unwrap().photo.linear();
-            compare(&cpu, &photo, &format!("{case}: Fit gpu={}", frame.info.gpu));
-        }
-        let whole = doc.full(&s).unwrap().linear();
-        assert_eq!(doc.history.lens_profile.is_some(), is("lens") && lens.is_some(), "{case}: lens profile");
-        // The corners matter most to a crop, whose tiles start and end there.
-        let views = [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2]), (None, [0.; 2]), (None, [1.; 2])];
-        for (loupe, center) in views.into_iter().take(if is("crop") || is("turn") { 5 } else { 3 }) {
-            let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
-            for device in [false, true] {
-                let (photo, region, texture) = doc
-                    .develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
-                let photo = photo.linear();
-                let label = format!("{case}: 100 % gpu={device} texture={} loupe={}", texture.is_some(), loupe.is_some());
-                let Some(region) = region else {
-                    compare(&photo, &whole, &label);
-                    continue;
-                };
-                assert_eq!(region.extent, [whole.w, whole.h]);
-                let x = (region.norm[0] * whole.w as f32).round() as usize;
-                let y = (region.norm[1] * whole.h as f32).round() as usize;
-                let data = (0..photo.h as usize).flat_map(|row| {
-                    let start = ((row + y) * whole.w as usize + x) * 4;
-                    whole.data[start..start + photo.w as usize * 4].iter().copied()
-                }).collect();
-                compare(&photo, &ImageF32 { w: photo.w, h: photo.h, channels: 4, data }, &label);
+            s.set(ControlId::Exposure, 0.3);
+            let mut geometry = s.geometry();
+            if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
+            if is("turn") { geometry.quarter_turns = 1; geometry.mirror = true; }
+            if is("straight") { geometry.angle = 3.3; }
+            if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
+            s.set_geometry(geometry);
+            if is("lens") {
+                // Chosen by hand: some of the files do not name their lens.
+                s.set_lens_options(lx_semantic::LensOptions { manual: true, ..s.lens_options });
+                s.set_lens_profile(lens);
             }
-        }
-        for size in [Size::Original, Size::Percent(50.), Size::LongEdge(2048)] {
-            let settings = Settings { size, sharpening: None, ..Default::default() };
-            let (device, _) = doc.export_opened(Some(&s), &settings, Some(&mut gpu.pipe)).unwrap();
-            // Without this the export opens a device of its own.
-            // SAFETY: the only test of this process.
-            unsafe { std::env::set_var("LX_GPU", "off") };
-            let (host, _) = doc.export_opened(Some(&s), &settings, None).unwrap();
-            unsafe { std::env::remove_var("LX_GPU") };
-            compare(&device, &host, &format!("{case}: export {size:?}"));
-        }
+            if is("mask") {
+                let mut layer = Layer::new(1);
+                layer.adjustments.exposure = 0.45;
+                layer.components.push(Component::new(Source::Geometry {
+                    shape: lx_mask::Shape::Radial { center: [0.5; 2], radius: [0.4, 0.3], angle: 0.2, feather: 0.7 },
+                }));
+                s.mask_layers.push(layer);
+            }
+            if is("tones") { s.set(ControlId::Blacks, -40.); s.set(ControlId::Whites, 30.); }
+            if is("clarity") { s.set(ControlId::Clarity, 24.); }
+            if is("dehaze") { s.set(ControlId::Dehaze, 20.); }
+            if is("texture") { s.set(ControlId::Texture, 20.); }
+            if is("mixer") { s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), 25.); }
+            if is("noise") {
+                let mut noise = s.noise();
+                noise.mode = lx_semantic::NoiseMode::Profiled;
+                s.set_noise(noise);
+            }
+            if is("effects") {
+                let mut e = lx_semantic::effects::Values { grain_amount: 40., vignette_amount: -30., ..Default::default() };
+                e.glow[0].amount = 40.;
+                s.set_effects(e);
+            }
+            let req = RenderReq { rev: 1, full: false };
+            if addition == Some("structure") && is("crop") {
+                let mut uncropped = s.clone();
+                uncropped.set_geometry(Default::default());
+                doc.canvas(&mut hybrid, Some(&mut gpu), &uncropped, req, &lut, (1280,800)).unwrap();
+                doc.frame(&uncropped,req,&lut,(1280,800)).unwrap();
+            }
+            for _ in 0..if addition.is_some() {2} else {1} {
+            for box_ in [(1280, 800), (2417, 1501)] {
+                let frame = doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, box_).unwrap();
+                let photo = frame.photo.linear();
+                let cpu = doc.frame(&s, req, &lut, box_).unwrap().photo.linear();
+                compare(&cpu, &photo, &format!("{case}: Fit gpu={}", frame.info.gpu));
+            }
+            let whole = doc.full(&s).unwrap().linear();
+            assert_eq!(doc.history.lens_profile.is_some(), is("lens") && lens.is_some(), "{case}: lens profile");
+            // The corners matter most to a crop, whose tiles start and end there.
+            let views = [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2]), (None, [0.; 2]), (None, [1.; 2])];
+            for (loupe, center) in views.into_iter().take(if is("crop") || is("turn") { 5 } else { 3 }) {
+                let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
+                for device in [false, true] {
+                    let (photo, region, texture) = doc
+                        .develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
+                    let photo = photo.linear();
+                    let label = format!("{case}: 100 % gpu={device} texture={} loupe={}", texture.is_some(), loupe.is_some());
+                    let Some(region) = region else {
+                        compare(&photo, &whole, &label);
+                        continue;
+                    };
+                    assert_eq!(region.extent, [whole.w, whole.h]);
+                    let x = (region.norm[0] * whole.w as f32).round() as usize;
+                    let y = (region.norm[1] * whole.h as f32).round() as usize;
+                    let data = (0..photo.h as usize).flat_map(|row| {
+                        let start = ((row + y) * whole.w as usize + x) * 4;
+                        whole.data[start..start + photo.w as usize * 4].iter().copied()
+                    }).collect();
+                    compare(&photo, &ImageF32 { w: photo.w, h: photo.h, channels: 4, data }, &label);
+                }
+            }
+            for size in [Size::Original, Size::Percent(50.), Size::LongEdge(2048)] {
+                let settings = Settings { size, sharpening: None, ..Default::default() };
+                let (device, _) = doc.export_opened(Some(&s), &settings, Some(&mut gpu.pipe)).unwrap();
+                // Without this the export opens a device of its own.
+                // SAFETY: the only test of this process.
+                unsafe { std::env::set_var("LX_GPU", "off") };
+                let (host, _) = doc.export_opened(Some(&s), &settings, None).unwrap();
+                unsafe { std::env::remove_var("LX_GPU") };
+                compare(&device, &host, &format!("{case}: export {size:?}"));
+                if addition == Some("structure") && case=="plain" && amount==60. && !combined && matches!(size, Size::Original) {
+                    let mut other=native_gpu::PreparedGpu::open(Default::default(),false,false).unwrap();
+                    let (fresh,_)=doc.export_opened(Some(&s),&settings,Some(&mut other.pipe)).unwrap();
+                    compare(&fresh,&host,"Structure export after device change");
+                }
+            }
+            }
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
@@ -631,4 +665,62 @@ fn turned_detail_in_every_orientation() {
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+/// Structure moves the user exposure behind itself. At 1 % of a slider step it
+/// must look like 0, whatever runs between the two places, and Fit and a 100 %
+/// window must each keep their guide while the other is rendered.
+#[test]
+#[ignore = "camera files"]
+fn structure_starts_from_zero() {
+    use lx_semantic::masks::{Component, Layer, Source};
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let mut doc = Document::open(&path).unwrap();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut hybrid = Hybrid::new();
+    let lut = EncodeLut::new();
+    let req = RenderReq { rev: 1, full: false };
+    for case in ["exposure", "blacks", "whites", "mask"] {
+        for ev in [-1.5, 1.5] {
+            let mut s = doc.baseline.clone();
+            s.set(ControlId::Exposure, ev);
+            match case {
+                "blacks" => s.set(ControlId::Blacks, -60.),
+                "whites" => s.set(ControlId::Whites, 60.),
+                "mask" => {
+                    let mut layer = Layer::new(1);
+                    layer.adjustments.set_local_value("basic.blacks", 60.);
+                    layer.components.push(Component::new(Source::Circle { center: [0.5; 2], radius: 0.3, feather: 0.1 }));
+                    s.mask_layers.push(layer);
+                }
+                _ => {}
+            }
+            let mut on = s.clone();
+            on.set(ControlId::Structure, 0.01);
+            assert_ne!(on.get(ControlId::Structure), 0.);
+            for device in [false, true] {
+                let mut render = |s: &SemanticState| if device {
+                    doc.canvas(&mut hybrid, Some(&mut gpu), s, req, &lut, (1280, 800)).unwrap().photo.linear()
+                } else {
+                    doc.frame(s, req, &lut, (1280, 800)).unwrap().photo.linear()
+                };
+                let (off, on) = (render(&s), render(&on));
+                additions_close(&off, &on, &format!("Structure 0.01, {case} {ev}, gpu={device}"));
+            }
+        }
+    }
+    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false };
+    let mut times = [Vec::new(), Vec::new()];
+    for step in 0..12 {
+        let mut s = doc.baseline.clone();
+        s.set(ControlId::Structure, 60.);
+        s.set(ControlId::Exposure, f64::from(step) / 20.);
+        let at = std::time::Instant::now();
+        doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, (1280, 800)).unwrap();
+        let fit = at.elapsed();
+        doc.develop_view(&mut hybrid, Some(&mut gpu), &s, view, &lut).unwrap();
+        if step > 1 { times[0].push(fit); times[1].push(at.elapsed() - fit); }
+    }
+    for t in &mut times { t.sort(); }
+    eprintln!("Fit and 100 % in turns: {:?} {:?}", times[0][5], times[1][5]);
 }

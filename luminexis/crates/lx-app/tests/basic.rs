@@ -164,7 +164,7 @@ fn basic_controls_bound_through_semantic_layer() {
             }
             ControlId::Highlights | ControlId::Whites => (hi.top > lo.top, format!("top-3% luma {:.5} (-) < {:.5} (+), base {:.5}", lo.top, hi.top, b.top)),
             ControlId::Shadows | ControlId::Blacks => (hi.bottom > lo.bottom, format!("bottom-30% luma {:.6} (-) < {:.6} (+), base {:.6}", lo.bottom, hi.bottom, b.bottom)),
-            ControlId::Texture | ControlId::Clarity | ControlId::Dehaze => (
+            ControlId::Texture | ControlId::Clarity | ControlId::Structure | ControlId::Dehaze => (
                 lo_hash != hi_hash && lo_hash != loaded_hash,
                 format!("render hashes -100={lo_hash:x} 0={loaded_hash:x} +100={hi_hash:x}"),
             ),

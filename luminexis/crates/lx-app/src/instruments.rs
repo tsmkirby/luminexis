@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-const WHEEL: u32 = 244;
+/// The dial is 244 units across. Three pixels per unit keep the enlarged one
+/// sharp at 150 %.
+const WHEEL_SCALE: u32 = 3;
+const WHEEL: u32 = 244 * WHEEL_SCALE;
 const RADIUS: f32 = 100.0;
 // ChromaScope's harmony-wheel probe uses 0.25 OKLab chroma as full scale.
 // Keep its normalized chroma term for the scatter, without the probe-marker inset.
@@ -88,16 +91,19 @@ pub(crate) fn wheel_image(
     for point in cloud {
         let angle = (point.wheel_hue as f32).to_radians() - FRAC_PI_2;
         let radius = (point.chroma / CLOUD_CHROMA_FULL_SCALE).min(1.0) * RADIUS;
-        let x = (122.0 + angle.cos() * radius).round() as usize;
-        let y = (122.0 + angle.sin() * radius).round() as usize;
         let colour = samples[point.pixel_index];
+        // A dot of one unit. The dial's rim lies well inside the picture.
+        let scale = WHEEL_SCALE as f32;
+        let [x, y] = [angle.cos(), angle.sin()].map(|v| (122.0 + v * radius) * scale - 0.5);
         let pixels = wheel.make_mut_slice();
-        for (x, y) in [(x, y), (x + 1, y), (x, y + 1)] {
-            let p = &mut pixels[y * WHEEL as usize + x];
-            p.r = mix(p.r, colour.r);
-            p.g = mix(p.g, colour.g);
-            p.b = mix(p.b, colour.b);
-            p.a = 225;
+        for row in (y - scale).ceil() as usize..=(y + scale) as usize {
+            let half = (scale * scale - (row as f32 - y).powi(2)).max(0.0).sqrt();
+            for p in &mut pixels[row * WHEEL as usize..][(x - half).ceil() as usize..=(x + half) as usize] {
+                p.r = mix(p.r, colour.r);
+                p.g = mix(p.g, colour.g);
+                p.b = mix(p.b, colour.b);
+                p.a = 225;
+            }
         }
     }
     wheel
@@ -369,26 +375,31 @@ fn mix(a: u8, b: u8) -> u8 {
 }
 
 fn wheel_grid() -> SharedPixelBuffer<Rgba8Pixel> {
+    static GRID: std::sync::OnceLock<Vec<Rgba8Pixel>> = std::sync::OnceLock::new();
+    let grid = GRID.get_or_init(|| {
+        let at = |i: u32| (i as f32 + 0.5) / WHEEL_SCALE as f32 - 122.0;
+        // Share of a pixel inside a line `half` units to each side.
+        let cover = |distance: f32, half: f32| ((half - distance.abs()) * WHEEL_SCALE as f32 + 0.5).clamp(0.0, 1.0);
+        (0..WHEEL * WHEEL).map(|i| {
+            let (x, y) = (at(i % WHEEL), at(i / WHEEL));
+            let r = x.hypot(y);
+            let ring = cover(r - 108.5, 2.5);
+            if ring > 0.0 {
+                let hue = (y.atan2(x) + FRAC_PI_2).rem_euclid(TAU) / TAU;
+                let channel = |offset: f32| {
+                    let wave = ((hue + offset).rem_euclid(1.0) * 6.0 - 3.0).abs();
+                    (55.0 + 121.0 * (wave - 1.0).clamp(0.0, 1.0)) as u8
+                };
+                return rgba(channel(0.0), channel(2.0 / 3.0), channel(1.0 / 3.0), (255.0 * ring) as u8);
+            }
+            let mut line = [RADIUS, RADIUS * 2.0 / 3.0, RADIUS / 3.0].map(|v| cover(r - v, 0.6)).into_iter().fold(0.0, f32::max);
+            if r < RADIUS { line = line.max(cover(x, 0.5)).max(cover(y, 0.5)); }
+            if line == 0.0 { return rgba(0, 0, 0, 0); }
+            rgba(51, 51, 51, (255.0 * line) as u8)
+        }).collect()
+    });
     let mut wheel = SharedPixelBuffer::new(WHEEL, WHEEL);
-    for (i, pixel) in wheel.make_mut_slice().iter_mut().enumerate() {
-        let x = i as f32 % WHEEL as f32 - 122.0;
-        let y = (i / WHEEL as usize) as f32 - 122.0;
-        let r = x.hypot(y);
-        if (106.0..=111.0).contains(&r) {
-            let hue = (y.atan2(x) + FRAC_PI_2).rem_euclid(TAU) / TAU;
-            let channel = |offset: f32| {
-                let wave = ((hue + offset).rem_euclid(1.0) * 6.0 - 3.0).abs();
-                (55.0 + 121.0 * (wave - 1.0).clamp(0.0, 1.0)) as u8
-            };
-            *pixel = rgba(channel(0.0), channel(2.0 / 3.0), channel(1.0 / 3.0), 255);
-        } else if [RADIUS, RADIUS * 2.0 / 3.0, RADIUS / 3.0]
-            .iter()
-            .any(|v| (r - v).abs() < 0.6)
-            || (r < RADIUS && (x == 0.0 || y == 0.0))
-        {
-            *pixel = rgba(51, 51, 51, 255);
-        }
-    }
+    wheel.make_mut_slice().copy_from_slice(grid);
     wheel
 }
 #[cfg(test)]

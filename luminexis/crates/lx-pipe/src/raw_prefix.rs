@@ -868,7 +868,9 @@ fn window_halo(source: &RawSource, history: &History, interactive: bool) -> Opti
         return window_halo(source, &plain, interactive).map(|n| n + 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1));
     }
     if !supports_window(source, history, true, interactive) { return None; }
-    let mut halo = 0;
+    let mut halo = if history.structure != 0. {
+        2 * lx_gc_structure::radii(source.input.width as usize,source.input.height as usize).0 as u32
+    } else { 0 };
     // Each of at most eight à trous levels reaches two samples at
     // spacing 2^i. Reconstruction is pointwise. The caller checks that
     // the shorter side can still fit all eight levels (at least 1024).
@@ -894,6 +896,7 @@ fn window_halo(source: &RawSource, history: &History, interactive: bool) -> Opti
 
 fn supports_window(source: &RawSource, history: &History, mixer: bool, interactive: bool) -> bool {
     use lx_op_demosaic_rcd as rcd;
+    if history.structure != 0. && !interactive { return false; }
     if source.input.filters == 9 {
         // Only modes with matching CPU and GPU window implementations.
         return supports_xtrans_window(source, history, mixer, interactive)

@@ -187,6 +187,8 @@ pub(super) fn format_grade_handle(range: GradeRange, grade: lx_semantic::Grade) 
         0.0
     };
     GradeHandle {
+        degrees: grade.hue as f32,
+        strength: grade.chroma as f32,
         x: 122.0 + neutral_offset + (100.0 * grade.chroma * angle.sin()) as f32,
         y: 122.0 - (100.0 * grade.chroma * angle.cos()) as f32,
         hue: format!("{:.1}", grade.hue).into(),

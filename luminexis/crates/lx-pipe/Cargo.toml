@@ -12,6 +12,7 @@ ai-denoise = ["dep:lx-ai"]
 [dependencies]
 lx-op-hotpixels = { path = "../../../ports/lx-op-hotpixels" }
 lx-op-cacorrect = { path = "../../../ports/lx-op-cacorrect" }
+lx-gc-structure = { path = "../../../ports/lx-gc-structure" }
 lx-gc-effects = { path = "../../../ports/lx-gc-effects" }
 lx-op-ashift = { path = "../../../ports/lx-op-ashift" }
 lx-vmath = { path = "../../../ports/lx-vmath" }

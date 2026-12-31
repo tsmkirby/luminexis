@@ -33,7 +33,7 @@ export { MaskParameter }
 import { MenuState, MenuGate } from "menu-state.slint";
 import { SystemMenu } from "system-menu.slint";
 export { MenuState, MenuGate, AppMenuGroup, AppMenuItem, MenuLabelParts } from "menu-state.slint";
-import { CheckLine, Pill, StagePills, Card, Chevron, Disclosure, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
+import { CheckLine, Pill, StagePills, Card, Chevron, Disclosure, GradeDial, LiveWheel, Ribbon, SatRing, River, NumberField, GradeHandle, BandDot, RiverNode, RollPhoto } from "shell.slint";
 export { GradeHandle, BandDot, RiverNode, RollPhoto }
 
 export struct RowData {
@@ -473,6 +473,10 @@ export component MainWindow inherits Window {
     out property <length> ribbon-y: instruments.absolute-position.y;
     out property <length> river-x: river.absolute-position.x;
     out property <length> river-y: river.absolute-position.y;
+    in-out property <bool> wheel-large;
+    out property <length> large-x: enlarged.absolute-position.x;
+    out property <length> large-y: enlarged.absolute-position.y;
+    out property <length> large-size: enlarged.width;
     out property <length> wheel-x: live-wheel.dial-x;
     out property <length> wheel-y: live-wheel.dial-y;
     out property <length> wide-rail-width: root.left-width;
@@ -1088,6 +1092,9 @@ export component MainWindow inherits Window {
 
     out property <length> light-auto-x: light-card.absolute-position.x + light-card.width - 62px;
     out property <length> light-auto-y: light-card.absolute-position.y + 27px;
+    out property <length> structure-slider-x: r13.slider-x;
+    out property <length> structure-slider-y: r13.slider-y;
+    out property <length> structure-slider-w: r13.slider-w;
     out property <length> exposure-slider-x: r2.slider-x;
     out property <length> exposure-slider-y: r2.slider-y;
     out property <length> exposure-slider-w: r2.slider-w;
@@ -1106,7 +1113,6 @@ export component MainWindow inherits Window {
                 right-scroll.visible-height - (rendering-header.absolute-position.y - right-scroll.absolute-position.y - right-scroll.content-y + 150px + i * Tokens.row-h)));
         }
     }
-    // Focus the slider of Basic row `i` (0 = Temp ... 9 = Saturation); 10 opens the preset list.
     public function reveal-mixer() {
         root.focus-mode = false;
         root.colour-open = true;
@@ -1124,13 +1130,21 @@ export component MainWindow inherits Window {
         if (i == 3) { r3.focus-slider(); } if (i == 4) { r4.focus-slider(); } if (i == 5) { r5.focus-slider(); }
         if (i == 6) { r6.focus-slider(); } if (i == 7) { r7.focus-slider(); } if (i == 8) { r8.focus-slider(); }
         if (i == 9) { r9.focus-slider(); }
-        if (i == 10) { root.preset-open = true; }
+        if (i == 10) { r10.focus-slider(); }
+        if (i == 11) { r11.focus-slider(); }
+        if (i == 12) { r12.focus-slider(); }
+        if (i == 13) { r13.focus-slider(); }
+        if (i >= 10 && i < root.rows.length) {
+            right-scroll.content-y = clamp(right-scroll.content-y + right-scroll.absolute-position.y + right-scroll.visible-height - r12.absolute-position.y - Tokens.row-h, min(0px, right-scroll.visible-height - right-scroll.content-height), 0px);
+        }
+        if (i == root.rows.length) { root.preset-open = true; }
     }
 
     keys := FocusScope {
         x: 0px; y: root.system-menu-height; width: root.width; height: root.height - self.y;
         visible: !root.slideshow-mode;
         key-pressed(e) => {
+            if root.wheel-large && e.text == Key.Escape {root.wheel-large = false; return accept;}
             if EditSyncState.busy { return accept; }
             if EditSyncState.open {
                 if e.text == Key.Escape { EditSyncState.cancel(); return accept; }
@@ -1941,6 +1955,7 @@ export component MainWindow inherits Window {
                 }
             }
             if root.masks-open: MasksPanel {
+                expand-wheel => { root.wheel-large = true; root.focus-keys(); }
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
                 tree: root.mask-tree; components: root.mask-components; thumbnails: root.mask-thumbnails;
                 group-selected: root.mask-group-selected; targets: root.mask-targets; move-target <=> root.mask-move-target;
@@ -1976,6 +1991,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     alignment: start; padding: 10px; padding-bottom: 24px; spacing: 8px;
                     live-wheel := LiveWheel {
+                        expand => { root.wheel-large = true; root.focus-keys(); }
                         amount-ready: root.amount-ready;
                         amount: root.amount; best-amount: root.best-amount;
                         blending: root.blending; balance: root.balance;
@@ -2063,6 +2079,7 @@ export component MainWindow inherits Window {
                             Text { text: "Presence"; color: Tokens.text; font-weight: 600; }
                             r10 := CtlRow { idx: 10; d: root.rows[10]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r11 := CtlRow { idx: 11; d: root.rows[11]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
+                            r13 := CtlRow { idx: 13; d: root.rows[13]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                             r12 := CtlRow { idx: 12; d: root.rows[12]; c-live(i, v) => { root.control-live(i, v); } c-committed(i, v) => { root.control-committed(i, v); } c-reset(i) => { root.control-reset(i); } c-typed(i, t) => { root.control-typed(i, t); self.focus-slider(); } c-variation(i) => { root.variation-open(i); } }
                         }
                         curve-card := Card {
@@ -3028,6 +3045,39 @@ export component MainWindow inherits Window {
         notices: root.third-party-notices;
         notices-open <=> root.about-notices-open;
         close => { self.visible = false; root.focus-keys(); }
+    }
+    Rectangle {
+        z: 24; width: root.width; height: root.height; visible: root.wheel-large;
+        TouchArea { clicked => { root.wheel-large = false; } }
+        Rectangle {
+            property <length> size: min(464px, root.height - 72px, root.width - 36px);
+            x: root.width - self.width - 8px;
+            y: clamp(root.masks-open ? 100px : root.wheel-y - 30px, 8px, root.height - self.height - 8px);
+            width: self.size + 20px; height: self.size + 48px;
+            background: Tokens.bg-panel; border-color: Tokens.border; border-width: 1px; border-radius: 12px;
+            TouchArea {}
+            Text {
+                x: 12px; y: 7px; width: parent.width - 24px; height: 23px;
+                text: enlarged.editing ? "Shift: strength only \u{b7} Ctrl: hue only" : "Drag S M H to grade";
+                color: Tokens.text-dim; font-size: 12px; horizontal-alignment: center;
+            }
+            enlarged := GradeDial {
+                x: (parent.width - self.width) / 2; y: 34px + (parent.size - self.height) / 2;
+                width: root.wheel-large ? parent.size : 244px; height: self.width;
+                animate width { duration: root.reduce-motion ? 0ms : Tokens.disclosure; easing: ease-out; }
+                enabled: root.has-image; large: true;
+                cloud: root.wheel-image;
+                handles: root.masks-open ? root.mask-grade-handles : root.grade-handles;
+                harmony-targets: root.masks-open ? [] : root.harmony-targets;
+                harmony-sectors: root.masks-open ? [] : root.harmony-sectors;
+                harmony-dominant: root.masks-open ? -1 : root.harmony-dominant;
+                toggle => { root.wheel-large = false; root.focus-keys(); }
+                drag(n,x,y) => { if root.masks-open {root.mask-grade-drag(n,x,y);} else {root.grade-drag(n,x,y);} }
+                finish(ok) => { if root.masks-open {root.mask-grade-finish(ok);} else {root.grade-finish(ok);} }
+                reset(n) => { if root.masks-open {root.mask-grade-reset(n);} else {root.grade-reset(n);} }
+                nudge(n,x,y,lum) => { if root.masks-open {root.mask-grade-nudge(n,x,y,lum);} else {root.grade-nudge(n,x,y,lum);} }
+            }
+        }
     }
     strip-catch := TouchArea {
         z: 25;

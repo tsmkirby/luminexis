@@ -577,6 +577,12 @@ impl GpuPipe {
         result
     }
 
+    /// Where the part starts that Dehaze hands to the later stages. With Clarity
+    /// the cut comes after them.
+    pub(crate) fn haze_cut(&self, clarity: bool) -> Option<[u32; 2]> {
+        self.haze_window.filter(|_| !clarity).map(|[x, y, _, _]| [x, y])
+    }
+
     pub fn native_haze_runs(&self) -> u64 { self.haze_runs }
 
     pub(crate) fn native_demosaic_key(&self) -> Option<u64> {

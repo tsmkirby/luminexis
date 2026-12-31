@@ -384,7 +384,7 @@ pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
     Some(layer)
 }
 
-/// Exposure, Dehaze, Clarity, Vibrance or Saturation drags while zoomed, from input to painted frame.
+/// Exposure, Dehaze, Clarity, Structure, Vibrance or Saturation drags while zoomed, from input to painted frame.
 pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     use crate::controller::control_index;
     use lx_semantic::ControlId;
@@ -421,6 +421,7 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
         "exposure" => ControlId::Exposure,
         "dehaze" => ControlId::Dehaze,
         "clarity" => ControlId::Clarity,
+        "structure" => ControlId::Structure,
         "vibrance" => ControlId::Vibrance,
         "saturation" => ControlId::Saturation,
         _ => return Err(format!("unknown LX_ZOOM_DRAG {drag}")),
@@ -446,8 +447,8 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
         h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });
         h.wait(timeout, |h| h.ctrl.settled())?;
-        // "presence" sets all three.
-        for (id, name) in [(ControlId::Texture, "texture"), (ControlId::Clarity, "clarity"), (ControlId::Dehaze, "dehaze")] {
+        // "presence" sets all four.
+        for (id, name) in [(ControlId::Texture, "texture"), (ControlId::Clarity, "clarity"), (ControlId::Structure, "structure"), (ControlId::Dehaze, "dehaze")] {
             h.ctrl.control_commit(control_index(id), if edit == name || edit == "presence" { 30.0 } else { 0.0 });
         }
         h.wait(timeout, |h| h.ctrl.settled())?;
@@ -1579,6 +1580,7 @@ pub fn run_export_bench(raw: &Path, destination: &Path) -> crate::export::Result
         match edit.as_str() {
             "texture" => state.set(Texture, 30.),
             "clarity" => state.set(Clarity, 30.),
+            "structure" => state.set(lx_semantic::ControlId::Structure, 30.),
             "dehaze" => state.set(Dehaze, 30.),
             "defringe" => state.set_defringe(lx_semantic::defringe::Control::PurpleAmount, 70.),
             "local" => {

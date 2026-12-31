@@ -187,7 +187,7 @@ pub fn control_index(id: ControlId) -> usize {
 }
 
 /// Index of the preset selector in `focus-row` / `CmdOutcome::Focused`.
-pub const PRESET_ROW: usize = 10;
+pub const PRESET_ROW: usize = ALL.len();
 
 pub fn format_value(id: ControlId, v: f64) -> String {
     let min_decimals = if id == ControlId::Exposure { 2 } else { 0 };

@@ -96,7 +96,10 @@ fn gpu_plan_name(op: &str) -> &'static str {
 
 /// Cut after the last global filter if the remaining graph is pointwise apart from
 /// capture sharpening. Unknown stages, masks and geometry keep the whole frame.
-fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
+///
+/// Dehaze is cut before Structure, whose guide needs the whole photo. The first
+/// render of such an edit stays whole and leaves the guide for the next ones.
+fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, full: [u32; 4],
     inner: [u32; 4]) -> Option<[u32; 4]> {
     if !history.active_forms().is_empty() { return None; }
     let mut haze = false;
@@ -124,6 +127,11 @@ fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
         }
     }
     if !clarity && (!haze || texture) { return None; }
+    let mut margin = 48;
+    if history.structure != 0. && !clarity {
+        if !pipe.structure_ready(stock::structure_key(source, history, None).ok()?) { return None; }
+        margin += 2 * lx_gc_structure::radii(full[2].max(full[3]) as usize, 0).0 as u32;
+    }
     let [x, y, w, h] = inner;
     let [_, _, fw, fh] = full;
     let right = x.checked_add(w)?;
@@ -131,9 +139,9 @@ fn presence_tail_window(source: &RawSource, history: &History, full: [u32; 4],
     if right > fw || bottom > fh { return None; }
     // Preserve the phase of the 32-pixel Richardson-Lucy early-stop blocks.
     // The Bayer detail path allows 48 pixels including sharpening support.
-    let left = x.saturating_sub(48) / 32 * 32;
-    let top = y.saturating_sub(48) / 32 * 32;
-    Some([left, top, (right + 48).min(fw) - left, (bottom + 48).min(fh) - top])
+    let left = x.saturating_sub(margin) / 32 * 32;
+    let top = y.saturating_sub(margin) / 32 * 32;
+    Some([left, top, (right + margin).min(fw) - left, (bottom + margin).min(fh) - top])
 }
 
 /// Capture sharpening and live Grade applied after the history graph.
@@ -196,6 +204,8 @@ pub struct NativeGpuSourceCache {
 struct FitKey {
     geometry_drag: bool,
     effects: lx_gc_effects::Values,
+    structure: f32,
+    structure_gain: [f32; 2],
     calibration: Option<[i16; 15]>,
     lens_profile: Option<([u8; 32],[bool;4])>,
     look: Option<([u8;32],u32)>,
@@ -223,6 +233,8 @@ impl FitKey {
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
             effects:history.effects,
+            structure: history.structure,
+            structure_gain: [history.structure_gain, history.structure_input],
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             order: order.clone(),
@@ -420,7 +432,7 @@ impl NativeGpuSourceCache {
         let [l, t, r, b] = source.input.crop;
         let work = if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
             let part =
-                presence_tail_window(source, history, window, inner).filter(|_| display.grade.is_identity());
+                presence_tail_window(pipe, source, history, window, inner).filter(|_| display.grade.is_identity());
             self.render_resident(pipe, source, history, None, false, display, part)?;
             part.unwrap_or(window)
         } else {
@@ -497,6 +509,9 @@ impl NativeGpuSourceCache {
         rect: [u32; 4], mut display: NativeGpuDisplay, gpu_masks: bool,
     ) -> Result<(), String> {
         self.bind_source(pipe, source);
+        if history.structure!=0. && !pipe.structure_ready(stock::structure_key(source,history,None)?) {
+            self.render_resident(pipe,source,history,None,gpu_masks,display,None)?;
+        }
         let uploaded = self.mosaic.is_none();
         prepare_gpu_with_mosaic(pipe, source, history, None, Some(&mut self.mosaic),
             gpu_masks, Some(rect))?;
@@ -745,6 +760,8 @@ impl NativeGpuSourceCache {
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
             effects:history.effects,
+            structure: history.structure,
+            structure_gain: [history.structure_gain, history.structure_input],
             calibration: history.calibration,
             camera_profile: history.camera_profile.as_ref().map(|p| (p.0, history.camera_profile_curve)),
             bounds,
@@ -817,6 +834,7 @@ impl NativeGpuSourceCache {
 /// they need for the Mixer and Texture, or `None` if the whole picture is
 /// rendered at once. Those two go in bands only if the picture does not fit a buffer.
 fn linear_bands(pipe: &GpuPipe, source: &RawSource, history: &History, key: &FitKey) -> Option<[u32; 3]> {
+    if history.structure != 0. { return None; }
     let [l, t, r, b] = source.input.crop;
     let (w, h) = (source.input.width - l - r, source.input.height - t - b);
     let [w,h] = if history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled) {
@@ -1198,8 +1216,14 @@ fn prepare_gpu_with_mosaic(
     if warped {
         geometry::check_warp_plane(output.width as u32,output.height as u32)?;
     }
+    // Clarity runs as an instance of its own.
+    let mut clarity=false;
+    for id in history.order().entries().iter().filter(|id| id.operation == "bilat") {
+        clarity |= history.render_effective(id).map_err(|e| e.to_string())?.enabled;
+    }
+    let cut=pipe.haze_cut(clarity);
     let mut glow_window_key=None;
-    if history.effects.selected_glow().amount>0. && (window.is_some() || planned_crop || (fit.is_none() && effect_long>2048)) {
+    if history.effects.selected_glow().amount>0. && (window.is_some() || cut.is_some() || planned_crop || (fit.is_none() && effect_long>2048)) {
         let long=(effect_long as f32*output.scale).round() as usize;
         let key=super::hash::mix_u64(stock::glow_key(history,fit,glow_full[0] as usize,glow_full[1] as usize,long)?,source.cache_id);
         if !pipe.has_glow(key) {
@@ -1448,18 +1472,26 @@ fn prepare_gpu_with_mosaic(
         edit_params::filmic(&filmic.params)?.enable_highlight_reconstruction != 0);
     pipe.set_native_history_sigmoid(sigmoid);
     let effect_size=if window.is_some(){effect_extent}else if orientation&4!=0 && planned_camera.is_none(){[height as u32,width as u32]}else{[output.width as u32,output.height as u32]};
+    let origin=window.map(|[x,y,_,_]|[x,y]).or(cut).unwrap_or_default();
     let glow=history.effects.selected_glow();
     if let Some(key)=glow_window_key {
-        pipe.glow_window(key,glow.amount/100.,(effect_long as f32*output.scale).round().max(1.),[geometry.after_flip.x.max(0) as u32,geometry.after_flip.y.max(0) as u32])?;
+        let [dx,dy]=cut.unwrap_or_default();
+        pipe.glow_window(key,glow.amount/100.,(effect_long as f32*output.scale).round().max(1.),[geometry.after_flip.x.max(0) as u32+dx,geometry.after_flip.y.max(0) as u32+dy])?;
     } else if glow.amount>0. {
         let [w,h]=effect_size.map(|x|x as usize);
         let long=(effect_long as f32*scale).round() as usize;
         let key=super::hash::mix_u64(stock::glow_key(history,fit,w,h,long)?,source.cache_id);
         pipe.set_glow(Some((key,lx_gc_effects::glow::Plan::commit(history.effects,w,h,long),glow.amount/100.)));
     } else {pipe.set_glow(None);}
-    pipe.set_vignette(lx_gc_effects::vignette::Plan::new(history.effects,effect_size,window.map_or([0,0],|[x,y,_,_]|[x,y])));
+    pipe.set_vignette(lx_gc_effects::vignette::Plan::new(history.effects,effect_size,origin));
     pipe.set_creative(history);
     pipe.set_profile_curve(super::camera_look::tone::prepare(history).as_deref());
+    let key=if history.structure!=0. {stock::structure_key(source,history,fit)?} else {0};
+    if history.structure!=0. && window.is_some() && !pipe.structure_ready(key) {
+        return Err("Structure window needs whole-photo guidance".into());
+    }
+    pipe.set_structure(history.structure, [history.structure_gain, history.structure_input], key, effect_size,
+        origin, (effect_long as f32 * output.scale).round() as usize);
     pipe.set_colorin_rec2020(&colorin, correction)
         .map_err(map_error)?;
 

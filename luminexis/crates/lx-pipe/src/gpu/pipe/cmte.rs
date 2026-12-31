@@ -1091,6 +1091,7 @@ impl GpuPipe {
     }
 
     pub(in crate::gpu::pipe) fn prepare_cmte(&mut self, work: &[Stage]) -> Result<(), GpuError> {
+        self.prepare_structure(work)?;
         self.cmte.jobs.clear();
         if let Some(old) = self.tone_scratch.take() {
             self.free_scratch(old);
@@ -1126,6 +1127,7 @@ impl GpuPipe {
     }
 
     pub(in crate::gpu::pipe) fn finish_cmte(&mut self) {
+        self.finish_structure();
         self.cmte.jobs.clear();
         if let Some(scratch) = self.tone_scratch.take() {
             self.free_scratch(scratch);

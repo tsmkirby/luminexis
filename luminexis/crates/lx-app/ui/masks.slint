@@ -40,6 +40,7 @@ export component MasksPanel inherits Rectangle {
     in property <string> license;
     callback action(string, int);
     callback value(string, float, bool);
+    callback expand-wheel();
     callback grade-drag(int, float, float);
     callback grade-finish(bool);
     callback grade-reset(int);
@@ -139,6 +140,7 @@ export component MasksPanel inherits Rectangle {
                 }
                 if root.adjustment-group == 4: LiveWheel {
                     local: true;
+                    expand => { root.expand-wheel(); }
                     enabled: root.ready;
                     cloud: root.wheel-image;
                     handles: root.grade-handles;

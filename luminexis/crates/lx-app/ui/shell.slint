@@ -1,6 +1,6 @@
 import { Tokens } from "tokens.slint";
 
-export struct GradeHandle { x: float, y: float, hue: string, chroma: string, luminance: string, clamped: bool }
+export struct GradeHandle { x: float, y: float, degrees: float, strength: float, hue: string, chroma: string, luminance: string, clamped: bool }
 // One colour-strip band: hue/sat/lum are -1..1 fractions of the +-100 range; colour is the band's resulting colour.
 export struct BandDot { hue: float, sat: float, lum: float, colour: color, text: string, short: string, changed: bool }
 export struct RiverNode {
@@ -366,7 +366,191 @@ component GradeSlider inherits HorizontalLayout {
     Text { width: 38px; text: root.value + (root.percent ? "%" : ""); color: Tokens.text; font-size: 12px; vertical-alignment: center; horizontal-alignment: right; }
 }
 
+export component GradeDial inherits Rectangle {
+    in property <bool> enabled;
+    in property <bool> large;
+    in property <image> cloud;
+    in property <[GradeHandle]> handles;
+    in property <[GradeHandle]> harmony-targets;
+    in property <[float]> harmony-sectors;
+    in property <float> harmony-dominant: -1;
+    callback toggle();
+    callback drag(int,float,float);
+    callback finish(bool);
+    callback reset(int);
+    callback nudge(int,int,int,bool);
+    property <length> unit: root.width / 244;
+    property <int> focused: -1;
+    property <int> active: -1;
+    out property <bool> editing: root.active >= 0 || root.focused >= 0;
+    property <int> mode;
+    property <float> px;
+    property <float> py;
+    property <float> dx;
+    property <float> dy;
+    property <float> ux;
+    property <float> uy;
+    property <float> radius;
+    property <bool> direction;
+    function lock(next:int) {
+        if root.active < 0 || root.mode == next { return; }
+        let current = root.handles[root.active];
+        root.radius = current.strength;
+        root.direction = root.radius > 0;
+        root.ux = Math.sin(current.degrees * 1deg);
+        root.uy = -Math.cos(current.degrees * 1deg);
+        // Rebase to the last displayed position on release, even off the ray.
+        if root.mode != 0 {
+            root.dx = root.ux * root.radius - root.px;
+            root.dy = root.uy * root.radius - root.py;
+        } else if !root.direction && next == 1 {
+            root.dx = -root.px; root.dy = -root.py;
+        }
+        root.mode = next;
+    }
+    function move-handle(x:float,y:float) {
+        root.px = x; root.py = y;
+        let a = x + root.dx;
+        let b = y + root.dy;
+        let length = Math.sqrt(a*a + b*b);
+        if root.mode == 1 {
+            if !root.direction && length > 0 {
+                root.ux = a / length; root.uy = b / length; root.direction = true;
+            }
+            let projection = max(0, a * root.ux + b * root.uy);
+            root.drag(root.active, projection * root.ux, projection * root.uy);
+        } else if root.mode == 2 {
+            if length > 0 { root.drag(root.active, root.radius * a / length, root.radius * b / length); }
+        } else { root.drag(root.active,a,b); }
+    }
+    Image { x: 0px; y: 0px; width: root.width; height: root.height; source: root.cloud; image-fit: fill; }
+    // Skin tone line: lx_chroma::wheel::SKIN_LINE. A guide only, so it takes no drags.
+    skin-line := Path {
+        property <angle> skin: 32deg;
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        viewbox-width: 244; viewbox-height: 244;
+        stroke: Tokens.focus; stroke-width: 1.5px;
+        MoveTo { x: 122 + 6 * Math.sin(skin-line.skin); y: 122 - 6 * Math.cos(skin-line.skin); }
+        LineTo { x: 122 + 104 * Math.sin(skin-line.skin); y: 122 - 104 * Math.cos(skin-line.skin); }
+    }
+    for node in root.harmony-sectors: Path {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        viewbox-width: 244; viewbox-height: 244;
+        stroke: Tokens.advice; stroke-width: 2.5px;
+        MoveTo {
+            x: 122 + 104 * Math.sin((node - 15) * 1deg);
+            y: 122 - 104 * Math.cos((node - 15) * 1deg);
+        }
+        ArcTo {
+            radius-x: 104; radius-y: 104; sweep: true;
+            x: 122 + 104 * Math.sin((node + 15) * 1deg);
+            y: 122 - 104 * Math.cos((node + 15) * 1deg);
+        }
+    }
+    if root.harmony-dominant >= 0: Rectangle {
+        x: (122 + 104 * Math.sin(root.harmony-dominant * 1deg)) * root.unit - 2px;
+        y: (122 - 104 * Math.cos(root.harmony-dominant * 1deg)) * root.unit - 2px;
+        width: 4px; height: 4px; border-radius: 2px; background: white;
+    }
+    if root.active >= 0 && root.mode == 1 && root.direction: Path {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        viewbox-width: 244; viewbox-height: 244;
+        stroke: Tokens.text-dim; stroke-width: 1px;
+        MoveTo { x: 122; y: 122; }
+        LineTo { x: 122 + 100 * root.ux; y: 122 + 100 * root.uy; }
+    }
+    if root.active >= 0 && root.mode == 2: Rectangle {
+        width: root.radius * 200 * root.unit; height: self.width;
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        border-radius: self.width / 2; border-width: 1px; border-color: Tokens.text-dim;
+    }
+    TouchArea { enabled: root.enabled; clicked => {root.toggle();} }
+    for handle[n] in root.handles: Rectangle {
+        x: handle.x * root.unit - 10px; y: handle.y * root.unit - 10px;
+        width: 20px; height: 20px; border-radius: 10px; border-width: 1.5px;
+        background: Tokens.bg-bar; border-color: handle.clamped ? Tokens.advice : hand-focus.has-focus || hit.pressed ? Tokens.focus : Tokens.text-dim;
+        accessible-role: button;
+        accessible-label: (n == 0 ? "Shadows grading" : n == 1 ? "Midtones grading" : "Highlights grading") + (handle.clamped ? ", clamped" : "");
+        Text { text: (n == 0 ? "S" : n == 1 ? "M" : "H") + (handle.clamped ? "!" : ""); color: handle.clamped ? Tokens.advice : Tokens.text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+        hand-focus := FocusScope {
+            changed has-focus => {
+                if self.has-focus {root.focused = n;}
+                else if root.focused == n {root.focused = -1;}
+            }
+            key-released(e) => {
+                if hit.pressed {
+                    root.lock(e.modifiers.shift ? 1 : e.modifiers.control ? 2 : 0);
+                }
+                reject
+            }
+            enabled: root.enabled;
+            key-pressed(e) => {
+                if (e.text == Key.Escape) {
+                    if hit.pressed { hit.moved-on-drag = false; root.active = -1; root.finish(false); }
+                    if root.large { root.toggle(); }
+                    return accept;
+                }
+                if hit.pressed { root.lock(e.modifiers.shift ? 1 : e.modifiers.control ? 2 : 0); }
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                    root.nudge(n, e.text == Key.LeftArrow ? -1 : e.text == Key.RightArrow ? 1 : 0,
+                        e.text == Key.DownArrow ? -1 : e.text == Key.UpArrow ? 1 : 0, e.modifiers.shift);
+                    return accept;
+                }
+                reject
+            }
+        }
+        hit := TouchArea {
+            enabled: root.enabled; mouse-cursor: crosshair;
+            property <bool> moved-on-drag;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    self.moved-on-drag = false; hand-focus.focus();
+                    root.active = n; root.mode = 0;
+                    root.dx = 0; root.dy = 0;
+                    root.px = (self.absolute-position.x - root.absolute-position.x + self.mouse-x - root.width / 2) / (100 * root.unit);
+                    root.py = (self.absolute-position.y - root.absolute-position.y + self.mouse-y - root.height / 2) / (100 * root.unit);
+                    root.lock(e.modifiers.shift ? 1 : e.modifiers.control ? 2 : 0);
+                }
+                if (e.kind == PointerEventKind.move && self.pressed && root.active == n) {
+                    self.moved-on-drag = true;
+                    root.lock(e.modifiers.shift ? 1 : e.modifiers.control ? 2 : 0);
+                    root.move-handle((self.absolute-position.x - root.absolute-position.x + self.mouse-x - root.width / 2) / (100 * root.unit),
+                        (self.absolute-position.y - root.absolute-position.y + self.mouse-y - root.height / 2) / (100 * root.unit));
+                }
+                if ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel) {
+                    root.active = -1; root.mode = 0;
+                    if self.moved-on-drag { self.moved-on-drag = false; root.finish(e.kind == PointerEventKind.up); }
+                }
+            }
+            double-clicked => { root.reset(n); }
+        }
+    }
+    for target[n] in root.harmony-targets: ghost := Rectangle {
+        property <float> label-x: clamp(target.x + (n - 1) * 22, 9, 235);
+        property <float> label-y: max(9, target.y - (n == 1 ? 31 : 22));
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        Path {
+            width: root.width; height: root.height; viewbox-width: 244; viewbox-height: 244;
+            stroke: Tokens.advice; stroke-width: 1px;
+            MoveTo { x: target.x; y: target.y; }
+            LineTo { x: ghost.label-x; y: ghost.label-y + 5; }
+        }
+        Rectangle {
+            x: (target.x - 4) * root.unit; y: (target.y - 4) * root.unit;
+            width: 8px; height: 8px; border-radius: 4px;
+            border-width: 1.5px; border-color: Tokens.advice; background: Tokens.bg-bar;
+        }
+        Text {
+            x: parent.label-x * root.unit - self.preferred-width / 2;
+            y: parent.label-y * root.unit - self.preferred-height / 2;
+            text: n == 0 ? "S" : n == 1 ? "M" : "H";
+            color: Tokens.advice; font-size: 10px;
+        }
+    }
+}
+
 export component LiveWheel inherits Rectangle {
+    callback expand();
     in property <bool> local;
     in property <image> cloud;
     in property <[GradeHandle]> handles;
@@ -425,101 +609,21 @@ export component LiveWheel inherits Rectangle {
         padding: 12px; spacing: 6px;
         HorizontalLayout {
             Text { text: "Live wheel"; color: Tokens.text; font-weight: 600; horizontal-stretch: 1; }
-            Text { text: "Drag S M H to grade"; color: Tokens.text-disabled; font-size: 11px; }
+            Text { text: dial.editing ? "Shift: strength only \u{b7} Ctrl: hue only" : "Drag S M H to grade"; color: Tokens.text-disabled; font-size: 11px; }
         }
         Rectangle {
             height: 244px;
-            dial := Rectangle {
+            dial := GradeDial {
                 x: (parent.width - self.width) / 2;
                 width: 244px; height: 244px;
-                Image { source: root.cloud; image-fit: fill; }
-                // Skin tone line: lx_chroma::wheel::SKIN_LINE. A guide only, so it takes no drags.
-                skin-line := Path {
-                    property <angle> skin: 32deg;
-                    x: 0px; y: 0px; width: 244px; height: 244px;
-                    viewbox-width: 244; viewbox-height: 244;
-                    stroke: Tokens.focus; stroke-width: 1.5px;
-                    MoveTo { x: 122 + 6 * Math.sin(skin-line.skin); y: 122 - 6 * Math.cos(skin-line.skin); }
-                    LineTo { x: 122 + 104 * Math.sin(skin-line.skin); y: 122 - 104 * Math.cos(skin-line.skin); }
-                }
-                for node in root.harmony-sectors: Path {
-                    x: 0px; y: 0px; width: 244px; height: 244px;
-                    viewbox-width: 244; viewbox-height: 244;
-                    stroke: Tokens.advice; stroke-width: 2.5px;
-                    MoveTo {
-                        x: 122 + 104 * Math.sin((node - 15) * 1deg);
-                        y: 122 - 104 * Math.cos((node - 15) * 1deg);
-                    }
-                    ArcTo {
-                        radius-x: 104; radius-y: 104; sweep: true;
-                        x: 122 + 104 * Math.sin((node + 15) * 1deg);
-                        y: 122 - 104 * Math.cos((node + 15) * 1deg);
-                    }
-                }
-                if root.harmony-dominant >= 0: Rectangle {
-                    x: (122 + 104 * Math.sin(root.harmony-dominant * 1deg)) * 1px - 2px;
-                    y: (122 - 104 * Math.cos(root.harmony-dominant * 1deg)) * 1px - 2px;
-                    width: 4px; height: 4px; border-radius: 2px; background: white;
-                }
-                for handle[n] in root.handles: Rectangle {
-                    x: handle.x * 1px - 10px; y: handle.y * 1px - 10px;
-                    width: 20px; height: 20px; border-radius: 10px; border-width: 1.5px;
-                    background: Tokens.bg-bar; border-color: handle.clamped ? Tokens.advice : hand-focus.has-focus || hit.pressed ? Tokens.focus : Tokens.text-dim;
-                    accessible-role: button;
-                    accessible-label: (n == 0 ? "Shadows grading" : n == 1 ? "Midtones grading" : "Highlights grading") + (handle.clamped ? ", clamped" : "");
-                    Text { text: (n == 0 ? "S" : n == 1 ? "M" : "H") + (handle.clamped ? "!" : ""); color: handle.clamped ? Tokens.advice : Tokens.text; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
-                    hand-focus := FocusScope {
-                        enabled: root.enabled;
-                        key-pressed(e) => {
-                            if (e.text == Key.Escape && hit.pressed) { root.finish(false); return accept; }
-                            if (e.text == Key.LeftArrow || e.text == Key.RightArrow || e.text == Key.UpArrow || e.text == Key.DownArrow) {
-                                root.nudge(n, e.text == Key.LeftArrow ? -1 : e.text == Key.RightArrow ? 1 : 0,
-                                    e.text == Key.DownArrow ? -1 : e.text == Key.UpArrow ? 1 : 0, e.modifiers.shift);
-                                return accept;
-                            }
-                            reject
-                        }
-                    }
-                    hit := TouchArea {
-                        enabled: root.enabled; mouse-cursor: crosshair;
-                        property <bool> moved-on-drag;
-                        pointer-event(e) => {
-                            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
-                                self.moved-on-drag = false; hand-focus.focus();
-                            }
-                            if (e.kind == PointerEventKind.move && self.pressed) {
-                                self.moved-on-drag = true;
-                                root.drag(n, (self.absolute-position.x - dial.absolute-position.x + self.mouse-x - 122px) / 100px,
-                                    (self.absolute-position.y - dial.absolute-position.y + self.mouse-y - 122px) / 100px);
-                            }
-                            if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && self.moved-on-drag) { root.finish(true); }
-                            if (e.kind == PointerEventKind.cancel && self.moved-on-drag) { root.finish(false); }
-                        }
-                        double-clicked => { root.reset(n); }
-                    }
-                }
-                for target[n] in root.harmony-targets: ghost := Rectangle {
-                    property <float> label-x: clamp(target.x + (n - 1) * 22, 9, 235);
-                    property <float> label-y: max(9, target.y - (n == 1 ? 31 : 22));
-                    x: 0px; y: 0px; width: 244px; height: 244px;
-                    Path {
-                        width: 244px; height: 244px; viewbox-width: 244; viewbox-height: 244;
-                        stroke: Tokens.advice; stroke-width: 1px;
-                        MoveTo { x: target.x; y: target.y; }
-                        LineTo { x: ghost.label-x; y: ghost.label-y + 5; }
-                    }
-                    Rectangle {
-                        x: (target.x - 4) * 1px; y: (target.y - 4) * 1px;
-                        width: 8px; height: 8px; border-radius: 4px;
-                        border-width: 1.5px; border-color: Tokens.advice; background: Tokens.bg-bar;
-                    }
-                    Text {
-                        x: parent.label-x * 1px - self.preferred-width / 2;
-                        y: parent.label-y * 1px - self.preferred-height / 2;
-                        text: n == 0 ? "S" : n == 1 ? "M" : "H";
-                        color: Tokens.advice; font-size: 10px;
-                    }
-                }
+                enabled: root.enabled; cloud: root.cloud; handles: root.handles;
+                harmony-targets: root.harmony-targets; harmony-sectors: root.harmony-sectors;
+                harmony-dominant: root.harmony-dominant;
+                toggle => { root.expand(); }
+                drag(n,x,y) => {root.drag(n,x,y);}
+                finish(ok) => {root.finish(ok);}
+                reset(n) => {root.reset(n);}
+                nudge(n,x,y,lum) => {root.nudge(n,x,y,lum);}
             }
         }
         if root.handles.length == 3 && (root.handles[0].clamped || root.handles[1].clamped || root.handles[2].clamped): Text {

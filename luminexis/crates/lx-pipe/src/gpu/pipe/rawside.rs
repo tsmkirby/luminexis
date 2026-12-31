@@ -680,6 +680,7 @@ impl super::GpuPipe {
             begin,
             end,
         );
+        self.encode_structure(encoder, &dst);
     }
 
     fn encode_highlights_graph(
@@ -1157,7 +1158,8 @@ impl super::GpuPipe {
             pack_colorin(piece, corr, curve, 1, 1, 1)?
         };
         params.rec2020 = u32::from(rec2020);
-        let key = hash_bytes(bytemuck::bytes_of(&params)) ^ hash_f32(&lut);
+        let key = hash_bytes(bytemuck::bytes_of(&params)) ^ hash_f32(&lut) ^ u64::from(self.structure.to_bits())
+            ^ if self.structure != 0. { (u64::from(self.structure_gain.to_bits()) << 32).rotate_left(1) ^ u64::from(self.structure_input.to_bits()).rotate_left(17) } else { 0 };
         self.raw.cin_state = Some(CinState { params, lut });
         self.raw.live[CIN] = true;
         self.raw.rgba[CIN] = true;

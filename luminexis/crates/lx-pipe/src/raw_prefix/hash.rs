@@ -37,6 +37,11 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         hash = mix_bytes(hash, &state.params);
         hash = mix_bytes(hash, &state.blend);
     }
+    if history.structure != 0. && instance.operation == "channelmixerrgb" && instance.priority == 0 {
+        hash = mix_bytes(hash, &history.structure.to_le_bytes());
+        hash = mix_bytes(hash, &history.structure_gain.to_le_bytes());
+        hash = mix_bytes(hash, &history.structure_input.to_le_bytes());
+    }
     if history.geometry_drag && instance.operation == "ashift" && state.enabled {
         hash = mix_bytes(hash, b"geometry preview");
     }

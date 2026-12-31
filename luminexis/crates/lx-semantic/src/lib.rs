@@ -67,9 +67,10 @@ pub enum ControlId {
     Texture,
     Clarity,
     Dehaze,
+    Structure,
 }
 
-pub const ALL: [ControlId; 13] = [
+pub const ALL: [ControlId; 14] = [
     ControlId::Temp,
     ControlId::Tint,
     ControlId::Exposure,
@@ -83,6 +84,7 @@ pub const ALL: [ControlId; 13] = [
     ControlId::Texture,
     ControlId::Clarity,
     ControlId::Dehaze,
+    ControlId::Structure,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +215,7 @@ pub static SPECS: [ControlSpec; ALL.len()] = [
     presence::spec(Texture, "basic.texture", "Texture"),
     presence::spec(Clarity, "basic.clarity", "Clarity"),
     presence::spec(Dehaze, "basic.dehaze", "Dehaze"),
+    ControlSpec { scope: Scope::Global, ..presence::spec(Structure, "basic.structure", "Structure") },
 ];
 
 const fn nf(module: &'static str, field: &'static str, default: f64, min: f64, max: f64, rule: Rule) -> NativeField {

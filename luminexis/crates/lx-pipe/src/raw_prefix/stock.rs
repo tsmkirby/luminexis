@@ -179,6 +179,8 @@ struct ColorCheckpoint {
 #[derive(PartialEq)]
 struct CheckpointKey {
     effects: lx_gc_effects::Values,
+    structure: f32,
+    structure_gain: [f32; 2],
     calibration: Option<[i16; 15]>,
     ai: Option<([u8; 32], [u16; 2])>,
     source_id: u64,
@@ -254,6 +256,8 @@ impl PresencePreview {
         let order = base.order();
         let key = CheckpointKey {
             effects: base.effects,
+            structure: base.structure,
+            structure_gain: [base.structure_gain, base.structure_input],
             calibration: base.calibration,
             ai: base.ai_camera.as_ref().map(|a| (a.pair.key, a.amounts)),
             source_id: source.cache_id,
@@ -327,6 +331,17 @@ fn crop_camera(camera: &mut CameraRgb, [x, y, w, h]: [u32; 4], spare: &mut Vec<V
     Ok(())
 }
 
+// Structure is attached to the first RGB mixer boundary. Omit only the
+// amplitude from guidance, so profile, geometry and masked inputs invalidate it.
+pub(super) fn structure_key(source:&RawSource, history:&History, fit:Option<[u32;2]>) -> Result<u64,String> {
+    let mut input=history.clone();
+    input.structure=0.;
+    let mixer=Instance::base("channelmixerrgb");
+    let through=super::hash::through_stage(&input,&mixer);
+    let hash=super::cache_hash(&input,fit,|name| through(name) || name=="crop")?;
+    Ok(super::hash::mix_u64(hash,source.cache_id))
+}
+
 fn render(
     source: &RawSource,
     history: &History,
@@ -338,6 +353,7 @@ fn render(
     mut presence: Option<&mut PresenceReplay<'_>>,
 ) -> Result<Arc<ImageF32>, String> {
     if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
+    if history.structure == 0. && let Some(c)=cache.as_deref_mut() { c.structure=None; }
     let fit_key = fit;
     let stage_key = super::cache::render_keys(history, fit_key);
     // Global uniform blends cannot depend on a raster from a skipped stage.
@@ -489,9 +505,11 @@ fn render(
     let glow=history.effects.selected_glow().amount>0.;
     let glow_full=[geometry.after_flip.width as u32,geometry.after_flip.height as u32];
     if !glow && let Some(c)=cache.as_deref_mut() { c.glow=None; c.glow_analysis=None; }
-    let glow_subframe=glow && (window.is_some() || extent!=glow_full || (fit.is_none() && glow_full.into_iter().max().unwrap()>2048));
+    // Dehaze filters the whole photo and hands on only this part of it.
+    let cut=cache.as_deref().filter(|_|window.is_none()).and_then(|c|c.after_haze);
+    let glow_subframe=glow && (window.is_some() || cut.is_some() || extent!=glow_full || (fit.is_none() && glow_full.into_iter().max().unwrap()>2048));
     let glow_long=(geometry.after_flip.width.max(geometry.after_flip.height) as f32 * output.scale).round() as usize;
-    let effect_origin=window.map_or([0,0],|[x,y,_,_]| [x,y]);
+    let effect_origin=window.or(cut).map_or([0,0],|[x,y,_,_]| [x,y]);
     let effect_extent=if window.is_some(){extent}else{[output.width as u32,output.height as u32]};
     let vignette=lx_gc_effects::vignette::Plan::new(history.effects,effect_extent,effect_origin);
     let (mut geometry, mut camera_roi) = geometry.plan(output);
@@ -515,7 +533,8 @@ fn render(
             }
             (key,grid,dims)
         };
-        outside=Some((grid,dims,[geometry.after_flip.x.max(0) as usize,geometry.after_flip.y.max(0) as usize]));
+        let [dx,dy]=cut.map_or([0;2],|[x,y,_,_]|[x as usize,y as usize]);
+        outside=Some((grid,dims,[geometry.after_flip.x.max(0) as usize+dx,geometry.after_flip.y.max(0) as usize+dy]));
     }
     if history.geometry_drag && export.is_none() && cache.is_some() {
         camera_roi=geometry.preview_input(camera_roi,cache.as_deref().and_then(|c|c.prior_input()));
@@ -965,14 +984,14 @@ fn render(
     // Nobody sees the pictures between the stages of an unobserved export, so
     // its leading point stages run together in the camera buffer.
     let mut points = None;
-    if export.as_ref().is_some_and(|plan| !plan.observed)
+    if history.structure == 0. && export.as_ref().is_some_and(|plan| !plan.observed)
         && !raster && !needs_masks && presence.is_none() && cache.is_none()
         && let Some(exposure) = strips::single_exposure(source, history, true, camera.lens_done)?
     {
         let own_size = export_destination
             == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size, None)?;
-    } else if export.is_none() && !raster && presence.is_none()
+    } else if history.structure == 0. && export.is_none() && !raster && presence.is_none()
         && later_hit.is_none() && color.is_none() && adjust_colorout.is_none()
         && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
             && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal"))))
@@ -1027,6 +1046,7 @@ fn render(
             && adjust_colorout.is_none() && let Some(cache) = cache.as_deref_mut()
             && let Some(exposure) = strips::single_exposure(source, pre_history, false, camera.lens_done)?
             && !glow
+            && history.structure == 0.
             && let Some(image) = strips::render_default(vignette,
                 source, history, fit_key, &camera, cache, &mut spare, Some(&exposure),
             )?
@@ -1074,6 +1094,7 @@ fn render(
             if !needs_masks && export.is_none() && presence.is_none() && adjust_colorout.is_none()
                 && let Some(cache) = cache.as_deref_mut()
                 && !glow
+            && history.structure == 0.
             && let Some(image) = strips::render_default(vignette,
                     source, history, fit_key, &camera, cache, &mut spare, None,
                 )?
@@ -1186,6 +1207,32 @@ fn render(
         .skip(usize::from(resume_last.is_some()))
     {
         let state = history.render_effective(instance).map_err(|e| e.to_string())?;
+        // First linear Rec.2020 boundary, before creative colour and display mapping.
+        if history.structure != 0. && instance.priority == 0 && instance.operation == "channelmixerrgb" {
+            if in_lab {
+                src = Arc::new(lab_to_working(&src));
+                in_lab = false;
+            }
+            let key = structure_key(source, history, fit)?;
+            let mut kept = cache.as_deref().and_then(|c| c.structure.as_ref())
+                .filter(|(k,_)| *k == key).map(|(_,g)| Arc::clone(g));
+            if window.is_some() && kept.is_none() {
+                // A window cannot estimate either global guided filter.
+                let mut whole = super::StockCache::default();
+                render_stock_cached_shared(&mut whole, source, history, None)?;
+                let (_, grid) = whole.structure.take().ok_or("missing whole Structure grid")?;
+                if let Some(c) = cache.as_deref_mut() { c.structure=Some((key,grid.clone())); }
+                kept=Some(grid);
+            }
+            let bases = if let Some(grid) = kept {
+                grid.window(&src, effect_origin.map(|v|v as usize), width, height)
+            } else {
+                let (grid,bases)=lx_gc_structure::Guidance::prepare_at(&src,width,height,glow_long,history.structure_input);
+                if let Some(c)=cache.as_deref_mut() { c.structure=Some((key,Arc::new(grid))); }
+                bases
+            };
+            bases.apply_with_gain(Arc::make_mut(&mut src).as_mut_slice(), history.structure, history.structure_input, history.structure_gain);
+        }
         if !state.enabled {
             // Raster photos normally bypass adaptation. Apply only the creative
             // matrix at the same boundary, without enabling a camera transform.
@@ -1220,7 +1267,7 @@ fn render(
         if raster_without_tone && operation=="colorout" {
             if in_lab {src=Arc::new(lab_to_working(&src));in_lab=false;}
             if glow {apply_glow(&mut src,width,height,glow_long,history,cache.as_deref_mut(),fit_key,outside.as_ref())?;}
-            let frame = if window.is_some() { extent } else { [width as u32,height as u32] };
+            let frame = if window.is_some() || cut.is_some() { extent } else { [width as u32,height as u32] };
             if let Some(plan)=lx_gc_effects::vignette::Plan::new(history.effects,frame,effect_origin) {
                 plan.apply(Arc::make_mut(&mut src).as_mut_slice(),width);
             }

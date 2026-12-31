@@ -69,7 +69,7 @@ pub fn catalog() -> &'static [SettingDescriptor] {
                 kind: SettingKind::Control(id),
             });
         }
-        for id in [Contrast, Vibrance, Saturation, Texture, Clarity, Dehaze] {
+        for id in [Contrast, Vibrance, Saturation, Texture, Clarity, Structure, Dehaze] {
             out.push(SettingDescriptor {
                 group: Group::TonePresence,
                 label: spec_label(id).into(),

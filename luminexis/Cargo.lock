@@ -3196,6 +3196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-gc-structure"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+ "lx-vmath",
+ "rayon",
+]
+
+[[package]]
 name = "lx-grade"
 version = "0.1.0"
 dependencies = [
@@ -3544,6 +3553,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-gc-defringe",
  "lx-gc-effects",
+ "lx-gc-structure",
  "lx-grade",
  "lx-history",
  "lx-lensfun",

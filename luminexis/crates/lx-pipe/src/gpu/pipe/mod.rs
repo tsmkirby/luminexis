@@ -18,6 +18,7 @@ mod finalscale;
 mod bayer;
 mod rcd;
 mod hotpixels;
+mod structure;
 mod glow;
 mod lmmse;
 mod amaze;
@@ -275,6 +276,14 @@ pub struct GpuPipe {
     glow_pipe: StagePipe,
     pub(crate) hot_pixels: Option<(f32,bool)>,
     hot_pipe: StagePipe,
+    structure_pipe: StagePipe,
+    structure: f32,
+    structure_gain: f32,
+    structure_input: f32,
+    /// The one in use first. Fit and a 100 % window or Loupe need one each.
+    guidance: Vec<structure::Guidance>,
+    structure_frame: (u64,[u32;2],[u32;2],usize),
+    structure_work: Option<structure::Work>,
     fringe_pipes: [StagePipe; 2],
     glow:Option<glow::Glow>,
     grain_pipe: StagePipe,
@@ -418,6 +427,8 @@ impl GpuPipe {
         let device = &core.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
+        let structure_pipe = build_stage_cached(device,"Structure",include_str!("../structure.wgsl"),"cs",
+            &[(0,true),(1,false),(2,false),(3,false),(4,false),(5,false)],true,core.pipeline_cache.clone());
         let hot_pipe = build_stage_cached(device,"hot pixels",include_str!("../hotpixels.wgsl"),"cs",
             &[(0,true),(1,true),(2,false)],false,core.pipeline_cache.clone());
         let fringe_pipes = ["cs", "blur"].map(|entry| build_stage_cached(device, "colour fringes",
@@ -505,7 +516,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
-            hot_pixels: None, hot_pipe,
+            hot_pixels: None, hot_pipe, structure_pipe, structure: 0., structure_gain: 1., structure_input: 1., structure_work: None, guidance: Vec::new(), structure_frame: Default::default(),
             glow_pipe,fringe_pipes,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,
             curve_pipe, curve: None,
@@ -1406,6 +1417,7 @@ impl GpuPipe {
 
     /// Destroy idle buffers and wait until the device has released them.
     pub fn reclaim_idle(&mut self) {
+        self.drop_structure_guides(0);
         self.filmic_tables = None;
         if let Some(recon) = &self.filmic_recon { recon.kept.lock().unwrap().take(); }
         self.clear_ai_inputs();

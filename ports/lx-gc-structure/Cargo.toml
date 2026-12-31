@@ -1,0 +1,10 @@
+[package]
+name = "lx-gc-structure"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+rayon = "1"
+lx-par = { path = "../lx-par" }
+lx-vmath = { path = "../lx-vmath" }

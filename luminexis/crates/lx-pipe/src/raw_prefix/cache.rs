@@ -27,6 +27,7 @@ pub struct StageFrame {
 #[derive(Default)]
 pub struct StockCache {
     pub(super) fringes: super::cacorrect::Fringes,
+    pub(super) structure: Option<(u64, Arc<lx_gc_structure::Guidance>)>,
     pub(super) glow_analysis: Option<Box<StockCache>>,
     pub(super) glow: Option<(u64,Arc<Vec<f32>>,[usize;3])>,
     source_id: u64,
@@ -97,6 +98,7 @@ impl StockCache {
                 next.carried=self.camera.take().map(|(_,frame)|frame).or_else(||self.carried.take());
             }
             if next.source_id==self.source_id {
+                next.structure=self.structure.take();
                 next.glow=self.glow.take();
                 next.glow_analysis=self.glow_analysis.take();
             }
@@ -151,7 +153,7 @@ impl StockCache {
     ) -> Result<Arc<ImageF32>, String> {
         let mut local = Self {
             source_id: self.source_id,
-            raw: self.raw.clone(), sensor: self.sensor.clone(), window: Some(rect),
+            raw: self.raw.clone(), sensor: self.sensor.clone(), window: Some(rect), structure: self.structure.clone(),
             opposed: self.opposed.clone(),
             ..Default::default()
         };

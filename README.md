@@ -36,6 +36,8 @@ Vibrance and Saturation are our own: Vibrance lifts pale colours and goes easy o
   - each colour band's dot moves up or down for luminance, sideways for hue, and with the mouse wheel for saturation.
 - **The Live wheel** shows the photo's colours as a cloud on a colour wheel.
   - You grade shadows, midtones and highlights by dragging three handles.
+  - Click an empty part of a grading wheel to enlarge it. Hold Shift while dragging to change only the strength, or Ctrl to
+    change only the hue. Click outside the wheel or press Esc to close it.
   - A **skin line** marks where well-balanced skin of any tone falls, as a guide when setting white balance.
   - It also suggests colour relationships (complementary, analogous, triadic and more).
   - Each suggestion is previewed on hover and only applied when you choose it.
@@ -181,7 +183,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - AI denoise for Bayer and X-Trans;
   - Lightroom-style sharpening (Amount 40 by default);
   - GreyCard defringe.
-- **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules.
+- **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules, and GreyCard's Structure
+  for the larger shapes in a photo.
 - **Profiles and looks:** import the camera profiles (DCP), looks (XMP), lens profiles (LCP) of your own Lightroom installation, or
   `.cube` LUTs. Copies go to the Library, the originals stay untouched. Point at a profile to see it on the photo, set its Amount from
   0 to 200 %, and switch its contrast curve off if you prefer ours. Lens corrections are automatic or chosen by hand, with
@@ -193,7 +196,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Library:**
   - an Import window for folders, files and memory cards, with verified copying and in-process metadata reading;
   - culling and filters;
-  - copy, paste and sync of edits across photos, as in Lightroom, including Texture, Clarity and Dehaze. The window
+  - copy, paste and sync of edits across photos, as in Lightroom, including Texture, Clarity, Structure and Dehaze. The window
     opens with nothing ticked: you choose each setting to copy, masks and crop included, or use Check All.
 - **Very large photos:** above about 134 MP, too, views and most exports are rendered on the graphics card.
 - **Export:** JPEG, TIFF and PNG rendered on the GPU, carrying the camera's EXIF, maker notes and XMP. PNG and compressed

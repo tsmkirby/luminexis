@@ -289,8 +289,16 @@ impl Controller {
                     .map(|(range, keys)| super::v2::format_grade_handle(range, local_grade(layer, keys)))
                     .collect()
             });
-            if !ui.get_mask_grade_handles().iter().eq(handles.iter().cloned()) {
+            // Keep the TouchArea that owns the pointer alive throughout a drag.
+            let model = ui.get_mask_grade_handles();
+            if model.row_count() != handles.len() {
                 ui.set_mask_grade_handles(ModelRc::new(VecModel::from(handles)));
+            } else {
+                for (index, handle) in handles.into_iter().enumerate() {
+                    if model.row_data(index).as_ref() != Some(&handle) {
+                        model.set_row_data(index, handle);
+                    }
+                }
             }
         }
         drop(panel);

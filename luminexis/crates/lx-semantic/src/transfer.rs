@@ -396,11 +396,13 @@ fn presence_controls_travel_with_tone_and_presence() {
     let mut source = SemanticState::default();
     source.set(Texture, 35.0);
     source.set(Clarity, -20.0);
+    source.set(Structure, 30.0);
     source.set(Dehaze, 60.0);
     let mut target = SemanticState::default();
     target.transfer_from(&source, TransferSelection::from_group_mask(Group::TonePresence.bit()), None);
     assert_eq!(target.get(Texture), 35.0);
     assert_eq!(target.get(Clarity), -20.0);
+    assert_eq!(target.get(Structure), 30.0);
     assert_eq!(target.get(Dehaze), 60.0);
     // Presence composes through `presence::edits` rather than the scalar table.
     let modules: Vec<_> = super::presence::edits(&target)
@@ -614,6 +616,7 @@ fn transfer_fixture_source() -> SemanticState {
     s.set(Saturation, 18.0);
     s.set(Texture, 14.0);
     s.set(Clarity, -19.0);
+    s.set(Structure, 45.0);
     s.set(Dehaze, 61.0);
     s.set(Temp, 9.0);
     s.set(Tint, 4.0);
@@ -668,6 +671,7 @@ fn transfer_fixture_target() -> SemanticState {
     t.set(Saturation, 11.0);
     t.set(Texture, -9.0);
     t.set(Clarity, 7.0);
+    t.set(Structure, -23.0);
     t.set(Dehaze, -4.0);
     t.set(Temp, -5.0);
     t.set(Tint, -2.0);

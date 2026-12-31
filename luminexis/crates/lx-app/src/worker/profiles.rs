@@ -8,6 +8,7 @@ use std::{path::PathBuf, sync::Arc};
 /// import can change what Automatic resolves to.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Chosen {
+    structure: f64,
     calibration: lx_semantic::Calibration,
     effects: lx_semantic::effects::Values,
     noise: lx_semantic::Noise,
@@ -22,6 +23,7 @@ impl Chosen {
     pub fn new(state: &lx_semantic::SemanticState) -> Self {
         Self {
             effects: state.effects(),
+            structure: state.get(lx_semantic::ControlId::Structure),
             calibration: state.calibration(),
             noise: state.noise(),
             camera: state.camera_profile.map(|hash| (hash, state.camera_profile_curve)),
@@ -57,6 +59,8 @@ impl Resolver {
         state: &lx_semantic::SemanticState,
     ) {
         let noise = state.noise();
+        history.structure = state.get(lx_semantic::ControlId::Structure) as f32 / 100.;
+        [history.structure_gain, history.structure_input] = super::structure_exposure(state);
         history.effects = state.effects();
         history.calibration = state.calibration().active();
         history.profiled_noise = (source.metadata.raw && noise.mode == lx_semantic::NoiseMode::Profiled
