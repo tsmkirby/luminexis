@@ -157,7 +157,9 @@ impl GpuPipe {
         let [extract, band, restore] = self.texture_pipelines();
         let mut src = self.pooled("Texture L", bytes);
         let mut dst = self.pooled("Texture coarse L", bytes);
-        let detail = self.pooled("Texture accumulated L", bytes);
+        // Borrow a released colour plane for the accumulator. The other
+        // two planes are exactly the size of Clarity's finest levels.
+        let detail = self.pooled_at_least("Texture accumulated L", bytes);
         let rows = (2_000_000 / w / 8).max(1) * 8;
         let result: Result<(), GpuError> = (|| {
             for (level, b) in self.presence.texture_bands.iter().enumerate() {
@@ -186,7 +188,10 @@ impl GpuPipe {
             }
             Ok(())
         })();
-        for buf in [src, dst, detail] { self.pool.recycle(buf, bytes, IMAGE); }
+        for buf in [src, dst, detail] {
+            let size = buf.size();
+            self.pool.recycle(buf, size, IMAGE);
+        }
         result
     }
 
@@ -805,10 +810,12 @@ impl GpuPipe {
                         &device,
                         HAZE,
                         stages[i],
-                        if matches!(i, 2 | 5) {
-                            &auxiliary
-                        } else {
-                            &simple
+                        match i {
+                            0 => &[(0, true), (7, false), (3, true)],
+                            1 => &[(6, true), (7, false), (3, true)],
+                            2 => &[(0, true), (1, false), (6, true), (3, true)],
+                            5 => &auxiliary,
+                            _ => &simple,
                         },
                     )
                 })
@@ -821,13 +828,13 @@ impl GpuPipe {
         self.presence.ambient.get_or_insert_with(|| {
             const SRC: &str = concat!(include_str!("../hazeremoval.wgsl"), include_str!("../ambient.wgsl"));
             [
-                kernel(device, SRC, "dark_horizontal", &[(0,true), (1,false), (3,true)]),
+                kernel(device, SRC, "dark_horizontal", &[(0,true), (7,false), (3,true)]),
                 // Radix counting has no multiply-add. Use wgpu's regular
                 // bounds handling for dynamically indexed atomic bins.
                 super::build_stage(device, "Dehaze histogram", SRC, "histogram",
-                    &[(0,true), (2,true), (3,true), (4,false)]),
+                    &[(0,true), (6,true), (3,true), (4,false)]),
                 super::build_stage(device, "Dehaze percentile", SRC, "percentile", &[(3,true), (4,false)]),
-                kernel(device, SRC, "select_light", &[(0,true), (2,true), (3,true), (4,false), (5,false)]),
+                kernel(device, SRC, "select_light", &[(0,true), (6,true), (3,true), (4,false), (5,false)]),
                 kernel(device, SRC, "sum_light", &[(0,true), (3,true), (4,false), (5,false)]),
             ]
         }).clone()
@@ -851,19 +858,19 @@ impl GpuPipe {
         };
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&model, 0, None);
-        encode(&mut encoder, &device, &horizontal, &[(0,image), (1,a), (3,&params(0,0))], groups);
-        encode(&mut encoder, &device, vertical, &[(0,a), (1,b), (3,&params(1,0))], groups);
+        encode(&mut encoder, &device, &horizontal, &[(0,image), (7,a), (3,&params(0,0))], groups);
+        encode(&mut encoder, &device, vertical, &[(6,a), (7,b), (3,&params(1,0))], groups);
         self.core.queue.submit([encoder.finish()]);
         for mode in 0..8 {
             let p = params(mode, 0);
             let mut encoder = device.create_command_encoder(&Default::default());
-            encode(&mut encoder, &device, &histogram, &[(0,image), (2,b), (3,&p), (4,&model)], [chunks,1]);
+            encode(&mut encoder, &device, &histogram, &[(0,image), (6,b), (3,&p), (4,&model)], [chunks,1]);
             encode(&mut encoder, &device, &percentile, &[(3,&p), (4,&model)], [1,1]);
             self.core.queue.submit([encoder.finish()]);
         }
         let mut encoder = device.create_command_encoder(&Default::default());
         encode(&mut encoder, &device, &select,
-            &[(0,image), (2,b), (3,&params(0,0)), (4,&model), (5,&flags)], [chunks,1]);
+            &[(0,image), (6,b), (3,&params(0,0)), (4,&model), (5,&flags)], [chunks,1]);
         for (step, first) in (0..(w * h).div_ceil(32)).step_by(2048).enumerate() {
             if step % 16 == 0 {
                 self.core.queue.submit([encoder.finish()]);
@@ -910,7 +917,9 @@ impl GpuPipe {
         let scratch_extent =
             (TILE + 2 * overlap).min(width) as u64 * (TILE + 2 * overlap).min(height) as u64;
         let moment_bytes = if cpu { scratch_extent * 64 } else { bytes * 4 };
-        let a = self.pooled("Dehaze transition A", bytes);
+        // The untiled solve also uses A for vec4 coefficients.
+        let a_bytes = if cpu { bytes / 4 } else { bytes };
+        let a = self.pooled("Dehaze transition A", a_bytes);
         let b = self.pooled("Dehaze transition B", bytes);
         let retain = estimate && self.resident_display && self.native_camera_key != 0;
         let model = estimate.then(|| {
@@ -952,7 +961,9 @@ impl GpuPipe {
             self.core
                 .queue
                 .write_buffer(&buf, 0, bytemuck::bytes_of(&cfg));
-            let mut resources = vec![(0, src), (1, dst), (3, &buf)];
+            let input = if stage == 1 { 6 } else { 0 };
+            let output = if stage <= 1 { 7 } else { 1 };
+            let mut resources = vec![(input, src), (output, dst), (3, &buf)];
             if let Some(model) = &model {
                 // The queue patches just the fields read by each kernel.
                 if stage == 0 { encoder.copy_buffer_to_buffer(model, 16, &buf, 64, 12); }
@@ -961,7 +972,7 @@ impl GpuPipe {
                     encoder.copy_buffer_to_buffer(model, 12, &buf, 32, 4);
                 }
             }
-            resources.extend(extra.map(|buffer| (2, buffer)));
+            resources.extend(extra.map(|buffer| (if stage == 2 { 6 } else { 2 }, buffer)));
             encode(encoder, &device, &pipes[stage], &resources, shape);
         };
         // Work back from complete guided tiles, including their original
@@ -1110,7 +1121,7 @@ impl GpuPipe {
         self.core.queue.submit([encoder.finish()]);
         if let Some(model) = model.filter(|_| !retain) { self.recycle_presence_buffer(model); }
         for (buffer, size) in [
-            (a, bytes),
+            (a, a_bytes),
             (moments_a, moment_bytes),
             (moments_b, moment_bytes),
         ] {

@@ -19,6 +19,11 @@ struct Params {
 @group(0) @binding(2) var<storage, read> auxiliary: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> params: Params;
 
+// The dark channel and transmission have one value per pixel. The
+// alternating second plane becomes the RGBA output after extrema.
+@group(0) @binding(6) var<storage, read> field_in: array<f32>;
+@group(0) @binding(7) var<storage, read_write> field_out: array<f32>;
+
 var<workgroup> rounded: array<atomic<u32>, 64>;
 var<private> lane: u32;
 fn pin(v: f32) -> f32 {
@@ -65,7 +70,7 @@ fn transition(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invo
     if !inside(pos.xy) { return; }
     let idx = index(pos.xy);
     let normalized = div3(source[idx].xyz, params.ambient);
-    destination[idx] = vec4<f32>(sub(1.0, mul(min(min(normalized.x, normalized.y), normalized.z), params.strength)));
+    field_out[idx] = sub(1.0, mul(min(min(normalized.x, normalized.y), normalized.z), params.strength));
 }
 
 @compute @workgroup_size(8, 8)
@@ -82,10 +87,10 @@ fn extremum(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocat
     let right = min(coordinate + params.radius + 1u, size);
     var value = select(3.4028234663852886e+38, -3.4028234663852886e+38, maximum);
     for (var i = left; i < right; i++) {
-        let sample = source[index(select(vec2<u32>(i, pos.y), vec2<u32>(pos.x, i), vertical))].x;
+        let sample = field_in[index(select(vec2<u32>(i, pos.y), vec2<u32>(pos.x, i), vertical))];
         value = select(min(value, sample), max(value, sample), maximum);
     }
-    destination[index(pos.xy)] = vec4<f32>(value);
+    field_out[index(pos.xy)] = value;
 }
 
 @compute @workgroup_size(8, 8)
@@ -93,7 +98,7 @@ fn moments(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_invocat
     lane = lid;
     if !inside(pos.xy) { return; }
     let idx = index(pos.xy);
-    let t = auxiliary[idx].x;
+    let t = field_in[idx];
     let guide = min(source[idx].xyz, vec3<f32>(100.0));
     let r = guide.x;
     let g = guide.y;
@@ -198,7 +203,7 @@ fn transition_cpu(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     if !inside(pos.xy) { return; }
     let idx = index(pos.xy);
     let normalized = mul3(source[idx].xyz, params.inverse_light);
-    destination[idx] = vec4<f32>(sub(1.0, mul(min(min(normalized.x, normalized.y), normalized.z), params.strength)));
+    field_out[idx] = sub(1.0, mul(min(min(normalized.x, normalized.y), normalized.z), params.strength));
 }
 
 @compute @workgroup_size(8, 8)
@@ -207,7 +212,7 @@ fn moments_cpu(@builtin(global_invocation_id) pos: vec3<u32>, @builtin(local_inv
     if any(pos.xy >= params.tile) { return; }
     let idx = index(pos.xy + params.origin);
     let offset = 4u * (pos.y * params.tile.x + pos.x);
-    let t = auxiliary[idx].x;
+    let t = field_in[idx];
     let guide = source[idx].xyz;
     let r = guide.x;
     let g = guide.y;

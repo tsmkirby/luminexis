@@ -249,7 +249,9 @@ impl GpuPipe {
         }
 
         let kernels = self.laplacian_kernels();
-        let seed = self.pooled(
+        // Preview reductions index by shape, never by capacity. Fit can
+        // borrow the larger levels left idle by the detail reconstruction.
+        let seed = self.pooled_at_least(
             "Local Laplacian original and remaps",
             plane_bytes(width, height, LAYERS),
         );
@@ -275,8 +277,9 @@ impl GpuPipe {
             let (fw, fh) = pair[0];
             let (ow, oh) = pair[1];
             let temporary_size = plane_bytes(fw + 1, oh, LAYERS);
-            let vertical = self.pooled("Local Laplacian vertical scratch", temporary_size);
-            let reduced = self.pooled(
+            let vertical = self.pooled_at_least("Local Laplacian vertical scratch", temporary_size);
+            let temporary_size = vertical.size();
+            let reduced = self.pooled_at_least(
                 "Local Laplacian Gaussian level",
                 plane_bytes(ow, oh, LAYERS),
             );

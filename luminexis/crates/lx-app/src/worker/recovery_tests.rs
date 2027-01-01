@@ -16,6 +16,10 @@ fn same_size_stays_on_cpu_until_size_changes() {
     assert!(!recovery.cpu(&Picture::Thumbnails(640, 480)));
     assert!(recovery.cpu(&fit));
     recovery.block(&detail);
+    let wheel = Picture::Detail(Some(([400., 300.], 1., true)));
+    assert!(!recovery.cpu(&wheel));
+    recovery.block(&wheel);
+    assert!(recovery.cpu(&detail) && recovery.cpu(&wheel));
     assert!(recovery.cpu(&fit) && recovery.cpu(&detail));
     assert!(!recovery.cpu(&Picture::Fit((641, 480))));
     assert!(!recovery.cpu(&fit));

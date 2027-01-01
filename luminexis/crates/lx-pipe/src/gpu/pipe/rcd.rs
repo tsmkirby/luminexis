@@ -223,7 +223,12 @@ impl GpuPipe {
         }
         let bindings = RCD_BINDINGS;
         let (tiles, border) = self.rcd_pipelines().clone();
-        let dst = self.pooled_demosaic("rcd rgba", dst_bytes);
+        // Rounded ROI endpoints can change the crop by a row or column.
+        // Only scratch goes straight to the dimensioned resampler/crop.
+        let capacity = if self.demosaic_is_scratch && dst_bytes >= 64 << 20 {
+            dst_bytes.next_multiple_of(4 << 20).min(limit & !3)
+        } else { dst_bytes };
+        let dst = self.pooled_demosaic("rcd rgba", capacity);
         let ppg_only = ppg.is_some();
         let border = if ppg_only {
             self.ppg_render.get_or_insert_with(|| {

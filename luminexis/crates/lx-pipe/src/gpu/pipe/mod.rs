@@ -269,6 +269,8 @@ pub struct GpuMemory {
 }
 
 pub struct GpuPipe {
+    #[cfg(feature = "gpu-memory-test")]
+    poison: Option<StagePipe>,
     core: Core,
     pool: Pool,
     plan: Plan,
@@ -409,7 +411,7 @@ pub struct GpuPipe {
 
 struct Binds {
     sigmoid: wgpu::BindGroup,
-    display: wgpu::BindGroup,
+    display: Option<wgpu::BindGroup>,
     colorbalance: wgpu::BindGroup,
     rgbcurve: wgpu::BindGroup,
     basecurve: wgpu::BindGroup,
@@ -516,8 +518,17 @@ impl GpuPipe {
 
         let demosaic_plane_limit = u64::from(core.device.limits().max_storage_buffer_binding_size);
         Ok(Self {
-            core,
             pool: Pool::new(),
+            #[cfg(feature = "gpu-memory-test")]
+            poison: std::env::var_os("LX_TEST_POOL_NAN").map(|_| build_stage(
+                &core.device, "poison recycled plane",
+                r#"@group(0) @binding(0) var<storage,read_write> words: array<u32>;
+                   @compute @workgroup_size(256)
+                   fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+                       let i = id.x + id.y * 4194304u;
+                       if i < arrayLength(&words) { words[i] = 0x7fc00000u; }
+                   }"#, "fill", &[(0, false)])),
+            core,
             plan,
             exposure_pipe,
             sigmoid_pipe,
@@ -806,6 +817,11 @@ impl GpuPipe {
         if work.first().is_some_and(|stage| *stage < Stage::Agx) {
             self.binds = None;
         }
+        if self.native_running && work.contains(&Stage::ColorEqual) {
+            // The mixer allocates its plane before the first submission.
+            self.binds = None;
+            self.recycle_images_plane(|images| &mut images.ping);
+        }
         if let Err(err) = self.prepare_cmte(&work) {
             self.plan.touch(stages[0]);
             return Err(err);
@@ -827,11 +843,17 @@ impl GpuPipe {
             // exposure buffer already, copied back from the pre-tail checkpoint.
             let mut head = work[..at].to_vec();
             let resumed = self.native_running && head.is_empty();
+            // Native history sharpening can be an identity copy after the
+            // channel mixer. Its output takes ownership of that plane.
+            let move_mixed = self.native_running && !resumed && self.cm_output().is_some()
+                && (!self.twins.live[stages::LIVE_SHARP] || self.sharpening.is_some());
             if !resumed {
-                if !head.contains(&Stage::Sharpen) {
+                if move_mixed {
+                    head.retain(|s| *s != Stage::Sharpen);
+                } else if !head.contains(&Stage::Sharpen) {
                     head.insert(0, Stage::Sharpen);
                 }
-                self.prepare_history_sharpen()?;
+                if !move_mixed { self.prepare_history_sharpen()?; }
                 crate::cancel::check_gpu()?;
                 let (part, gpu) = self.submit(&head, &stages)?;
                 wall += part;
@@ -845,6 +867,11 @@ impl GpuPipe {
                 self.trace_native_stage("channelmixerrgb", mixed, [self.width, self.height, self.stride, 4])?;
             }
             if !resumed {
+                if move_mixed {
+                    self.recycle_images_plane(|images| &mut images.sharpen);
+                    let images = self.images.as_mut().unwrap();
+                    images.sharpen = images.channelmix.take();
+                }
                 self.fold_sharpen_into_exposure();
             }
             if self.native_running {
@@ -896,24 +923,48 @@ impl GpuPipe {
                     }
                 }
             }
-            self.alloc_tail()?;
-            self.ensure_bound()?;
-            let mut tail = &work[at + 1..];
-            if self.native_trace.is_some() {
-                if let Some(index) = tail.iter().position(|stage| *stage == Stage::ColorBalanceRgb) {
-                    let (part, gpu) = self.submit(&tail[..=index], &stages)?;
-                    wall += part;
-                    stage_gpu.extend(gpu);
-                    let output = self.images.as_ref().and_then(|images| images.ping.as_ref())
-                        .expect("color balance output");
-                    self.trace_native_stage("colorbalancergb", output, [self.width, self.height, self.stride, 4])?;
-                    tail = &tail[index + 1..];
+            // Native colour passes alternate exposure -> ping -> exposure.
+            // The next three passes follow the same pattern. Scene effects
+            // before a live base curve need a distinct third plane.
+            let compact = self.native_running && self.native_trace.is_none()
+                && self.glow.is_none() && self.vignette.is_none()
+                && self.images.as_ref().is_some_and(|i| i.base.is_none() && i.sigmoid.is_none());
+            if compact {
+                crate::cancel::check_gpu()?;
+                self.alloc_tail_outputs()?;
+                let images = self.images.as_mut().unwrap();
+                images.base = images.ping.clone();
+                images.sigmoid = Some(images.exposure.clone());
+                self.binds = None;
+                let result = self.ensure_bound().and_then(|_| self.submit(&work[at + 1..], &stages));
+                // Remove both aliases even on cancellation, before recycling.
+                let images = self.images.as_mut().unwrap();
+                images.base = None;
+                images.sigmoid = None;
+                // The deferred grade still uses the ping bind group.
+                let (part, gpu) = result?;
+                wall += part;
+                stage_gpu.extend(gpu);
+            } else {
+                self.alloc_tail()?;
+                self.ensure_bound()?;
+                let mut tail = &work[at + 1..];
+                if self.native_trace.is_some() {
+                    if let Some(index) = tail.iter().position(|stage| *stage == Stage::ColorBalanceRgb) {
+                        let (part, gpu) = self.submit(&tail[..=index], &stages)?;
+                        wall += part;
+                        stage_gpu.extend(gpu);
+                        let output = self.images.as_ref().and_then(|images| images.ping.as_ref())
+                            .expect("color balance output");
+                        self.trace_native_stage("colorbalancergb", output, [self.width, self.height, self.stride, 4])?;
+                        tail = &tail[index + 1..];
+                    }
                 }
+                crate::cancel::check_gpu()?;
+                let (part, gpu) = self.submit(tail, &stages)?;
+                wall += part;
+                stage_gpu.extend(gpu);
             }
-            crate::cancel::check_gpu()?;
-            let (part, gpu) = self.submit(tail, &stages)?;
-            wall += part;
-            stage_gpu.extend(gpu);
         } else {
             if work.contains(&Stage::Sharpen) {
                 self.prepare_history_sharpen()?;
@@ -1476,9 +1527,26 @@ impl GpuPipe {
     /// size, and never take the extent of the picture from it.
     fn pooled_at_least(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
         match self.pool.take_at_least(bytes, IMAGE) {
-            Some(buffer) => buffer,
+            Some(buffer) => {
+                #[cfg(feature = "gpu-memory-test")]
+                self.poison_recycled(&buffer);
+                if self.pool.trace {
+                    eprintln!("lx-memory pool reused {label} {} allocated={} idle={}", buffer.size(), self.pool.allocated(), self.pool.idle_bytes());
+                }
+                buffer
+            }
             None => self.pooled(label, bytes),
         }
+    }
+
+    #[cfg(feature = "gpu-memory-test")]
+    fn poison_recycled(&self, buffer: &wgpu::Buffer) {
+        let Some(stage) = &self.poison else { return };
+        let group = bind_n(&self.core.device, &stage.layout, &[buffer]);
+        let mut encoder = self.core.device.create_command_encoder(&Default::default());
+        let groups = buffer.size().div_ceil(1024) as u32;
+        self.record(&mut encoder, &stage.pipeline, &group, groups.min(16384), groups.div_ceil(16384), None, None);
+        self.core.queue.submit([encoder.finish()]);
     }
 
     fn pooled(&mut self, label: &str, bytes: u64) -> wgpu::Buffer {
@@ -1487,9 +1555,14 @@ impl GpuPipe {
         }
         let before = self.pool.allocated();
         let buffer = self.pool.alloc(&self.core.device, label, bytes, IMAGE);
-        if std::env::var_os("LX_PIPE_MEMORY").is_some() {
+        #[cfg(feature = "gpu-memory-test")]
+        if self.pool.allocated() == before { self.poison_recycled(&buffer); }
+        if self.pool.trace {
             let made = if self.pool.allocated() > before { "new" } else { "reused" };
             eprintln!("lx-memory pool {made} {label} {bytes} allocated={} idle={}", self.pool.allocated(), self.pool.idle_bytes());
+            if made == "new" {
+                eprintln!("lx-memory allocated={allocated} allocator={:?}", allocator_bytes(&self.core.device), allocated=self.pool.allocated());
+            }
         }
         buffer
     }
@@ -1811,10 +1884,11 @@ impl GpuPipe {
                 "image {width}x{height} is {f32_bytes} bytes, above the storage binding limit {limit}"
             )));
         }
-        let source = self.pooled("working", f32_bytes);
+        // replace_graph_source already owns the native camera plane.
+        let source = (!self.native_running).then(|| self.pooled("working", f32_bytes));
         let exposure = self.pooled("exposure-out", f32_bytes);
         self.images = Some(Images {
-            source: Some(source),
+            source,
             source_cpu: Vec::new(),
             exposure,
             sharpen: None,
@@ -1850,7 +1924,6 @@ impl GpuPipe {
         let ping = images.ping.clone().ok_or_else(|| GpuError::Message("tail ping is missing".into()))?;
         let base_img = images.base.clone().ok_or_else(|| GpuError::Message("basecurve buffer is missing".into()))?;
         let sigmoid_img = images.sigmoid.clone().ok_or_else(|| GpuError::Message("sigmoid buffer is missing".into()))?;
-        let display_img = images.display.clone().ok_or_else(|| GpuError::Message("display buffer is missing".into()))?;
         // After colorequal, the exposure buffer holds that stage's image until
         // rgbcurve overwrites it. basecurve reads that. AgX then reuses the ping.
         let sigmoid = if let Some((_, lut)) = &self.curve {
@@ -1858,9 +1931,9 @@ impl GpuPipe {
         } else {
             bind_n(&self.core.device, &self.sigmoid_pipe.layout, &[&base_img, &sigmoid_img, &self.sig_buf])
         };
-        let display = bind_n(&self.core.device, &self.display_pipe.layout, &[
-            &ping, &display_img, &self.lut_buf, &self.disp_buf,
-        ]);
+        let display = images.display.as_ref().map(|dst| bind_n(&self.core.device, &self.display_pipe.layout, &[
+            &ping, dst, &self.lut_buf, &self.disp_buf,
+        ]));
         let colorbalance = bind_n(&self.core.device, &self.twins.cbr.layout, &[
             &exposure_img, &ping, &self.twins.cbr_lut, &self.twins.cbr_params,
         ]);
@@ -2053,7 +2126,7 @@ impl GpuPipe {
                 (&pipe.pipeline, &binds.agx)
             }
             Stage::Filmic => (&self.filmic.as_ref().expect("selected Filmic").pipe.pipeline,&binds.agx),
-            Stage::Display => (&self.display_pipe.pipeline, &binds.display),
+            Stage::Display => (&self.display_pipe.pipeline, binds.display.as_ref().expect("display output")),
             Stage::Sharpen | Stage::ColorEqual => unreachable!(),
             Stage::ToneEqual | Stage::ChannelMixerRgb => unreachable!(),
             Stage::RawPrepare | Stage::Temperature | Stage::Highlights | Stage::ColorIn => unreachable!(),
@@ -2401,10 +2474,7 @@ impl GpuPipe {
     }
 
     fn alloc_tail(&mut self) -> Result<(), GpuError> {
-        let (f32_bytes, u8_bytes) = {
-            let images = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?;
-            (images.f32_bytes, images.u8_bytes)
-        };
+        let f32_bytes = self.images.as_ref().ok_or_else(|| GpuError::Message("no frame".into()))?.f32_bytes;
         if self.images.as_ref().unwrap().base.is_none() {
             let buf = self.pooled("basecurve-out", f32_bytes);
             self.images.as_mut().unwrap().base = Some(buf);
@@ -2413,7 +2483,14 @@ impl GpuPipe {
             let buf = self.pooled("sigmoid-out", f32_bytes);
             self.images.as_mut().unwrap().sigmoid = Some(buf);
         }
-        if self.images.as_ref().unwrap().display.is_none() {
+        self.alloc_tail_outputs()
+    }
+
+    fn alloc_tail_outputs(&mut self) -> Result<(), GpuError> {
+        let images = self.images.as_ref().unwrap();
+        let (f32_bytes, u8_bytes) = (images.f32_bytes, images.u8_bytes);
+        // Native display is encoded from the scaled frame instead.
+        if !self.native_running && self.images.as_ref().unwrap().display.is_none() {
             let buf = self.pooled("display-out", u8_bytes);
             self.images.as_mut().unwrap().display = Some(buf);
         }

@@ -256,7 +256,10 @@ impl GpuPipe {
         let dst_bytes = u64::from(ow) * u64::from(oh) * u64::from(channels) * 4;
         let temp_bytes = u64::from(ow) * u64::from(height) * u64::from(channels) * 4;
         let pipe = self.finalscale_pipeline().clone();
-        let tmp = self.pooled("finalscale-temp", temp_bytes);
+        // Both passes use the plan's stride and row count. The temporary
+        // never escapes to a length-dependent consumer.
+        let tmp = self.pooled_at_least("finalscale-temp", temp_bytes);
+        let temp_bytes = tmp.size();
         let dst = self.pooled("finalscale-dst", dst_bytes);
         self.last_twin_time = std::time::Duration::ZERO;
         for (from, to, params, (plan, max_taps)) in [

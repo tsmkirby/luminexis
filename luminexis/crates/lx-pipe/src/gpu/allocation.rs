@@ -46,7 +46,7 @@ pub fn attempt<T>(work: impl FnOnce() -> T) -> std::thread::Result<Result<T, Fai
     }
 }
 
-fn stop(reason: Failure, label: Option<&str>) -> ! {
+pub(super) fn stop(reason: Failure, label: Option<&str>) -> ! {
     eprintln!("GPU buffer {label:?} failed: {reason:?}");
     ERROR.set(Some(reason));
     std::panic::resume_unwind(Box::new(reason))

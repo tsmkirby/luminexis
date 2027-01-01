@@ -550,6 +550,7 @@ impl GpuPipe {
     /// Only the post-demosaic camera plane survives an Exposure change.
     /// Keep one for each view and share all scratch and the uploaded mosaic.
     pub fn swap_detail_camera(&mut self) {
+        self.pool.detail = !self.pool.detail;
         std::mem::swap(&mut self.grouped_camera, &mut self.detail_camera);
     }
 
@@ -719,14 +720,7 @@ impl GpuPipe {
         };
         // A snapshot can outlive this pipe, so it must not be charged to its
         // scratch pool or returned there while another revision still owns it.
-        let rgb = if snapshot {
-            self.core.device.checked_buffer(&wgpu::BufferDescriptor {
-                label: Some("live Fit linear snapshot"), size: bytes,
-                usage: IMAGE, mapped_at_creation: false,
-            })
-        } else {
-            self.pooled("native linear colorout RGB", bytes)
-        };
+        let rgb = self.pooled("native linear colorout RGB", bytes);
         self.native_lab_convert(&lab, &rgb, [w, h, w], true, true);
         if !frame.lab {
             let size = lab.size();
@@ -802,6 +796,8 @@ impl GpuPipe {
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
         let (rgb, w, h) = self.native_linear_buffer(true)?;
+        let lease = self.pool.snapshot(rgb);
+        let rgb = &lease.buffer;
         if let Some(plan)=grain {self.grain_snapshot(&rgb,plan,w,h);}
         if display {
             if grain.is_some() || self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
@@ -814,7 +810,7 @@ impl GpuPipe {
         }
         let core = self.core.clone();
         Ok(move || {
-            let output = read_packed_once(&core, &rgb, w, h)?;
+            let output = read_packed_once(&core, &lease.buffer, w, h)?;
             ImageF32::new(w, h, 4, output).map_err(|error| GpuError::Message(error.to_string()))
         })
     }
@@ -847,7 +843,6 @@ impl GpuPipe {
         let cropped = self.pooled("detail linear", bytes);
         self.native_lab_convert(&lab, &cropped, [w, h, w], true, true);
         self.pool.recycle(lab, bytes, IMAGE);
-        self.pool.transfer_out(bytes);
         if let Some(plan)=grain {self.grain_snapshot(&cropped,plan,w,h);}
         let packed = self.pooled("detail display", bytes / 4);
         let params = pack_display(w, h, w);
@@ -861,8 +856,9 @@ impl GpuPipe {
         let texture = self.texture_from_display(&packed, w, h);
         self.pool.recycle(packed, bytes / 4, IMAGE);
         let core = self.core.clone();
+        let lease = self.pool.snapshot(cropped);
         Ok((texture?, move || {
-            let pixels = read_packed_once(&core, &cropped, w, h)?;
+            let pixels = read_packed_once(&core, &lease.buffer, w, h)?;
             ImageF32::new(w, h, 4, pixels).map_err(|e| GpuError::Message(e.to_string()))
         }))
     }
@@ -1401,6 +1397,9 @@ impl GpuPipe {
                 lens.input_roi(native.pre_lens_dimensions(), output)
             })
         });
+        if let Some(roi) = demosaic_roi {
+            self.pool.begin_extent(roi.width as u32, roi.height as u32);
+        }
         let prefix_hit = self.native_prefix.as_ref().is_some_and(|prefix| {
             self.native_prefix_key != 0
                 && prefix.key == self.native_prefix_key

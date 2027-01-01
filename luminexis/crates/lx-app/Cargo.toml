@@ -11,6 +11,7 @@ name = "lx-app"
 path = "src/main.rs"
 
 [features]
+gpu-memory-test = ["lx-pipe/gpu-memory-test"]
 default = ["local-defringe"]
 # Enable Slint's native AccessKit bridge when its dependencies are available
 # in the offline Cargo cache.

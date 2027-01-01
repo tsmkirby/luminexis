@@ -20,13 +20,25 @@ pub struct Core {
 /// The budget where the card's memory is unknown or shared with the system.
 pub const SMALL_BUDGET: u64 = 3 << 30;
 
+#[cfg(feature = "gpu-memory-test")]
+pub(super) fn test_card() -> Option<u64> {
+    match std::env::var("LX_TEST_CARD_GIB").ok()?.as_str() {
+        "real" => None,
+        s @ ("4" | "6" | "8" | "12") => Some(s.parse::<u64>().unwrap() << 30),
+        _ => panic!("LX_TEST_CARD_GIB must be real, 4, 6, 8 or 12"),
+    }
+}
+
 fn budget_for(memory: Option<u64>) -> u64 {
-    memory.map_or(SMALL_BUDGET, |bytes| (bytes / 2).clamp(SMALL_BUDGET, 8 << 30))
+    // 45 MP with Clarity works on 4 GB at 100 %. A 6 GB card (they report a
+    // little less) has room for it; with 3 GB it made 40 buffers per step.
+    let least = |bytes| if bytes >= 11 << 29 { 4 << 30 } else { SMALL_BUDGET };
+    memory.map_or(SMALL_BUDGET, |bytes| (bytes / 2).clamp(least(bytes), 8 << 30))
 }
 
 #[test]
 fn frame_budget_follows_the_card() {
-    for (memory, budget) in [(None, 3), (Some(4), 3), (Some(8), 4), (Some(12), 6), (Some(24), 8)] {
+    for (memory, budget) in [(None, 3), (Some(4), 3), (Some(6), 4), (Some(8), 4), (Some(12), 6), (Some(24), 8)] {
         assert_eq!(budget_for(memory.map(|gb: u64| gb << 30)), budget << 30);
     }
 }
@@ -157,10 +169,14 @@ impl Core {
     }
 
     /// Bytes a frame may keep in pooled buffers before idle ones are dropped:
-    /// half of a discrete card, from 3 to 8 GB. A 45 MP photo with Clarity at
+    /// half of a discrete card, from 3 (4 on a 6 GB card) to 8 GB. A 45 MP photo with Clarity at
     /// 100 % needs over 3 GB, and dropping buffers of 700 MB and making them
     /// again on every step took four times as long as the work itself.
     pub fn frame_budget(&self) -> u64 {
+        #[cfg(feature = "gpu-memory-test")]
+        if let Some(card) = test_card() {
+            return budget_for(Some(card));
+        }
         budget_for(self.discrete_memory())
     }
 

@@ -267,6 +267,13 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   and 56 ms for the release alone. Limit kept results and kept scratch separately, and release scratch after the drag. [P8-95]
 - **Two Lab stages with point operations between them:** convert and run those in strips in one pass if nothing needs the RGB picture in between.
   Clarity, Texture and Dehaze at 100 % went from 535 to 438 ms. [P8-95]
+- **Look at idle memory first.** With Clarity 1.8 GB of the pool was in use and 4.8 idle: every zoom stop has its own buffer sizes. The pool now
+  remembers what the last frames of each view used and drops the rest. Fit and the zoomed view are remembered apart, or they evict each other. [P8-96]
+- **A borrowed larger buffer is fine for scratch** if the shader takes the size from its parameters and not from `arrayLength`. Use `pooled_at_least`,
+  and recycle it at its own size. [P8-96]
+- **Fill reused buffers with NaN in a test run** (`--features gpu-memory-test`, `LX_TEST_POOL_NAN=1`). `LX_TEST_CARD_GIB` simulates smaller cards;
+  `bench/p896/memory.py` runs both photos through every zoom stop. The first Fit refresh of a zoomed drag can come as late as step 37: judge new
+  buffers over the last 50 of 100 steps. [P8-96]
 
 ## 9. Checklist for each new module
 

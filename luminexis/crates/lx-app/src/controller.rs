@@ -1051,6 +1051,20 @@ impl Controller {
         }
     }
 
+    pub(crate) fn set_bench_memory_edit(&self, edit: &str) {
+        self.edit(|state| {
+            let mut effects = lx_semantic::effects::Values::default();
+            if edit == "glow" { effects.glow[0].amount = 40.; }
+            state.set_effects(effects);
+            let mut noise = state.noise();
+            noise.mode = if edit == "noise" { lx_semantic::NoiseMode::Profiled } else { lx_semantic::NoiseMode::Off };
+            state.set_noise(noise);
+            let mut ca = state.chromatic_aberration();
+            ca.amount = if edit == "fringes" { 60 } else { 0 };
+            state.set_chromatic_aberration(ca);
+        });
+    }
+
     pub(crate) fn set_bench_masks(&self, layers: Vec<lx_semantic::masks::Layer>) {
         self.inner.borrow_mut().state.mask_layers = layers;
         self.commit_current();

@@ -637,15 +637,22 @@ struct Recovery {
 }
 
 impl Recovery {
+    // A wheel preview and the settled crop alternate at the same scale.
+    // Remember a failed allocation separately for each of those routes.
+    fn same_route(a: &Picture, b: &Picture) -> bool {
+        match (a, b) {
+            (Picture::Detail(Some((_, _, x))), Picture::Detail(Some((_, _, y)))) => x == y,
+            _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+        }
+    }
+
     fn cpu(&mut self, picture: &Picture) -> bool {
-        let kind = std::mem::discriminant(picture);
-        self.blocked.retain(|p| p == picture || std::mem::discriminant(p) != kind);
+        self.blocked.retain(|p| p == picture || !Self::same_route(p, picture));
         self.permanent || self.blocked.contains(picture)
     }
 
     fn block(&mut self, picture: &Picture) {
-        let kind = std::mem::discriminant(picture);
-        self.blocked.retain(|p| std::mem::discriminant(p) != kind);
+        self.blocked.retain(|p| !Self::same_route(p, picture));
         self.blocked.push(picture.clone());
     }
 }

@@ -20,7 +20,7 @@ fn dark_horizontal(@builtin(global_invocation_id) p: vec3<u32>) {
         let rgb = source[p.y * params.extent.x + x].xyz;
         dark = min(dark, min(min(rgb.x, rgb.y), rgb.z));
     }
-    destination[index(p.xy)] = vec4<f32>(dark);
+    field_out[index(p.xy)] = dark;
 }
 
 fn brightness(i: u32) -> f32 {
@@ -36,7 +36,7 @@ fn histogram(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_
     for (var j = 0u; j < 16u; j++) {
         let i = group.x * 4096u + j * 256u + id;
         if i >= n { break; }
-        var v = auxiliary[i].x;
+        var v = field_in[i];
         if params.mode >= 4u {
             if v < model.haze { continue; }
             v = brightness(i);
@@ -83,7 +83,7 @@ fn select_light(@builtin(global_invocation_id) p: vec3<u32>) {
     var bits = 0u;
     for (var j = 0u; j < 32u; j++) {
         let i = p.x * 32u + j;
-        if i < n && auxiliary[i].x >= model.haze && brightness(i) >= model.cutoff {
+        if i < n && field_in[i] >= model.haze && brightness(i) >= model.cutoff {
             bits |= 1u << j;
         }
     }

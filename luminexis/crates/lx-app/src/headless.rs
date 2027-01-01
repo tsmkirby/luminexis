@@ -371,9 +371,9 @@ pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
         "path" => Source::Path {
             points: vec![[0.1, 0.2], [0.8, 0.1], [0.9, 0.8], [0.3, 0.9]], feather: 0.04,
         },
-        "refine" | "local-sharpen" => {
+        "refine" | "local-sharpen" | "radial" => {
             if edit == "refine" { layer.refine = 1.; }
-            else { layer.adjustments.sharpening = 50.; }
+            else if edit == "local-sharpen" { layer.adjustments.sharpening = 50.; }
             Source::Geometry { shape: lx_mask::Shape::Radial {
                 center: [0.5; 2], radius: [0.32, 0.25], angle: 0.3, feather: 0.5,
             }}
@@ -431,7 +431,14 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     let mut out = String::new();
     // One edit at a time. `LX_ZOOM_EDITS` picks a subset.
     let chosen = std::env::var("LX_ZOOM_EDITS").unwrap_or_else(|_| "plain mixer clarity mask".into());
+    let mut extra = false;
     for edit in chosen.split_whitespace() {
+        let enabled = matches!(edit, "glow" | "noise" | "fringes");
+        if extra || enabled {
+            h.ctrl.set_bench_memory_edit(edit);
+            h.wait(timeout, |h| h.ctrl.settled())?;
+        }
+        extra = enabled;
         if !h.ctrl.state().mask_layers.is_empty() {
             h.ctrl.set_bench_masks(Vec::new());
             h.wait(timeout, |h| h.ctrl.settled())?;
@@ -468,14 +475,19 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             h.repaint()?;
             h.wait(timeout, ready)?;
             let mut steps = Vec::new();
-            for i in 0..9 {
+            let trace = std::env::var_os("LX_PIPE_MEMORY").is_some();
+            let count = std::env::var("LX_ZOOM_STEPS").ok().and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(9).max(2);
+            for i in 0..count {
+                if trace { eprintln!("lx-step {edit} {label} {i}"); }
                 let start = Instant::now();
-                let value = if drag == "exposure" { 0.1 + 0.05 * f64::from(i) } else { 31. + f64::from(i) };
+                let value = if drag == "exposure" { 0.1 + 0.05 * f64::from(i % 9) } else { 31. + f64::from(i % 9) };
                 h.ctrl.control_live(control, value);
                 h.wait(timeout, ready)?;
                 h.repaint()?;
                 if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
             }
+            if trace { eprintln!("lx-step end"); }
             let restore = if drag != "exposure" && (edit == drag || edit == "presence"
                 || (edit == "trio" && matches!(drag.as_str(), "texture" | "clarity" | "dehaze"))) { 30. } else { 0. };
             h.ctrl.control_commit(control, restore);
