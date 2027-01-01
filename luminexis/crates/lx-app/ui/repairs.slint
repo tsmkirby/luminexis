@@ -31,7 +31,12 @@ component Parameter inherits HorizontalLayout {
 export component RepairCard inherits Rectangle {
     in property <[string]> names;
     in property <int> selected;
-    in property <bool> cloning;
+    in property <int> method;
+    in property <string> note;
+    in property <string> license;
+    in property <bool> failed;
+    in property <bool> busy;
+    in property <bool> fallback;
     in property <float> size;
     in property <float> feather;
     in property <float> strength;
@@ -44,9 +49,11 @@ export component RepairCard inherits Rectangle {
         VerticalLayout {
             padding: 12px; spacing: 7px; alignment: start;
             HorizontalLayout {
-                spacing: 6px;
-                Action { label: "Heal"; selected: !root.cloning; activated => { root.value(3,0,true); } }
-                Action { label: "Clone"; selected: root.cloning; activated => { root.value(3,1,true); } }
+                spacing: 3px;
+                for item[i] in ["Heal", "Clone", "AI Heal", "AI Remove"]: Action {
+                    compact: true; label: item; selected: root.method == i;
+                    activated => { root.value(3,i,true); }
+                }
             }
             Parameter { title: "Size"; size-control: true; amount: root.size; adjust(v,end) => { root.value(0,v,end); } }
             Parameter { title: "Feather"; amount: root.feather; adjust(v,end) => { root.value(1,v,end); } }
@@ -56,9 +63,29 @@ export component RepairCard inherits Rectangle {
             Rectangle { height: 1px; background: Tokens.border; }
             HorizontalLayout {
                 spacing: 6px;
-                Action { label: "New source"; enabled: root.selected >= 0; activated => { root.action("next",0); } }
+                Action { label: root.failed || root.method == 3 ? "Try again" : "New source";
+                    enabled: root.failed || (root.selected >= 0 && (root.method < 2 || (root.method == 3 && !root.fallback && !root.busy))); activated => { root.action(root.failed ? "retry-ai" : "next",0); } }
                 Action { label: "Reset all"; enabled: root.names.length > 0; activated => { root.action("reset",0); } }
             }
+            if root.note != "": Text { min-width: 0px; text: root.note; wrap: word-wrap; font-size: 12px; color: Tokens.text; }
+            if root.license != "": VerticalLayout {
+                spacing: 5px;
+                fold := Action {
+                    property <bool> expanded: false;
+                    label: self.expanded ? "Hide licence" : "Show licence";
+                    activated => { self.expanded = !self.expanded; }
+                }
+                if fold.expanded: ScrollView {
+                    height: 140px; horizontal-scrollbar-policy: always-off;
+                    Text { width: parent.width; text: root.license; wrap: word-wrap; font-size: 11px; color: Tokens.text; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Action { label: "Not now"; activated => { root.action("decline",0); } }
+                    Action { label: "Download"; activated => { root.action("download",0); } }
+                }
+            }
+            if root.busy: Action { label: "Cancel"; activated => { root.action("decline",0); } }
             for name[i] in root.names: HorizontalLayout {
                 spacing: 6px;
                 Action { label: name; selected: root.selected == i; activated => { root.action("select",i); } }
@@ -95,7 +122,7 @@ export component RepairOverlay inherits Rectangle {
             x: g.ax * root.width - 6px; y: g.ay * root.height - 6px;
             border-color: #111; border-width: 1px; background: white;
             Rectangle { x: 2px; y: 2px; width: 8px; height: 8px; border-radius: 4px;
-                background: g.kind == 2 ? Tokens.focus : g.kind == 3 ? #fff : #292929; border-color: #111; border-width: 1px; }
+                background: g.kind == 4 ? #ffb344 : g.kind == 2 ? Tokens.focus : g.kind == 3 ? #fff : #292929; border-color: #111; border-width: 1px; }
         }
     }
     if root.cursor: Rectangle {

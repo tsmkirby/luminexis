@@ -144,6 +144,14 @@ impl Replay {
             if p.points.is_empty() || p.opacity <= 0. {
                 continue;
             }
+            if let Some(fill) = &p.fill {
+                let dst = fill.rect;
+                if needed.iter().any(|r| r.intersects(dst)) {
+                    needed.push(dst);
+                    plan.push((i, p, super::Operation::Clone, (0, 0), dst, dst));
+                }
+                continue;
+            }
             let (Some(op), Some(delta)) = (p.operation(), p.offset(size.0)) else {
                 continue;
             };
@@ -211,42 +219,74 @@ impl Replay {
                 .as_ref()
                 .is_none_or(|t| t.patch != *p || t.parents != deps)
             {
-                let mut r = p.region(size.0, size.1).expect("planned region");
+                let mut r = if p.fill.is_some() {
+                    super::Region {
+                        x: 0,
+                        y: 0,
+                        width: dst.w,
+                        height: dst.h,
+                        cover: vec![0.; dst.w * dst.h],
+                        ring: vec![],
+                    }
+                } else {
+                    p.region(size.0, size.1).expect("planned region")
+                };
                 r.x = 0;
                 r.y = 0;
                 self.pair.resize(2 * dst.len(), 0.);
                 let (target, source) = self.pair.split_at_mut(dst.len());
                 self.clipped.resize(src.len(), 0.);
                 read(dst, target)?;
-                read(src, &mut self.clipped)?;
-                for t in parents() {
-                    t.overlay(dst, target);
-                    t.overlay(src, &mut self.clipped);
-                }
-                // Repeat only true photo borders. A window border is never
-                // a clamping boundary.
-                for y in 0..dst.h {
-                    let sy = (dst.y + y)
-                        .saturating_add_signed(delta.1 as isize)
-                        .min(size.1 - 1)
-                        - src.y;
-                    for x in 0..dst.w {
-                        let sx = (dst.x + x)
-                            .saturating_add_signed(delta.0 as isize)
-                            .min(size.0 - 1)
-                            - src.x;
-                        let j = 4 * (sy * src.w + sx);
-                        let k = 4 * (y * dst.w + x);
-                        source[k..k + 4].copy_from_slice(&self.clipped[j..j + 4]);
+                if let Some(fill) = &p.fill {
+                    for t in parents() {
+                        t.overlay(dst, target);
                     }
+                    for (j, (pixel, rgb)) in target
+                        .chunks_exact_mut(4)
+                        .zip(fill.rgb.chunks_exact(3))
+                        .enumerate()
+                    {
+                        if rgb.iter().all(|x| x & 0x7fff == 0) {
+                            continue;
+                        }
+                        r.cover[j] = 1.;
+                        for c in 0..3 {
+                            pixel[c] += half::f16::from_bits(rgb[c]).to_f32()
+                                * fill.gains[c]
+                                * p.opacity.clamp(0., 1.);
+                        }
+                    }
+                } else {
+                    read(src, &mut self.clipped)?;
+                    for t in parents() {
+                        t.overlay(dst, target);
+                        t.overlay(src, &mut self.clipped);
+                    }
+                    // Repeat only true photo borders. A window border is never
+                    // a clamping boundary.
+                    for y in 0..dst.h {
+                        let sy = (dst.y + y)
+                            .saturating_add_signed(delta.1 as isize)
+                            .min(size.1 - 1)
+                            - src.y;
+                        for x in 0..dst.w {
+                            let sx = (dst.x + x)
+                                .saturating_add_signed(delta.0 as isize)
+                                .min(size.0 - 1)
+                                - src.x;
+                            let j = 4 * (sy * src.w + sx);
+                            let k = 4 * (y * dst.w + x);
+                            source[k..k + 4].copy_from_slice(&self.clipped[j..j + 4]);
+                        }
+                    }
+                    let mut pair = Image {
+                        w: dst.w,
+                        h: 2 * dst.h,
+                        data: &mut self.pair,
+                    };
+                    self.scratch
+                        .apply(&mut pair, &r, (0, dst.h as i32), op, p.opacity);
                 }
-                let mut pair = Image {
-                    w: dst.w,
-                    h: 2 * dst.h,
-                    data: &mut self.pair,
-                };
-                self.scratch
-                    .apply(&mut pair, &r, (0, dst.h as i32), op, p.opacity);
                 self.serial += 1;
                 // Compact coverage once on a miss. A hit should not have to scan
                 // every zero of a large ring or of a diagonal stroke's box.

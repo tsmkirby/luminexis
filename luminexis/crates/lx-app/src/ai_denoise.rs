@@ -126,8 +126,11 @@ fn checksum(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn read_entry(path: &Path, key: &[u8; 32], samples: usize) -> Option<Vec<f32>> {
+    read_pixels(path,key,samples)
+}
+pub(crate) fn read_pixels<T:bytemuck::Pod>(path:&Path,key:&[u8;32],samples:usize)->Option<Vec<T>>{
     let mut file = fs::File::open(path).ok()?;
-    if file.metadata().ok()?.len() != samples.checked_mul(4)?.checked_add(64)? as u64 {
+    if file.metadata().ok()?.len() != samples.checked_mul(std::mem::size_of::<T>())?.checked_add(64)? as u64 {
         return None;
     }
     let mut header = [0; 64];
@@ -137,7 +140,7 @@ fn read_entry(path: &Path, key: &[u8; 32], samples: usize) -> Option<Vec<f32>> {
     }
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(samples).ok()?;
-    pixels.resize(samples, 0f32);
+    pixels.resize(samples, T::zeroed());
     let data = bytemuck::cast_slice_mut(&mut pixels);
     file.read_exact(data).ok()?;
     if checksum(data) != header[32..] {
@@ -146,7 +149,7 @@ fn read_entry(path: &Path, key: &[u8; 32], samples: usize) -> Option<Vec<f32>> {
     Some(pixels)
 }
 
-fn write_entry(path: &Path, key: &[u8; 32], pixels: &[f32]) -> std::io::Result<()> {
+pub(crate) fn write_entry<T:bytemuck::Pod>(path: &Path, key: &[u8; 32], pixels: &[T]) -> std::io::Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -507,6 +510,9 @@ pub(crate) fn prepare(
             store
         };
         check()?;
+        let _network=crate::ai_repair::NETWORK.lock().unwrap_or_else(|e|e.into_inner());
+        check()?;
+        crate::ai_repair::let_go();
         let infer = |providers: &[Provider]| {
             let loading = Instant::now();
             let mut d = Denoiser::from_store(&store, m, providers).map_err(|e| e.to_string())?;

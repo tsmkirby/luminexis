@@ -835,8 +835,19 @@ fn repair_moves_under_every_edit() {
         repair(&[[0.53, middle + 0.02]], 0.07, [0.21, -0.08], Method::Heal),
         repair(&[[0.53, middle + 0.02], [0.2, 0.1]], 0.07, [0.21, 0.08], Method::Clone),
     );
+    let mut with_ai=two.clone();
+    let width=(doc.source.input.width-l-r) as usize;
+    let height=(doc.source.input.height-t-b) as usize;
+    let mut spot=Patch{id:3,method:Method::AiHeal,points:vec![near],radius:0.018,..Default::default()};
+    let area=spot.region(width,height).unwrap();
+    spot.fill=Some(lx_semantic::retouch::Fill{
+        key:[77;32],gains:[1.;3],
+        rect:lx_semantic::retouch::Rect{x:area.x,y:area.y,w:area.width,h:area.height},
+        rgb:area.cover.iter().flat_map(|&v|[half::f16::from_f32(v*0.08).to_bits();3]).collect(),
+    });
+    with_ai.patches.insert(1,spot);
     let steps = [(&none, 0.3), (&first, 0.3), (&first, 0.8), (&moved, 0.8), (&resourced, 0.8), (&two, 0.3),
-        (&moved, 0.3), (&none, 0.3), (&none, 0.8), (&first, 0.3)];
+        (&moved, 0.3), (&none, 0.3), (&none, 0.8), (&first, 0.3), (&with_ai,0.3), (&two,0.3), (&with_ai,0.3)];
     for case in ["plain", "dehaze", "clarity", "texture", "structure", "effects", "noise", "fringes", "range", "tones",
         "dehaze structure", "clarity effects", "crop", "perspective"] {
         if only.as_deref().is_some_and(|c| c != case) { continue; }

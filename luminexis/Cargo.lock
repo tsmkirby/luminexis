@@ -3070,6 +3070,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "flate2",
+ "half",
  "i-slint-core",
  "i-slint-renderer-femtovg",
  "image",
@@ -3099,6 +3100,7 @@ dependencies = [
  "lx-semantic",
  "png 0.17.16",
  "pollster",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",
@@ -3199,6 +3201,7 @@ dependencies = [
 name = "lx-gc-retouch"
 version = "0.1.0"
 dependencies = [
+ "half",
  "lx-par",
  "lx-vmath",
  "serde",
@@ -3554,6 +3557,7 @@ name = "lx-pipe"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "half",
  "lx-ai",
  "lx-blend",
  "lx-camdata",

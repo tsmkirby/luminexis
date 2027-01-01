@@ -8,3 +8,4 @@ license = "GPL-3.0-or-later"
 serde = { version = "1", features = ["derive"] }
 lx-par = { path = "../lx-par" }
 lx-vmath = { path = "../lx-vmath" }
+half = "2"

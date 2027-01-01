@@ -1464,6 +1464,7 @@ impl Controller {
             self.close_profile_picker(true);
         }
         self.pump_ai_noise();
+        self.pump_repairs();
         let mut any = self.pump_edit_storage();
         any |= self.pump_library();
         any |= self.pump_import();

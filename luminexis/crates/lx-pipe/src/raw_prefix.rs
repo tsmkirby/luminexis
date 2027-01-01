@@ -37,7 +37,7 @@ mod lens;
 pub use lens::LensGeometry;
 mod stock;
 pub(crate) mod retouch;
-pub use retouch::{choose_repair_source, next_repair_source};
+pub use retouch::{repair_input, repair_region, choose_repair_source, next_repair_source};
 pub use bayer::{CameraRgb, camera_rgb, camera_rgb_stages};
 pub use cache::StockCache;
 pub use hash::{cache_hash, through_camera, through_crop};

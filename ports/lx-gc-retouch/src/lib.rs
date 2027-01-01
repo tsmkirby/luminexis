@@ -7,6 +7,28 @@
 //! low frequencies taken from outside the region so the blemish being
 //! removed does not color its own replacement.
 
+/// Premultiplied linear camera RGB deltas in binary16, relative to As Shot.
+#[derive(Clone)]
+pub struct Fill {
+    pub key: [u8; 32],
+    pub gains: [f32; 3],
+    pub rect: Rect,
+    pub rgb: std::sync::Arc<[u16]>,
+}
+impl std::fmt::Debug for Fill {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fill")
+            .field("key", &self.key)
+            .field("rect", &self.rect)
+            .field("gains", &self.gains)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for Fill {
+    fn eq(&self, b: &Self) -> bool {
+        self.key == b.key && self.rect == b.rect && self.gains == b.gains
+    }
+}
 mod edit;
 mod window;
 pub use window::{Rect, Replay};

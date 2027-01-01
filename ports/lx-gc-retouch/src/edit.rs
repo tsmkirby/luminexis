@@ -23,6 +23,9 @@ pub enum Method {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Patch {
+    /// Render-only data. History stores the recipe, never the pixels.
+    #[serde(skip)]
+    pub fill: Option<super::Fill>,
     pub id: u64,
     pub method: Method,
     pub points: Vec<Pos>,
@@ -86,6 +89,7 @@ impl Default for Patch {
     fn default() -> Self {
         Self {
             id: 0,
+            fill: None,
             method: Method::Heal,
             points: Vec::new(),
             radius: 0.02,
@@ -300,6 +304,10 @@ impl Retouch {
         "retouch".hash(state);
         self.patches.len().hash(state);
         for p in &self.patches {
+            if let Some(fill) = &p.fill {
+                fill.key.hash(state);
+                fill.gains.map(f32::to_bits).hash(state);
+            }
             (p.id, p.method, p.seed, p.remove, p.fast).hash(state);
             (p.feather.to_bits(), p.opacity.to_bits()).hash(state);
             p.source.map(|s| s.map(f32::to_bits)).hash(state);
@@ -324,6 +332,23 @@ impl Retouch {
         }
         let mut scratch = super::Scratch::default();
         for patch in &self.patches {
+            if let Some(fill) = &patch.fill {
+                let a = fill.rect;
+                if a.x + a.w <= image.w && a.y + a.h <= image.h {
+                    for (j, v) in fill.rgb.chunks_exact(3).enumerate() {
+                        if v.iter().all(|x| x & 0x7fff == 0) {
+                            continue;
+                        }
+                        let k = 4 * ((a.y + j / a.w) * image.w + a.x + j % a.w);
+                        for c in 0..3 {
+                            image.data[k + c] += half::f16::from_bits(v[c]).to_f32()
+                                * fill.gains[c]
+                                * patch.opacity.clamp(0., 1.);
+                        }
+                    }
+                }
+                continue;
+            }
             let (Some(method), Some(offset)) = (patch.operation(), patch.offset(image.w)) else {
                 continue;
             };

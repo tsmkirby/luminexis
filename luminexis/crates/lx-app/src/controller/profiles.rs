@@ -349,6 +349,7 @@ impl Controller {
         if let Some(ui) = self.ui.upgrade() {
             self.stop_ai_noise(&ui, "");
             crate::ai_denoise::release_previous(&self.auto_wb.sensor.borrow());
+            crate::ai_repair::release_previous(&self.auto_wb.sensor.borrow());
             ui.set_ai_default(crate::ai_denoise::seed(metadata.iso).into());
             Self::show_noise(&ui, self.inner.borrow().state.noise());
             ui.set_ai_xtrans(metadata.filters == 9);

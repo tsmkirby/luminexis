@@ -247,6 +247,10 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Heal and Clone:** press Shift+Q or the Heal button, then click a spot or drag over a flaw. The app finds a clean source itself. Drag the
   white pin to choose another, or press New source for the next suggestion. `[` and `]` change the size, with Shift the feather. Every repair
   stays editable. **Show spots** turns the view black and white so sensor dust stands out; it never changes the photo or an export.
+- **AI Heal and AI Remove**, in the same tool, rebuild what you paint over instead of copying another spot. AI Heal is quick and suits small
+  flaws. AI Remove is slower and better for larger objects; Try again gives another version. Both run on your own computer. The app asks before
+  it downloads a model: 209 MB for AI Heal, about 5.5 GB for AI Remove, which also needs a graphics card with at least 7 GB of memory.
+  Finished repairs are stored, so sliders stay quick and a reopened photo does not run the AI again.
 - **Tone Curve** panel below Light. Adjust Shadows, Darks, Lights and Highlights, or edit points on the RGB, Red, Green, Blue, R/G and B/Y curves.
   Click to add a point, double-click to remove it. With the panel open, pointing at the photo shows that tone on the graph. Hold Shift and drag up or down
   on the photo to change the tone under the pointer.
@@ -255,7 +259,6 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
 
 **Next, for the first test build:**
-- AI Remove, AI Heal and Fill;
 - a redesigned Print workspace;
 - first runs of the [profile import](docs/design/ADOBE-PROFILE-IMPORT.md) with complete Lightroom installations on other computers.
 

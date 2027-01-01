@@ -27,6 +27,8 @@ pub(super) struct Document {
     fringe: [Option<FringeInput>; 2],
     pub source: Arc<RawSource>,
     history: History,
+    answers:Option<(u64,crate::ai_repair::Answers)>,
+    applied_fills:Vec<[u8;32]>,
     ai: crate::ai_denoise::Kept,
     pub(super) notify_ai: Option<Sender<Msg>>,
     profile: profiles::Resolver,
@@ -73,7 +75,7 @@ impl Document {
         Ok(Self {
             fringe: Default::default(),
             grain_fields:Default::default(),
-            notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
+            applied_fills:Vec::new(),answers:None, notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
@@ -85,7 +87,9 @@ impl Document {
         self.profile.attach(&self.source, &mut self.history, state);
         self.applier.apply_history(&mut self.history, state)?;
         let noise = state.noise();
-        let paired = self.ai.resolve(&self.source, noise, state.sensor_corrections());
+        let paired = self
+            .ai
+            .resolve(&self.source, noise, state.sensor_corrections());
         if self.history.ai_camera.is_some() != paired.is_some() {
             self.detail_curve_input = None;
             self.mask_base = None;
@@ -93,23 +97,130 @@ impl Document {
             self.auto_result = None;
         }
         self.history.ai_camera = paired;
-        if self.history.ai_camera.is_none() && crate::ai_denoise::wanted(noise)
-            && let Some(tx) = &self.notify_ai {
+        if crate::ai_repair::wanted(state) {
+            let key = crate::ai_repair::signature(state);
+            if let Some((_, a)) = self.answers.as_ref().filter(|(k, _)| *k == key) {
+                a.attach(&mut self.history, state);
+            } else if let Some(a) = crate::ai_repair::lookup(&self.source, None) {
+                a.attach(&mut self.history, state);
+            }
+        }
+        if !self.applied_fills.is_empty() || crate::ai_repair::wanted(state) {
+            let keys = self
+                .history
+                .retouch
+                .patches
+                .iter()
+                .filter_map(|p| p.fill.as_ref().map(|f| f.key));
+            if keys.clone().ne(self.applied_fills.iter().copied()) {
+                self.applied_fills = keys.collect();
+                self.detail_curve_input = None;
+                self.mask_base = None;
+                self.fringe = Default::default();
+                self.auto_result = None;
+                self.presence_preview = Default::default();
+                self.detail_presence = Default::default();
+            }
+        }
+        if self.history.ai_camera.is_none()
+            && crate::ai_denoise::wanted(noise)
+            && let Some(tx) = &self.notify_ai
+        {
             let _ = tx.send(Msg::AiMissing(Arc::downgrade(&self.source), noise.tier));
         }
         Ok(())
     }
 
-    pub(super) fn require_ai(&mut self, state: &SemanticState,
-        cancel: &Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
-        self.ai.require(&self.source, state.noise(), state.sensor_corrections(), cancel)?;
+    pub(super) fn require_ai(
+        &mut self,
+        state: &SemanticState,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        self.ai.require(
+            &self.source,
+            state.noise(),
+            state.sensor_corrections(),
+            cancel,
+        )?;
+        if crate::ai_repair::wanted(state) {
+            let key = crate::ai_repair::signature(state);
+            if self.answers.as_ref().is_none_or(|(k, _)| *k != key) {
+                let a = if let Some(a) = crate::ai_repair::lookup(&self.source, Some(key)) {
+                    a
+                } else {
+                    let mut models = crate::ai_repair::Models {
+                        stop: cancel,
+                        consent: None,
+                        missing: None,
+                        status: &|_| {},
+                    };
+                    self.make_repairs(state, &mut models)?
+                };
+                self.answers = Some((key, a));
+            }
+        }
         Ok(())
+    }
+
+    pub(super) fn make_repairs(
+        &mut self,
+        state: &SemanticState,
+        models: &mut crate::ai_repair::Models,
+    ) -> Result<crate::ai_repair::Answers, String> {
+        use crate::ai_repair as repair;
+        let mut base = state.clone();
+        base.set_preset(lx_semantic::WbPreset::AsShot);
+        base.set_retouch(Default::default());
+        self.ai.require(
+            &self.source,
+            base.noise(),
+            base.sensor_corrections(),
+            models.stop,
+        )?;
+        self.apply_edit(&base)?;
+        let mut answers = repair::Answers::default();
+        let colour = repair::colour(&self.source);
+        let folder = crate::ai_denoise::folder();
+        let limit = crate::ai_denoise::limit() * 1_000_000_000;
+        for mut p in state.retouch().patches.clone() {
+            repair::check(models.stop)?;
+            if repair::ai(&p) && p.opacity > 0. {
+                let (r, width, height) =
+                    raw_prefix::repair_region(&self.source, &self.history, &p)?;
+                let (w, depth) = repair::window_for(&r, width, height);
+                let remove = p.method == lx_semantic::retouch::Method::AiRemove
+                    && repair::can_remove(w, depth);
+                if !remove && p.method == lx_semantic::retouch::Method::AiRemove {
+                    answers.fallback.push(p.id);
+                }
+                let pixels = raw_prefix::repair_input(
+                    &self.source,
+                    &self.history,
+                    &mut self.stock_cache,
+                    lx_semantic::retouch::Rect {
+                        x: w.x,
+                        y: w.y,
+                        w: w.width,
+                        h: w.height,
+                    },
+                )?;
+                repair::check(models.stop)?;
+                let f = repair::make(
+                    models, &p, &r, w, depth, &pixels, colour, remove, &folder, limit,
+                )?;
+                repair::check(models.stop)?;
+                answers.fills.push((p.id, f.clone()));
+                p.fill = Some(f);
+            }
+            self.history.retouch.patches.push(p);
+        }
+        Ok(answers)
     }
 
     pub(super) fn resolve_repair(&mut self, state: &SemanticState, mut patch: lx_semantic::retouch::Patch)
         -> Result<SemanticState, String>
     {
-        if patch.source.is_none() {
+        if patch.source.is_none() && !state.retouch().patches.iter().any(|p|p.id==patch.id) {
             return self.add_repair(state, patch);
         }
         let mut edit = state.retouch().clone();
@@ -2842,3 +2953,7 @@ fn published_detail_stays_inside_sensor_context() {
         }
     }
 }
+
+#[cfg(test)]
+#[path="repair_output_tests.rs"]
+mod repair_output_tests;

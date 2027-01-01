@@ -295,3 +295,71 @@ fn sparse_runs_leave_device_surroundings_alone_and_evict_old_tiles() {
         replay.trim(0);
     }
 }
+
+#[test]
+fn ai_between_clone_and_heal_matches_whole() {
+    let (w, h) = (129, 95);
+    let input = (0..w * h * 4)
+        .map(|i| (i % 97) as f32 / 97.)
+        .collect::<Vec<_>>();
+    let spot = |id, x, method, dx| Patch {
+        id,
+        points: vec![[x, 0.3]],
+        radius: 0.06,
+        method,
+        source: Some([dx, 0.]),
+        ..Default::default()
+    };
+    let mut ai = spot(2, 0.4, Method::AiHeal, 0.);
+    ai.source = None;
+    ai.fill = Some(Fill {
+        key: [1; 32],
+        gains: [1., 1.2, 0.8],
+        rect: Rect {
+            x: 48,
+            y: 32,
+            w: 9,
+            h: 12,
+        },
+        rgb: vec![half::f16::from_f32(0.2).to_bits(); 9 * 12 * 3].into(),
+    });
+    let mut edit = Retouch {
+        enabled: true,
+        patches: vec![
+            spot(1, 0.4, Method::Clone, -0.2),
+            ai,
+            spot(3, 0.7, Method::Heal, -0.3),
+        ],
+    };
+    let mut replay = Replay::default();
+    let view = Rect {
+        x: 80,
+        y: 26,
+        w: 22,
+        h: 28,
+    };
+    let mut previous = None;
+    for key in [1, 2, 1] {
+        let f = edit.patches[1].fill.as_mut().unwrap();
+        f.key = [key; 32];
+        f.rgb = vec![half::f16::from_f32(key as f32 * 0.2).to_bits(); 9 * 12 * 3].into();
+        let mut full = input.clone();
+        edit.apply(&mut Image {
+            w,
+            h,
+            data: &mut full,
+        });
+        let mut out = crop(&input, w, view);
+        replay
+            .render(1, (w, h), &edit, view, &mut out, |r, v| {
+                v.copy_from_slice(&crop(&input, w, r));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(out, crop(&full, w, view));
+        if let Some(old) = previous {
+            assert_ne!(out, old);
+        }
+        previous = Some(out);
+    }
+}

@@ -1533,7 +1533,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     });
                 }
                 Req::ExportFrame { path, state, settings, reply } => {
-                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise())) {
+                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise()) || crate::ai_repair::wanted(st)) {
                         let source = document.as_ref().filter(|_| loaded_path.as_ref() == Some(&path))
                             .map(|doc| doc.source.clone());
                         thread::spawn(move || {
@@ -1566,7 +1566,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                     let _ = reply.send(result);
                 }
                 Req::ExportFile { path, state, settings, cancel, reply } => {
-                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise())) {
+                    if state.as_deref().is_some_and(|st| crate::ai_denoise::wanted(st.noise()) || crate::ai_repair::wanted(st)) {
                         let source = document.as_ref().filter(|_| loaded_path.as_ref() == Some(&path))
                             .map(|doc| doc.source.clone());
                         thread::spawn(move || {
@@ -2180,3 +2180,7 @@ mod calibration;
 
 #[cfg(test)]
 mod advice_audit;
+
+pub(crate) fn make_repairs(source:Arc<lx_pipe::raw_input::RawSource>,state:&SemanticState,models:&mut crate::ai_repair::Models)->Result<crate::ai_repair::Answers,String>{
+    native::Document::from_source(source)?.make_repairs(state,models)
+}

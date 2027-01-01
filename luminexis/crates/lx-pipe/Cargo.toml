@@ -10,6 +10,7 @@ description = "Native GPU editing pipe, RAW input, and prefix rendering"
 ai-denoise = ["dep:lx-ai"]
 
 [dependencies]
+half = "2"
 lx-gc-retouch = { path = "../../../ports/lx-gc-retouch" }
 lx-op-hotpixels = { path = "../../../ports/lx-op-hotpixels" }
 lx-op-cacorrect = { path = "../../../ports/lx-op-cacorrect" }

@@ -65,6 +65,7 @@ const LIMIT: usize = 64 << 20;
 #[derive(Default)]
 pub(crate) struct Store {
     replay: Replay,
+    reduced: Vec<lx_gc_retouch::Fill>,
     key: Option<(u64, u32)>,
     reads: VecDeque<(Rect, Vec<f32>)>,
     dirty: Vec<std::ops::Range<usize>>,
@@ -171,6 +172,9 @@ impl Store {
         let key = upstream(source, h)?;
         let tag = Some((key, scale.to_bits()));
         if self.key != tag {
+            if self.key.map(|k| k.1) != tag.map(|k| k.1) {
+                self.reduced.clear();
+            }
             self.key = tag;
             self.reads.clear();
             self.output = None;
@@ -181,6 +185,25 @@ impl Store {
         if let Some(lens) = LensGeometry::new(source, h, full.map(|x| x as i32))? {
             for p in &mut edit.patches {
                 corrected(p, full[0] as f32, &lens);
+            }
+        }
+        if scale != 1. {
+            self.reduced.retain(|f| {
+                edit.patches
+                    .iter()
+                    .any(|p| p.fill.as_ref().is_some_and(|v| v.key == f.key))
+            });
+            for p in &mut edit.patches {
+                if let Some(f) = &mut p.fill {
+                    let gains = f.gains;
+                    if let Some(prev) = self.reduced.iter().find(|v| v.key == f.key) {
+                        *f = prev.clone();
+                        f.gains = gains;
+                    } else {
+                        *f = reduced(f, full, size, scale)?;
+                        self.reduced.push(f.clone());
+                    }
+                }
             }
         }
         // A dense grid of spots otherwise repeats camera preparation for
@@ -327,7 +350,7 @@ pub fn choose_repair_source(
     cache: &mut StockCache,
     patch: &mut Patch,
 ) -> Result<(), String> {
-    if patch.source.is_some() {
+    if patch.operation().is_none() || patch.source.is_some() {
         return Ok(());
     }
     next_repair_source(source, h, cache, patch)
@@ -394,4 +417,88 @@ pub fn next_repair_source(
     let origin = patch.center();
     patch.source = Some([q[0] - origin[0], q[1] - origin[1]]);
     Ok(())
+}
+
+/// Full-resolution, lens-registered mask for the model window.
+pub fn repair_region(
+    source: &RawSource,
+    h: &History,
+    p: &Patch,
+) -> Result<(lx_gc_retouch::Region, usize, usize), String> {
+    let [l, t, r, b] = source.input.crop;
+    let full = [source.input.width - l - r, source.input.height - t - b];
+    let [w, height] = full.map(|n| n as usize);
+    let mut p = p.clone();
+    if let Some(lens) = LensGeometry::new(source, h, full.map(|n| n as i32))? {
+        corrected(&mut p, w as f32, &lens);
+    }
+    Ok((p.region(w, height).ok_or("Empty AI repair")?, w, height))
+}
+/// History contains only the preceding repairs, at As Shot.
+pub fn repair_input(
+    source: &RawSource,
+    h: &History,
+    cache: &mut StockCache,
+    view: Rect,
+) -> Result<Vec<f32>, String> {
+    let [l, t, r, b] = source.input.crop;
+    let full = [source.input.width - l - r, source.input.height - t - b];
+    let mut data = read(source, h, cache, view, 1.)?;
+    if !h.retouch.is_empty() {
+        let mut store = cache.repair_search.take().unwrap_or_default();
+        store.prepare(source, h, full, 1., view, Some(&data), cache)?;
+        store.runs(view, |i, p| data[i..i + p.len()].copy_from_slice(p));
+        cache.repair_search = Some(store);
+    }
+    Ok(data)
+}
+
+// Resample a zero-extended delta with the same global phase as the camera.
+fn reduced(
+    fill: &lx_gc_retouch::Fill,
+    full: [u32; 2],
+    size: (usize, usize),
+    scale: f32,
+) -> Result<lx_gc_retouch::Fill, String> {
+    let a = fill.rect;
+    let axis = |x: usize, w: usize, n: usize| {
+        let lo = ((x as f32 * scale) as usize).saturating_sub(4).min(n - 1);
+        let hi = (((x + w) as f32 * scale).ceil() as usize + 4).min(n);
+        (lo, hi - lo)
+    };
+    let (x, w) = axis(a.x, a.w, size.0);
+    let (y, h) = axis(a.y, a.h, size.1);
+    let mut roi = SensorRoi::new(x as i64, y as i64, w as i64, h as i64);
+    roi.scale = scale;
+    let s = Sampling::new(roi, full)?;
+    let b = s.sensor;
+    let mut data = vec![0.; b.samples() * 4];
+    for py in a.y.max(b.y as usize)..(a.y + a.h).min((b.y + b.height) as usize) {
+        for px in a.x.max(b.x as usize)..(a.x + a.w).min((b.x + b.width) as usize) {
+            let j = 4 * ((py - b.y as usize) * b.width as usize + px - b.x as usize);
+            let i = 3 * ((py - a.y) * a.w + px - a.x);
+            for c in 0..3 {
+                data[j + c] = half::f16::from_bits(fill.rgb[i + c]).to_f32();
+            }
+        }
+    }
+    let mut out = vec![0.; 4 * w * h];
+    lx_op_finalscale::interp::filtered::<4>(
+        &mut out,
+        &data,
+        4 * b.width as usize,
+        w,
+        h,
+        &s.axes[0],
+        &s.axes[1],
+    );
+    let rgb = out
+        .chunks_exact(4)
+        .flat_map(|p| p[..3].iter().map(|v| half::f16::from_f32(*v).to_bits()))
+        .collect();
+    Ok(lx_gc_retouch::Fill {
+        rgb,
+        rect: Rect { x, y, w, h },
+        ..fill.clone()
+    })
 }

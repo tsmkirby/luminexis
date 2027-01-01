@@ -457,6 +457,12 @@ export component MainWindow inherits Window {
     in property <[string]> repair-names;
     in property <int> repair-selected: -1;
     in property <bool> repair-clone;
+    in property <int> repair-method;
+    in property <string> repair-note;
+    in property <string> repair-license;
+    in property <bool> repair-failed;
+    in property <bool> repair-busy;
+    in property <bool> repair-fallback;
     callback repair-scale(float,float) -> float;
     property <float> cursor-scale: 1;
     in property <float> repair-size;
@@ -2026,7 +2032,9 @@ export component MainWindow inherits Window {
             }
             if root.repairs-open: RepairCard {
                 x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
-                names: root.repair-names; selected: root.repair-selected; cloning: root.repair-clone;
+                names: root.repair-names; selected: root.repair-selected; method: root.repair-method;
+                note: root.repair-note; license: root.repair-license; failed: root.repair-failed;
+                busy: root.repair-busy; fallback: root.repair-fallback;
                 size: root.repair-size; feather: root.repair-feather; strength: root.repair-opacity;
                 spots <=> root.show-spots; threshold <=> root.spot-threshold;
                 action(name,i) => { root.repair-action(name,i); }

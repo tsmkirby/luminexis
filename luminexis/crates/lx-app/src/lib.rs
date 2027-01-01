@@ -12,6 +12,7 @@ pub use map::tiles as map_tiles;
 mod pipeline_cache;
 pub mod controller;
 pub mod ai_denoise;
+mod ai_repair;
 pub mod display;
 pub mod edit;
 mod edit_storage;

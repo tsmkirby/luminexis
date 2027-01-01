@@ -97,3 +97,14 @@ own the final write. Pixels outside coverage keep their device values. A changed
 repacks the visible spans. Unchanged input reuses the upload, including for Exposure.
 The device pass runs before ambient estimation, including on a fringe cache hit.
 See [verification and open cases](../tasks/P8-93-result.md).
+
+## AI repairs (P8-94)
+
+`lx-app/src/ai_repair.rs` ports the window, middle-grey gain, seed, level matching and grain of `greycard-engine/src/ai/fill.rs`, with its
+picture noise in `ai_repair/noise.rs`. The networks are in `lx-ai`. Differences from GreyCard:
+
+- Two buttons choose the network: AI Heal is LaMa, AI Remove is RORem with 25 steps. Where RORem cannot run, AI Heal is used and the panel says so.
+- The network sees camera colours at As Shot, converted to sRGB. The answer is kept as a difference in camera colours, so white balance, exposure
+  and every later edit apply without running it again.
+- A crop does not change the repair. GreyCard hides cropped pixels from the network.
+- Models stay on the card for 45 seconds after a repair when memory allows.

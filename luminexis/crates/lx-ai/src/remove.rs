@@ -2166,6 +2166,14 @@ impl Remove {
         self.queued = queued;
     }
 
+    /// Keep the UNet open after the next removal at any size, for a caller
+    /// that has asked the card for its free memory and lets go itself
+    /// ([`let_go_unet`]).
+    pub fn keep_unet(&mut self) {
+        self.queued = true;
+        self.queued_up_to = MAX;
+    }
+
     /// The queue is over or given up: a UNet held for it that the
     /// [`Memory`] mode does not keep is let go now, so the card holds
     /// no more than the mode allows when another model loads.

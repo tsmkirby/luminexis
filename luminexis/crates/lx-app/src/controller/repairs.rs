@@ -1,4 +1,39 @@
 use super::*;
+use crate::ai_repair as ai;
+use std::sync::{atomic::AtomicBool, mpsc};
+
+struct Job {
+    stop: Arc<AtomicBool>,
+    status: Arc<std::sync::Mutex<String>>,
+    done: mpsc::Receiver<(Result<ai::Answers, String>, Option<&'static lx_ai::Model>)>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+#[derive(Default)]
+struct Work {
+    job: Option<Job>,
+    pending: Option<Patch>,
+    waiting: VecDeque<Patch>,
+    sensor: std::sync::Weak<lx_pipe::raw_input::RawSource>,
+    key: Option<u64>,
+    license: Option<String>,
+    consent: Option<String>,
+    failed: bool,
+    fallback: Vec<u64>,
+    note: String,
+}
+fn method(m: Method) -> i32 {
+    match m {
+        Method::Heal => 0,
+        Method::Clone => 1,
+        Method::AiRemove => 3,
+        _ => 2,
+    }
+}
+
 use crate::worker::LightAutoReq;
 use lx_semantic::retouch::{Method, Patch};
 use std::{
@@ -13,6 +48,7 @@ enum Drag {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    work: Work,
     brush: Patch,
     selected: Option<u64>,
     drag: Option<Drag>,
@@ -121,9 +157,19 @@ impl Controller {
         let mut p = self.repairs.borrow_mut();
         p.current.fetch_add(1, Ordering::Relaxed);
         p.queue.clear();
+        p.work = Work::default();
     }
     pub(super) fn undo_search(&self) -> bool {
         let mut p = self.repairs.borrow_mut();
+        if p.work.waiting.pop_back().is_some() {
+            return true;
+        }
+        if p.work.pending.is_some() {
+            p.work = Work::default();
+            drop(p);
+            self.show_repairs();
+            return true;
+        }
         if p.queue.pop_back().is_none() {
             return false;
         }
@@ -136,6 +182,18 @@ impl Controller {
     }
     fn enqueue_repair(&self, patch: Patch) {
         let mut p = self.repairs.borrow_mut();
+        if ai::ai(&patch) {
+            if p.work.pending.is_some() {
+                p.work.waiting.push_back(patch);
+                return;
+            }
+            p.work.pending = Some(patch);
+            p.work.key = None;
+            drop(p);
+            self.pump_repairs();
+            self.show_repairs();
+            return;
+        }
         p.queue.push_back(patch);
         if p.queue.len() == 1 {
             drop(p);
@@ -145,7 +203,10 @@ impl Controller {
     /// The shown edit is a drag that history does not hold yet.
     fn previewing(&self) -> bool {
         let inner = self.inner.borrow();
-        inner.history.as_ref().is_some_and(|h| !same_edit(&h.current(), &inner.state))
+        inner
+            .history
+            .as_ref()
+            .is_some_and(|h| !same_edit(&h.current(), &inner.state))
     }
     fn retry_repair(&self) {
         let ui = self.ui.clone();
@@ -226,6 +287,14 @@ impl Controller {
         let Some(ui) = self.ui.upgrade().filter(|u| u.get_repairs_open()) else {
             return;
         };
+        // A running repair finishes with the tool closed. One that waits for an
+        // answer about the download, or failed, goes.
+        {
+            let mut p = self.repairs.borrow_mut();
+            if p.work.pending.is_some() && p.work.job.is_none() {
+                p.work = Work::default();
+            }
+        }
         ui.set_repairs_open(false);
         ui.set_show_spots(false);
         ui.set_gesture_live(false);
@@ -285,6 +354,28 @@ impl Controller {
         let mut edit = self.inner.borrow().state.retouch().clone();
         let at = edit.patches.iter().position(|x| Some(x.id) == p.selected);
         match a {
+            "decline" | "download" | "retry-ai" => {
+                if a == "decline" {
+                    p.work = Work::default();
+                    p.work.key = Some(ai::signature(&self.state()));
+                    p.work.sensor = self.auto_wb.sensor.borrow().clone();
+                    p.work.failed = ai::wanted(&self.state());
+                    if p.work.failed {
+                        p.work.note = "AI repair paused".into();
+                    }
+                } else {
+                    p.work.consent = if a == "download" {
+                        p.work.license.take()
+                    } else {
+                        None
+                    };
+                    p.work.key = None;
+                }
+                drop(p);
+                self.pump_repairs();
+                self.show_repairs();
+                return;
+            }
             "select" => {
                 let id = edit.patches.get(index as usize).map(|x| x.id);
                 p.selected = if p.selected == id { None } else { id };
@@ -315,7 +406,13 @@ impl Controller {
             "next" => {
                 if let Some(i) = at {
                     drop(p);
-                    self.enqueue_repair(edit.patches[i].clone());
+                    if edit.patches[i].method == Method::AiRemove {
+                        edit.patches[i].seed = edit.patches[i].seed.wrapping_add(1);
+                        self.inner.borrow_mut().state.set_retouch(edit);
+                        self.commit_named(Some("Try AI Remove again"));
+                    } else if !ai::ai(&edit.patches[i]) {
+                        self.enqueue_repair(edit.patches[i].clone());
+                    }
                 }
                 return;
             }
@@ -345,7 +442,23 @@ impl Controller {
             0 => b.resize(v.clamp(0.002, 0.3)),
             1 => b.feather = v.clamp(0., 1.),
             2 => b.opacity = v.clamp(0., 1.),
-            3 => b.method = if v > 0. { Method::Clone } else { Method::Heal },
+            3 => {
+                b.method = match v as i32 {
+                    1 => Method::Clone,
+                    2 => Method::AiHeal,
+                    3 => Method::AiRemove,
+                    _ => Method::Heal,
+                };
+                if ai::ai(b) {
+                    b.source = None;
+                }
+                if active && !ai::ai(b) && b.source.is_none() {
+                    let patch = b.clone();
+                    drop(p);
+                    self.enqueue_repair(patch);
+                    return;
+                }
+            }
             _ => return,
         }
         p.live = active && !end;
@@ -388,14 +501,26 @@ impl Controller {
         ui.set_repair_feather(b.feather);
         ui.set_repair_opacity(b.opacity);
         ui.set_repair_clone(b.method == Method::Clone);
+        ui.set_repair_method(method(b.method));
+        let work = &p.work;
+        let fallback = work.fallback.contains(&b.id);
+        ui.set_repair_fallback(fallback);
+        ui.set_repair_note(if fallback && work.note.is_empty() {
+            "Using AI Heal for this repair.".into()
+        } else {
+            work.note.as_str().into()
+        });
+        ui.set_repair_license(work.license.as_deref().unwrap_or("").into());
+        ui.set_repair_busy(work.job.is_some());
+        ui.set_repair_failed(work.failed);
         let labels: Vec<SharedString> = list
             .iter()
             .enumerate()
             .map(|(i, x)| {
                 format!(
-                    "{:02}   {:?} {}",
+                    "{:02}   {} {}",
                     i + 1,
-                    x.method,
+                    ["Heal", "Clone", "AI Heal", "AI Remove"][method(x.method) as usize],
                     if x.points.len() > 1 { "stroke" } else { "spot" }
                 )
                 .into()
@@ -520,7 +645,11 @@ impl Controller {
         let mut marks = Vec::new();
         let mut mark = |a: Pos, kind| {
             if a.iter().all(|v| v.is_finite()) {
-                marks.push(crate::RepairMark { ax: a[0], ay: a[1], kind });
+                marks.push(crate::RepairMark {
+                    ax: a[0],
+                    ay: a[1],
+                    kind,
+                });
             }
         };
         let mut lines: Vec<Vec<Pos>> = Vec::new();
@@ -537,7 +666,7 @@ impl Controller {
         } else {
             None
         };
-        for b in list.iter().chain(draft) {
+        for b in list.iter().chain(draft).chain(p.work.pending.iter()) {
             let center = project(b.center());
             let active = Some(b.id) == p.selected || draft.is_some_and(|d| std::ptr::eq(d, b));
             if active {
@@ -584,10 +713,332 @@ impl Controller {
                     }
                 }
             }
-            mark(center, if active { 2 } else { 1 });
+            mark(
+                center,
+                if ai::ai(b) && p.work.job.is_some() {
+                    4
+                } else if active {
+                    2
+                } else {
+                    1
+                },
+            );
         }
         *p.outline.borrow_mut() = lines;
         ui.set_repair_revision(ui.get_repair_revision().wrapping_add(1));
         ui.set_repair_marks(ModelRc::new(VecModel::from(marks)));
+    }
+}
+
+impl Controller {
+    pub(super) fn pump_repairs(&self) {
+        let mut panel = self.repairs.borrow_mut();
+        let w = &mut panel.work;
+        let inner = self.inner.borrow();
+        if w.pending.is_none() && !ai::wanted(&inner.state) {
+            if w.key.is_some() || w.job.is_some() {
+                *w = Work::default();
+                drop(inner);
+                drop(panel);
+                self.show_repairs();
+            }
+            return;
+        }
+        if inner.shell.loading() {
+            *w = Work::default();
+            return;
+        }
+        if w.pending.is_none()
+            && w.job.is_none()
+            && w.key == Some(ai::signature(&inner.state))
+            && w.sensor.ptr_eq(&self.auto_wb.sensor.borrow())
+        {
+            return;
+        }
+        if inner
+            .history
+            .as_ref()
+            .is_some_and(|h| !same_edit(&h.current(), &inner.state))
+        {
+            return;
+        }
+        let Some(sensor) = self.auto_wb.sensor.borrow().upgrade() else {
+            return;
+        };
+        let weak = Arc::downgrade(&sensor);
+        if !w.sensor.ptr_eq(&weak) && w.key.is_some() {
+            *w = Work::default();
+        }
+        let mut state = inner.state.clone();
+        drop(inner);
+        if let Some(p) = &mut w.pending {
+            let mut edit = state.retouch().clone();
+            p.id = edit.next_id();
+            edit.enabled = true;
+            edit.patches.push(p.clone());
+            state.set_retouch(edit);
+        }
+        let key = ai::signature(&state);
+        if w.key != Some(key) {
+            w.job = None;
+            w.key = Some(key);
+            w.sensor = weak.clone();
+            w.failed = false;
+            w.note.clear();
+            w.license = None;
+            if w.pending.is_none()
+                && let Some(answer) = ai::lookup(&sensor, Some(key))
+            {
+                w.fallback = answer.fallback;
+                return;
+            }
+            let consent = w.consent.take();
+            let stop = Arc::new(AtomicBool::new(false));
+            let status = Arc::new(std::sync::Mutex::new(ai::MAKING.to_string()));
+            let (tx, done) = mpsc::channel();
+            w.job = Some(Job {
+                stop: stop.clone(),
+                status: status.clone(),
+                done,
+            });
+            w.note = ai::MAKING.into();
+            std::thread::spawn(move || {
+                let mut models = ai::Models {
+                    stop: &stop,
+                    consent: consent.as_deref(),
+                    missing: None,
+                    status: &|s| *status.lock().unwrap_or_else(|e| e.into_inner()) = s,
+                };
+                let result = crate::worker::make_repairs(sensor, &state, &mut models);
+                let _ = tx.send((result, models.missing));
+            });
+            drop(panel);
+            self.show_repairs();
+            return;
+        }
+        let Some(job) = &w.job else { return };
+        let (result, missing) = match job.done.try_recv() {
+            Ok(v) => v,
+            Err(mpsc::TryRecvError::Empty) => {
+                let now = job.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if now != w.note {
+                    w.note = now;
+                    drop(panel);
+                    self.show_repairs();
+                }
+                return;
+            }
+            Err(_) => (Err("AI repair stopped".into()), None),
+        };
+        w.job = None;
+        if let Some(m) = missing {
+            if w.pending.is_some() && self.ui.upgrade().is_some_and(|u| !u.get_repairs_open()) {
+                // Nobody is there to answer about the download.
+                *w = Work::default();
+                return;
+            }
+            w.license = Some(m.license_note());
+            w.note = format!(
+                "Download {:.0} MB · {}",
+                m.bytes() as f64 / 1e6,
+                m.license.name
+            );
+            drop(panel);
+            self.show_repairs();
+            return;
+        }
+        match result {
+            Ok(a) => {
+                w.fallback = a.fallback.clone();
+                ai::publish(weak, key, a);
+                w.note.clear();
+            }
+            Err(e) => {
+                w.failed = true;
+                w.note = e;
+            }
+        }
+        let append = w.pending.take();
+        if let Some(next) = w.waiting.pop_front() {
+            w.pending = Some(next);
+            w.key = None;
+        }
+        if let Some(p) = &append
+            && self.ui.upgrade().is_some_and(|u| u.get_repairs_open())
+        {
+            panel.selected = Some(p.id);
+        }
+        drop(panel);
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.last_sent = None;
+            inner.shown_state = None;
+            if append.is_some() {
+                inner.state.set_retouch(state.retouch().clone());
+            }
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            self.invalidate_ai_detail(&ui);
+        }
+        if append.is_some() {
+            self.commit_named(Some("AI repair"));
+        } else {
+            self.sync_render(true, Instant::now());
+        }
+        self.show_repairs();
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    use crate::test_support::run_isolated_with;
+    const COMPLETION: std::time::Duration = std::time::Duration::from_secs(35);
+    use lx_semantic::retouch::Retouch;
+    #[test]
+    fn ai_repair_finishes_with_the_tool_closed() {
+        if run_isolated_with(|cmd| {
+            cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu").env("LX_GPU", "off");
+        }) {
+            return;
+        }
+        ai::TEST_ENGINE.store(true, Ordering::Relaxed);
+        let photo = crate::data_dir().join("closed.jpg");
+        image::RgbImage::from_fn(640, 480, |x, y| image::Rgb([x as u8, y as u8, 90]))
+            .save(&photo)
+            .unwrap();
+        let mut h = crate::headless::Headless::new_at(1600, 900).unwrap();
+        h.load_and_wait(&photo, COMPLETION).unwrap();
+        let ui = h.ui.clone_strong();
+        ui.invoke_repair_action("toggle".into(), 0);
+        for x in [0.3, 0.6] {
+            h.ctrl.enqueue_repair(Patch {
+                method: Method::AiHeal,
+                points: vec![[x, 0.3]],
+                ..Default::default()
+            });
+        }
+        assert!(h.ctrl.repairs.borrow().work.job.is_some());
+        ui.invoke_repair_action("toggle".into(), 0);
+        assert!(!ui.get_repairs_open());
+        h.wait(COMPLETION, |h| h.ctrl.state().retouch().patches.len() == 2).unwrap();
+        assert!(h.ctrl.repairs.borrow().selected.is_none());
+        h.wait(COMPLETION, |h| h.ctrl.settled() && h.ctrl.repairs.borrow().work.job.is_none()).unwrap();
+        // The first repair is not made again for the second.
+        assert_eq!(ai::TEST_RUNS.load(Ordering::Relaxed), 2);
+        h.ctrl.undo();
+        assert_eq!(h.ctrl.state().retouch().patches.len(), 1);
+    }
+    #[test]
+    #[ignore = "full window benchmark with a local RAW"]
+    fn ai_repair_pointer_bench() {
+        let cpu = std::env::var_os("LX_REPAIR_CPU").is_some();
+        if run_isolated_with(|cmd| {
+            cmd.env(
+                "LX_TEST_RENDER_ENGINE",
+                if cpu { "native-cpu" } else { "native-vulkan" },
+            );
+            if cpu {
+                cmd.env("LX_GPU", "off");
+            } else {
+                cmd.env_remove("LX_GPU");
+            }
+        }) {
+            return;
+        }
+        let path = std::path::PathBuf::from(std::env::var_os("LX_REPAIR_RAW").unwrap());
+        let digest = lx_library::hash_file(&path).unwrap();
+        ai::TEST_ENGINE.store(true, Ordering::Relaxed);
+        // The CPU pipeline also uses the offscreen presenter for the zoom texture.
+        let h = crate::headless::GpuHeadless::new().unwrap();
+        h.load_and_wait(&path, COMPLETION).unwrap();
+        let ui = h.ui.clone_strong();
+        let ctrl = h.ctrl.clone();
+        ui.set_reduce_motion(true);
+        ui.invoke_repair_action("toggle".into(), 0);
+        // Repeat the baseline after zoom so a persistent post-zoom cost is visible.
+        for method in [Method::Heal, Method::AiHeal, Method::Heal] {
+            let edit = Retouch {
+                enabled: true,
+                patches: (0..20)
+                    .map(|i| Patch {
+                        id: i + 1,
+                        method,
+                        points: vec![[
+                            0.37 + (i % 10) as f32 * 0.028,
+                            0.29 + (i / 10) as f32 * 0.045,
+                        ]],
+                        source: (method == Method::Heal).then_some([0.04, 0.008]),
+                        radius: 0.006,
+                        ..Default::default()
+                    })
+                    .collect(),
+            };
+            let start = Instant::now();
+            ctrl.edit(|s| s.set_retouch(edit));
+            h.wait(COMPLETION, |h| h.ctrl.settled() && !ui.get_repair_busy())
+                .unwrap();
+            assert!(!ui.get_repair_failed(), "{}", ui.get_repair_note());
+            let runs = ai::TEST_RUNS.load(Ordering::Relaxed);
+            eprintln!(
+                "P894 {method:?} preparation {:?} runs {runs}",
+                start.elapsed()
+            );
+            if method == Method::AiHeal {
+                assert_eq!(runs, 20);
+            }
+            for zoom in [0., 1.] {
+                h.wait(COMPLETION, |h| h.ctrl.settled()).unwrap();
+                ui.invoke_zoom_to(
+                    zoom,
+                    ui.get_loupe_stage_w() / 2.,
+                    ui.get_loupe_stage_h() / 2.,
+                );
+                h.repaint().unwrap();
+                ctrl.update_loupe();
+                h.wait(COMPLETION, |h| {
+                    h.ctrl.settled() && (!ui.get_zoomed() || ui.get_zoom_ready())
+                })
+                .unwrap();
+                assert_eq!(ui.get_zoomed(), zoom == 1.);
+                h.repaint().unwrap();
+                for id in [
+                    lx_semantic::ControlId::Exposure,
+                    lx_semantic::ControlId::Contrast,
+                ] {
+                    let index = crate::controller::control_index(id);
+                    let mut elapsed = Vec::new();
+                    for i in 0..32 {
+                        let t = Instant::now();
+                        ctrl.control_live(
+                            index,
+                            if id == lx_semantic::ControlId::Exposure {
+                                0.1 + (i % 2) as f64 * 0.1
+                            } else {
+                                5. + (i % 2) as f64 * 5.
+                            },
+                        );
+                        h.wait(COMPLETION, |h| {
+                            h.ctrl.settled() && (!ui.get_zoomed() || ui.get_zoom_ready())
+                        })
+                        .unwrap();
+                        elapsed.push(t.elapsed().as_secs_f64() * 1000.);
+                        h.repaint().unwrap();
+                    }
+                    elapsed.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "P894 cpu={cpu} {method:?} zoom={zoom} {id:?} {:.2} ms",
+                        elapsed[16]
+                    );
+                    ctrl.control_commit(index, 0.);
+                    h.repaint().unwrap();
+                    h.wait(COMPLETION, |h| h.ctrl.settled()).unwrap();
+                }
+                assert_eq!(ai::TEST_RUNS.load(Ordering::Relaxed), runs);
+            }
+            ui.invoke_zoom_to(0., 0., 0.);
+            h.repaint().unwrap();
+        }
+        assert_eq!(digest, lx_library::hash_file(&path).unwrap());
     }
 }

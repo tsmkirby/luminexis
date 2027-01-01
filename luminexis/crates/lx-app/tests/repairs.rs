@@ -140,7 +140,7 @@ fn repair_pointer_history() {
         (1359., 201., 5.),
         (1403., 238., 45.),
         (1530., 275., -52.),
-        (1505., 165., 0.),
+        (1372., 165., 0.),
     ] {
         let history = h.ctrl.history_len();
         drag(&h, [x, y], [x + dx, y]);
@@ -568,7 +568,10 @@ fn repair_pointer_bench() {
             assert_ne!(h.ctrl.state().retouch(), &before);
             times.sort_by(f64::total_cmp);
             seen.sort_by(f64::total_cmp);
-            eprintln!("zoom={zoom} handle={kind} zoomed picture median={:.2}", seen[60]);
+            eprintln!(
+                "zoom={zoom} handle={kind} zoomed picture median={:.2}",
+                seen[60]
+            );
             eprintln!(
                 "zoom={zoom} handle={kind} median={:.2} ms range={:.2}..{:.2}",
                 times[50], times[0], times[99]
@@ -725,4 +728,101 @@ fn software_fit_pointer_bench() {
             times[99]
         );
     }
+}
+
+#[test]
+fn ai_repair_pointer_missing_model() {
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off")
+            .env(
+                "LX_MASK_MODELS",
+                std::env::temp_dir().join(format!("lx-empty-models-{}", std::process::id())),
+            );
+    }) {
+        return;
+    }
+    let mut h = Headless::new().unwrap();
+    h.resize(1600, 900);
+    let photo = lx_app::data_dir().join("repair-test.jpg");
+    image::RgbImage::from_fn(960, 640, |x, y| image::Rgb([x as u8, y as u8, 120]))
+        .save(&photo)
+        .unwrap();
+    let hash = lx_library::hash_file(&photo).unwrap();
+    h.load_and_wait(&photo, COMPLETION).unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    toggle(&h);
+    h.repaint();
+    shot(&mut h, "methods");
+    for (x, m) in [(1372., 1), (1450., 2), (1530., 3), (1450., 2)] {
+        drag(&h, [x, 165.], [x, 165.]);
+        h.repaint();
+        assert_eq!(ui.get_repair_method(), m, "at {x}");
+    }
+    let at = point(&h, 0.5, 0.5);
+    drag(&h, at, at);
+    h.wait(COMPLETION, |_| ui.get_repair_failed()).unwrap();
+    assert_eq!(h.ctrl.state().retouch().patches.len(), 1);
+    assert!(!ui.get_repair_marks().iter().any(|m| m.kind == 3));
+    assert!(
+        ui.get_repair_note().contains("not installed"),
+        "{}",
+        ui.get_repair_note()
+    );
+    shot(&mut h, "missing");
+    h.ctrl.undo();
+    assert!(h.ctrl.state().retouch().patches.is_empty());
+    assert_eq!(hash, lx_library::hash_file(&photo).unwrap());
+}
+
+#[test]
+fn ai_repair_decline_undo_and_escape() {
+    if test_support::run_isolated_with(|cmd| {
+        cmd.env("LX_TEST_RENDER_ENGINE", "native-cpu")
+            .env("LX_GPU", "off")
+            .env_remove("LX_MASK_MODELS");
+    }) {
+        return;
+    }
+    lx_ai::store::choose_user_folder(Some(lx_app::data_dir().join("empty")));
+    let mut h = Headless::new_at(1600, 900).unwrap();
+    let photo = lx_app::data_dir().join("consent.jpg");
+    image::RgbImage::from_pixel(800, 600, image::Rgb([125u8, 126, 127]))
+        .save(&photo)
+        .unwrap();
+    let hash = lx_library::hash_file(&photo).unwrap();
+    h.load_and_wait(&photo, COMPLETION).unwrap();
+    let ui = h.ui.clone_strong();
+    ui.set_reduce_motion(true);
+    toggle(&h);
+    h.repaint();
+    drag(&h, [1450., 165.], [1450., 165.]);
+    assert_eq!(ui.get_repair_method(), 2);
+    let at = point(&h, 0.5, 0.5);
+    let baseline = h.ctrl.history_len();
+    drag(&h, at, at);
+    h.wait(std::time::Duration::from_secs(10), |_| {
+        !ui.get_repair_license().is_empty()
+    })
+    .unwrap();
+    assert!(ui.get_repair_note().contains("MB"));
+    assert!(h.ctrl.state().retouch().is_empty());
+    shot(&mut h, "licence");
+    drag(&h, [1420., 402.], [1420., 402.]);
+    h.repaint();
+    shot(&mut h, "expanded");
+    ui.invoke_repair_action("decline".into(), 0);
+    assert!(ui.get_repair_license().is_empty());
+    drag(&h, at, at);
+    h.ctrl.undo();
+    assert!(h.ctrl.state().retouch().is_empty());
+    drag(&h, at, at);
+    h.key_special(Key::Escape, true);
+    h.key_special(Key::Escape, false);
+    h.repaint();
+    assert!(!ui.get_repairs_open());
+    assert_eq!(h.ctrl.history_len(), baseline);
+    assert!(h.ctrl.state().retouch().is_empty());
+    assert_eq!(hash, lx_library::hash_file(&photo).unwrap());
 }

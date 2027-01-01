@@ -257,6 +257,10 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **Test moving and deleting an edit on views that are already open,** against a freshly opened photo. Stale pictures only show there. [P8-93]
 - **Draw a long outline as one path.** One element per line piece was rebuilt at each mouse move. Thin out the recorded points too: a tenth of the
   brush radius is enough. [P8-93]
+- **Keep a large model loaded between uses, and time the second use.** AI Remove took 14 s per spot, of which 3 were the AI. The rest was
+  reading the 5.5 GB file again to check it, and loading it. Checking once per run and keeping it on the card for 45 s, if 12 GB are free,
+  makes the second spot 3.1 s. Ask the card for its free memory; the total says nothing about other programs. [P8-94]
+- **Show progress for anything over a second.** Downloads and AI steps report through one callback that the panel reads. [P8-94]
 
 ## 9. Checklist for each new module
 
