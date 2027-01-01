@@ -554,6 +554,8 @@ impl GpuPipe {
         std::mem::swap(&mut self.grouped_camera, &mut self.detail_camera);
     }
 
+    pub(crate) fn is_resident_preview(&self) -> bool { self.resident_display }
+
     pub(crate) fn with_resident_display<T>(&mut self, window: Option<[u32; 4]>,
         render: impl FnOnce(&mut Self) -> T) -> T {
         self.resident_display = true;
@@ -1715,7 +1717,28 @@ impl GpuPipe {
         self.overlay_repairs(&rgba, extent);
         let Some(params) = native.haze else { return rgba; };
         self.haze_runs += 1;
-        self.native_haze(rgba, extent, params, scale)
+        // Tile selection and the final cut both precede flip. Other stages
+        // (Structure, effects and publication) use the display rectangle.
+        let display = self.haze_window;
+        self.haze_window = display.map(|r| Self::haze_sensor_rect(native.options.orientation, extent, r));
+        // Promotion on the second identical request writes a full plane.
+        // The first cut's scratch must not crowd out that plane.
+        if display.is_some() && native.options.orientation != 0
+            && self.grouped_camera.as_ref().is_some_and(|c| c.last_haze == Some(params) && !c.after_haze)
+            && self.pool.idle_bytes() > rgba.size() / 2
+        {
+            self.pool.drop_idle();
+        }
+        let result = self.native_haze(rgba, extent, params, scale);
+        self.haze_window = display;
+        result
+    }
+
+    fn haze_sensor_rect(o: i32, [w, h]: [u32; 2], [x, y, width, height]: [u32; 4]) -> [u32; 4] {
+        let (fw, fh) = if o & 4 != 0 { (h, w) } else { (w, h) };
+        let roi = lx_op_flip::modify_roi_in(o, fw as i32, fh as i32,
+            &lx_op_flip::Roi::new(x as i32, y as i32, width as i32, height as i32));
+        [roi.x as u32, roi.y as u32, roi.width as u32, roi.height as u32]
     }
 
     fn camera_for_exposure(
@@ -1723,6 +1746,16 @@ impl GpuPipe {
     ) -> Result<(wgpu::Buffer, u32, u32, f32), GpuError> {
         let Some(params) = native.haze.filter(|_| self.resident_display && self.native_camera_key != 0)
         else { return self.camera_before_exposure(native, roi, times); };
+        // At the first turned unity frame the previous zoom can still
+        // protect several sensor planes. Retire those before allocating
+        // the complete Dehaze input, never on a warm camera hit.
+        if self.haze_window.is_some() && native.options.orientation != 0
+            && !self.grouped_camera.as_ref().is_some_and(|c| c.key == self.native_camera_key
+                && c.roi == roi && c.mosaic == native.mosaic)
+            && self.pool.idle_bytes() > u64::from(native.width) * u64::from(native.height) * 16
+        {
+            self.pool.drop_idle();
+        }
         // The filtered picture and its ambient light belong to one correction.
         if self.grouped_camera.as_ref().is_some_and(|c| c.haze_fringes != native.fringes) {
             self.release_ambient();
@@ -1756,9 +1789,10 @@ impl GpuPipe {
             }
             (pixels, w, h, scale, promote)
         };
-        if let Some([x, y, width, height]) = self.haze_window {
+        if let Some(rect) = self.haze_window {
+            let [x, y, width, height] = Self::haze_sensor_rect(native.options.orientation, [w, h], rect);
             if x.saturating_add(width) > w || y.saturating_add(height) > h
-                || native.options.orientation != 0 || native.options.crop.is_some() {
+                || native.options.crop.is_some() {
                 return Err(GpuError::Message("invalid Dehaze window".into()));
             }
             let part = self.geometry_buffer(&pixels, [w, h, width, height, 4, 0, x, y], w, width)?;

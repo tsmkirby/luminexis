@@ -373,9 +373,22 @@ fn render(
             !row.enabled || mode == 0 || (mode == BlendParams::UNIFORM
                 && matches!(row.instance.operation.as_str(), "bilat" | "atrous" | "hazeremoval"))
         });
+    // In detail only, consume the turn explicitly after cutting the
+    // corrected camera. The exposure strip must not skip a pending flip.
+    let mut unturned = None;
+    if cache.as_deref().is_some_and(|c| c.after_haze.is_some()) {
+        let mut plain = history.clone();
+        for op in ["flip", "crop"] {
+            if plain.effective(&Instance::base(op)).is_ok_and(|s| s.enabled) {
+                plain.set_enabled(op, false).map_err(|e| e.to_string())?;
+            }
+        }
+        unturned = Some(plain);
+    }
     let mut haze = None;
     if global && history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "hazeremoval")
-        && let Some(exposure) = strips::leading_exposure(source, history, false, true, false)?
+        && let Some(exposure) = strips::leading_exposure(source, unturned.as_ref().unwrap_or(history),
+            false, true, unturned.is_some() && lens_follows_demosaic(history)?)?
     {
         for id in history.order().entries().iter().skip_while(|id| id.operation != "demosaic")
             .take_while(|id| id.operation != "colorin").filter(|id| id.operation == "hazeremoval")
@@ -572,10 +585,12 @@ fn render(
     let noise_inner = camera_roi;
     let camera_roi = if noise_crop {
         let halo = 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1);
-        let x = (camera_roi.x - halo).max(0) / 32 * 32;
-        let y = (camera_roi.y - halo).max(0) / 32 * 32;
-        let right = (camera_roi.x + camera_roi.width + halo).min(dimensions.prepared[0] as i32);
-        let bottom = (camera_roi.y + camera_roi.height + halo).min(dimensions.prepared[1] as i32);
+        let bounds = super::geometry::cropped_sensor(source, history, dimensions.prepared)?
+            .unwrap_or(Roi::new(0, 0, dimensions.prepared[0] as i32, dimensions.prepared[1] as i32, 1.));
+        let x = bounds.x + (camera_roi.x - bounds.x - halo).max(0) / 32 * 32;
+        let y = bounds.y + (camera_roi.y - bounds.y - halo).max(0) / 32 * 32;
+        let right = (camera_roi.x + camera_roi.width + halo).min(bounds.x + bounds.width);
+        let bottom = (camera_roi.y + camera_roi.height + halo).min(bounds.y + bounds.height);
         Roi::new(x, y, right - x, bottom - y, 1.)
     } else {
         camera_roi
@@ -824,7 +839,8 @@ fn render(
             cache.noise_work = Default::default();
         }
     }
-    if repairing && later_hit.is_none() && kept.is_none() && color.is_none()
+    // The Dehaze window is cut from the corrected picture, so the lens comes first.
+    if (repairing || haze.is_some()) && later_hit.is_none() && kept.is_none() && color.is_none()
         && let Some(stage)=lens.as_mut() {
         stage.process(&mut camera)?;
     }
@@ -916,6 +932,17 @@ fn render(
     let pre_history = consumed.as_ref().unwrap_or(history);
     // Ambient light belongs to the entire camera, even during a windowed
     // drag. A promotion must also produce the entire filtered picture.
+    // The camera is already the inverse footprint of the complete crop.
+    // Work relative to that origin so 512-pixel tiles agree with whole.
+    let haze_rect = cut.filter(|_| haze.is_some()).map(|[x, y, w, h]| {
+        let r = lx_op_flip::modify_roi_in(geometry.flip.unwrap_or(0), extent[0] as i32, extent[1] as i32,
+            &lx_op_flip::Roi::new(x as i32, y as i32, w as i32, h as i32));
+        [r.x as u32, r.y as u32, r.width as u32, r.height as u32]
+    });
+    if haze_rect.is_some() {
+        camera.roi.x = 0;
+        camera.roi.y = 0;
+    }
     let mut haze_light = None;
     if let Some((_, params, key, _)) = &haze
         && let Some(cache) = cache.as_deref_mut()
@@ -931,7 +958,7 @@ fn render(
         };
         cache.ambient = Some((radius, compat, light));
         haze_light = Some(light);
-        if cache.haze_candidate != Some(*key) && let Some(rect) = cache.after_haze {
+        if cache.haze_candidate != Some(*key) && let Some(rect) = haze_rect {
             if rect[0].saturating_add(rect[2]) > roi.width as u32
                 || rect[1].saturating_add(rect[3]) > roi.height as u32
             { return Err("Dehaze window outside the photo".into()); }
@@ -941,7 +968,8 @@ fn render(
     }
     // Lens processing mutates its vignette scratch. The transport needs only the
     // committed geometry, which stays available across that processing call.
-    let mask_lens = if needs_masks && lens.is_some() {
+    // Behind a Dehaze window the lens is done and the camera is already cut.
+    let mask_lens = if needs_masks && lens.is_some() && haze.is_none() {
         LensStage::commit(source, history, dimensions.prepared.map(|n| n as i32), fringe_inner)?
     } else {
         None
@@ -1013,8 +1041,16 @@ fn render(
                 cache.promote_haze(*key, camera.clone());
             }
         }
-        if let Some(rect) = cache.after_haze {
+        if let Some(rect) = haze_rect {
             crop_camera(&mut camera, rect, &mut spare)?;
+            if let Some(o) = geometry.flip.filter(|&o| o != 0) {
+                let mut turned = super::overwrite_buffer(&mut spare, camera.pixels.len());
+                lx_op_flip::process(o, lx_op_flip::Rect::new(rect[2] as i32, rect[3] as i32),
+                    4, &camera.pixels, &mut turned).map_err(|e| format!("flip: {e:?}"))?;
+                camera.replace_pixels(turned);
+                let [x, y, w, h] = cut.unwrap();
+                camera.roi = lx_op_demosaic_rcd::Roi::new(x.into(), y.into(), w.into(), h.into());
+            }
         }
     }
     // Nobody sees the pictures between the stages of an unobserved export, so
@@ -1032,7 +1068,7 @@ fn render(
         && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
             && current.iter().any(|(id, _)| matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal"))))
         && (!needs_masks || global)
-        && let Some(exposure) = strips::leading_exposure(source, pre_history, false, haze.is_some(), camera.lens_done)?
+        && let Some(exposure) = strips::leading_exposure(source, unturned.as_ref().filter(|_| haze.is_some()).unwrap_or(pre_history), false, haze.is_some(), camera.lens_done)?
     {
         points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
         if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {

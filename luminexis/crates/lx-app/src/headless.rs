@@ -429,11 +429,12 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     let centre = [h.ui.get_loupe_stage_w() * 0.5, h.ui.get_loupe_stage_h() * 0.5];
     let fit = h.ui.get_fit_scale();
     let mut out = String::new();
-    // One edit at a time. `LX_ZOOM_EDITS` picks a subset.
+    // `LX_ZOOM_EDITS` picks a subset. `a+b` sets both, for example `crop+clarity`.
     let chosen = std::env::var("LX_ZOOM_EDITS").unwrap_or_else(|_| "plain mixer clarity mask".into());
     let mut extra = false;
     for edit in chosen.split_whitespace() {
-        let enabled = matches!(edit, "glow" | "noise" | "fringes");
+        let has = |name: &str| edit.split('+').any(|part| part == name);
+        let enabled = crate::controller::BENCH_EDITS.iter().any(|name| has(name));
         if extra || enabled {
             h.ctrl.set_bench_memory_edit(edit);
             h.wait(timeout, |h| h.ctrl.settled())?;
@@ -443,7 +444,7 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             h.ctrl.set_bench_masks(Vec::new());
             h.wait(timeout, |h| h.ctrl.settled())?;
         }
-        if let Some(layer) = zoom_mask(edit) {
+        if let Some(layer) = edit.split('+').find_map(zoom_mask) {
             h.ctrl.set_bench_masks(vec![layer]);
             h.wait(timeout, |h| h.ctrl.settled())?;
             if !crate::masks::active(&h.ctrl.state().mask_layers) {
@@ -452,11 +453,11 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
         }
         let blue = lx_semantic::mixer::index(lx_semantic::mixer::MixerId::new(
             lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
-        h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });
+        h.ctrl.mixer_commit(blue, if has("mixer") { -20.0 } else { 0.0 });
         h.wait(timeout, |h| h.ctrl.settled())?;
         // "presence" sets all four. "trio" leaves Structure off.
         for (id, name) in [(ControlId::Texture, "texture"), (ControlId::Clarity, "clarity"), (ControlId::Structure, "structure"), (ControlId::Dehaze, "dehaze")] {
-            let enabled = edit == name || edit == "presence" || (edit == "trio" && name != "structure");
+            let enabled = has(name) || has("presence") || (has("trio") && name != "structure");
             h.ctrl.control_commit(control_index(id), if enabled { 30.0 } else { 0.0 });
         }
         h.wait(timeout, |h| h.ctrl.settled())?;
@@ -488,8 +489,8 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
                 if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
             }
             if trace { eprintln!("lx-step end"); }
-            let restore = if drag != "exposure" && (edit == drag || edit == "presence"
-                || (edit == "trio" && matches!(drag.as_str(), "texture" | "clarity" | "dehaze"))) { 30. } else { 0. };
+            let restore = if drag != "exposure" && (has(&drag) || has("presence")
+                || (has("trio") && matches!(drag.as_str(), "texture" | "clarity" | "dehaze"))) { 30. } else { 0. };
             h.ctrl.control_commit(control, restore);
             h.wait(timeout, ready)?;
             out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {} drag={drag}\n", h.ui.get_zoomed(), stats(&steps)));

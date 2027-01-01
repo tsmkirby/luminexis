@@ -361,8 +361,11 @@ fn camera_routes(addition: Option<&str>) {
     let lut = EncodeLut::new();
     let mut hybrid = Hybrid::new();
     let only = std::env::var("LX_CA_CASE").ok();
-    for case in ["structure", "fringes", "plain", "tones", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
-        "clarity effects", "dehaze effects", "clarity dehaze", "texture", "mixer", "noise", "noise lens", "effects", "all"] {
+    let cases = ["structure", "fringes", "plain", "tones", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
+        "clarity effects", "dehaze effects", "clarity dehaze", "texture", "mixer", "noise", "noise lens", "effects", "all"];
+    // `LX_CA_CASE` can also name a combination outside the list, such as "crop lens dehaze".
+    let extra = only.as_deref().filter(|c| !cases.contains(c));
+    for case in cases.into_iter().chain(extra) {
         if matches!(case,"structure"|"fringes") && addition != Some("retouch") { continue; }
         if only.as_deref().is_some_and(|c| c != case) || (case.contains("lens") && lens.is_none()) {
             continue;
@@ -707,27 +710,60 @@ fn fringe_input_dependencies() {
 #[test]
 #[ignore = "Offscreen with LX_CA_PHOTO, run on Bayer and X-Trans"]
 fn turned_detail_in_every_orientation() {
+    check_turned_detail("", false);
+}
+
+#[test]
+#[ignore = "offscreen camera matrix with LX_CA_PHOTO and LX_SPATIAL"]
+fn mapped_spatial_detail() {
+    check_turned_detail(&std::env::var("LX_SPATIAL").unwrap(), true);
+}
+
+fn check_turned_detail(case: &str, spatial: bool) {
     let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
     let digest = lx_library::hash_file(&path).unwrap();
     let mut doc = Document::open(&path).unwrap();
     let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
     let mut hybrid = Hybrid::new();
     let lut = EncodeLut::new();
+    let mut base = doc.baseline.clone();
+    for edit in case.split('+').filter(|s| !s.is_empty()) {
+        match edit {
+            "clarity" => { base.set(ControlId::Clarity, 30.); }
+            "texture" => { base.set(ControlId::Texture, 30.); }
+            "dehaze" => { base.set(ControlId::Dehaze, 30.); }
+            "structure" => { base.set(ControlId::Structure, 30.); }
+            "noise" => {
+                let mut noise = base.noise();
+                noise.mode = lx_semantic::NoiseMode::Profiled;
+                base.set_noise(noise);
+            }
+            name => base.mask_layers.push(crate::headless::zoom_mask(name).expect("unknown edit")),
+        }
+    }
+    if spatial {
+        let view = DetailView { scale: 1., stage: [901.,641.], center: [0.5;2], loupe: None, zooming: false };
+        doc.develop_view(&mut hybrid, Some(&mut gpu), &base, view, &lut).unwrap();
+    }
     for n in (0..8).chain([0]) {
-        let mut s = doc.baseline.clone();
+        let mut s = base.clone();
         let mut geom = s.geometry();
         (geom.quarter_turns, geom.mirror) = (n % 4, n >= 4);
-        geom.crop = [0.071, 0.119, 0.931, 0.887];
+        geom.crop = if spatial && n % 2 != 0 { [0.093, 0.081, 0.887, 0.931] }
+            else { [0.071, 0.119, 0.931, 0.887] };
         s.set_geometry(geom);
         s.set(ControlId::Exposure, 0.3);
         s.set_effects(lx_semantic::effects::Values { grain_amount: 35., vignette_amount: -30., ..Default::default() });
         let whole = doc.full(&s).unwrap().linear();
-        for center in [[0.51,0.47],[0.51,0.47],[0.02,0.99]] {
+        let centers: &[[f32; 2]] = if spatial {
+            &[[0.,0.], [1.,0.], [0.,1.], [1.,1.], [0.51,0.47]]
+        } else { &[[0.51,0.47],[0.51,0.47],[0.02,0.99]] };
+        for &center in centers {
             let view = DetailView { scale: 1., stage: [901.,641.], center, loupe: None, zooming: false };
             for device in [false,true] {
                 let (frame, region, texture) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
                 let region = region.expect("detail fell back to whole");
-                assert_eq!(device, texture.is_some());
+                assert_eq!(device && s.mask_layers.is_empty(), texture.is_some());
                 assert_eq!(region.extent, [whole.w,whole.h]);
                 let image = frame.linear();
                 assert!(image.w < whole.w && image.h < whole.h);
@@ -848,33 +884,14 @@ fn repair_moves_under_every_edit() {
     with_ai.patches.insert(1,spot);
     let steps = [(&none, 0.3), (&first, 0.3), (&first, 0.8), (&moved, 0.8), (&resourced, 0.8), (&two, 0.3),
         (&moved, 0.3), (&none, 0.3), (&none, 0.8), (&first, 0.3), (&with_ai,0.3), (&two,0.3), (&with_ai,0.3)];
-    for case in ["plain", "dehaze", "clarity", "texture", "structure", "effects", "noise", "fringes", "range", "tones",
-        "dehaze structure", "clarity effects", "crop", "perspective"] {
+    let cases = ["plain", "dehaze", "clarity", "texture", "structure", "effects", "noise", "fringes", "range", "tones",
+        "dehaze structure", "clarity effects", "crop", "perspective"];
+    let extra = only.as_deref().filter(|c| !cases.contains(c));
+    for case in cases.into_iter().chain(extra) {
         if only.as_deref().is_some_and(|c| c != case) { continue; }
         let is = |name: &str| case.split(' ').any(|c| c == name);
         let mut base = doc.baseline.clone();
-        if is("dehaze") { base.set(ControlId::Dehaze, 40.); }
-        if is("clarity") { base.set(ControlId::Clarity, 40.); }
-        if is("texture") { base.set(ControlId::Texture, 40.); }
-        if is("structure") { base.set(ControlId::Structure, 60.); }
-        if is("tones") { base.set(ControlId::Blacks, -40.); base.set(ControlId::Whites, 30.); }
-        if is("fringes") { base.set_chromatic_aberration(ChromaticAberration { amount: 60, ..Default::default() }); }
-        if is("noise") {
-            let mut noise = base.noise();
-            noise.mode = lx_semantic::NoiseMode::Profiled;
-            base.set_noise(noise);
-        }
-        if is("effects") {
-            let mut e = lx_semantic::effects::Values { grain_amount: 40., vignette_amount: -30., ..Default::default() };
-            e.glow[0].amount = 40.;
-            base.set_effects(e);
-        }
-        if is("range") {
-            let mut layer = Layer::new(1);
-            layer.adjustments.exposure = 0.8;
-            layer.components.push(Component::new(Source::Parametric { channel: 0, points: [0.1, 0.3, 0.6, 0.8] }));
-            base.mask_layers.push(layer);
-        }
+        set_case(&mut base, case);
         let mut geometry = base.geometry();
         if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
         if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
@@ -912,6 +929,92 @@ fn repair_moves_under_every_edit() {
                 additions_close(&image, &ImageF32 { w: image.w, h: image.h, channels: 4, data }, &label);
             }
             last = Some(fit);
+        }
+    }
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+fn set_case(base: &mut SemanticState, case: &str) {
+    use lx_semantic::masks::{Component, Layer, Source};
+    let is = |name: &str| case.split(' ').any(|c| c == name);
+    if is("dehaze") { base.set(ControlId::Dehaze, 40.); }
+    if is("clarity") { base.set(ControlId::Clarity, 40.); }
+    if is("texture") { base.set(ControlId::Texture, 40.); }
+    if is("structure") { base.set(ControlId::Structure, 60.); }
+    if is("tones") { base.set(ControlId::Blacks, -40.); base.set(ControlId::Whites, 30.); }
+    if is("fringes") { base.set_chromatic_aberration(ChromaticAberration { amount: 60, ..Default::default() }); }
+    if is("noise") {
+        let mut noise = base.noise();
+        noise.mode = lx_semantic::NoiseMode::Profiled;
+        base.set_noise(noise);
+    }
+    if is("effects") {
+        let mut e = lx_semantic::effects::Values { grain_amount: 40., vignette_amount: -30., ..Default::default() };
+        e.glow[0].amount = 40.;
+        base.set_effects(e);
+    }
+    if is("range") {
+        let mut layer = Layer::new(1);
+        layer.adjustments.exposure = 0.8;
+        layer.components.push(Component::new(Source::Parametric { channel: 0, points: [0.1, 0.3, 0.6, 0.8] }));
+        base.mask_layers.push(layer);
+    }
+}
+
+/// Crop, turn and Exposure change on views that are already open. Every step
+/// must equal a photo opened for it alone.
+#[test]
+#[ignore = "offscreen camera matrix with LX_CA_PHOTO, LX_CA_CASE names one case"]
+fn crop_moves_under_every_edit() {
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let only = std::env::var("LX_CA_CASE").ok();
+    let mut doc = Document::open(&path).unwrap();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut hybrid = Hybrid::new();
+    let lut = EncodeLut::new();
+    let req = RenderReq { rev: 1, full: false };
+    const A: [f32; 4] = [0.07, 0.11, 0.93, 0.88];
+    const B: [f32; 4] = [0.093, 0.081, 0.787, 0.931];
+    let steps = [([0., 0., 1., 1.], 0, 0.3), (A, 0, 0.3), (A, 0, 0.8), (B, 0, 0.8), (B, 1, 0.8), (A, 1, 0.3),
+        (A, 3, 0.3), (A, 0, 0.3), ([0., 0., 1., 1.], 1, 0.3), ([0., 0., 1., 1.], 0, 0.8), (B, 2, 0.8), (B, 2, 0.3)];
+    let cases = ["clarity", "texture", "dehaze", "structure", "noise", "range", "effects", "dehaze structure", "dehaze texture noise"];
+    let extra = only.as_deref().filter(|c| !cases.contains(c));
+    for case in cases.into_iter().chain(extra) {
+        if only.as_deref().is_some_and(|c| c != case) { continue; }
+        let mut base = doc.baseline.clone();
+        set_case(&mut base, case);
+        for (n, &(crop, turns, exposure)) in steps.iter().enumerate() {
+            let mut s = base.clone();
+            s.set(ControlId::Exposure, exposure);
+            let mut geometry = s.geometry();
+            (geometry.crop, geometry.quarter_turns) = (crop, turns);
+            s.set_geometry(geometry);
+            let fit = Document::open(&path).unwrap().frame(&s, req, &lut, (1280, 800)).unwrap().photo.linear();
+            let whole = Document::open(&path).unwrap().full(&s).unwrap().linear();
+            for device in [true, false] {
+                let image = if device {
+                    doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, (1280, 800)).unwrap().photo.linear()
+                } else {
+                    doc.frame(&s, req, &lut, (1280, 800)).unwrap().photo.linear()
+                };
+                additions_close(&image, &fit, &format!("{case} {n}: Fit gpu={device}"));
+                // The second corner view reuses what the first one left behind.
+                for (center, loupe) in [([0.02, 0.97], None), ([0.52, 0.46], None), ([0.5; 2], Some([0.4, 0.6]))] {
+                    let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
+                    let (image, region, _) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
+                    let image = image.linear();
+                    let label = format!("{case} {n}: 100 % gpu={device} {center:?} loupe={}", loupe.is_some());
+                    let Some(region) = region else { additions_close(&image, &whole, &label); continue; };
+                    let x = (region.norm[0] * whole.w as f32).round() as usize;
+                    let y = (region.norm[1] * whole.h as f32).round() as usize;
+                    let data = (0..image.h as usize).flat_map(|row| {
+                        let start = ((row + y) * whole.w as usize + x) * 4;
+                        whole.data[start..start + image.w as usize * 4].iter().copied()
+                    }).collect();
+                    additions_close(&image, &ImageF32 { w: image.w, h: image.h, channels: 4, data }, &label);
+                }
+            }
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());

@@ -95,7 +95,7 @@ fn gpu_plan_name(op: &str) -> &'static str {
 }
 
 /// Cut after the last global filter if the remaining graph is pointwise apart from
-/// capture sharpening. Unknown stages, masks and geometry keep the whole frame.
+/// capture sharpening. Unknown stages and history masks keep the whole frame.
 ///
 /// Dehaze is cut before Structure, whose guide needs the whole photo. The first
 /// render of such an edit stays whole and leaves the guide for the next ones.
@@ -105,6 +105,8 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
     let mut haze = false;
     let mut clarity = false;
     let mut texture = false;
+    let mut warped = false;
+    let mut mapped = false;
     for id in history.order().entries() {
         let state = history.render_effective(id).ok()?;
         if !state.enabled { continue; }
@@ -118,7 +120,9 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
                 }
                 clarity = true;
             }
-            "flip" if matches!(geometry::flip_orientation(source, &state), Ok(None | Some(0))) => {}
+            "crop" => mapped = true,
+            "flip" => mapped |= geometry::flip_orientation(source, &state).ok()?.unwrap_or(0) != 0,
+            "ashift" => warped = true,
             "rawprepare" | "temperature" | "highlights" | "hotpixels" | "cacorrect" | "demosaic" | "denoiseprofile"
             | "lens" | "cacorrectrgb" | "exposure" | "colorin" | "channelmixerrgb" | "colorbalancergb"
             | "sigmoid" | "rgbcurve" | "finalscale" => {}
@@ -126,8 +130,16 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
             _ => return None,
         }
     }
-    if !clarity && (!haze || texture) { return None; }
+    // A warp comes after haze but before Clarity. Only the latter cut
+    // is in final coordinates without needing another resampling plan.
+    if !clarity && (!haze || warped) { return None; }
     let mut margin = 48;
+    if texture && !clarity {
+        // Texture follows the camera cut. Preserve all eight bands even
+        // when publishing a narrow Loupe at the edge.
+        if !mapped || full[2].min(full[3]) < 1024 { return None; }
+        margin += 510;
+    }
     if history.structure != 0. && !clarity {
         if !pipe.structure_ready(stock::structure_key(source, history, None).ok()?) { return None; }
         margin += 2 * lx_gc_structure::radii(full[2].max(full[3]) as usize, 0).0 as u32;
@@ -139,9 +151,11 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
     if right > fw || bottom > fh { return None; }
     // Preserve the phase of the 32-pixel Richardson-Lucy early-stop blocks.
     // The Bayer detail path allows 48 pixels including sharpening support.
-    let left = x.saturating_sub(margin) / 32 * 32;
-    let top = y.saturating_sub(margin) / 32 * 32;
-    Some([left, top, (right + margin).min(fw) - left, (bottom + margin).min(fh) - top])
+    let minimum = if texture && !clarity { 1024 } else { 0 };
+    let left = x.saturating_sub(margin).min(fw - minimum) / 32 * 32;
+    let top = y.saturating_sub(margin).min(fh - minimum) / 32 * 32;
+    Some([left, top, (right + margin).max(left + minimum).min(fw) - left,
+        (bottom + margin).max(top + minimum).min(fh) - top])
 }
 
 /// Capture sharpening and live Grade applied after the history graph.
@@ -403,9 +417,15 @@ impl NativeGpuSourceCache {
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
         window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay, mut data: Vec<f32>,
     ) -> Result<ImageF32, String> {
-        self.run_window(pipe, source, history, window, display)?;
+        let [left, top, width, height] = if history.active_rows().iter().any(|row|
+            row.enabled && matches!(row.instance.operation.as_str(), "bilat" | "hazeremoval"))
+        {
+            self.run_detail(pipe, source, history, window, inner, display)?
+        } else {
+            self.run_window(pipe, source, history, window, display)?;
+            window
+        };
         let [x, y, w, h] = inner;
-        let [left, top, width, height] = window;
         if pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height)
             || x < left || y < top || w > width || h > height || x - left > width - w || y - top > height - h
         {
@@ -432,7 +452,29 @@ impl NativeGpuSourceCache {
         String,
     > {
         let [l, t, r, b] = source.input.crop;
-        let work = if window == [0, 0, source.input.width - l - r, source.input.height - t - b] {
+        let work = self.run_detail(pipe, source, history, window, inner, display)?;
+        let [left, top, width, height] = work;
+        let [x, y, w, h] = inner;
+        if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
+            return Err("unexpected detail bounds".into());
+        }
+        let grain=if history.effects.grain_amount>0. {
+            let full=super::detail_extent(source,history,[source.input.width-l-r,source.input.height-t-b])?;
+            Some(lx_gc_effects::grain::Plan::new(history.effects,source.grain_seed(),full,[x,y]))
+        }else{None};
+        pipe.detail_snapshot([x - left, y - top, w, h],grain)
+            .map_err(|e| e.to_string())
+    }
+
+    // A masked readback and a displayed texture must select the same
+    // reconstruction area, including any support needed by the mask.
+    fn run_detail(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
+        window: [u32; 4], inner: [u32; 4], display: NativeGpuDisplay,
+    ) -> Result<[u32; 4], String> {
+        let [l, t, r, b] = source.input.crop;
+        let full = [source.input.width - l - r, source.input.height - t - b];
+        let work = if window[0..2] == [0, 0] && window[2..4] == super::detail_extent(source, history, full)? {
             let part =
                 presence_tail_window(pipe, source, history, window, inner).filter(|_| display.grade.is_identity());
             self.render_resident(pipe, source, history, None, false, display, part)?;
@@ -483,17 +525,7 @@ impl NativeGpuSourceCache {
                 window
             }
         };
-        let [left, top, width, height] = work;
-        let [x, y, w, h] = inner;
-        if x < left || y < top || pipe.native_frame_size().map_err(|e| e.to_string())? != (width, height) {
-            return Err("unexpected detail bounds".into());
-        }
-        let grain=if history.effects.grain_amount>0. {
-            let full=super::detail_extent(source,history,[source.input.width-l-r,source.input.height-t-b])?;
-            Some(lx_gc_effects::grain::Plan::new(history.effects,source.grain_seed(),full,[x,y]))
-        }else{None};
-        pipe.detail_snapshot([x - left, y - top, w, h],grain)
-            .map_err(|e| e.to_string())
+        Ok(work)
     }
 
     fn run_window(
@@ -501,7 +533,14 @@ impl NativeGpuSourceCache {
         rect: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<(), String> {
         self.prepare_window(pipe, source, history, rect, display, false)?;
-        pipe.run().map_err(|e| e.to_string())?;
+        if history.profiled_noise.is_some() && super::zoom_halo(source, history).is_none() {
+            // The 224-pixel post-wavelet trim above assumes sensor axes.
+            // Keep the complete mapped window but retain its denoised plane
+            // across Exposure changes just as the unturned route does.
+            pipe.with_resident_display(None, |pipe| pipe.run()).map_err(|e| e.to_string())?;
+        } else {
+            pipe.run().map_err(|e| e.to_string())?;
+        }
         self.camera_renders = pipe.native_camera_renders();
         Ok(())
     }
@@ -1543,7 +1582,7 @@ fn prepare_gpu_with_mosaic(
                 if op == "hazeremoval" {
                     let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                         .ok_or("invalid Dehaze parameters")?;
-                    if params.compatibility_mode || window.is_some() || planned_crop {
+                    if params.compatibility_mode || window.is_some() || (planned_crop && !pipe.is_resident_preview()) {
                         return Err("Dehaze requires the full camera picture".into());
                     }
                     pipe.set_native_haze(params);

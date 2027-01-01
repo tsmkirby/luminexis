@@ -275,6 +275,11 @@ ranges of the seven runs overlap. Full-size masked exports of the D850 with one 
 luminosity mask CPU 1,381 / 2,857, GPU 440 / 614.
 
 **Portrait and cropped photos at 100 %** ([P8-92](tasks/P8-92-result.md)) render only the visible part, as landscape photos do: D850 Exposure 7 ms on the GPU, 58 on the CPU.
+
+**Cropped and upright photos with Clarity, Texture, Dehaze, Noise or a mask** ([P8-97](tasks/P8-97-result.md)). One Exposure step on the D850 at 100 %, GPU, in ms (uncropped / cropped / upright, before in brackets): Clarity 43 / 33 (827) / 45 (1,243), Texture 16 / 15 (877) / 14, Dehaze 6 / 6 (766) / 6 (1,126), Noise 7 / 9 (427) / 9 (285), radial mask 16 / 15 (580) / 14 (873). In Fit 5 to 14 (16 to 36). CPU at 100 %, uncropped / cropped: Clarity 248 / 285 (640), Texture 95 / 110 (617), Dehaze 35 / 32 (1,305), Noise 28 / 30 (1,373), mask 39 / 32 (599). Open:
+- GPU at 100 %: Clarity with a mask on a cropped photo 150, Clarity with Texture and Dehaze on an upright photo 204 (82 uncropped). Texture with a mask on an upright photo 167 at 2x Fit.
+- CPU below 100 %: cropped Dehaze 51 in Fit and 112 at 2x Fit (uncropped 19 and 45), upright 32 and 142. Cropped photos with Texture, Noise or a mask take 1.3 to 1.6 times as long as uncropped ones in Fit. Upright Clarity at 100 % takes 431 (uncropped 248).
+- Straightened photos with Dehaze, Noise or a mask, and Defringe with any of these on a cropped photo, still render whole at 100 %.
 With a mask, Clarity, Texture, Dehaze or Noise they still render whole.
 
 **Open gaps.** The four that came before any new module are closed (P8-76 to P8-78). These are worked on alongside the modules (owner, 2026-12-26):

@@ -230,6 +230,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
 - **Rendering controls:** AgX, Sigmoid, Filmic and Base curve each have their own sliders, the important ones first and the rest under Advanced.
 - **Hot pixels** (Off, Normal, Aggressive) in the Detail panel for RAW photos, and a **Defringe** switch with Radius and Threshold in Optics.
 - **Faster at 100 %:** the tone mappers, Defringe, and upright or cropped photos now redraw only what is on screen while you drag most sliders.
+  This includes Clarity, Texture, Dehaze, Noise and most masks on cropped and upright photos.
 - Fujifilm photos taken with automatic dynamic range (DR200, DR400) open at the right brightness.
 - **Remove chromatic aberration** in the Optics panel, for RAW photos from ordinary (Bayer) sensors: one switch removes the coloured edges a lens leaves
   along branches and buildings. **Remaining fringes** cleans up what is left and also works on X-Trans RAW and JPEG photos. Both are off by default.

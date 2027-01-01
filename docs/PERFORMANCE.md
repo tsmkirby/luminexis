@@ -274,6 +274,12 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **Fill reused buffers with NaN in a test run** (`--features gpu-memory-test`, `LX_TEST_POOL_NAN=1`). `LX_TEST_CARD_GIB` simulates smaller cards;
   `bench/p896/memory.py` runs both photos through every zoom stop. The first Fit refresh of a zoomed drag can come as late as step 37: judge new
   buffers over the last 50 of 100 steps. [P8-96]
+- **Measure every filter with a crop and with a quarter turn as well.** Each filter was fast alone and each crop was fast alone. Together they took up to
+  140 times as long, because several conditions sent the whole photo through. `LX_ZOOM_EDITS` takes combinations such as `crop+clarity`. [P8-97]
+- **A window in front of a turn is cut in the camera's axes, one behind it in the photo's.** Dehaze runs before the turn: its tiles and its final cut
+  use the turned-back rectangle, Structure, grain and vignette the displayed one. [P8-97]
+- **Correct the lens before you cut a window.** A cut taken first has lost the pixels that the correction reads. Test every window route with a lens
+  profile, without a crop too. [P8-97]
 
 ## 9. Checklist for each new module
 

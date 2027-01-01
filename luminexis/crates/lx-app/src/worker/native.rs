@@ -818,7 +818,7 @@ impl Document {
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
         if lx_semantic::presence::active(state) {
-            if ((!q.full && crate::library_viewport::has_shared_device()) || state.effects().grain_amount>0.) && Self::resident_presence(state)
+            if ((!q.full && crate::library_viewport::has_shared_device()) || state.effects().grain_amount>0.) && Self::preview_presence(state)
                 && let Some(gpu) = gpu.as_deref_mut()
             {
                 let start = Instant::now();
@@ -1177,11 +1177,9 @@ impl Document {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
         let texture = state.get(lx_semantic::ControlId::Texture) != 0.;
-        let warp_window = warped && !masked && !texture && !lx_semantic::presence::active(state)
-            && !crate::masks::has_defringe(state) && history.profiled_noise.is_none();
+        let warp_window = warped && !masked && !crate::masks::has_defringe(state)
+            && history.profiled_noise.is_none();
         let can_window = !(mapped && matches!(plan, Some((_, true)))) && !crate::masks::has_defringe(state)
-            && (!mapped || (!masked && !lx_semantic::presence::active(state)
-                && history.profiled_noise.is_none() && !texture))
             && (!texture || window[2].min(window[3]) >= 1024)
             && (warp_window || (!warped && detail_region_eligible(state))) && overlap.is_some()
             && (warp_window || margin != 0 || window != [0, 0, fw, fh]);
@@ -1204,14 +1202,25 @@ impl Document {
             let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]) };
             return Ok((frame.photo, Some(region), texture));
         }
-        let cpu_clarity = gpu.is_none() && self.source.metadata.orientation <= 0
+        let cpu_clarity = gpu.is_none()
             && state.get(lx_semantic::ControlId::Clarity) != 0. && state.live_grade().is_identity();
-        let cpu_haze = gpu.is_none() && !cpu_clarity && !texture
+        let mapped_overlay = mapped && masked && detail_region_eligible(state);
+        let cpu_haze = gpu.is_none() && !cpu_clarity && !warped && (!texture || mapped)
             && state.get(lx_semantic::ControlId::Dehaze) != 0. && state.live_grade().is_identity()
-            && self.source.metadata.orientation <= 0 && Self::resident_presence(state)
-            && raw_prefix::zoom_halo(&self.source, &self.history) == Some(0);
-        let whole_presence = !mapped && !can_window && extent == [fw, fh] && (gpu.is_some() || cpu_clarity || cpu_haze)
-            && Self::resident_presence(state);
+            && (Self::preview_presence(state) || mapped_overlay)
+            && raw_prefix::detail_halo(&self.source, &self.history) == Some((0, false));
+        if cpu_haze && texture {
+            for axis in 0..2 {
+                let n = extent[axis];
+                let origin = mask_rect[axis].saturating_sub(48 + 510).min(n.saturating_sub(1024)) / 32 * 32;
+                let end = (mask_rect[axis] + mask_rect[axis+2] + 48 + 510).max(origin + 1024).min(n);
+                window[axis] = origin;
+                window[axis+2] = end - origin;
+            }
+        }
+        let whole_presence = !can_window && (!warped || state.get(ControlId::Clarity) != 0.)
+            && (Self::preview_presence(state) || (mapped_overlay && lx_semantic::presence::active(state)))
+            && (gpu.is_some() || cpu_clarity || cpu_haze);
         if state.defringe().active() && state.mask_layers.is_empty()
             && !lx_semantic::presence::active(state) && extent == [fw,fh]
             && inner != [0,0,fw,fh] && u64::from(fw)*u64::from(fh) <= 50_000_000
@@ -1235,14 +1244,14 @@ impl Document {
             // The entire camera and all upstream filters have already been
             // accounted for by the pyramid. Only capture sharpening follows.
             for axis in 0..2 {
-                let origin = inner[axis].saturating_sub(48) / 32 * 32;
-                let end = (inner[axis] + inner[axis + 2] + 48).min([fw, fh][axis]);
+                let origin = mask_rect[axis].saturating_sub(48) / 32 * 32;
+                let end = (mask_rect[axis] + mask_rect[axis + 2] + 48).min([fw, fh][axis]);
                 window[axis] = origin;
                 window[axis + 2] = end - origin;
             }
         }
         lx_pipe::cancel::check()?;
-        let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::resident_presence(state))).and_then(|gpu| {
+        let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::preview_presence(state))).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
             self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, work, inner,
                 display).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
@@ -1273,16 +1282,17 @@ impl Document {
             });
             return Ok((Arc::new(photo), region, Some(texture)));
         }
-        if whole_presence && !cpu_clarity && !cpu_haze {
-            return Ok((self.develop_full(gpu, state)?, None, None));
-        }
         let [x, y, w, h] = mask_rect;
         self.detail_recycler.reclaim();
-        let readback = gpu.as_mut().filter(|_| masked && !texture).and_then(|gpu| {
-            self.gpu_cache.render_detail_into(&mut gpu.pipe, &self.source, &history, window, mask_rect,
-                Self::display_controls(state), self.detail_recycler.plane())
+        let readback = gpu.as_mut().filter(|_| masked && (!texture || mapped_overlay)).and_then(|gpu| {
+            let work = if whole_presence { [0, 0, fw, fh] } else { window };
+            self.gpu_cache.render_detail_into(&mut gpu.pipe, &self.source, &history, work, mask_rect,
+                display, self.detail_recycler.plane())
                 .map_err(|e| log_cpu_fallback("Masked detail", &e)).ok()
         });
+        if readback.is_none() && whole_presence && !cpu_clarity && !cpu_haze {
+            return Ok((self.develop_full(gpu, state)?, None, None));
+        }
         let mut image = if let Some(image) = readback { image } else {
             // A point operation can run after cropping away the halo. Keep the
             // sharpened input in the existing reusable plane during a curve drag.
@@ -1307,7 +1317,7 @@ impl Document {
                 self.detail_cache.prepare_detail(&self.stock_cache, (!cpu_clarity && !cpu_haze).then_some(window));
                 self.detail_cache.set_haze_window(cpu_haze.then_some(window));
                 self.detail_cache.set_clarity_window(cpu_clarity.then_some(window));
-                let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture) {
+                let result = if let Some(gpu) = gpu.as_mut().filter(|_| texture && !mapped && !warped) {
                     gpu.pipe.reset_native_history_controls();
                     self.detail_presence.render_texture_window(
                         &mut gpu.pipe, &self.source, &self.history, &history, window,
@@ -1369,7 +1379,12 @@ impl Document {
         };
         if masked {
             let start = Instant::now();
-            crate::masks::apply_window(&mut image, &state.mask_layers, [x, y], [fw, fh], &mut self.detail_masks)?;
+            if mapped {
+                crate::masks::apply_mapped_window(&mut image, &state.mask_layers, [x, y], [fw, fh],
+                    state.geometry(), &mut self.detail_masks)?;
+            } else {
+                crate::masks::apply_window(&mut image, &state.mask_layers, [x, y], [fw, fh], &mut self.detail_masks)?;
+            }
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
                 eprintln!("mask window {mask_rect:?} published {inner:?} {:.2} ms", start.elapsed().as_secs_f64() * 1e3);
             }
@@ -1555,9 +1570,13 @@ impl Document {
         }
     }
 
-    pub(super) fn resident_presence(state: &SemanticState) -> bool {
+    pub(super) fn preview_presence(state: &SemanticState) -> bool {
         lx_semantic::presence::active(state)
             && !crate::masks::active(&state.mask_layers) && !crate::masks::has_defringe(state)
+    }
+
+    pub(super) fn resident_presence(state: &SemanticState) -> bool {
+        Self::preview_presence(state)
             && (!state.geometry().changes_pixels() || state.geometry().warped())
     }
 
@@ -1759,7 +1778,7 @@ impl Document {
     fn vulkan_resident(
         &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, fit: Option<FitBounds>,
     ) -> Result<Option<Arc<PhotoFrame>>, String> {
-        if lx_semantic::presence::active(state) && !Self::resident_presence(state) {
+        if lx_semantic::presence::active(state) && !Self::preview_presence(state) {
             return Ok(None);
         }
         let masked = self.uses_mask_history(state)?;
@@ -2695,18 +2714,51 @@ mod zoom_tests {
                     let mut geometry = state.geometry();
                     geometry.crop = [0.1, 0.1, 0.8, 0.8];
                     cropped.set_geometry(geometry);
-                    let crop = Document::render_history(&doc.source, &doc.history, &cropped, false).unwrap();
-                    // A planned crop cannot supply the global ambient model.
-                    // Both warm and cold paths must request ordered fallback.
-                    for graph in [&mut pipe, &mut cold] {
-                        let error = doc.gpu_cache.render_resident_display(graph, &doc.source, &crop,
-                            fit, false, display).unwrap_err();
-                        assert!(error.contains("Dehaze requires the full camera picture"), "{error}");
+                    // The ambient model belongs to the cropped camera. Neither a warm
+                    // nor a cold graph may keep the one of the whole photo.
+                    let mut fresh = Document::open(&path).unwrap();
+                    let expected = fresh.render(&cropped, Some((512, 384)), false).unwrap().linear();
+                    let crop = Document::render_history(&doc.source, &fresh.history, &cropped, false).unwrap();
+                    for (graph, name) in [(&mut pipe, "warm"), (&mut cold, "cold")] {
+                        doc.gpu_cache.render_resident_display(graph, &doc.source, &crop,
+                            fit, false, display).unwrap();
+                        let actual = graph.read_native_linear_rec2020().unwrap();
+                        compare_presence(&expected, &actual, &format!("cropped Dehaze {name}"));
                     }
                 }
             }
             assert_eq!(before, lx_library::hash_file(&path).unwrap());
         }
+    }
+
+    #[test]
+    #[ignore = "offscreen camera test with LX_CA_PHOTO"]
+    fn mapped_presence_fit() {
+        use lx_semantic::ControlId::{Clarity, Dehaze, Exposure, Texture};
+        let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+        let before = lx_library::hash_file(&path).unwrap();
+        let mut doc = Document::open(&path).unwrap();
+        let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+        let fit = Some((637, 451));
+        for n in 0..8 {
+            let mut state = doc.baseline.clone();
+            let mut edit = state.geometry();
+            edit.quarter_turns = n % 4;
+            edit.mirror = n >= 4;
+            edit.crop = [0.071, 0.119, 0.931, 0.887];
+            state.set_geometry(edit);
+            for controls in [&[Clarity][..], &[Texture], &[Dehaze], &[Texture, Clarity, Dehaze]] {
+                let mut s = state.clone();
+                for &control in controls { s.set(control, 30.); }
+                for ev in [0.1, 0.4] {
+                    s.set(Exposure, ev);
+                    let expected = doc.render(&s, fit, false).unwrap().linear();
+                    let actual = doc.vulkan_resident(&mut gpu, &s, fit).unwrap().expect("resident Fit").linear();
+                    compare_presence(&expected, &actual, &format!("Fit {n} {controls:?} EV {ev}"));
+                }
+            }
+        }
+        assert_eq!(before, lx_library::hash_file(&path).unwrap());
     }
 
     #[test]

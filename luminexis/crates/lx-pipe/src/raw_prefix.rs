@@ -689,7 +689,18 @@ fn noise_statistics(
     source: &RawSource,
     history: &History,
 ) -> Result<lx_op_denoiseprofile::Statistics, String> {
-    let key = noise_key(source, history)?;
+    // The whole Develop render may start on a crop-specific demosaic
+    // grid. Key the wavelet reduction on that actual input, independently
+    // of how the output is turned or which part the user is viewing.
+    let [l, t, r, b] = source.input.crop;
+    let prepared = [source.input.width - l - r, source.input.height - t - b];
+    let crop = lens::cropped_mosaic(source, history, prepared)?;
+    let mut key = noise_key(source, history)?;
+    if let Some(rect) = crop {
+        for n in [rect.x, rect.y, rect.width, rect.height] {
+            key = hash::mix_u64(key, n as u64);
+        }
+    }
     let mut slot = source
         .noise_stats
         .lock()
@@ -707,7 +718,10 @@ fn noise_statistics(
         temperature: raw.temperature.map_or([0.; 4], |t| t.coeffs),
         processed_maximum: raw.processed_maximum,
     };
-    let roi = lx_op_demosaic_rcd::Roi::new(0, 0, raw.width.into(), raw.height.into());
+    let roi = crop.map_or_else(
+        || lx_op_demosaic_rcd::Roi::new(0, 0, raw.width.into(), raw.height.into()),
+        |r| lx_op_demosaic_rcd::Roi::new(r.x.into(), r.y.into(), r.width.into(), r.height.into()),
+    );
     let full = bayer::camera_rgb_roi(
         source,
         history,

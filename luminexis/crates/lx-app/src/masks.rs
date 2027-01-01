@@ -401,6 +401,7 @@ pub(crate) fn window_supported(layers: &[Layer]) -> bool {
 #[derive(Default)]
 pub(crate) struct WindowCoverage {
     region: [u32; 6],
+    projected: Option<(lx_semantic::geometry::Edit, Vec<Layer>, Vec<Layer>)>,
     cache: CoverageCache,
     sharp: Vec<f32>,
 }
@@ -409,6 +410,13 @@ pub(crate) fn apply_window(
     image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
     saved: &mut WindowCoverage,
 ) -> Result<(), String> {
+    apply_mapped_window(image, layers, origin, extent, Default::default(), saved)
+}
+
+pub(crate) fn apply_mapped_window(
+    image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
+    edit: lx_semantic::geometry::Edit, saved: &mut WindowCoverage,
+) -> Result<(), String> {
     debug_assert!(window_supported(layers));
     let mut coverage = Coverage::new(image);
     coverage.origin = origin.map(|n| n as usize);
@@ -416,8 +424,22 @@ pub(crate) fn apply_window(
     let region = [origin[0], origin[1], image.w, image.h, extent[0], extent[1]];
     if saved.region != region {
         saved.cache = Default::default();
+        saved.projected = None;
         saved.region = region;
     }
+    let layers = if edit.changes_pixels() {
+        if !saved.projected.as_ref().is_some_and(|(old, input, _)| *old == edit && input == layers) {
+            let mut output = layers.to_vec();
+            reframe_region(image, &mut output, edit, origin, extent);
+            saved.projected = Some((edit, layers.to_vec(), output));
+            saved.cache = Default::default();
+        }
+        coverage.local_rasters = true;
+        saved.projected.as_ref().unwrap().2.as_slice()
+    } else {
+        if saved.projected.take().is_some() { saved.cache = Default::default(); }
+        layers
+    };
     saved.cache.new_guide(layers);
     coverage.combined = std::mem::take(&mut saved.cache.combined);
     coverage.shapes = std::mem::take(&mut saved.cache.shapes);
@@ -508,6 +530,47 @@ fn guided_window_and_fixed_cache() {
 }
 
 #[test]
+fn mapped_mask_windows_follow_changed_crop() {
+    let (w, h) = (311, 207);
+    let image = ImageF32 { w, h, channels: 4,
+        data: (0..w*h*4).map(|i| ((i * 113) % 997) as f32 / 997.).collect() };
+    let mut cases: Vec<_> = ["radial", "ai", "path"].map(|name| crate::headless::zoom_mask(name).unwrap()).into();
+    for shape in [
+        Shape::Linear { from: [0., 0.], to: [1., 1.] },
+        Shape::Brush { strokes: vec![lx_mask::Stroke {
+            points: vec![[0., 0.], [0.5, 0.48], [1., 1.]], ..Default::default()
+        }] },
+        Shape::Color { hue: 210., width: 120., hue_feather: 30., chroma: 0.02, chroma_feather: 0.01 },
+        Shape::Luminance { low: 0.3, high: 0.8, low_feather: 0.1, high_feather: 0.1 },
+    ] {
+        let mut layer = Layer::new(1);
+        layer.components.push(Component::new(Source::Geometry { shape }));
+        layer.adjustments.exposure = 0.75;
+        cases.push(layer);
+    }
+    let mut saved = WindowCoverage::default();
+    for layer in cases {
+        for n in 0..8 {
+            for crop in [[0.07, 0.13, 0.91, 0.88], [0.11, 0.04, 0.95, 0.79]] {
+                let edit = lx_semantic::geometry::Edit { crop, quarter_turns: n % 4, mirror: n >= 4, ..Default::default() };
+                let mut projected = [layer.clone()];
+                reframe(&image, &mut projected, edit);
+                let expected = apply_cached(&image, &projected, 1., &mut Default::default()).unwrap();
+                let extract = |source: &ImageF32| (69..134).flat_map(|y| {
+                    let at = ((y*w + 97)*4) as usize;
+                    source.data[at..at + 93*4].iter().copied()
+                }).collect::<Vec<_>>();
+                let mut part = ImageF32 { w: 93, h: 65, channels: 4, data: extract(&image) };
+                apply_mapped_window(&mut part, std::slice::from_ref(&layer), [97, 69], [w, h], edit, &mut saved).unwrap();
+                for (a, b) in part.data.iter().zip(extract(&expected)) {
+                    assert!((a-b).abs() <= 1e-5, "turn {n} {crop:?} {a} {b}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn exposure_windows_match_full_masks() {
     let (w, h) = (311, 207);
     let source = ImageF32 { w, h, channels: 4,
@@ -579,6 +642,7 @@ pub(crate) struct Coverage<'a> {
     image: &'a ImageF32,
     origin: [usize; 2],
     extent: [usize; 2],
+    local_rasters: bool,
     roi: Roi,
     combined: HashMap<u64, Arc<[f32]>>,
     /// Coverage before refinement, where it does not read the picture.
@@ -591,6 +655,7 @@ impl<'a> Coverage<'a> {
             image,
             origin: [0, 0],
             extent: [image.w as usize, image.h as usize],
+            local_rasters: false,
             roi: Roi {
                 x: 0,
                 y: 0,
@@ -879,7 +944,8 @@ impl<'a> Coverage<'a> {
             Source::Ai { kind, map, depth } => sample_raster(
                 map,
                 (*kind == AiKind::Depth).then_some(*depth),
-                roi, self.origin, self.extent,
+                roi, if self.local_rasters { [0, 0] } else { self.origin },
+                if self.local_rasters { [roi.width, roi.height] } else { self.extent },
                 &mut plane,
             )?,
         }
@@ -908,9 +974,14 @@ pub(crate) fn original_point(edit: lx_semantic::geometry::Edit, [u, v]: [f32; 2]
 /// path. A circular brush in normalized space becomes elliptical under a
 /// nonuniform crop, so evaluate that case in its original metric.
 pub(crate) fn reframe(image: &ImageF32, layers: &mut [Layer], edit: lx_semantic::geometry::Edit) {
+    reframe_region(image, layers, edit, [0, 0], [image.w, image.h]);
+}
+
+fn reframe_region(image: &ImageF32, layers: &mut [Layer], edit: lx_semantic::geometry::Edit,
+    [left, top]: [u32; 2], extent: [u32; 2]) {
     let [l, t, r, b] = edit.crop;
     let (sx, sy) = (r - l, b - t);
-    let (w, h) = (image.w as f32, image.h as f32);
+    let [w, h] = extent.map(|n| n as f32);
     let length = (w / sx).min(h / sy) / w.min(h);
     let turn = |mut p: [f32; 2]| {
         if edit.mirror {
@@ -926,7 +997,7 @@ pub(crate) fn reframe(image: &ImageF32, layers: &mut [Layer], edit: lx_semantic:
         [(x - l) / sx, (y - t) / sy]
     };
     let inverse =
-        |x: usize, y: usize| original_point(edit, [(x as f32 + 0.5) / w, (y as f32 + 0.5) / h]);
+        |x: usize, y: usize| original_point(edit, [((left as usize + x) as f32 + 0.5) / w, ((top as usize + y) as f32 + 0.5) / h]);
     let swap = edit.quarter_turns % 2 != 0;
     for c in layers.iter_mut().flat_map(|layer| &mut layer.components) {
         match &mut c.source {

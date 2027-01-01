@@ -324,6 +324,10 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+/// Parts of a benchmark edit that `set_bench_memory_edit` sets.
+pub(crate) const BENCH_EDITS: [&str; 9] =
+    ["glow", "noise", "fringes", "crop", "turn", "agx", "filmic", "recon", "fusion"];
+
 impl Controller {
     pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
         let worker = Worker::spawn(paths.clone());
@@ -1052,15 +1056,31 @@ impl Controller {
     }
 
     pub(crate) fn set_bench_memory_edit(&self, edit: &str) {
+        let has = |name: &str| edit.split('+').any(|part| part == name);
         self.edit(|state| {
+            use lx_semantic::RenderingCharacter as Character;
+            let mut geometry = lx_semantic::geometry::Edit::default();
+            if has("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
+            if has("turn") { geometry.quarter_turns = 1; }
+            state.set_geometry(geometry);
+            let filmic = has("filmic") || has("recon");
+            state.set_character(if has("agx") { Character::AgX } else if filmic { Character::Filmic }
+                else if has("fusion") { Character::BaseCurve } else { Character::default() });
+            if has("recon") {
+                state.set_rendering(Character::Filmic.param("enable_highlight_reconstruction").unwrap(), 1.);
+                state.set_rendering(Character::Filmic.param("reconstruct_threshold").unwrap(), -2.);
+            }
+            if has("fusion") {
+                state.set_rendering(Character::BaseCurve.param("exposure_fusion").unwrap(), 1.);
+            }
             let mut effects = lx_semantic::effects::Values::default();
-            if edit == "glow" { effects.glow[0].amount = 40.; }
+            if has("glow") { effects.glow[0].amount = 40.; }
             state.set_effects(effects);
             let mut noise = state.noise();
-            noise.mode = if edit == "noise" { lx_semantic::NoiseMode::Profiled } else { lx_semantic::NoiseMode::Off };
+            noise.mode = if has("noise") { lx_semantic::NoiseMode::Profiled } else { lx_semantic::NoiseMode::Off };
             state.set_noise(noise);
             let mut ca = state.chromatic_aberration();
-            ca.amount = if edit == "fringes" { 60 } else { 0 };
+            ca.amount = if has("fringes") { 60 } else { 0 };
             state.set_chromatic_aberration(ca);
         });
     }
