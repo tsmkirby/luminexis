@@ -321,8 +321,10 @@ pub fn process_in(
         leave(band, corrections, &b_corrections[start..][..pixels], &data.gamut_lut, white, &output_m, lx_vmath::available());
     });
     for done in [corrections, b_corrections] { scratch.give(done); }
-    if npixels > KEPT_PIXELS {
-        // A full-size render is no drag. Its buffers would hold gigabytes.
+    // A large detail view can reach 6608x3756. The preview cache releases
+    // Work on drag end. Bound the usual 24 floats/pixel to 2.4 GB per view.
+    // Standalone process() still drops its temporary Work on return.
+    if npixels > 25_000_000 {
         *scratch = Default::default();
     }
     true
@@ -363,7 +365,7 @@ impl KeptKey {
     }
 }
 
-/// Above this many pixels nothing is kept: the planes alone would take over 450 MB.
+/// Limit on input-dependent results, independent of reusable scratch.
 const KEPT_PIXELS: usize = 8_000_000;
 
 /// [`process`], bit for bit, for several settings of one picture. `kept` carries

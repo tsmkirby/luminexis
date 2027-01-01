@@ -1308,6 +1308,25 @@ fn render(
                 plan.apply(Arc::make_mut(&mut src).as_mut_slice(),width);
             }
         }
+        // Texture left Lab and the Clarity pyramid needs Lab everywhere.
+        // No observer, blend or intermediate checkpoint consumes tone RGB
+        // on this global detail path. Keep both RGB strips worker-local.
+        if global && needs_masks && in_lab && operation == "sigmoid" && instance.priority == 0
+            && cache.as_deref().is_some_and(|c| c.after_clarity.is_some())
+            && !glow && vignette.is_none() && !history.uses_profile_curve()
+            && history.finishing_look().is_none() && word(&state.blend, 0) == 0
+            && history.order().entries().iter().skip_while(|id| *id != instance).skip(1)
+                .find(|id| history.render_effective(id).is_ok_and(|s| s.enabled))
+                .is_some_and(|id| id.operation == "bilat")
+            && let Some(lab) = Arc::get_mut(&mut src)
+        {
+            tone_lab_strips(lab, sigmoid::commit_params(&sigmoid_params(&state.params)?));
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!("lx-pipe stage lab-sigmoid-lab {width}x{height} {:.2} ms",
+                    stage_started.elapsed().as_secs_f64() * 1e3);
+            }
+            continue;
+        }
         if needs_lab != in_lab {
             let convert_started = Instant::now();
             let mut converted = super::overwrite_buffer(&mut spare, src.len());
@@ -2088,6 +2107,38 @@ pub(super) fn linear_rec2020_output(lab: &[f32], output: &mut [f32]) -> Result<(
     colorout::process(&piece, lab, output, 4, lab.len() / 4)
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+fn tone_lab_strips(lab: &mut [f32], data: sigmoid::Data) {
+    let tone = sigmoid::strip_processor(data);
+    lx_par::par_bands_mut(lab, 4, 1024, |_, band| {
+        let mut rgb = [0.; 4096];
+        let mut mapped = [0.; 4096];
+        for pixels in band.chunks_mut(4096) {
+            let rgb = &mut rgb[..pixels.len()];
+            let mapped = &mut mapped[..pixels.len()];
+            lab_to_working_into(pixels, rgb);
+            tone(rgb, mapped);
+            lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, mapped, pixels);
+        }
+    });
+}
+
+#[test]
+fn tone_lab_strips_match_whole_planes() {
+    for (w, h) in [(5, 3), (257, 129), (1025, 31)] {
+        for color_processing in [0, 1] {
+            let params = sigmoid::Params { color_processing, ..Default::default() };
+            let mut lab: Vec<_> = (0..w * h * 4).map(|i| (i * 73 % 251) as f32 - 40.).collect();
+            let rgb = lab_to_working(&lab);
+            let mut mapped = vec![0.; lab.len()];
+            sigmoid::process(&sigmoid::commit_params(&params), &rgb, w * h, &mut mapped);
+            let mut expected = vec![0.; lab.len()];
+            lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, &mapped, &mut expected);
+            tone_lab_strips(&mut lab, sigmoid::commit_params(&params));
+            for (a, b) in lab.iter().zip(expected) { assert_eq!(a.to_bits(), b.to_bits()); }
+        }
+    }
 }
 
 fn tone_processor(history: &History, params: &[u8])

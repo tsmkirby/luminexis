@@ -77,6 +77,25 @@ fn kept_work_never_changes_the_picture() {
 }
 
 #[test]
+fn scratch_is_independent_of_previous_exposures() {
+    let profile = Some(&WORK_REC2020);
+    let mut params = start();
+    params.brightness[5] = 0.8;
+    let mut work = Work::default();
+    for (w, h) in [(257, 129), (5, 3), (129, 257)] {
+        for (seed, scale) in [(7, 0.28), (13, 1.), (19, 0.5)] {
+            let input = picture(w, h, seed);
+            let data = commit_single_thread_reference(&params, profile);
+            let mut fresh = vec![0.; input.len()];
+            let mut warm = vec![f32::NAN; input.len()];
+            assert!(process(&data, profile, &input, &mut fresh, w as i32, h as i32, scale, false));
+            assert!(process_in(&data, profile, &input, &mut warm, w as i32, h as i32, scale, false, &mut work));
+            for (a, b) in warm.iter().zip(fresh) { assert_eq!(a.to_bits(), b.to_bits()); }
+        }
+    }
+}
+
+#[test]
 fn a_changed_size_or_scale_is_noticed() {
     let profile = Some(&WORK_REC2020);
     let mut params = start();

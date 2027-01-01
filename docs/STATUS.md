@@ -173,8 +173,8 @@ One Exposure step in the app at 1920x1080, median of eight, ms, CPU / GPU:
 | Clarity | 30 / 7 | 33 / 7 | 68 / 9 | 253 / 46 |
 | Texture | 27 / 6 | 27 / 5 | 64 / 10 | 101 / 18 |
 | Dehaze | 22 / 5 | 25 / 5 | 47 / 7 | 40 / 6 |
-| Clarity, Texture and Dehaze | 33 / 8 | 35 / 7 | 88 / 12 | 524 / 80 |
-| Radial mask | 35 / 29 | 36 / 20 | 79 / 44 | 44 / 18 |
+| Clarity, Texture and Dehaze | 34 / 8 | 36 / 7 | 82 / 12 | 438 / 80 |
+| Radial mask | 26 / 15 | 25 / 14 | 51 / 29 | 38 / 16 |
 | AI mask | 23 / 15 | – | – | 38 / 22 |
 | Path mask | 23 / 14 | – | – | 37 / 22 |
 | Mask with local sharpening | 29 / 37 | – | – | 53 / 47 |
@@ -281,7 +281,7 @@ With a mask, Clarity, Texture, Dehaze or Noise they still render whole.
 - Modules alone: Exposure on the GPU is 0.01 ms behind. On the GPU 10 of 45.7 million pixels differ visibly from darktable's OpenCL, which differs from its own CPU picture there; ours does not.
 - Masked Exposure from an imported edit still goes through the CPU when the photo is cropped, turned or lens corrected, or when the mask is feathered or blurred.
 - JPEG exports with sharpening on are not compared: our Detail sharpening and darktable's capture sharpening are different edits.
-- **Drags on the CPU.** D850: a Mixer edit takes 146 ms per step at 2x Fit (target 120). Clarity, Texture and Dehaze together take 524 at 100 % (target 450), because Texture must be computed for the whole photo before Clarity.
+- **Drags on the CPU** ([P8-95](tasks/P8-95-result.md)). D850: a Mixer edit takes 150 ms per step at 2x Fit (target 120). In a 5760x3240 window it takes 589 in Fit and 1,620 at 100 % (711 and 1,947 before), because the Mixer's filters run over every pixel in both directions and Fit is refreshed beside the zoomed view. Working memory there is 2 GB higher during a drag and is released after it. A mask takes 273 in Fit there (323 before). Single steps in that window still take two to three times the median when Fit and the instruments are refreshed. Clarity, Texture and Dehaze together at 100 % met their target (438, target 450).
 - Cards with less than about 16 GB keep a smaller pool, so Clarity at 100 % on a 45 MP photo is slower there: with a 4 GB pool 80 ms on this PC, with 3 GB 172. Not tested on such a card. A refined mask inside a group still renders the whole photo. Dehaze alone, and Clarity on a 24 MP photo, use more pooled graphics memory than before P8-69 (24 MP: 1.21 → 2.14 GB and 2.73 → 3.06); all three together use less than half (6.66 → 3.06). The whole card peaked at 8.5 GB during the D850 drags before P8-76, other programs included; the app alone now peaks at 9.0 GB there, before 5.3.
 - A continuous CPU drag in a 5760x3240 window: one Exposure step on the D850 takes 116 ms (darktable 522), Contrast 96 (417). Ahead, but not smooth yet: with sharpening about 4.5 updates a second. On the GPU the 45 MP file shows 17 to 18.
 - Above about 134 MP (2 GB per plane) views, 100 % regions and exports run on the GPU in bands ([P8-78](tasks/P8-78-result.md)): 151 MP at 50 % 0.9 s, CPU 1.8; with a Mixer edit 3.4 against 8.8. Tested with a tiled D850 file, not with a real one. Clarity and Dehaze at 100 % and at full size, the blend of local adjustments in exports, and turned or lens corrected full-size pictures still use the CPU there.

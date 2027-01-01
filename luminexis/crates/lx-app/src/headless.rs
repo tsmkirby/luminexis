@@ -447,9 +447,10 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Lum));
         h.ctrl.mixer_commit(blue, if edit == "mixer" { -20.0 } else { 0.0 });
         h.wait(timeout, |h| h.ctrl.settled())?;
-        // "presence" sets all four.
+        // "presence" sets all four. "trio" leaves Structure off.
         for (id, name) in [(ControlId::Texture, "texture"), (ControlId::Clarity, "clarity"), (ControlId::Structure, "structure"), (ControlId::Dehaze, "dehaze")] {
-            h.ctrl.control_commit(control_index(id), if edit == name || edit == "presence" { 30.0 } else { 0.0 });
+            let enabled = edit == name || edit == "presence" || (edit == "trio" && name != "structure");
+            h.ctrl.control_commit(control_index(id), if enabled { 30.0 } else { 0.0 });
         }
         h.wait(timeout, |h| h.ctrl.settled())?;
         if edit == "mask" {
@@ -475,7 +476,8 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
                 h.repaint()?;
                 if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
             }
-            let restore = if drag != "exposure" && (edit == drag || edit == "presence") { 30. } else { 0. };
+            let restore = if drag != "exposure" && (edit == drag || edit == "presence"
+                || (edit == "trio" && matches!(drag.as_str(), "texture" | "clarity" | "dehaze"))) { 30. } else { 0. };
             h.ctrl.control_commit(control, restore);
             h.wait(timeout, ready)?;
             out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {} drag={drag}\n", h.ui.get_zoomed(), stats(&steps)));

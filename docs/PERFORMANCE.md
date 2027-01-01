@@ -261,6 +261,12 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   reading the 5.5 GB file again to check it, and loading it. Checking once per run and keeping it on the card for 45 s, if 12 GB are free,
   makes the second spot 3.1 s. Ask the card for its free memory; the total says nothing about other programs. [P8-94]
 - **Show progress for anything over a second.** Downloads and AI steps report through one callback that the panel reads. [P8-94]
+- **Count pixels, not window size, before calling something slow.** The panels keep their size, so a window of 9 times the area renders 14 times the
+  pixels in Fit. [P8-95]
+- **Large scratch that is dropped after each step costs more than its allocation.** The Mixer freed 1.2 GB per step above 8 MP: 356,000 page faults
+  and 56 ms for the release alone. Limit kept results and kept scratch separately, and release scratch after the drag. [P8-95]
+- **Two Lab stages with point operations between them:** convert and run those in strips in one pass if nothing needs the RGB picture in between.
+  Clarity, Texture and Dehaze at 100 % went from 535 to 438 ms. [P8-95]
 
 ## 9. Checklist for each new module
 

@@ -467,7 +467,8 @@ impl Document {
         let mut coverage = self.fit_masks.take().filter(|(old, _)| *old == size)
             .map(|(_, cache)| cache).unwrap_or_default();
         coverage.new_guide(&state.mask_layers);
-        let image = crate::masks::apply_cached(&source, &state.mask_layers, 1.0, &mut coverage)?;
+        self.recycler.reclaim();
+        let image = crate::masks::apply_fit(&source, &state.mask_layers, &mut coverage, self.recycler.plane())?;
         self.fit_masks = Some((size, coverage.clone()));
         let mut photo = PhotoFrame::native(image, Some(source));
         photo.mask_coverage = Some(coverage);
@@ -872,7 +873,9 @@ impl Document {
             }
             let photo = Arc::new(self.fit_overlay(source, state)?);
             let photo = self.grain_photo(state,photo);
-            return Ok(self.stamp_cache(Self::encode(photo, q, lut, start)));
+            let frame = Self::encode(photo, q, lut, start);
+            self.recycler.keep(&frame);
+            return Ok(self.stamp_cache(frame));
         }
         let start = Instant::now();
         if let Some(gpu) = gpu.as_mut() {

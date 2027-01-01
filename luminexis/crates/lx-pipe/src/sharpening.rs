@@ -193,8 +193,13 @@ impl Sharpening {
         let mut data = self.render_core(&lab, w, h, scale, output, None, core, scratch);
         scratch.lab = lab;
         let sharpened = timing.map(|t| t.elapsed());
-        lx_par::par_bands_mut(&mut data, 4, 4096, |_, band| {
-            for p in band.chunks_exact_mut(4) {
+        // Neighbouring tiles own the halo. Only the core is copied out.
+        let [x, y, cw, ch] = core;
+        let stride = w * 4;
+        lx_par::par_bands_mut(&mut data[y * stride..(y + ch) * stride], stride, 4, |_, band| {
+            for p in band.chunks_exact_mut(stride)
+                .flat_map(|row| row[x * 4..(x + cw) * 4].chunks_exact_mut(4))
+            {
                 let y = (p[0] + 16.0) / 116.0;
                 let rgb = if output == Output::Image {
                     let xyz = [inverse(y + p[1] / 500.0) * WHITE[0], inverse(y),

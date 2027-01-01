@@ -92,6 +92,7 @@ pub(super) fn run_points(
     let profile = balance::WorkProfile::linear_rec2020();
     let mut points = Points { last: Instance::base("colorin"), in_lab: true };
     let mut spatial = false;
+    let mut texture_lab = false;
     let mut enabled = Vec::new();
     for id in history.order().entries().iter().skip_while(|id| **id != points.last).skip(1) {
         let state = history.render_effective(id).map_err(|e| e.to_string())?;
@@ -101,6 +102,10 @@ pub(super) fn run_points(
         let point = matches!(id.operation.as_str(), "channelmixerrgb" | "colorbalancergb" | "sigmoid")
             || (own_size && id.operation == "finalscale");
         let output = id.operation == "colorout";
+        // Uniform Texture requires Lab and disables RGB checkpoints.
+        // Finish the conversion before this strip leaves the worker.
+        texture_lab = spare.is_some() && id.operation == "atrous"
+            && word(&state.blend, 0) == BlendParams::UNIFORM;
         enabled.push((id, state));
         if !point {
             spatial = matches!(id.operation.as_str(), "bilat" | "atrous" | "colorequal" | "colorout" | "finalscale");
@@ -175,6 +180,10 @@ pub(super) fn run_points(
             _ => {}
         }
         points.last = id.clone();
+    }
+    if texture_lab && !points.in_lab {
+        stages.push(Box::new(to_lab));
+        points.in_lab = true;
     }
 
     let error = std::sync::OnceLock::new();

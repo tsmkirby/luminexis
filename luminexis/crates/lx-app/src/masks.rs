@@ -275,6 +275,32 @@ pub(crate) fn same_mask(a: &Layer, b: &Layer) -> bool {
         && a.refine == b.refine
 }
 
+/// A single Exposure layer can read the immutable guide throughout the
+/// blend. No copy of the original or second full-size work plane is needed.
+pub(crate) fn apply_fit(
+    source: &ImageF32, layers: &[Layer], cache: &mut CoverageCache, mut data: Vec<f32>,
+) -> Result<ImageF32, String> {
+    let [layer] = layers else { return apply_cached(source, layers, 1., cache) };
+    if layer.adjustments.sharpening != 0. || layer.adjustments.exposure == 0.
+        || !layer.has_coverage() || !active(layers)
+        || !tree_order(layers).into_iter().any(|(_, _, enabled)| enabled)
+    {
+        return apply_cached(source, layers, 1., cache);
+    }
+    cache.resize_to(layers);
+    let mut coverage = Coverage::new(source);
+    coverage.combined = std::mem::take(&mut cache.combined);
+    coverage.shapes = std::mem::take(&mut cache.shapes);
+    let weights = coverage.layer(layers, layer.id)?;
+    cache.combined = coverage.combined;
+    cache.shapes = coverage.shapes;
+    let exposure = lx_op_exposure::Data::from_committed(0., layer.adjustments.exposure, 0., 0., false);
+    if data.len() != source.data.len() { data = vec![0.; source.data.len()]; }
+    lx_op_exposure::process(&exposure, &source.data, weights.len(), 4, &mut data);
+    blend(&source.data, &mut data, MaskPlane::new(coverage.roi, &weights).map_err(error)?)?;
+    Ok(ImageF32 { w: source.w, h: source.h, channels: source.channels, data })
+}
+
 pub(crate) fn apply_cached(
     source: &ImageF32,
     layers: &[Layer],
@@ -492,6 +518,8 @@ fn exposure_windows_match_full_masks() {
     let check = |layers: &[Layer]| {
         assert!(window_supported(layers));
         let full = apply_cached(&source, layers, 1., &mut Default::default()).unwrap();
+        let fit = apply_fit(&source, layers, &mut Default::default(), vec![f32::NAN; source.data.len()]).unwrap();
+        for (a, b) in fit.data.iter().zip(&full.data) { assert_eq!(a.to_bits(), b.to_bits()); }
         assert!(full.data != source.data, "empty test mask {}", layers[0].id);
         let mut saved = WindowCoverage::default();
         for [x, y] in [[0, 0], [97, 69], [w-93, h-65]] {

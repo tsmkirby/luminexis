@@ -432,14 +432,13 @@ impl Controller {
             };
         if let Ok(weights) = weights {
             let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(image.w, image.h);
-            for (pixel, weight) in pixels.make_mut_slice().iter_mut().zip(weights.iter()) {
-                *pixel = Rgba8Pixel {
-                    r: 239,
-                    g: 72,
-                    b: 101,
-                    a: (weight * 154.0).round() as u8,
-                };
-            }
+            lx_par::par_bands_mut(pixels.make_mut_slice(), 1, 4096, |start, band| {
+                for (pixel, weight) in band.iter_mut().zip(&weights[start..]) {
+                    *pixel = Rgba8Pixel {
+                        r: 239, g: 72, b: 101, a: (weight * 154.0).round() as u8,
+                    };
+                }
+            });
             ui.set_mask_overlay(Image::from_rgba8(pixels));
             ui.set_mask_overlay_visible(true);
             panel.overlay_cache = Some(Overlay {
