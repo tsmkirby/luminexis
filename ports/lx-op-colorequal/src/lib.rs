@@ -195,7 +195,15 @@ pub fn process(
 
 /// Working memory that several calls can share. It never carries results.
 #[derive(Default)]
-pub struct Work(parbuf::Scratch);
+pub struct Work(parbuf::Scratch, bool);
+
+impl Work {
+    /// A Clarity detail view needs the whole Mixer input even at unity.
+    /// Allow its temporary planes to survive until the drag cache is released.
+    pub fn set_whole_preview(&mut self, enabled: bool) {
+        self.1 = enabled;
+    }
+}
 
 /// [`process`] with working memory that the caller keeps for the next call.
 #[allow(clippy::too_many_arguments)]
@@ -208,7 +216,7 @@ pub fn process_in(
     height: i32,
     roi_scale: f32,
     run_fast: bool,
-    Work(scratch): &mut Work,
+    Work(scratch, whole_preview): &mut Work,
 ) -> bool {
     let Some(profile) = profile else { return false };
     if width <= 0 || height <= 0 {
@@ -321,10 +329,10 @@ pub fn process_in(
         leave(band, corrections, &b_corrections[start..][..pixels], &data.gamut_lut, white, &output_m, lx_vmath::available());
     });
     for done in [corrections, b_corrections] { scratch.give(done); }
-    // A large detail view can reach 6608x3756. The preview cache releases
-    // Work on drag end. Bound the usual 24 floats/pixel to 2.4 GB per view.
-    // Standalone process() still drops its temporary Work on return.
-    if npixels > 25_000_000 {
+    // Ordinary detail windows keep up to 2.4 GB. Only the whole input
+    // before Clarity can keep up to 4.42 GB, released at drag end.
+    let limit = if *whole_preview { 46_000_000 } else { 25_000_000 };
+    if npixels > limit {
         *scratch = Default::default();
     }
     true
@@ -619,6 +627,59 @@ mod tests {
         leave(&mut one, &corrections, &brightness, &data.gamut_lut, white, &output_m, false);
         leave(&mut eight, &corrections, &brightness, &data.gamut_lut, white, &output_m, true);
         assert_same(&hsb, &eight, &one, "leave");
+    }
+    #[test]
+    fn saturated_band_endpoints_match_scalar_kernels() {
+        if !lx_vmath::available() { return; }
+        let input_m = ucs::mat_mul(&CAT_D50_TO_D65, &WORK_REC2020.matrix_in);
+        let output_m = ucs::mat_mul(&WORK_REC2020.matrix_out, &CAT_D65_TO_D50);
+        let input = [
+            [0., 0., 0., 1.], [4., 4., 4., 1.], [1., 0., 0., 1.],
+            [0., 1., 0., 1.], [0., 0., 1., 1.], [1., 1., 0., 1.],
+            [0., 1., 1., 1.], [1., 0., 1., 1.], [1., 0.25, 0., 1.],
+        ];
+        let enter_pixels = |vectors| {
+            let (mut sat, mut uv, mut l) = ([0.; 9], [0.; 18], [0.; 9]);
+            enter_block(input.as_flattened(), &input_m, &mut sat, &mut uv, &mut l, vectors);
+            (sat.map(f32::to_bits), uv.map(f32::to_bits), l.map(f32::to_bits))
+        };
+        let scalar = enter_pixels(false);
+        assert_eq!(scalar, enter_pixels(true));
+        let (_, uv, l) = scalar;
+        let uv = uv.map(f32::from_bits);
+        for band in 0..NODES {
+            for channel in 0..3 {
+                for sign in [-1., 1.] {
+                    let mut p = Params {
+                        threshold: 0.1, smoothing_hue: 1., contrast: 0., white_level: 1.,
+                        chroma_size: 1.5, param_size: 1., use_filter: 1, saturation: [1.; NODES],
+                        hue: [0.; NODES], brightness: [1.; NODES], hue_shift: 0.,
+                    };
+                    match channel {
+                        0 => p.hue[band] = sign * 45.,
+                        1 => p.saturation[band] += sign,
+                        _ => p.brightness[band] += sign,
+                    }
+                    let data = commit_single_thread_reference(&p, Some(&WORK_REC2020));
+                    let white = ucs::y_to_l(data.white_level);
+                    let mut hsb = input;
+                    let (mut corr, mut bright) = ([0.; 18], [0.; 9]);
+                    for (i, pixel) in hsb.iter_mut().enumerate() {
+                        let (value, _) = ucs::luv_to_hsb(f32::from_bits(l[i]), white, [uv[2*i], uv[2*i+1]], true);
+                        pixel[..3].copy_from_slice(&value);
+                        corr[2*i] = ucs::lookup(&data.lut_hue, value[0]);
+                        corr[2*i+1] = ucs::lookup(&data.lut_saturation, value[0]);
+                        bright[i] = value[1] * (ucs::lookup(&data.lut_brightness, value[0]) - 1.);
+                    }
+                    let finish = |vectors| {
+                        let mut out = hsb;
+                        leave(out.as_flattened_mut(), &corr, &bright, &data.gamut_lut, white, &output_m, vectors);
+                        out.map(|pixel| pixel.map(f32::to_bits))
+                    };
+                    assert_eq!(finish(false), finish(true), "band {band}, channel {channel}, sign {sign}");
+                }
+            }
+        }
     }
 }
 

@@ -138,7 +138,7 @@ fn store_dst(id: u32, vertical: bool, v: vec4<f32>) {
     else { buf[id] = v; }
 }
 
-var<workgroup> tile: array<vec4<f32>, 2048>;
+var<workgroup> tile: array<vec4<f32>, 1024>;
 
 fn gauss_line(gid: vec3<u32>, vertical: bool) {
     let nlines = select(op.height, op.width, vertical);
@@ -244,30 +244,25 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         if (live) { gauss_line(gid, vertical); }
         return;
     }
-    if (live) {
-        for (var row = 0u; row < span; row++) {
-            tile[row * 32u + lid] = load_src(line, begin + row, vertical);
-        }
-    }
-    // Each invocation reads only its own column of the tile.
     if (!live) { return; }
-
+    // Only the central chunk is used twice. Cache its input and forward
+    // result in separate halves of the tile. Warmup samples are streamed
+    // once. Each lane owns a column and never waits for its neighbours.
     let a0 = coef(0u); let a1 = coef(1u); let a2 = coef(2u); let a3 = coef(3u);
     let b1 = coef(4u); let b2 = coef(5u); let coefp = coef(6u); let coefn = coef(7u);
     let keep = active_channels();
-    var fwd: array<vec4<f32>, 16>;
 
     var xp = vec4<f32>(0.0);
     var yb = vec4<f32>(0.0);
     var yp = vec4<f32>(0.0);
     if (begin == 0u) {
-        let s = clamp4(tile[lid]);
+        let s = clamp4(load_src(line, 0u, vertical));
         xp = s;
         yb = mul4s(s, coefp);
         yp = mul4s(s, coefp);
     }
     for (var i = begin; i < end; i++) {
-        let p = tile[(i - begin) * 32u + lid];
+        let p = load_src(line, i, vertical);
         let xc = clamp4(p);
         var yc = add4(sub4(mul4s(xc, a0), mul4s(yp, b1)), sub4(mul4s(xp, a1), mul4s(yb, b2)));
         // Lane one of the general two-channel CPU recurrence groups sums.
@@ -278,7 +273,9 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         yb = yp;
         yp = yc;
         if (i >= origin) {
-            fwd[i - origin] = select(p, yc, keep);
+            let slot = (i - origin) * 32u + lid;
+            tile[slot] = xc;
+            tile[512u + slot] = select(p, yc, keep);
         }
     }
 
@@ -287,7 +284,7 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     var yn = vec4<f32>(0.0);
     var ya = vec4<f32>(0.0);
     if (start == last) {
-        let s = clamp4(tile[(start - begin) * 32u + lid]);
+        let s = clamp4(load_src(line, start, vertical));
         xn = s;
         xa = s;
         yn = mul4s(s, coefn);
@@ -295,8 +292,12 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
     }
     var i = start;
     loop {
-        let p = tile[(i - begin) * 32u + lid];
-        let xc = clamp4(p);
+        var xc: vec4<f32>;
+        if (i < end) {
+            xc = tile[(i - origin) * 32u + lid];
+        } else {
+            xc = clamp4(load_src(line, i, vertical));
+        }
         var y = add4(sub4(mul4s(xn, a2), mul4s(yn, b1)), sub4(mul4s(xa, a3), mul4s(ya, b2)));
         if (op.chan_mask == 3u) {
             y.y = sub(add(mul(a2, xn.y), mul(a3, xa.y)), add(mul(b1, yn.y), mul(b2, ya.y)));
@@ -306,15 +307,11 @@ fn gauss_fast(gid: vec3<u32>, lid: u32, vertical: bool) {
         ya = yn;
         yn = y;
         if (i < end) {
-            let slot = i - origin;
-            fwd[slot] = select(fwd[slot], add4(fwd[slot], y), keep);
+            let f = tile[512u + (i - origin) * 32u + lid];
+            store_dst(dst_index(line, i, vertical), vertical, select(f, add4(f, y), keep));
         }
         if (i == origin) { break; }
         i = i - 1u;
-    }
-    let count = end - origin;
-    for (var k = 0u; k < count; k++) {
-        store_dst(dst_index(line, origin + k, vertical), vertical, fwd[k]);
     }
 }
 

@@ -280,9 +280,13 @@ luminosity mask CPU 1,381 / 2,857, GPU 440 / 614.
 - Straightened photos with Dehaze, Noise or a mask, and Defringe with any of these on a cropped photo, still render whole at 100 %.
 
 **Combined edits** ([P8-98](tasks/P8-98-result.md)). One Exposure step on the uncropped D850 in ms, before in brackets, each edit in a fresh process or the same long session. GPU at 100 %: mask with Clarity 53 (709), with Dehaze 15 (1,001), with Texture 28 (219), with all three 94 (1,082), Clarity with AgX 46 (68). In Fit 10 to 14 with a mask (22 to 30). CPU: mask with Clarity at 100 % 247 (1,543), with Dehaze 36 (1,980). Cropped photo with Dehaze 20 in Fit (52) and 32 at 2x Fit (103), upright 13 (33) and 43 (143). Renders cancelled by a newer edit now hand their graphics buffers back. Before, the app counted them as used and slowed down over a long session (Clarity, Texture and Dehaze from 83 to 208 after ten repeats). Dehaze on the CPU takes its light from the exact percentiles, as the GPU does. darktable's own selection can miss them by a few ranks. Over the slider's range the difference stays below 0.08 on seven photos (visible from 0.5). One turned photo with a mask reached 0.68 in five pixels. The reference render keeps darktable's selection bit for bit. Open:
-- GPU at 100 %: Clarity with the Mixer 280 (target 95), cropped 202. Clarity, Texture, Dehaze, Noise and the Mixer 356. Mixer with a mask 28 at 1.2x Fit and 58 at 2x Fit.
-- CPU at 100 %: Texture with Dehaze 1,862, Clarity with the Mixer 2,190.
 - Tone range masks at 100 % still render the whole photo.
+
+**Mixer with other edits** ([P8-99](tasks/P8-99-result.md), partial). One Exposure step on the D850 in ms, before in brackets, fresh process per edit. GPU at 100 %: Mixer 36 (43), Clarity with the Mixer 210 (277), cropped 157 (197), Clarity, Texture, Dehaze, Noise and the Mixer 298 (365), Mixer with a radial mask 47 (56). CPU at 100 %: Texture with Dehaze 105 (1,886), Clarity with the Mixer 1,867 (2,194). Open:
+- GPU at 100 %: Clarity with the Mixer 210 (target 95), cropped 157 (target 80), with Texture, Dehaze and Noise 298 (target 140). Clarity reads the whole photo, so the Mixer runs on all of it.
+- GPU, Mixer with a mask: 27 at 1.2x Fit (target 25), 54 at 2x Fit (target 45).
+- CPU: Clarity with the Mixer 1,867 at 100 % (target 500), Mixer 150 at 2x Fit (target 120).
+- On the CPU, Clarity with the Mixer keeps up to 4.4 GB of working memory during a drag.
 With a mask, Clarity, Texture, Dehaze or Noise they still render whole.
 
 **Open gaps.** The four that came before any new module are closed (P8-76 to P8-78). These are worked on alongside the modules (owner, 2026-12-26):

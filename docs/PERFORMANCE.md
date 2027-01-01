@@ -286,6 +286,9 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **Print the size of the picture a window test compared.** A test passes just as well when the route quietly rendered the whole photo. [P8-98]
 - **A selection has to be exact on both sides.** Dehaze took its light from a quick-select that can miss the rank, the GPU from the exact one. A turned
   photo showed it. Use `select_nth_unstable_by`, and keep the shipped selection for the reference render only. [P8-98]
+- **Count the samples a reverse scan really needs.** The blur's workgroup held its warm-up samples as well. Streaming those and writing the result
+  straight from the reverse scan cut workgroup memory from 32 to 16 KiB and the Mixer on 45 MP from 181 to 121 ms of GPU time. [P8-99]
+- **Let a point pass write the products the next pass would compute.** It saves reading the picture again, 1.1 GB per frame in the Mixer. [P8-99]
 
 ## 9. Checklist for each new module
 

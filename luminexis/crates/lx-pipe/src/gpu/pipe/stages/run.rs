@@ -141,7 +141,12 @@ pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
     let gradient_amp = (4.0 * data.max_brightness.sqrt()) * (roi * roi);
     CeGpu {
         width: 0, height: 0, stride: 0,
-        use_filter: u32::from(data.use_filter),
+        // Full-grid moments can be written by the pixel producer.
+        // A reduced grid must form products after interpolation.
+        use_filter: if data.use_filter {
+            1 | (u32::from(get_scaling(data.chroma_size * (0.5 * roi)) == 1.) << 1)
+              | (u32::from(get_scaling(data.param_size * (0.5 * roi)) == 1.) << 2)
+        } else { 0 },
         white, sat_shift, bright_shift, gradient_amp,
         input_m: flatten(&input),
         output_m: flatten(&output),
@@ -447,7 +452,7 @@ impl GpuPipe {
         let ny = h.div_ceil(16);
         let image = &images.exposure;
         let front = bind_at(device, &self.twins.ce.front.layout, &[
-            (0, image), (1, &scratch.uv), (2, &scratch.pack), (11, &self.twins.ce_params),
+            (0, image), (1, &scratch.uv), (2, &scratch.pack), (4, &scratch.cov), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_FRONT, group: front, nx, ny });
         self.blur(jobs, &scratch.pack, 0x1, 0, w, h, stride, &mut gi);
@@ -456,7 +461,7 @@ impl GpuPipe {
         }
         let hsb = bind_at(device, &self.twins.ce.hsb.layout, &[
             (1, &scratch.uv), (2, &scratch.pack), (3, &scratch.corr),
-            (8, image), (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
+            (4, &scratch.cov), (5, &scratch.coeff), (8, image), (9, &self.twins.ce_luts), (11, &self.twins.ce_params),
         ]);
         jobs.push(Job { kind: K_HSB, group: hsb, nx, ny });
         if self.twins.ce_gpu.use_filter != 0 {
@@ -609,8 +614,11 @@ impl GpuPipe {
         let flags = u32::from(guide);
         let dim = self.dim_slot(di, w, h, stride, flags, eps);
         let bindings = [(1, uv), (3, corr), (4, &ce.cov), (5, &ce.coeff), (12, dim)];
-        let init = bind_at(device, &self.twins.ce.cov_init.layout, &bindings);
-        jobs.push(Job { kind: K_COV_INIT, group: init, nx, ny });
+        let moments_ready = if guide { 4 } else { 2 };
+        if self.twins.ce_gpu.use_filter & moments_ready == 0 {
+            let init = bind_at(device, &self.twins.ce.cov_init.layout, &bindings);
+            jobs.push(Job { kind: K_COV_INIT, group: init, nx, ny });
+        }
         self.blur(jobs, uv, 0x3, coef, w, h, stride, gi);
         self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
         if guide {

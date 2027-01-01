@@ -1286,6 +1286,8 @@ fn render(
             }
         }
     }
+    let mixer_before_clarity = needs_masks && cache.as_deref().is_some_and(|c| c.after_clarity.is_some())
+        && current.iter().any(|(id, _)| id.operation == "colorequal");
     let mut resume_stage = None;
     // A pixel-only checkpoint cannot republish the upstream raster masks
     // consumed by a later blend. A complete stock hit remains safe.
@@ -1403,10 +1405,10 @@ fn render(
                 plan.apply(Arc::make_mut(&mut src).as_mut_slice(),width);
             }
         }
-        // Texture left Lab and the Clarity pyramid needs Lab everywhere.
-        // No observer, blend or intermediate checkpoint consumes tone RGB
-        // on this global detail path. Keep both RGB strips worker-local.
-        if global && needs_masks && in_lab && operation == "sigmoid" && instance.priority == 0
+        // Clarity needs Lab everywhere. Texture leaves Lab, Mixer leaves
+        // working RGB. Neither path needs a full tone-mapped RGB plane.
+        if global && needs_masks && (in_lab || mixer_before_clarity)
+            && operation == "sigmoid" && instance.priority == 0
             && cache.as_deref().is_some_and(|c| c.after_clarity.is_some())
             && !glow && vignette.is_none() && !history.uses_profile_curve()
             && history.finishing_look().is_none() && word(&state.blend, 0) == 0
@@ -1415,7 +1417,8 @@ fn render(
                 .is_some_and(|id| id.operation == "bilat")
             && let Some(lab) = Arc::get_mut(&mut src)
         {
-            tone_lab_strips(lab, sigmoid::commit_params(&sigmoid_params(&state.params)?));
+            tone_lab_strips(lab, sigmoid::commit_params(&sigmoid_params(&state.params)?), in_lab);
+            in_lab = true;
             if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
                 eprintln!("lx-pipe stage lab-sigmoid-lab {width}x{height} {:.2} ms",
                     stage_started.elapsed().as_secs_f64() * 1e3);
@@ -1666,7 +1669,9 @@ fn render(
                         let (kept, work) = cache.mixer_kept(&src);
                         lx_op_colorequal::process_kept(&data, profile, &src, &mut output, w, h, roi.scale, false, kept, work)
                     } else if let Some(cache) = cache.as_deref_mut() {
+                        let whole = cache.after_clarity.is_some();
                         let work = cache.mixer_work();
+                        work.set_whole_preview(whole);
                         lx_op_colorequal::process_in(&data, profile, &src, &mut output, w, h, roi.scale, false, work)
                     } else {
                         lx_op_colorequal::process(&data, profile, &src, &mut output, w, h, roi.scale, false)
@@ -2208,7 +2213,7 @@ pub(super) fn linear_rec2020_output(lab: &[f32], output: &mut [f32]) -> Result<(
         .map_err(|error| error.to_string())
 }
 
-fn tone_lab_strips(lab: &mut [f32], data: sigmoid::Data) {
+fn tone_lab_strips(lab: &mut [f32], data: sigmoid::Data, in_lab: bool) {
     let tone = sigmoid::strip_processor(data);
     lx_par::par_bands_mut(lab, 4, 1024, |_, band| {
         let mut rgb = [0.; 4096];
@@ -2216,8 +2221,12 @@ fn tone_lab_strips(lab: &mut [f32], data: sigmoid::Data) {
         for pixels in band.chunks_mut(4096) {
             let rgb = &mut rgb[..pixels.len()];
             let mapped = &mut mapped[..pixels.len()];
-            lab_to_working_into(pixels, rgb);
-            tone(rgb, mapped);
+            if in_lab {
+                lab_to_working_into(pixels, rgb);
+                tone(rgb, mapped);
+            } else {
+                tone(pixels, mapped);
+            }
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, mapped, pixels);
         }
     });
@@ -2234,7 +2243,10 @@ fn tone_lab_strips_match_whole_planes() {
             sigmoid::process(&sigmoid::commit_params(&params), &rgb, w * h, &mut mapped);
             let mut expected = vec![0.; lab.len()];
             lx_op_colorin::linear_rgb_to_lab(&LIN_REC2020.matrix_in, &mapped, &mut expected);
-            tone_lab_strips(&mut lab, sigmoid::commit_params(&params));
+            tone_lab_strips(&mut lab, sigmoid::commit_params(&params), true);
+            let mut from_rgb = rgb;
+            tone_lab_strips(&mut from_rgb, sigmoid::commit_params(&params), false);
+            for (a, b) in from_rgb.iter().zip(&expected) { assert_eq!(a.to_bits(), b.to_bits()); }
             for (a, b) in lab.iter().zip(expected) { assert_eq!(a.to_bits(), b.to_bits()); }
         }
     }

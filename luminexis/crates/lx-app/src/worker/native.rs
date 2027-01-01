@@ -1207,7 +1207,9 @@ impl Document {
         let cpu_clarity = gpu.is_none()
             && state.get(lx_semantic::ControlId::Clarity) != 0. && state.live_grade().is_identity();
         let overlay = masked && detail_region_eligible(state);
-        let cpu_haze = gpu.is_none() && !cpu_clarity && !warped && (!texture || mapped || overlay)
+        // The same post-Dehaze cut works without a crop or overlay.
+        // Expand it below for all eight Texture bands before sharpening.
+        let cpu_haze = gpu.is_none() && !cpu_clarity && !warped
             && state.get(lx_semantic::ControlId::Dehaze) != 0. && state.live_grade().is_identity()
             && (Self::preview_presence(state) || overlay)
             && raw_prefix::detail_halo(&self.source, &self.history) == Some((0, false));

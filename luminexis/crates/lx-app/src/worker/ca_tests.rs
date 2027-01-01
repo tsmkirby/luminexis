@@ -897,7 +897,10 @@ fn repair_moves_under_every_edit() {
         if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
         base.set_geometry(geometry);
         let mut last: Option<Arc<ImageF32>> = None;
-        let mut route = (!is("range")).then_some(true);
+        // A drawn mask without a spatial filter is composited on the host.
+        let spatial = ["clarity", "texture", "dehaze", "structure"].into_iter().any(is);
+        let host = (is("mask") || is("radial")) && !spatial;
+        let mut route = (!is("range")).then_some(!host);
         for (n, (edit, exposure)) in steps.iter().enumerate() {
             let mut s = base.clone();
             s.set(ControlId::Exposure, *exposure);

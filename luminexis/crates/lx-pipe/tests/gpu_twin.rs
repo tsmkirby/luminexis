@@ -829,6 +829,53 @@ fn own_vibrance_and_saturation_match_the_cpu() {
 }
 
 #[test]
+fn colorequal_extreme_bands_across_gaussian_boundaries() {
+    let mut pipe = vulkan_precision_pipe();
+    let patches = [
+        [0., 0., 0., 1.], [4., 4., 4., 0.5], [1., 0., 0., 1.],
+        [0., 1., 0., 1.], [0., 0., 1., 1.], [0., 1., 1., 1.],
+        [1., 0., 1., 1.], [1., 1., 0., 1.], [1., 0.25, 0., 1.],
+    ];
+    let mut peak = 0_f32;
+    let mut peak_code = 0;
+    for (w, h) in [(1, 1), (2, 3), (39, 131)] {
+        let input: Vec<f32> = (0..w*h).flat_map(|i| patches[(i / 5 + i / w) % patches.len()]).collect();
+        let mut cpu = vec![0.; input.len()];
+        for band in 0..8 {
+            for channel in 0..3 {
+                for sign in [-1., 1.] {
+                    let mut params = CeParams {
+                        threshold: 0.1, smoothing_hue: 1., contrast: 0., white_level: 1.,
+                        chroma_size: 1.5, param_size: 1., use_filter: 1,
+                        saturation: [1.; 8], hue: [0.; 8], brightness: [1.; 8], hue_shift: 0.,
+                    };
+                    match channel {
+                        0 => params.hue[band] = sign * 45.,
+                        1 => params.saturation[band] += sign,
+                        _ => params.brightness[band] += sign,
+                    }
+                    let data = lx_op_colorequal::commit_params(&params, Some(&CE_2020));
+                    assert!(ce_process(&data, Some(&CE_2020), &input, &mut cpu, w as i32, h as i32, 1., false));
+                    let gpu = pipe.eval_colorequal(&input, w as u32, h as u32, &params, &CE_2020, 1.).unwrap();
+                    assert_eq!(gpu.len(), cpu.len());
+                    for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
+                        if i % 4 == 3 { assert_eq!(a.to_bits(), b.to_bits()); }
+                        let delta = (a - b).abs();
+                        // Blown highlights can exceed 50 in scene RGB.
+                        let code = |v: f32| (v.clamp(0., 1.) * 65535.).round() as u16;
+                        let codes = code(a).abs_diff(code(b));
+                        peak_code = peak_code.max(codes);
+                        assert!(delta.is_finite() && (delta <= 1e-5 || codes <= 1), "{w}x{h} band {band} channel {channel} sign {sign} lane {i}: {a} vs {b}");
+                        peak = peak.max(delta);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("Mixer extreme bands peak {peak:e}, 16-bit codes {peak_code}");
+}
+
+#[test]
 fn colorequal_vulkan_twin_tracks_neutral_and_hdr_pixels() {
     let mut pipe = vulkan_precision_pipe();
     let params = CeParams {

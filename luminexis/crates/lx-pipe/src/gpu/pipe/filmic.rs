@@ -484,8 +484,8 @@ fn precise_spirv_mapped(source: &str, entry: &str, bindings: &[(u32, bool)]) -> 
 
 fn precise_spirv_mapped_rounding(source: &str, entry: &str, bindings: &[(u32, bool)], native_rounding: bool) -> Vec<u32> {
     // Both Mixer shaders store their own rounding lane before loading it.
-    // gauss_fast fills [begin, start] in its own tile column before either
-    // scan. Inactive lanes return and gauss_line never reads the tile.
+    // gauss_fast fills its own column with the central chunk and forward
+    // results before the reverse scan. Inactive lanes return and gauss_line never reads the tile.
     // The non-f64 variant inserts an ieee_lane assignment at each
     // rounding_lane assignment. Its ieee_round slots follow the same rule.
     const CE: &str = include_str!("../colorequal.wgsl");

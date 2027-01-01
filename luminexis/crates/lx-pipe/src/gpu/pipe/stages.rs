@@ -442,8 +442,8 @@ impl Twins {
             super::build_stage_cached(device, label, GAUSS_WGSL, entry, bindings, true, core.pipeline_cache.clone())
         };
         let ce = CePipes {
-            front: ce_stage("ce-front", "front", &rw(&[0, 1, 2, 11], &[1, 2])),
-            hsb: ce_stage("ce-hsb", "hsb", &rw(&[1, 2, 3, 8, 9, 11], &[1, 2, 3, 8])),
+            front: ce_stage("ce-front", "front", &rw(&[0, 1, 2, 4, 11], &[1, 2, 4])),
+            hsb: ce_stage("ce-hsb", "hsb", &rw(&[1, 2, 3, 4, 5, 8, 9, 11], &[1, 2, 3, 4, 5, 8])),
             finish: ce_stage("ce-finish", "finish", &rw(&[3, 8, 9, 11], &[3, 8])),
             cov_init: super::build_stage_cached(
                 device, "ce-cov-init", &ce_source, "cov_init",

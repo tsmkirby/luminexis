@@ -193,6 +193,9 @@ fn front(@builtin(global_invocation_id) gid: vec3<u32>,
     let xyy = xyz_to_xyy(xyz.x, xyz.y, xyz.z);
     let uvv = xyy_to_uv(xyy.x, xyy.y);
     uv[i] = vec4<f32>(uvv.x, uvv.y, 0.0, 0.0);
+    if ((params.use_filter & 2u) != 0u) {
+        cov[i] = moments(uvv.x, uvv.y);
+    }
     pack[i] = vec4<f32>(sat_of(p.x, p.y, p.z), y_to_l(xyy.z), p.w, 0.0);
 }
 
@@ -221,7 +224,9 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>,
         cs = lookup(0u, h);
         bc = pmul(s, psub(lookup(1024u, h), 1.0));
     }
-    var grad = 0.0;
+    // The CPU reuses lightness for the gradient. With no 3x3 stencil
+    // it leaves that sample in place for the following blur.
+    var grad = p.y;
     if (params.use_filter != 0u && params.width >= 3u && params.height >= 3u) {
         var col = i32(gid.x);
         var row = i32(gid.y);
@@ -245,7 +250,19 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>,
         grad = pmul(params.gradient_amp, sq(gmax(0.0, psub(g, 0.02))));
     }
     corr[i] = vec4<f32>(ch, cs, bc, grad);
+    if ((params.use_filter & 4u) != 0u) {
+        cov[i] = moments(u.x, u.y);
+        coeff[i] = products(u.x, u.y, cs, bc);
+    }
     image[i] = vec4<f32>(h, s, bri, alpha);
+}
+
+fn moments(u: f32, v: f32) -> vec4<f32> {
+    return vec4<f32>(pmul(u, u), pmul(u, v), pmul(u, v), pmul(v, v));
+}
+
+fn products(u: f32, v: f32, sat: f32, brightness: f32) -> vec4<f32> {
+    return vec4<f32>(pmul(u, sat), pmul(v, sat), pmul(u, brightness), pmul(v, brightness));
 }
 
 fn sq(x: f32) -> f32 { return pmul(x, x); }
@@ -323,11 +340,11 @@ fn cov_init(@builtin(global_invocation_id) gid: vec3<u32>,
     let i = at(gid.y, gid.x, dim.stride);
     let u = uv[i].x;
     let v = uv[i].y;
-    cov[i] = vec4<f32>(pmul(u, u), pmul(u, v), pmul(u, v), pmul(v, v));
+    cov[i] = moments(u, v);
     if (dim.flags != 0u) {
         let sat = corr[i].y;
         let brightness = corr[i].z;
-        coeff[i] = vec4<f32>(pmul(u, sat), pmul(v, sat), pmul(u, brightness), pmul(v, brightness));
+        coeff[i] = products(u, v, sat, brightness);
     }
 }
 

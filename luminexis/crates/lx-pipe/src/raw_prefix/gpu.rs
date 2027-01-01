@@ -2059,7 +2059,14 @@ fn superseded_renders_return_every_plane() {
     let plain = source.history(Default::default()).expect("D750 history");
     let mut noise = plain.clone();
     noise.profiled_noise = Some(Default::default());
-    for (name, history, rows) in [("plain", &plain, None), ("noise", &noise, None), ("bands", &plain, Some(1111))] {
+    let mut mixer = plain.clone();
+    mixer.add_module("colorequal").unwrap();
+    mixer.set_enabled("colorequal", true).unwrap();
+    mixer.set_param("colorequal", "sat_blue", 1.4).unwrap();
+    for (name, history, rows) in [
+        ("plain", &plain, None), ("noise", &noise, None),
+        ("bands", &plain, Some(1111)), ("mixer", &mixer, None),
+    ] {
         let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
         if let Some(rows) = rows { pipe.limit_demosaic_plane(6032 * rows * 16); }
         let mut cache = NativeGpuSourceCache::default();
