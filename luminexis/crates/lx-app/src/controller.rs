@@ -3,6 +3,7 @@
 
 mod color;
 mod harmony;
+mod repairs;
 mod masks;
 mod export;
 mod print;
@@ -134,6 +135,7 @@ pub struct Controller {
     ai_noise: RefCell<noise::Panel>,
     profiles: RefCell<profiles::ProfilesPanel>,
     curve: RefCell<curve::Panel>,
+    repairs: RefCell<repairs::Panel>,
     masks: RefCell<masks::Panel>,
     guides: guides::Panel,
     geometry_drag: Cell<Option<geometry::Drag>>,
@@ -142,6 +144,25 @@ pub struct Controller {
 
 fn neutral_changed(v: f64, default: f64) -> bool {
     (v - default).abs() > 5e-4
+}
+
+/// Called on the render worker with the current source and upstream cache.
+/// Return a completed edit for a single undo step on the controller.
+pub(crate) fn add_repair(
+    state: &SemanticState,
+    source: &lx_pipe::raw_input::RawSource,
+    history: &lx_history::History,
+    cache: &mut lx_pipe::raw_prefix::StockCache,
+    mut patch: lx_semantic::retouch::Patch,
+) -> Result<SemanticState, String> {
+    let mut edit = state.retouch().clone();
+    patch.id = edit.next_id();
+    lx_pipe::raw_prefix::choose_repair_source(source, history, cache, &mut patch)?;
+    edit.enabled = true;
+    edit.patches.push(patch);
+    let mut next = state.clone();
+    next.set_retouch(edit);
+    Ok(next)
 }
 
 /// Two snapshots are the same edit when every control value and the preset match (the version counter is ignored).
@@ -159,6 +180,7 @@ fn same_picture(a: &SemanticState, b: &SemanticState) -> bool {
         && a.auto_wb == b.auto_wb
         && a.same_rendering(b)
         && a.same_mixer(b)
+        && a.retouch() == b.retouch()
         && a.effects() == b.effects()
         && a.calibration() == b.calibration()
         && a.noise() == b.noise()
@@ -370,6 +392,7 @@ impl Controller {
             ai_noise: RefCell::default(),
             profiles: RefCell::default(),
             curve: RefCell::default(),
+            repairs: RefCell::default(),
             masks: RefCell::default(),
             guides: Default::default(),
             geometry_drag: Cell::new(None),
@@ -424,6 +447,7 @@ impl Controller {
         c.wire_print(ui);
         c.wire_slideshow(ui);
         c.wire_loupe(ui);
+        c.wire_repairs(ui);
         c.wire_masks(ui);
         let weak = ui.as_weak();
         let path = panel_path.clone();
@@ -600,6 +624,8 @@ impl Controller {
     pub fn load(&self, raw: &Path) {
         self.close_profile_picker(true);
         if self.settings_busy() { return; }
+        self.close_repairs();
+        self.cancel_search();
         self.keep_pending_auto();
         self.clear_river();
         self.clear_range();
@@ -994,6 +1020,7 @@ impl Controller {
     }
 
     pub fn undo(&self) {
+        if self.undo_search() { return; }
         self.cancel_light_auto();
         self.close_profile_picker(true);
         if self.batch_history(true, false) { return; }
@@ -1011,6 +1038,7 @@ impl Controller {
     }
 
     pub fn redo(&self) {
+        self.cancel_search();
         self.cancel_light_auto();
         self.close_profile_picker(true);
         if self.batch_history(false, false) { return; }
@@ -1122,6 +1150,10 @@ impl Controller {
 
     /// Record one edit, then reuse the displayed or in-flight full-fit render if it matches.
     fn commit_current(&self) {
+        self.commit_named(None);
+    }
+
+    fn commit_named(&self, name: Option<&str>) {
         if self.settings_busy() { return; }
         if self.auto_wb_pending() {
             // The estimate commits this edit together with Auto, as one step.
@@ -1137,7 +1169,7 @@ impl Controller {
         let mut i = self.inner.borrow_mut();
         let st = i.state.clone();
         if let Some(h) = i.history.as_mut() {
-            let label = v2::edit_label(&h.current(), &st);
+            let label = name.map(str::to_owned).unwrap_or_else(|| v2::edit_label(&h.current(), &st));
             if h.push_named(st, label) {
                 if let Some(key) = self.active_edit_key.get() {
                     self.edit_storage.borrow_mut().append(key, h);
@@ -1287,6 +1319,7 @@ impl Controller {
     fn show_all(&self) {
         self.show_geometry();
         self.show_masks();
+        self.show_repairs();
         let sharpening_changed = self.show_sharpening();
         let defringe_changed = self.show_defringe();
         if let Some(ui) = self.ui.upgrade() {
@@ -1336,7 +1369,8 @@ impl Controller {
             ui.set_basic_changed(changed);
             ui.set_mixer_changed(st.mixer_edit_count());
             ui.set_changed_count(changed + st.rendering_edit_count() + st.mixer_edit_count() + st.grading_edit_count() + sharpening_changed + defringe_changed
-                + self.profile_changed_count(&st) + self.lens_changed_count(&st) + ui.global::<crate::CurveState>().get_count());
+                + self.profile_changed_count(&st) + self.lens_changed_count(&st) + ui.global::<crate::CurveState>().get_count()
+                + i32::from(!st.retouch().is_empty()));
             self.show_shell_state(&st, &ui);
             self.show_rendering(&st, &ui);
             self.show_mixer(&st);
@@ -1582,6 +1616,8 @@ impl Controller {
                 Msg::AutoWb { rev, photo, result } => self.receive_auto_wb(rev, photo, result),
                 Msg::CurveInput { rev, photo, result } => self.receive_curve(rev, photo, result),
                 Msg::Perspective(req, action, answer) => self.receive_perspective(*req, action, answer),
+                Msg::Spots(rev, pixels, bounds) => self.receive_spots(rev, pixels, bounds),
+                Msg::Repair(req, result) => self.receive_repair(*req, result),
                 Msg::LightAuto { rev, photo, result } => self.receive_light_auto(rev, photo, result),
                 Msg::ToneMask { rev, pixels, texture } | Msg::ColourMask { rev, pixels, texture } => {
                     if self.range_current(rev) {
@@ -1722,6 +1758,7 @@ impl Controller {
                 .is_some_and(|s| s.sharpening_preview().is_some()));
         }
         self.refresh_canvas();
+        self.request_spots();
         self.show_mask_overlay();
         if settled {
             self.request_mask_thumbnails();

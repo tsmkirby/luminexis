@@ -247,6 +247,16 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **A stage that cuts the picture must pass on where the part lies.** Dehaze filters the whole photo and hands on the visible part. Structure, Vignette and
   Glow took that part for the top left corner. Ask of each new stage: does it need its place in the photo, and who tells it? [P8-91]
 - **Test pairs of edits, not only each edit alone and all together.** "All" switched the shortcut off that was wrong with two edits. [P8-91]
+- **Keep finished work per scale, and test a zoomed drag with the new edit present.** A zoomed drag refreshes Fit four times a second. Repairs had one
+  slot, so Fit and 100 % threw out each other's 50 repairs: every slider took 380 ms at 100 %, while the engine alone measured 12. With two slots it
+  takes 11. The same mistake as in P8-91: run `repair_pointer_bench` or a copy of it, through the complete window, for each new stage. [P8-93]
+- **A scaled tile must use the sampling positions of the whole picture.** Resampling a repair's own rectangle from its own corner shifts it by part of a
+  pixel. [P8-93]
+- **Trace what a repair reads backwards.** A source can lie outside the window and inside an earlier repair. Collect the needed areas from the last
+  repair to the first, then compute only those. [P8-93]
+- **Test moving and deleting an edit on views that are already open,** against a freshly opened photo. Stale pictures only show there. [P8-93]
+- **Draw a long outline as one path.** One element per line piece was rebuilt at each mouse move. Thin out the recorded points too: a tenth of the
+  brush radius is enough. [P8-93]
 
 ## 9. Checklist for each new module
 

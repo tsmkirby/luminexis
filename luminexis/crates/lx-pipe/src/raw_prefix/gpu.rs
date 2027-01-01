@@ -202,6 +202,7 @@ pub struct NativeGpuSourceCache {
 
 #[derive(PartialEq)]
 struct FitKey {
+    retouch: lx_gc_retouch::Retouch,
     geometry_drag: bool,
     effects: lx_gc_effects::Values,
     structure: f32,
@@ -229,6 +230,7 @@ impl FitKey {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             bounds: [0, 0],
+            retouch: history.retouch.clone(),
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
@@ -465,7 +467,7 @@ impl NativeGpuSourceCache {
                     && inner[0] + inner[2] <= part[0] + cw
                     && inner[1] + inner[3] <= part[1] + ch;
                 // They need their own support behind the denoiser.
-                let fringes = super::cacorrect::residual(history)?.is_some();
+                let fringes = !history.retouch.is_empty() || super::cacorrect::residual(history)?.is_some();
                 pipe.with_resident_display(None, |pipe| -> Result<(), String> {
                     self.prepare_window(pipe, source, history, window, display, false)?;
                     if cut && !fringes {
@@ -756,6 +758,7 @@ impl NativeGpuSourceCache {
             .map(|instance| history.render_effective(instance).map_err(|error| error.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
         let key = FitKey {
+            retouch: history.retouch.clone(),
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
@@ -1435,6 +1438,8 @@ fn prepare_gpu_with_mosaic(
     }
     pipe.set_native_demosaicing_method(demo.demosaicing_method)
         .map_err(map_error)?;
+    pipe.prepare_repairs(source,history,[call.width as u32,call.height as u32],
+        planned_camera.unwrap_or(lx_op_finalscale::Roi::new(0,0,width,height,scale)))?;
     pipe.set_native_fringes(match &fringes {
         Some(params) => {
             if word(params, 16) != 0 {

@@ -16,6 +16,56 @@ fn additions_drag_benchmark() {
     drag_cases(true);
 }
 
+fn repair_grid(count: usize) -> lx_semantic::retouch::Retouch {
+    use lx_semantic::retouch::{Patch, Retouch};
+    let patches = (0..count).map(|i| Patch {
+        id: i as u64 + 1,
+        points: vec![[0.37 + (i%10) as f32*0.028, 0.27 + (i/10) as f32*0.03]],
+        source: Some([0.04, 0.008]), radius: 0.006, ..Default::default()
+    }).collect();
+    Retouch { enabled: true, patches }
+}
+
+#[test]
+#[ignore = "offscreen source selection and CPU window with LX_CA_PHOTO"]
+fn repair_source_window() {
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let hash = lx_library::hash_file(&path).unwrap();
+    let mut doc = Document::open(&path).unwrap();
+    let base = doc.baseline.clone();
+    let req = RenderReq { rev: 1, full: false };
+    let lut = EncodeLut::new();
+    doc.frame(&base,req,&lut,(2880,1620)).unwrap();
+    let mut patch=repair_grid(1).patches.remove(0);
+    patch.points[0]=[0.5,0.33];
+    patch.source=None;
+    let start=Instant::now();
+    let edit=doc.add_repair(&base,patch).unwrap();
+    eprintln!("repair search {:?}", start.elapsed());
+    let offset=edit.retouch().patches[0].source.unwrap();
+    assert_ne!(offset,[0.,0.]);
+    let mut moved=edit.clone();
+    moved.set(ControlId::Exposure,0.5);
+    let mut reversed=base.clone();
+    reversed.set(ControlId::Exposure,0.5);
+    reversed.set_retouch(edit.retouch().clone());
+    assert!(crate::controller::same_edit(&moved,&reversed));
+    let mut hybrid=Hybrid::new();
+    let whole=doc.full(&moved).unwrap().linear();
+    let view=DetailView{scale:1.,stage:[900.,640.],center:[0.5;2],loupe:None,zooming:false};
+    let (part,roi,_)=doc.develop_view(&mut hybrid,None,&reversed,view,&lut).unwrap();
+    let part=part.linear();
+    let r=roi.unwrap();
+    let x=(r.norm[0]*whole.w as f32).round() as usize;
+    let y=(r.norm[1]*whole.h as f32).round() as usize;
+    let data=(y..y+part.h as usize).flat_map(|row|{
+        let i=4*(row*whole.w as usize+x);
+        whole.data[i..i+4*part.w as usize].iter().copied()
+    }).collect();
+    additions_close(&part,&ImageF32{w:part.w,h:part.h,channels:4,data},"repair window");
+    assert_eq!(hash,lx_library::hash_file(&path).unwrap());
+}
+
 fn drag_cases(additions: bool) {
     let shared = std::env::var_os("LX_CA_GPU").is_some();
     // Every row gets a new device, pool, document and settings directory.
@@ -23,11 +73,11 @@ fn drag_cases(additions: bool) {
         for view in ["fit", "detail", "portrait"] {
             if view == "portrait" && !additions { continue; }
             let axes: &[&str] = if additions {
-                &["Structure","ExposureStructure","ClarityStructure","Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Reconstruct","ExposureReconstruct","BasePlain","ExposureBasePlain","Base","Amount","Radius","Threshold","Hot"]
+                &["MoveRepair","MoveSource","ExposureRepairs","Structure","ExposureStructure","ClarityStructure","Exposure","ExposureAgX","ExposureFilmic","ExposureBase","AgX","Sigmoid","Filmic","Reconstruct","ExposureReconstruct","BasePlain","ExposureBasePlain","Base","Amount","Radius","Threshold","Hot"]
             } else { &["Bayer","Remaining","Exposure","Clarity","Mixer"] };
             for &axis in axes {
                 for enabled in [false, true] {
-                    if additions && axis != "Exposure" && !enabled { continue; }
+                    if additions && !matches!(axis, "Exposure"|"MoveRepair"|"MoveSource"|"ExposureRepairs") && !enabled { continue; }
                     if axis == "Bayer" && !enabled {
                         continue;
                     }
@@ -86,6 +136,17 @@ fn drag_cases(additions: bool) {
                     use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
                     let n = if phase == "drag" {(step % 40) as u8} else {0};
                     match axis {
+                        "MoveRepair" | "MoveSource" | "ExposureRepairs" => {
+                            let mut edit = repair_grid(if enabled {50} else {1});
+                            let p = &mut edit.patches[0];
+                            let shift = f32::from(n) / 8256.;
+                            match axis {
+                                "MoveRepair" => p.points[0][0] += shift,
+                                "MoveSource" => p.source.as_mut().unwrap()[0] += shift,
+                                _ => state.set(ControlId::Exposure, f64::from(n+1)/20.),
+                            }
+                            state.set_retouch(edit);
+                        }
                         "Structure" => state.set(ControlId::Structure, 20.+f64::from(n)),
                         "ExposureStructure" | "ClarityStructure" | "DehazeStructure" => {
                             state.set(ControlId::Structure, 60.);
@@ -300,8 +361,9 @@ fn camera_routes(addition: Option<&str>) {
     let lut = EncodeLut::new();
     let mut hybrid = Hybrid::new();
     let only = std::env::var("LX_CA_CASE").ok();
-    for case in ["plain", "tones", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
+    for case in ["structure", "fringes", "plain", "tones", "crop", "crop lens", "turn", "straight", "perspective", "lens", "mask", "clarity", "dehaze",
         "clarity effects", "dehaze effects", "clarity dehaze", "texture", "mixer", "noise", "noise lens", "effects", "all"] {
+        if matches!(case,"structure"|"fringes") && addition != Some("retouch") { continue; }
         if only.as_deref().is_some_and(|c| c != case) || (case.contains("lens") && lens.is_none()) {
             continue;
         }
@@ -324,6 +386,22 @@ fn camera_routes(addition: Option<&str>) {
                 use lx_semantic::{RenderingCharacter as C,defringe::Control as F};
                 if case != "all" { s.set_chromatic_aberration(Default::default()); }
                 match axis {
+                    "retouch" => {
+                        let [l,t,r,b]=doc.source.input.crop;
+                        let w=(doc.source.input.width-l-r) as f32;
+                        let y=(doc.source.input.height-t-b) as f32/(2.*w);
+                        let mut edit=repair_grid(7);
+                        for (p,point) in edit.patches.iter_mut().zip([
+                            [0.,0.], [0.5-450./w,y], [0.5,y], [0.51,y], [0.515,y],
+                            [0.5,y+0.025], [0.38,y-0.02],
+                        ]) { p.points=vec![point]; p.radius=0.009; }
+                        edit.patches[2].source=Some([-0.24,0.12]);
+                        edit.patches[5].method=lx_semantic::retouch::Method::Clone;
+                        edit.patches[6].points.extend([[0.48,y-0.03],[0.65,y-0.02]]);
+                        s.set_retouch(edit);
+                        if is("structure") {s.set(ControlId::Structure,60.);}
+                        if is("fringes") {s.set_chromatic_aberration(ChromaticAberration {amount:60,..Default::default()});}
+                    }
                     "structure" => {
                         s.set(ControlId::Structure, amount);
                         if is("crop") {
@@ -723,4 +801,107 @@ fn structure_starts_from_zero() {
     }
     for t in &mut times { t.sort(); }
     eprintln!("Fit and 100 % in turns: {:?} {:?}", times[0][5], times[1][5]);
+}
+
+/// Several stages keep a picture or a guide of the whole photo. Placing, moving
+/// and deleting a large repair must reach all of them, on views that are already
+/// open. Every step is compared with a photo that has just been opened.
+#[test]
+#[ignore = "camera files"]
+fn repair_moves_under_every_edit() {
+    use lx_semantic::{masks::{Component, Layer, Source}, retouch::{Method, Patch, Retouch}};
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let lut = EncodeLut::new();
+    let req = RenderReq { rev: 1, full: false };
+    let only = std::env::var("LX_CA_CASE").ok();
+    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false };
+    let mut doc = Document::open(&path).unwrap();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut hybrid = Hybrid::new();
+    let [l, t, r, b] = doc.source.input.crop;
+    let middle = (doc.source.input.height - t - b) as f32 / (2. * (doc.source.input.width - l - r) as f32);
+    let repair = |points: &[[f32; 2]], radius: f32, source: [f32; 2], method| Retouch {
+        enabled: true,
+        patches: points.iter().zip(1..).map(|(p, id)| Patch {
+            id, points: vec![*p], radius, source: Some(source), method, ..Default::default()
+        }).collect(),
+    };
+    let near = [0.5, middle];
+    let (none, first, moved, resourced, two) = (
+        Retouch::default(),
+        repair(&[near], 0.07, [-0.25, 0.05], Method::Clone),
+        repair(&[[0.53, middle + 0.02]], 0.07, [-0.25, 0.05], Method::Clone),
+        repair(&[[0.53, middle + 0.02]], 0.07, [0.21, -0.08], Method::Heal),
+        repair(&[[0.53, middle + 0.02], [0.2, 0.1]], 0.07, [0.21, 0.08], Method::Clone),
+    );
+    let steps = [(&none, 0.3), (&first, 0.3), (&first, 0.8), (&moved, 0.8), (&resourced, 0.8), (&two, 0.3),
+        (&moved, 0.3), (&none, 0.3), (&none, 0.8), (&first, 0.3)];
+    for case in ["plain", "dehaze", "clarity", "texture", "structure", "effects", "noise", "fringes", "range", "tones",
+        "dehaze structure", "clarity effects", "crop", "perspective"] {
+        if only.as_deref().is_some_and(|c| c != case) { continue; }
+        let is = |name: &str| case.split(' ').any(|c| c == name);
+        let mut base = doc.baseline.clone();
+        if is("dehaze") { base.set(ControlId::Dehaze, 40.); }
+        if is("clarity") { base.set(ControlId::Clarity, 40.); }
+        if is("texture") { base.set(ControlId::Texture, 40.); }
+        if is("structure") { base.set(ControlId::Structure, 60.); }
+        if is("tones") { base.set(ControlId::Blacks, -40.); base.set(ControlId::Whites, 30.); }
+        if is("fringes") { base.set_chromatic_aberration(ChromaticAberration { amount: 60, ..Default::default() }); }
+        if is("noise") {
+            let mut noise = base.noise();
+            noise.mode = lx_semantic::NoiseMode::Profiled;
+            base.set_noise(noise);
+        }
+        if is("effects") {
+            let mut e = lx_semantic::effects::Values { grain_amount: 40., vignette_amount: -30., ..Default::default() };
+            e.glow[0].amount = 40.;
+            base.set_effects(e);
+        }
+        if is("range") {
+            let mut layer = Layer::new(1);
+            layer.adjustments.exposure = 0.8;
+            layer.components.push(Component::new(Source::Parametric { channel: 0, points: [0.1, 0.3, 0.6, 0.8] }));
+            base.mask_layers.push(layer);
+        }
+        let mut geometry = base.geometry();
+        if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
+        if is("perspective") { geometry.vertical = 14.; geometry.horizontal = -6.; }
+        base.set_geometry(geometry);
+        let mut last: Option<Arc<ImageF32>> = None;
+        let mut route = (!is("range")).then_some(true);
+        for (n, (edit, exposure)) in steps.iter().enumerate() {
+            let mut s = base.clone();
+            s.set(ControlId::Exposure, *exposure);
+            s.set_retouch((*edit).clone());
+            let mut fresh = Document::open(&path).unwrap();
+            let fit = fresh.frame(&s, req, &lut, (1280, 800)).unwrap().photo.linear();
+            if let Some(last) = &last { assert_ne!(fit.data, last.data, "{case} {n}: the step changes nothing"); }
+            let whole = Document::open(&path).unwrap().full(&s).unwrap().linear();
+            for device in [true, false] {
+                let image = if device {
+                    let frame = doc.canvas(&mut hybrid, Some(&mut gpu), &s, req, &lut, (1280, 800)).unwrap();
+                    // Some masks always take the composited route. A repair must not change the route.
+                    assert_eq!(*route.get_or_insert(frame.info.gpu), frame.info.gpu, "{case} {n}");
+                    frame.photo.linear()
+                } else {
+                    doc.frame(&s, req, &lut, (1280, 800)).unwrap().photo.linear()
+                };
+                additions_close(&image, &fit, &format!("{case} {n}: Fit gpu={device}"));
+                let (image, region, _) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
+                let image = image.linear();
+                let label = format!("{case} {n}: 100 % gpu={device}");
+                let Some(region) = region else { additions_close(&image, &whole, &label); continue; };
+                let x = (region.norm[0] * whole.w as f32).round() as usize;
+                let y = (region.norm[1] * whole.h as f32).round() as usize;
+                let data = (0..image.h as usize).flat_map(|row| {
+                    let start = ((row + y) * whole.w as usize + x) * 4;
+                    whole.data[start..start + image.w as usize * 4].iter().copied()
+                }).collect();
+                additions_close(&image, &ImageF32 { w: image.w, h: image.h, channels: 4, data }, &label);
+            }
+            last = Some(fit);
+        }
+    }
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
 }

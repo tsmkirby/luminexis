@@ -190,6 +190,14 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
     state.set_defringe(defringe::Control::PurpleCenter, 280.0);
     state.set_character(RenderingCharacter::AgX);
     state.mask_layers.push(masks::Layer::new(41));
+    state.set_retouch(lx_semantic::retouch::Retouch {
+        enabled: true,
+        patches: vec![lx_semantic::retouch::Patch {
+            points: vec![[0.4, 0.25]],
+            source: Some([0.08, 0.02]),
+            ..Default::default()
+        }],
+    });
     let mut geometry = lx_semantic::geometry::Edit::default();
     geometry.set_crop([0.1, 0.2, 0.9, 0.8]);
     geometry.aspect = lx_semantic::geometry::Aspect::ThreeTwo;
@@ -224,6 +232,7 @@ fn copy_groups_from_develop_and_paste_with_shortcuts() {
         chord(&scene, Key::Shift, "C");
         let dialog = ui.global::<EditSyncState>();
         assert_dialog_empty(&dialog);
+        assert!(!row_by_label(&dialog, "Heal and clone").checked);
         let masks = row_by_label(&dialog, "Masks");
         assert!(!masks.checked);
         assert!(

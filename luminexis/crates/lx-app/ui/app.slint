@@ -28,6 +28,7 @@ export { CurveState, CurveAnchor }
 import { ParamRow, WorkspaceTabs, WorkspaceTabLayout } from "widgets.slint";
 export { WorkspaceTabLayout }
 import { ScrollView, Palette } from "std-widgets.slint";
+import { RepairCard, RepairOverlay, RepairMark } from "repairs.slint";
 import { MaskParameter, MasksPanel, MaskTreeRow } from "masks.slint";
 export { MaskParameter }
 import { MenuState, MenuGate } from "menu-state.slint";
@@ -183,7 +184,7 @@ export component MainWindow inherits Window {
     property <length> map-panel-width: min(320px, max(250px, root.width * 0.24));
     out property <length> map-stage-width: root.width - root.map-panel-width;
     out property <length> map-stage-height: root.height - root.system-menu-height - 48px;
-    property <bool> dark-widgets: root.about-open || EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || (root.masks-open && !root.library-mode);
+    property <bool> dark-widgets: root.about-open || EditSyncState.open || ImportState.opened || root.print-mode || root.export-mode || root.color-mode || root.map-mode || ((root.repairs-open || root.masks-open) && !root.library-mode);
     changed dark-widgets => { Palette.color-scheme = root.dark-widgets ? ColorScheme.dark : ColorScheme.unknown; }
     callback toggle-library();
     out property <length> color-tab-x: develop-tabs.color-center-x;
@@ -268,7 +269,7 @@ export component MainWindow inherits Window {
     // The stage already holds a picture of this zoomed photo. It stays, never
     // stretched, until the next render replaces it.
     in-out property <bool> zoom-shown;
-    changed zoomed => { if (!root.zoomed) { root.zoom-shown = false; } }
+    changed zoomed => { if (!root.zoomed) { root.zoom-shown = false; if root.show-spots { root.refresh-spots(); } } }
     in property <bool> zoom-before-ready;
     property <bool> zoom-menu;
     property <float> pending-relative;
@@ -448,6 +449,32 @@ export component MainWindow inherits Window {
     in property <image> mask-overlay;
     in property <string> mask-message;
     in property <string> mask-license;
+    in-out property <bool> repairs-open;
+    changed library-mode => { if root.library-mode && root.repairs-open { root.repair-action("toggle",0); } }
+    in property <[RepairMark]> repair-marks;
+    in property <int> repair-revision;
+    pure callback repair-outline(int,float,float) -> string;
+    in property <[string]> repair-names;
+    in property <int> repair-selected: -1;
+    in property <bool> repair-clone;
+    callback repair-scale(float,float) -> float;
+    property <float> cursor-scale: 1;
+    in property <float> repair-size;
+    in property <float> repair-feather;
+    in property <float> repair-opacity;
+    in-out property <bool> show-spots;
+    in-out property <float> spot-threshold: 0.3;
+    in property <image> spots-image;
+    in property <float> spots-x;
+    in property <float> spots-y;
+    in property <float> spots-w;
+    in property <float> spots-h;
+    callback refresh-spots();
+    changed show-spots => { root.refresh-spots(); }
+    changed spot-threshold => { if root.show-spots { root.refresh-spots(); } }
+    callback repair-action(string,int);
+    callback repair-value(int,float,bool);
+    callback repair-pointer(int,float,float,float,float);
     in-out property <bool> masks-open;
     callback mask-action(string, int);
     callback mask-value(string, float, bool);
@@ -899,6 +926,7 @@ export component MainWindow inherits Window {
         if (n == 3) { root.compare-open-requested(); }
         if (n == 4) { root.range-on = !root.range-on; }
         if (n == 5) { root.surround = Math.mod(root.surround + 1, 3); }
+        if (n == 8) { root.repair-action("toggle",0); }
         if (n == 6) { root.geometry-toggle(); }
         if (n == 7 && !root.gesture-live) { root.hand-tool = !root.hand-tool; }
     }
@@ -939,7 +967,7 @@ export component MainWindow inherits Window {
     out property <length> wb-y: wb.absolute-position.y + 14px;
     out property <length> wb-w: wb.width;
     property <bool> pick-blocked: !root.has-image || root.geometry-open || root.before-view || root.split
-        || root.masks-open || root.loupe-held || root.loupe-latched || root.compare-open || root.strip-open
+        || root.repairs-open || root.masks-open || root.loupe-held || root.loupe-latched || root.compare-open || root.strip-open
         || root.library-mode || root.color-mode || root.print-mode || root.export-mode || root.map-mode
         || root.gesture-live || root.river-preview-index >= 0 || root.sharpening-dragging;
     property <bool> pick-conflict: root.pick-blocked || root.defringe-picking || root.hand-tool || root.photo-mode != 0 || !root.light-open;
@@ -1288,6 +1316,17 @@ export component MainWindow inherits Window {
             if (!root.cmd-open && !root.settings-open && !root.mini-open && !root.masks-open
                 && !e.modifiers.shift && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta
                 && (e.text == "w" || e.text == "W")) { root.toggle-picker(); return accept; }
+            if !root.cmd-open && !root.settings-open && !root.mini-open && !e.modifiers.control && !e.modifiers.alt && !e.modifiers.meta {
+                if e.modifiers.shift && (e.text == "Q" || e.text == "q") { root.repair-action("toggle",0); return accept; }
+                if root.repairs-open {
+                    if e.text == Key.Escape { root.repair-action("toggle",0); return accept; }
+                    if !root.gesture-live && (e.text == Key.Delete || e.text == Key.Backspace) { root.repair-action("delete",-1); return accept; }
+                    if !root.gesture-live && (e.text == "[" || e.text == "]" || e.text == "{" || e.text == "}") {
+                        root.repair-action(e.modifiers.shift ? "feather" : "size", e.text == "[" || e.text == "{" ? -1 : 1);
+                        return accept;
+                    }
+                }
+            }
             if (root.masks-open && !root.cmd-open && !root.settings-open && !root.mini-open && e.text == Key.Escape) {
                 if (root.gesture-live && !root.mask-drawing) { root.canvas-release(false); }
                 else { root.mask-action("escape", 0); }
@@ -1380,8 +1419,8 @@ export component MainWindow inherits Window {
             visible: !root.library-mode && !root.color-mode && !root.export-mode && !root.print-mode && !root.map-mode;
             x: 0px; y: 0px; width: root.width;
             height: Tokens.top-h; background: Tokens.bg-bar;
-            property <length> command-width: root.width < 1400px ? 170px : 276px;
-            property <length> render-width: root.width < 1400px ? 108px : 180px;
+            property <length> command-width: root.width < 1180px ? 126px : root.width < 1400px ? 170px : 276px;
+            property <length> render-width: root.width < 1180px ? 68px : root.width < 1400px ? 108px : 180px;
             property <length> header-gap: root.wide ? 10px : 12px;
             property <length> controls-width: 221px + self.command-width + self.render-width + 4 * self.header-gap;
             Rectangle { y: parent.height - 1px; height: 1px; background: Tokens.border; }
@@ -1401,7 +1440,8 @@ export component MainWindow inherits Window {
                     open-slideshow => { SlideshowState.open(false); }
                 }
                 VerticalLayout {
-                    min-width: 90px; horizontal-stretch: 1; alignment: center;
+                    visible: root.width >= 1220px;
+                    min-width: 0px; horizontal-stretch: 1; alignment: center;
                     Text {
                         text: root.camera-title; font-size: 13px; color: Tokens.text; overflow: elide;
                     }
@@ -1454,7 +1494,7 @@ export component MainWindow inherits Window {
                 y: 10px; width: self.preferred-width;
                 visible: root.wide;
                 split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1 && !root.hand-tool; hand: root.hand-tool;
-                compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
+                compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open; heal: root.repairs-open; can-heal: root.has-image && !root.library-mode;
                 action(n) => { root.stage-action(n); }
             }
         }
@@ -1502,6 +1542,11 @@ export component MainWindow inherits Window {
                         if !root.zoomed && root.clipping-on && !root.sharpening-preview-visible && !root.before-view && !root.compare-open: Image {
                             x: photo.x; y: photo.y; width: photo.width; height: photo.height;
                             source: root.clipping-mask; image-fit: fill;
+                        }
+                        if root.show-spots && root.repairs-open && !root.before-view && !root.split && !root.compare-open: Image {
+                            x: photo.x + photo.width * root.spots-x; y: photo.y + photo.height * root.spots-y;
+                            width: photo.width * root.spots-w; height: photo.height * root.spots-h;
+                            source: root.spots-image; image-fit: fill;
                         }
                         if root.range-on && !root.gesture-live && !root.before-view && !root.compare-open && (!root.zoomed || root.zoom-ready): Rectangle {
                             x: root.split ? photo.x + photo.width * root.split-point : photo.x;
@@ -1594,6 +1639,7 @@ export component MainWindow inherits Window {
                                 if (e.kind == PointerEventKind.move && !root.gesture-live && !root.pan-live && !root.mini-open && !root.hand-tool) {
                                     if (self.on-photo && (!root.zoomed || root.zoom-ready)) {
                                         root.probe-keyboard = false;
+                                        if root.repairs-open { root.cursor-scale = root.repair-scale(self.px,self.py); }
                                         if root.picking { root.wb-hover(self.px, self.py); }
                                         else { root.probe-hover(self.px, self.py); }
                                     } else { root.probe-leave(); }
@@ -1606,6 +1652,10 @@ export component MainWindow inherits Window {
                                         if self.on-photo && (!root.zoomed || root.zoom-ready) {
                                             root.wb-pick(self.px, self.py, e.modifiers.shift);
                                         }
+                                    }
+                                    else if self.on-photo && root.repairs-open && !root.before-view && !root.split && (!root.zoomed || root.zoom-ready) {
+                                        root.gesture-live = true;
+                                        root.repair-pointer(0,self.px,self.py,photo.width / 1px,photo.height / 1px);
                                     }
                                     else if (self.on-photo && root.mask-drawing && !root.before-view && !root.split && (!root.zoomed || root.zoom-ready)) {
                                         root.gesture-live = true;
@@ -1623,11 +1673,13 @@ export component MainWindow inherits Window {
                                 }
                                 if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.pan-live = false; }
                                 if (root.gesture-live && e.kind == PointerEventKind.move) {
-                                    if (root.mask-drawing) { root.mask-pointer(1, self.px, self.py); }
+                                    if root.repairs-open { root.repair-pointer(1,self.px,self.py,photo.width / 1px,photo.height / 1px);  }
+                                    else if (root.mask-drawing) { root.mask-pointer(1, self.px, self.py); }
                                     else { root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt); }
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
-                                    if (root.mask-drawing) { root.mask-pointer(2, self.px, self.py); root.gesture-live = false; }
+                                    if root.repairs-open { root.repair-pointer(2,self.px,self.py,photo.width / 1px,photo.height / 1px); root.gesture-live = false; }
+                                    else if (root.mask-drawing) { root.mask-pointer(2, self.px, self.py); root.gesture-live = false; }
                                     else {
                                         root.canvas-move(self.mouse-x / 1px, self.mouse-y / 1px, e.modifiers.alt);
                                         root.canvas-release(true);
@@ -1635,11 +1687,20 @@ export component MainWindow inherits Window {
                                     if (!self.on-photo || !self.has-hover) { root.probe-leave(); }
                                 }
                                 if (root.gesture-live && e.kind == PointerEventKind.cancel) {
-                                    if (root.mask-drawing) { root.mask-pointer(3, self.px, self.py); root.gesture-live = false; }
+                                    if root.repairs-open { root.repair-pointer(3,self.px,self.py,photo.width / 1px,photo.height / 1px); root.gesture-live = false; }
+                                    else if (root.mask-drawing) { root.mask-pointer(3, self.px, self.py); root.gesture-live = false; }
                                     else { root.canvas-release(false); }
                                     root.probe-leave();
                                 }
                             }
+                        }
+                        if root.repairs-open && !root.before-view && !root.compare-open && !root.split: RepairOverlay {
+                            x: photo.x; y: photo.y; width: photo.width; height: photo.height;
+                            marks: root.repair-marks; revision: root.repair-revision; outline(r,w,h) => { root.repair-outline(r,w,h) }
+                            cursor-x: photo-touch.mouse-x - photo.x; cursor-y: photo-touch.mouse-y - photo.y;
+                            cursor: photo-touch.has-hover && photo-touch.on-photo && !root.hand-tool && !root.space-held && !root.gesture-live;
+                            radius: root.cursor-scale * photo.width * root.repair-size;
+                            feather: root.repair-feather;
                         }
                         if root.picking && photo-touch.on-photo && photo-touch.has-hover && !root.pan-live && !root.space-held
                             && (!root.zoomed || root.zoom-ready) && min(photo.width, canvas.width) >= 158px && min(photo.height, canvas.height) >= 116px: Rectangle {
@@ -1729,6 +1790,15 @@ export component MainWindow inherits Window {
                             animate opacity { duration: root.reduce-motion ? 0ms : 150ms; }
                             visible: self.opacity > 0;
                             Image { source: root.loupe-image; image-fit: fill; visible: root.loupe-ready; }
+                            if root.repairs-open && root.loupe-ready && !root.before-view: Rectangle {
+                                clip: true; border-radius: self.width / 2;
+                                RepairOverlay {
+                                    width: root.detail-width * 1px / root.device-scale; height: root.detail-height * 1px / root.device-scale;
+                                    x: parent.width / 2 - root.loupe-photo-x * self.width;
+                                    y: parent.height / 2 - root.loupe-photo-y * self.height;
+                                    marks: root.repair-marks; revision: root.repair-revision; outline(r,w,h) => { root.repair-outline(r,w,h) }
+                                }
+                            }
                             if !root.loupe-ready: Rectangle {
                                 x: 12px / root.device-scale; y: self.x;
                                 width: parent.width - 2 * self.x; height: self.width;
@@ -1910,7 +1980,7 @@ export component MainWindow inherits Window {
                             x: 14px; y: 12px; width: parent.width - 28px;
                             compact: root.width < 1350px;
                             split: root.split; clipping: root.clipping-on; inspect: root.photo-mode == 1 && !root.hand-tool; hand: root.hand-tool;
-                            compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open;
+                            compare: root.compare-open; range: root.range-on; surround: root.surround; crop: root.geometry-open; heal: root.repairs-open; can-heal: root.has-image && !root.library-mode;
                             action(n) => { root.stage-action(n); }
                         }
                         if root.river-preview-index >= 0 || root.harmony-previewing: Rectangle {
@@ -1931,7 +2001,7 @@ export component MainWindow inherits Window {
             Rectangle { x: 0px; width: 1px; background: Tokens.border; }
             Rectangle {
                 y: 0px; height: 59px;
-                Text { x: 16px; y: 25px; text: root.mask-scope; color: Tokens.text; font-size: 15px; font-weight: 600; }
+                Text { x: 16px; y: 25px; text: root.repairs-open ? "Heal and Clone" : root.mask-scope; color: Tokens.text; font-size: 15px; font-weight: 600; }
                 Text {
                     visible: !root.masks-open;
                     y: 8px;
@@ -1953,6 +2023,14 @@ export component MainWindow inherits Window {
                     tooltip: root.masks-open ? "Return to adjustments · Shift+W" : "Open Masks · Shift+W";
                     activated => { root.mask-action("toggle", 0); }
                 }
+            }
+            if root.repairs-open: RepairCard {
+                x: 1px; y: 59px; width: parent.width - 1px; height: parent.height - self.y;
+                names: root.repair-names; selected: root.repair-selected; cloning: root.repair-clone;
+                size: root.repair-size; feather: root.repair-feather; strength: root.repair-opacity;
+                spots <=> root.show-spots; threshold <=> root.spot-threshold;
+                action(name,i) => { root.repair-action(name,i); }
+                value(i,v,end) => { root.repair-value(i,v,end); }
             }
             if root.masks-open: MasksPanel {
                 expand-wheel => { root.wheel-large = true; root.focus-keys(); }
@@ -1984,7 +2062,7 @@ export component MainWindow inherits Window {
                 visible: ProfilePickerState.opened;
             }
             right-scroll := ScrollView {
-                visible: !root.masks-open && !ProfilePickerState.opened;
+                visible: !root.repairs-open && !root.masks-open && !ProfilePickerState.opened;
                 y: 59px; height: parent.height - self.y; width: parent.width;
                 horizontal-scrollbar-policy: always-off;
                 content-width: self.visible-width;

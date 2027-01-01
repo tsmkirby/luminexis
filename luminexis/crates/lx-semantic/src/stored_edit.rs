@@ -39,6 +39,8 @@ struct StoredEdit<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effects: Option<effects::Values>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    retouch: Option<retouch::Retouch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     tone_curve_v1: Option<lx_grade::curve::Curves>,
     #[serde(default)]
     lens_options: LensOptions,
@@ -159,6 +161,7 @@ impl SemanticState {
             mapping_version: MAPPING_VERSION,
             state_version: self.version,
             look: self.look,
+            retouch: (self.retouch != Default::default()).then(|| self.retouch.clone()),
             effects: (!self.effects.is_default()).then_some(self.effects),
             calibration: (self.calibration != Calibration::default()).then_some(self.calibration),
             noise: (self.noise != Noise::default()).then_some(self.noise),
@@ -308,6 +311,7 @@ impl SemanticState {
             values: [0.0; ALL.len()],
             mixer: [0.0; mixer::COUNT],
             live: None,
+            retouch: edit.retouch.unwrap_or_default(),
             effects: edit.effects.unwrap_or_default().normalized(),
             calibration: edit.calibration.unwrap_or_default().bounded(),
             noise: edit.noise.unwrap_or_default(),

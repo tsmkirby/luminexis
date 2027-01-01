@@ -143,6 +143,8 @@ impl Controller {
         };
         self.geometry_drag.set(None);
         if !ui.get_geometry_open() {
+            self.close_repairs();
+            if ui.get_masks_open() { ui.invoke_mask_action("toggle".into(), 0); }
             ui.invoke_menu_zoom(0.0);
         }
         self.leave_guides();

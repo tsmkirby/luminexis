@@ -25,6 +25,89 @@ fn area(full: &ImageF32, [x, y, w, h]: [u32; 4]) -> Vec<f32> {
 }
 
 #[test]
+fn repair_tracks_sensor_mark() {
+    for mode in ["plain", "turn", "crop", "straighten", "perspective", "lens", "all"] {
+        let mut source = sensor(false, 512, 384);
+        source.metadata.focal_length = 50.;
+        if matches!(mode, "turn" | "all") {
+            source.metadata.orientation = lx_op_flip::exif_to_flip_bits(6);
+        }
+        if let RawPixels::MosaicU16(raw) = &mut source.input.pixels {
+            raw.fill(1500);
+            for y in 119..126 { raw[512*y+141..512*y+148].fill(14000); }
+        }
+        let mut h = source.history(Default::default()).unwrap();
+        if matches!(mode, "crop" | "all") {
+            h.add_module("crop").unwrap();
+            h.set_enabled("crop", true).unwrap();
+            h.set_param("crop", "cx", 0.1).unwrap();
+            h.set_param("crop", "cw", 0.9).unwrap();
+        }
+        if matches!(mode, "straighten" | "perspective" | "all") {
+            h.add_module("ashift").unwrap();
+            if mode != "perspective" { h.set_param("ashift", "rotation", 7.3).unwrap(); }
+            if mode != "straighten" { h.set_param("ashift", "lensshift_v", -0.15).unwrap(); }
+            h.set_enabled("ashift", true).unwrap();
+        }
+        if matches!(mode, "lens" | "all") {
+            attach_lcp(&mut h);
+            h.lens_flags = [true, false, false, true];
+            h.add_module("lens").unwrap();
+            h.set_enabled("lens", true).unwrap();
+        }
+        let mut cache = StockCache::default();
+        let before = render_stock_cached(&mut cache, &source, &h, None).unwrap();
+        h.retouch.patches.push(lx_gc_retouch::Patch {
+            method: lx_gc_retouch::Method::Clone,
+            points: vec![[144./512.,122./512.]], radius: 0.03,
+            source: Some([0.25,0.2]), ..Default::default()
+        });
+        let fixed = render_stock_cached(&mut cache, &source, &h, None).unwrap();
+        let peak = |image: &ImageF32| image.data.chunks_exact(4).map(|p|p[1]).fold(0f32,f32::max);
+        assert!(peak(&fixed) < peak(&before)*0.8, "{mode} {} {}",peak(&before),peak(&fixed));
+        same(&fixed, &render_stock_cached(&mut cache, &source, &h, None).unwrap());
+    }
+}
+
+#[test]
+fn repair_spanning_bands_and_cached_gpu() {
+    let mut pipe = GpuPipe::new().unwrap();
+    for xt in [false, true] {
+        let source = sensor(xt, 768, 2800);
+        let bands: Vec<_> = if xt {
+            xtrans_sensor_bands(2800).collect()
+        } else {
+            export_sensor_bands(2800).collect()
+        };
+        let seam = bands[0].3 as f32 / 768.;
+        let mut h = source.history(Default::default()).unwrap();
+        let mut gpu = NativeGpuSourceCache::default();
+        let mut cpu = StockCache::default();
+        let plain = render_stock_cached(&mut cpu, &source, &h, None).unwrap();
+        for (x, dx) in [(0.45, 0.22), (0.45, -0.19), (0.61, -0.19)] {
+            h.retouch.patches = vec![lx_gc_retouch::Patch {
+                method: lx_gc_retouch::Method::Clone,
+                points: vec![[x, seam]], radius: 0.03, source: Some([dx, -0.68]),
+                ..Default::default()
+            }];
+            let whole = render_stock_cached(&mut cpu, &source, &h, None).unwrap();
+            changed(&whole, &plain);
+            same(&whole, &render_stock(&source, &h, None).unwrap());
+            let device = gpu.render_shared(&mut pipe, &source, &h, None, None).unwrap();
+            compare(&whole.data, &device.data);
+            for &(y, rows, first, n) in &bands {
+                let rect = [0, y, 768, rows];
+                let expected = area(&whole, [0,y+first,768,n]);
+                let part = cpu.render_window(&source, &h, rect).unwrap();
+                compare(&area(&part,[0,first,768,n]), &expected);
+                let part = gpu.render_window(&mut pipe, &source, &h, rect, Default::default()).unwrap();
+                compare(&area(&part,[0,first,768,n]), &expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn ashift_cpu_routes() {
     for kind in 0..3 {
         let source = if kind == 2 {

@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Native settings, history and read-only darktable sidecar import"
 
 [dependencies]
+lx-gc-retouch = { path = "../../../ports/lx-gc-retouch" }
 lx-gc-effects = { path = "../../../ports/lx-gc-effects" }
 lx-profiles = { path = "../lx-profiles" }
 base64 = "0.23.1"

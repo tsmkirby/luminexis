@@ -24,10 +24,11 @@ pub enum Group {
     ToneCurve,
     Noise,
     Calibration,
+    Retouch,
 }
 
 impl Group {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Light,
         Self::TonePresence,
         Self::Colour,
@@ -40,6 +41,7 @@ impl Group {
         Self::ToneCurve,
         Self::Noise,
         Self::Calibration,
+        Self::Retouch,
     ];
 
     pub const fn bit(self) -> u16 {
@@ -58,6 +60,7 @@ impl Group {
             Self::Optics => "Optics",
             Self::Effects => "Effects",
             Self::Rendering => "Rendering character",
+            Self::Retouch => "Heal and clone",
             Self::Masks => "Masks / Local layers",
             Self::CropGeometry => "Crop and geometry",
         }
@@ -251,6 +254,11 @@ impl SemanticState {
                         }
                     }
                 }
+                SettingKind::Retouch => {
+                    if before.is_none_or(|old| old.retouch != source.retouch) {
+                        self.retouch.clone_from(&source.retouch);
+                    }
+                }
                 SettingKind::Masks => {
                     if before.is_none_or(|old| old.mask_layers != source.mask_layers) {
                         self.mask_layers.clone_from(&source.mask_layers);
@@ -302,6 +310,31 @@ impl SemanticState {
         if *self != previous && self.version == previous.version {
             self.version += 1;
         }
+    }
+}
+
+#[test]
+fn repairs_roundtrip_and_transfer_only_when_selected() {
+    let root = SemanticState::default();
+    let bytes = root.encode_edit(Some(&root)).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("retouch"));
+    let mut source = root.clone();
+    source.set_retouch(retouch::Retouch {
+        enabled: false,
+        patches: vec![retouch::Patch {
+            method: retouch::Method::Clone, points: vec![[0.25, 0.3]],
+            source: Some([-0.1, 0.02]), opacity: 0.7, seed: 13, ..Default::default()
+        }],
+    });
+    let saved = source.encode_edit(Some(&root)).unwrap();
+    let reopened = SemanticState::decode_edit(&saved, Some(&root)).unwrap();
+    assert_eq!(source.retouch(), reopened.retouch());
+    for before in [None, Some(&root)] {
+        let mut target = root.clone();
+        target.transfer_from(&source, paste_previous_selection(), before);
+        assert_eq!(target.retouch(), root.retouch());
+        target.transfer_from(&source, TransferSelection::from_group_mask(Group::Retouch.bit()), before);
+        assert_eq!(target.retouch(), source.retouch());
     }
 }
 
@@ -642,6 +675,9 @@ fn transfer_fixture_source() -> SemanticState {
     if let Some(p) = RenderingCharacter::AgX.params().first() {
         s.set_rendering(p, 0.75);
     }
+    s.retouch.patches.push(retouch::Patch {
+        points: vec![[0.3, 0.2]], source: Some([0.08, 0.01]), ..Default::default()
+    });
     s.mask_layers.push(masks::Layer::new(7));
     let mut geo = geometry::Edit::default();
     geo.set_crop([0.11, 0.12, 0.88, 0.87]);
@@ -720,6 +756,7 @@ fn stored(s: &SemanticState, kind: SettingKind) -> String {
             s.character,
             rendering_params().iter().map(|p| s.rendering_value(p)).collect::<Vec<_>>()
         ),
+        SettingKind::Retouch => format!("{:?}", s.retouch),
         SettingKind::Masks => format!("{:?}", s.mask_layers),
         SettingKind::Effect(i) => format!("{:?}",s.effects.group(i)),
         SettingKind::Calibration(i) => s.calibration.0[i].to_string(),

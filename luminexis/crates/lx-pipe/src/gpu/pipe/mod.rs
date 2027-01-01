@@ -26,6 +26,7 @@ pub use bayer::{BayerDualOptions, BayerMode};
 mod xtrans;
 pub use xtrans::{XTrans, XTransMode};
 mod native;
+mod retouch;
 mod native_masks;
 pub use native_masks::{MaskedExposure, NativeExposureLayer, NativeExposureMask};
 pub use native::{BayerPreview, NativeOptions};
@@ -276,6 +277,8 @@ pub struct GpuPipe {
     glow_pipe: StagePipe,
     pub(crate) hot_pixels: Option<(f32,bool)>,
     hot_pipe: StagePipe,
+    repair_pipe: StagePipe,
+    repairs: Option<Box<retouch::Repairs>>,
     structure_pipe: StagePipe,
     structure: f32,
     structure_gain: f32,
@@ -429,6 +432,8 @@ impl GpuPipe {
         let exposure_pipe = build_stage_cached(device, "exposure", EXPOSURE_WGSL, "cs", &[(0, true), (1, false), (2, true)], false, core.pipeline_cache.clone());
         let structure_pipe = build_stage_cached(device,"Structure",include_str!("../structure.wgsl"),"cs",
             &[(0,true),(1,false),(2,false),(3,false),(4,false),(5,false)],true,core.pipeline_cache.clone());
+        let repair_pipe = build_stage_cached(device,"Heal and clone",include_str!("../retouch.wgsl"),"cs",
+            &[(0,false),(1,true)],false,core.pipeline_cache.clone());
         let hot_pipe = build_stage_cached(device,"hot pixels",include_str!("../hotpixels.wgsl"),"cs",
             &[(0,true),(1,true),(2,false)],false,core.pipeline_cache.clone());
         let fringe_pipes = ["cs", "blur"].map(|entry| build_stage_cached(device, "colour fringes",
@@ -516,6 +521,7 @@ impl GpuPipe {
             plan,
             exposure_pipe,
             sigmoid_pipe,
+            repair_pipe, repairs: None,
             hot_pixels: None, hot_pipe, structure_pipe, structure: 0., structure_gain: 1., structure_input: 1., structure_work: None, guidance: Vec::new(), structure_frame: Default::default(),
             glow_pipe,fringe_pipes,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,

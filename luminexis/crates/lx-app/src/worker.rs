@@ -373,6 +373,8 @@ pub enum Req {
     Perspective(Box<LightAutoReq>, perspective::Action),
     /// Look for straight lines ahead of the automatic buttons.
     PerspectiveLines(Box<LightAutoReq>),
+    Spots(u64, Arc<AtomicU64>, Arc<PhotoFrame>, f32, [f32;4]),
+    Repair(Box<LightAutoReq>, lx_semantic::retouch::Patch),
     LightAuto(Box<LightAutoReq>),
     Amount(Box<AmountRequest>),
     ToneMask { rev: u64, frame: Arc<PhotoFrame>, control: ControlId },
@@ -462,6 +464,8 @@ pub enum Msg {
     MixerAuto { rev: u64, result: Result<Option<crate::mixer_auto::MixerAutoResult>, String> },
     AutoWb { rev: u64, photo: u64, result: Result<AutoWbResult, String> },
     Perspective(Box<LightAutoReq>, perspective::Action, Option<lx_semantic::geometry::Edit>),
+    Spots(u64, SharedPixelBuffer<Rgba8Pixel>, [f32;4]),
+    Repair(Box<LightAutoReq>, Result<Box<SemanticState>, String>),
     LightAuto { rev: u64, photo: u64, result: Result<LightAuto, String> },
     ToneMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
     ColourMask { rev: u64, pixels: SharedPixelBuffer<Rgba8Pixel>, texture: Option<slint::wgpu_30::wgpu::Texture> },
@@ -1147,6 +1151,96 @@ fn upload_display_pixels(pixels: &SharedPixelBuffer<Rgba8Pixel>) -> Option<slint
         core.queue.submit([]);
     }
     Some(texture)
+}
+
+/// Display only: detail darker than its surroundings, white on black. Runs on
+/// the worker, never the event loop, for CPU and GPU frames alike. `share` is
+/// the part of the photo's width this frame covers. Dust keeps its size on the
+/// photo, so the neighbourhood grows with the zoom and every view marks the
+/// same spots.
+fn spot_view(frame: &ImageF32, threshold: f32, share: [f32; 2]) -> SharedPixelBuffer<Rgba8Pixel> {
+    let (w, h, ch) = (frame.w as usize, frame.h as usize, frame.channels as usize);
+    let mut pixels = SharedPixelBuffer::new(frame.w, frame.h);
+    if w == 0 || h == 0 { return pixels; }
+    let long = (w as f32 / share[0].max(1e-3)).max(h as f32 / share[1].max(1e-3));
+    let k = ((long * 0.0012).round() as usize).max(1);
+    let (gw, gh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut light = vec![0f32; gw * gh];
+    lx_par::par_bands_mut(&mut light, gw, 1, |start, rows| {
+        for (dy, row) in rows.chunks_exact_mut(gw).enumerate() {
+            let y = (start + dy) * k;
+            for (gx, dst) in row.iter_mut().enumerate() {
+                let (x, x1, y1) = (gx * k, (gx * k + k).min(w), (y + k).min(h));
+                let mut sum = 0.;
+                for v in y..y1 {
+                    for p in frame.data[(v * w + x) * ch..(v * w + x1) * ch].chunks_exact(ch) {
+                        sum += (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).max(0.);
+                    }
+                }
+                *dst = (sum / ((x1 - x) * (y1 - y)) as f32).sqrt();
+            }
+        }
+    });
+    let cutoff = 0.001 + threshold * threshold * 0.1;
+    let mut dark = vec![0f32; gw * gh];
+    lx_par::par_bands_mut(&mut dark, gw, 1, |start, rows| {
+        for (dy, row) in rows.chunks_exact_mut(gw).enumerate() {
+            let y = start + dy;
+            let (up, down) = (y.saturating_sub(5) * gw, (y + 5).min(gh - 1) * gw);
+            for (x, dst) in row.iter_mut().enumerate() {
+                let (left, right) = (x.saturating_sub(5), (x + 5).min(gw - 1));
+                let ring = (light[y * gw + left] + light[y * gw + right] + light[up + x] + light[down + x]) * 0.25;
+                *dst = ring - light[y * gw + x] - cutoff;
+            }
+        }
+    });
+    let cell = |i: usize, n: usize| {
+        let at = ((i as f32 + 0.5) / k as f32 - 0.5).clamp(0., (n - 1) as f32);
+        (at as usize, (at as usize + 1).min(n - 1), at.fract())
+    };
+    lx_par::par_bands_mut(pixels.make_mut_slice(), w, 1, |start, rows| {
+        for (dy, row) in rows.chunks_exact_mut(w).enumerate() {
+            let (y0, y1, fy) = cell(start + dy, gh);
+            for (x, dst) in row.iter_mut().enumerate() {
+                let (x0, x1, fx) = cell(x, gw);
+                let mix = |y: usize| dark[y * gw + x0] * (1. - fx) + dark[y * gw + x1] * fx;
+                let v = ((mix(y0) * (1. - fy) + mix(y1) * fy) * 8192. + 32.).clamp(0., 255.) as u8;
+                *dst = Rgba8Pixel { r: v, g: v, b: v, a: 255 };
+            }
+        }
+    });
+    pixels
+}
+
+#[cfg(test)]
+mod spot_view_tests {
+    use super::*;
+
+    /// A faint soft speck on a noisy sky, drawn at Fit and at 1:1.
+    #[test]
+    fn the_same_dust_shows_at_every_zoom() {
+        for (w, share) in [(1400u32, 1f32), (2000, 0.25), (1000, 0.125)] {
+            let h = w * 2 / 3;
+            let long = w as f32 / share;
+            let (cx, cy, r) = (w as f32 * 0.5, h as f32 * 0.5, long * 0.003);
+            let mut seed = 1u32;
+            let mut data = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = ((seed >> 16) as f32 / 65536. - 0.5) * 0.01;
+                    let d = (x as f32 - cx).hypot(y as f32 - cy) / r;
+                    let v = 0.5 * (1. - 0.06 * (1. - d).clamp(0., 0.5) * 2.) * (1. + noise);
+                    data.extend([v, v, v]);
+                }
+            }
+            let out = spot_view(&ImageF32 { w, h, channels: 3, data }, 0.3, [share; 2]);
+            let lit = |x: u32, y: u32| out.as_slice()[(y * w + x) as usize].r > 64;
+            assert!(lit(w / 2, h / 2), "speck at {w}/{share}");
+            let count = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| lit(x, y)).count();
+            assert!((count as f32) < 4. * std::f32::consts::PI * r * r, "{count} lit at {w}/{share}");
+        }
+    }
 }
 
 fn tone_mask(frame: &ImageF32, control: ControlId) -> SharedPixelBuffer<Rgba8Pixel> {
@@ -1849,6 +1943,19 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         if request.is_current() {
                             let _ = tx.send(Msg::Perspective(request, action, result));
                         }
+                    }
+                }
+                Req::Spots(rev, current, frame, threshold, bounds) => {
+                    if rev == current.load(Ordering::Relaxed) {
+                        let pixels = spot_view(&frame.linear(), threshold, [bounds[2], bounds[3]]);
+                        let _ = tx.send(Msg::Spots(rev, pixels, bounds));
+                    }
+                }
+                Req::Repair(request, patch) => {
+                    if request.is_current() {
+                        let result = document.as_mut().ok_or_else(|| "Open a photo first".to_string())
+                            .and_then(|doc| doc.resolve_repair(&request.state, patch)).map(Box::new);
+                        let _ = tx.send(Msg::Repair(request, result));
                     }
                 }
                 Req::LightAuto(request) => {

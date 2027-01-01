@@ -326,6 +326,30 @@ impl Registration {
         self.orientation & 4 != 0
     }
 
+    pub(crate) fn repair_point(&self, display: Pos) -> Pos {
+        let mut p = self.corrected(display);
+        if let Some(lens) = &self.lens { p = lens.uncorrected(p); }
+        p.map(|x| x / self.prepared[0])
+    }
+
+    pub(crate) fn repair_display(&self, point: Pos, delta: Pos) -> Pos {
+        let mut p = point.map(|x| x * self.prepared[0]);
+        if let Some(lens) = &self.lens { p = lens.corrected(p); }
+        for i in 0..2 { p[i] += delta[i] * self.prepared[0]; }
+        if let Some(warp) = self.warp {
+            warp.distort_transform(std::slice::from_mut(&mut p));
+            let out = warp.output();
+            p = [p[0] / out.width as f32, p[1] / out.height as f32];
+        } else {
+            p = [p[0] / self.prepared[0], p[1] / self.prepared[1]];
+        }
+        if self.orientation & 2 != 0 { p[0] = 1. - p[0]; }
+        if self.orientation & 1 != 0 { p[1] = 1. - p[1]; }
+        if self.swapped() { p.swap(0, 1); }
+        if let Some([x,y,r,b]) = self.user_crop { p = [(p[0]-x)/(r-x), (p[1]-y)/(b-y)]; }
+        p
+    }
+
     pub(crate) fn original(&self, point: Pos, camera: i32) -> Pos {
         let [x,y]=self.corrected(point);
         let mut p=[x/self.prepared[0],y/self.prepared[1]];

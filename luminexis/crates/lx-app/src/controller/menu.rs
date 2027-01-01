@@ -133,6 +133,7 @@ const MENUS: &[(&str, &[Entry])] = &[
         item("&Loupe", "Shift+Z", Image, Loupe),
         item("&Inspect Photo", "I", Image, Stage(2)),
         item("&Hand", "H", Image, Stage(7)),
+        item("H&eal and Clone", "Shift+Q", Image, Stage(8)),
         item("Pick a &Neutral Color", "W", Image, PickWhite),
     ]),
     ("&View", &[

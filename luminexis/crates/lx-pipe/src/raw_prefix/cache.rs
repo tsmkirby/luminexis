@@ -26,6 +26,10 @@ pub struct StageFrame {
 /// Retained native Fit intermediates for one decoded source.
 #[derive(Default)]
 pub struct StockCache {
+    pub(super) repairs: Option<Box<super::retouch::Store>>,
+    // Full-resolution source scoring must not displace the Fit tiles.
+    pub(super) repair_search: Option<Box<super::retouch::Store>>,
+    pub(super) capture: Option<lx_op_finalscale::Roi>,
     pub(super) fringes: super::cacorrect::Fringes,
     pub(super) structure: Option<(u64, Arc<lx_gc_structure::Guidance>)>,
     pub(super) glow_analysis: Option<Box<StockCache>>,
@@ -98,6 +102,7 @@ impl StockCache {
                 next.carried=self.camera.take().map(|(_,frame)|frame).or_else(||self.carried.take());
             }
             if next.source_id==self.source_id {
+                next.repairs=self.repairs.take();
                 next.structure=self.structure.take();
                 next.glow=self.glow.take();
                 next.glow_analysis=self.glow_analysis.take();
@@ -121,6 +126,14 @@ impl StockCache {
         }
     }
 
+    pub(super) fn capture_cache(&self, roi: lx_op_finalscale::Roi) -> Self {
+        Self { source_id:self.source_id, raw:self.raw.clone(), opposed:self.opposed.clone(),
+            sensor:self.sensor.clone(), capture:Some(roi), retain_detail:true, ..Default::default() }
+    }
+    pub(super) fn keep_prefix(&mut self, other:Self) {
+        self.raw=other.raw;
+        self.opposed=other.opposed;
+    }
     pub fn holds_noise_work(&self) -> bool { self.noise_work.retained() }
 
     /// Crop only after the whole-image ambient estimate and guided filter.

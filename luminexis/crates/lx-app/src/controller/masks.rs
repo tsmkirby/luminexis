@@ -466,6 +466,8 @@ impl Controller {
                     ui.set_masks_open(false);
                     self.mask_action("scope", -1);
                 } else if ui.get_has_image() {
+                    self.close_repairs();
+                    if ui.get_geometry_open() { self.toggle_geometry(); }
                     ui.set_focus_mode(false);
                     ui.set_masks_open(true);
                     self.request_mask_thumbnails();

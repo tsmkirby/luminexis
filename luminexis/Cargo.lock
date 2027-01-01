@@ -3196,6 +3196,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lx-gc-retouch"
+version = "0.1.0"
+dependencies = [
+ "lx-par",
+ "lx-vmath",
+ "serde",
+]
+
+[[package]]
 name = "lx-gc-structure"
 version = "0.1.0"
 dependencies = [
@@ -3222,6 +3231,7 @@ dependencies = [
  "flate2",
  "lx-camdata",
  "lx-gc-effects",
+ "lx-gc-retouch",
  "lx-op-channelmixerrgb",
  "lx-op-crop",
  "lx-op-demosaic-rcd",
@@ -3553,6 +3563,7 @@ dependencies = [
  "lx-dtbridge",
  "lx-gc-defringe",
  "lx-gc-effects",
+ "lx-gc-retouch",
  "lx-gc-structure",
  "lx-grade",
  "lx-history",
@@ -3639,6 +3650,7 @@ dependencies = [
  "lx-core",
  "lx-dtbridge",
  "lx-gc-effects",
+ "lx-gc-retouch",
  "lx-grade",
  "lx-mask",
  "serde",

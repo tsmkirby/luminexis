@@ -161,6 +161,7 @@ pub struct History {
     /// in lx-app. One of the two is always 1.
     pub structure_input: f32,
     pub calibration: Option<[i16; 15]>,
+    pub retouch: lx_gc_retouch::Retouch,
     pub effects: lx_gc_effects::Values,
     /// Transient Develop request. Never persisted or used by export.
     pub geometry_drag: bool,
@@ -255,6 +256,7 @@ impl History {
             structure_gain: 1.,
             structure_input: 1.,
             calibration: None,
+            retouch: Default::default(),
             effects: Default::default(),
             geometry_drag: false,
             profiled_noise: None,

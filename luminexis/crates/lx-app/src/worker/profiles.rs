@@ -10,6 +10,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) struct Chosen {
     structure: f64,
     calibration: lx_semantic::Calibration,
+    retouch: lx_semantic::retouch::Retouch,
     effects: lx_semantic::effects::Values,
     noise: lx_semantic::Noise,
     camera: Option<([u8; 32], bool)>,
@@ -22,6 +23,7 @@ pub(crate) struct Chosen {
 impl Chosen {
     pub fn new(state: &lx_semantic::SemanticState) -> Self {
         Self {
+            retouch: state.retouch().clone(),
             effects: state.effects(),
             structure: state.get(lx_semantic::ControlId::Structure),
             calibration: state.calibration(),
@@ -61,6 +63,7 @@ impl Resolver {
         let noise = state.noise();
         history.structure = state.get(lx_semantic::ControlId::Structure) as f32 / 100.;
         [history.structure_gain, history.structure_input] = super::structure_exposure(state);
+        history.retouch.clone_from(state.retouch());
         history.effects = state.effects();
         history.calibration = state.calibration().active();
         history.profiled_noise = (source.metadata.raw && noise.mode == lx_semantic::NoiseMode::Profiled

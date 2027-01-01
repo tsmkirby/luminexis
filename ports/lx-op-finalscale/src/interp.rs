@@ -661,7 +661,7 @@ pub fn resample_mask(
 /// Reuse horizontal convolutions across neighbouring output rows. Tags are
 /// physical input rows, so reflected/repeated edge taps are ordinary hits.
 /// A collision only recomputes a sum. Keep the original vertical order.
-fn filtered<const C: usize>(out: &mut [f32], input: &[f32], in_stride: usize,
+pub fn filtered<const C: usize>(out: &mut [f32], input: &[f32], in_stride: usize,
     w: usize, h: usize, hp: &AxisPlan, vp: &AxisPlan) {
     if w == 0 || h == 0 { return; }
     const COLS: usize = 128;

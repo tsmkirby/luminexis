@@ -106,6 +106,32 @@ impl Document {
         Ok(())
     }
 
+    pub(super) fn resolve_repair(&mut self, state: &SemanticState, mut patch: lx_semantic::retouch::Patch)
+        -> Result<SemanticState, String>
+    {
+        if patch.source.is_none() {
+            return self.add_repair(state, patch);
+        }
+        let mut edit = state.retouch().clone();
+        let index = edit.patches.iter().position(|p| p.id == patch.id).ok_or("missing repair")?;
+        let mut prior = edit.clone();
+        prior.patches.truncate(index);
+        let mut next = state.clone();
+        next.set_retouch(prior);
+        self.apply_edit(&next)?;
+        lx_pipe::raw_prefix::next_repair_source(&self.source, &self.history, &mut self.stock_cache, &mut patch)?;
+        edit.patches[index] = patch;
+        next.set_retouch(edit);
+        Ok(next)
+    }
+
+    pub(super) fn add_repair(&mut self, state: &SemanticState, patch: lx_semantic::retouch::Patch)
+        -> Result<SemanticState, String>
+    {
+        self.apply_edit(state)?;
+        crate::controller::add_repair(state, &self.source, &self.history, &mut self.stock_cache, patch)
+    }
+
     pub fn cache_counts(&self) -> (u64, u64, u64) {
         (self.stock_cache.raw_renders, self.stock_cache.demosaic_renders, self.stock_cache.prefix_renders)
     }

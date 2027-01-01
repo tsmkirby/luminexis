@@ -37,6 +37,12 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
         hash = mix_bytes(hash, &state.params);
         hash = mix_bytes(hash, &state.blend);
     }
+    if instance.operation == "exposure" && !history.retouch.is_empty() {
+        use std::hash::Hasher;
+        let mut repairs = std::collections::hash_map::DefaultHasher::new();
+        history.retouch.hash_into(&mut repairs);
+        hash = mix_u64(hash, repairs.finish());
+    }
     if history.structure != 0. && instance.operation == "channelmixerrgb" && instance.priority == 0 {
         hash = mix_bytes(hash, &history.structure.to_le_bytes());
         hash = mix_bytes(hash, &history.structure_gain.to_le_bytes());
@@ -90,6 +96,12 @@ pub fn cache_hash(
     include: impl Fn(&str) -> bool,
 ) -> Result<u64, String> {
     let mut hash = start_hash();
+    if !history.retouch.is_empty() && include("cacorrectrgb") && !include("exposure") {
+        use std::hash::Hasher;
+        let mut repairs = std::collections::hash_map::DefaultHasher::new();
+        history.retouch.hash_into(&mut repairs);
+        hash = mix_u64(hash, repairs.finish());
+    }
     hash = mix_bytes(hash, format!("{:?}", history.order()).as_bytes());
     for form in history.active_forms() {
         hash = mix_bytes(hash, format!("{form:?}").as_bytes());
@@ -156,6 +168,25 @@ mod tests {
             assert!(through_crop(name), "{name} is missing from the colour-in cache key");
         }
         assert!(!through_crop("sigmoid"));
+    }
+
+    #[test]
+    fn repair_invalidates_output_but_not_demosaic() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");
+        let source = raw_input::open(&path, 1).unwrap();
+        let mut history = source.history(Default::default()).unwrap();
+        let camera = cache_hash(&history,None,through_camera).unwrap();
+        let plain = cache_hash(&history,None,through_crop).unwrap();
+        history.retouch.patches.push(lx_gc_retouch::Patch {
+            points: vec![[0.4,0.25]], source: Some([0.1,0.]), ..Default::default()
+        });
+        let edited = cache_hash(&history,None,through_crop).unwrap();
+        assert_ne!(plain,edited);
+        assert_eq!(camera,cache_hash(&history,None,through_camera).unwrap());
+        history.retouch.patches[0].source = Some([0.2,0.]);
+        assert_ne!(edited,cache_hash(&history,None,through_crop).unwrap());
+        history.retouch.enabled = false;
+        assert_eq!(plain,cache_hash(&history,None,through_crop).unwrap());
     }
 
     #[test]

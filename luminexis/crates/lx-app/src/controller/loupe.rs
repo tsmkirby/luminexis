@@ -560,6 +560,7 @@ impl Controller {
                         ui.set_zoom_ready(true);
                         ui.set_zoom_shown(true);
                         l.zoom_draw = Some(key);
+                        if ui.get_show_spots() { self.defer_spots(); }
                     }
                     Err(e) => {
                         eprintln!("Zoom: {e}");

@@ -178,6 +178,7 @@ struct ColorCheckpoint {
 
 #[derive(PartialEq)]
 struct CheckpointKey {
+    retouch: lx_gc_retouch::Retouch,
     effects: lx_gc_effects::Values,
     structure: f32,
     structure_gain: [f32; 2],
@@ -255,6 +256,7 @@ impl PresencePreview {
     ) -> Result<(ImageF32, u64), String> {
         let order = base.order();
         let key = CheckpointKey {
+            retouch: base.retouch.clone(),
             effects: base.effects,
             structure: base.structure,
             structure_gain: [base.structure_gain, base.structure_input],
@@ -284,7 +286,7 @@ impl PresencePreview {
             let old = &entry.key;
             if old != &key && old.source_id == key.source_id && old.bounds == key.bounds
                 && old.window == key.window && old.order == key.order && old.forms == key.forms
-                && old.ai == key.ai && old.profiles == key.profiles
+                && old.retouch == key.retouch && old.ai == key.ai && old.profiles == key.profiles
                 && order.entries().iter().zip(old.modules.iter().zip(&key.modules))
                     .all(|(id, (a, b))| id.operation == "exposure" || a == b)
             {
@@ -349,15 +351,22 @@ fn render(
     export: Option<ExportPlan<'_>>,
     mut observe: impl FnMut(&str, &[f32]),
     mut adjust_colorout: Option<impl FnOnce(&mut Vec<f32>)>,
-    mut cache: Option<&mut super::StockCache>,
+    cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
 ) -> Result<Arc<ImageF32>, String> {
+    let mut local;
+    let mut cache = if cache.is_none() && !history.retouch.is_empty() {
+        local = super::StockCache::default();
+        Some(&mut local)
+    } else { cache };
     if let Some(cache) = cache.as_deref_mut() { cache.bind_source(source.cache_id); }
+    let capture = cache.as_deref().and_then(|c| c.capture);
+    let repairing = !history.retouch.is_empty() || capture.is_some();
     if history.structure == 0. && let Some(c)=cache.as_deref_mut() { c.structure=None; }
     let fit_key = fit;
     let stage_key = super::cache::render_keys(history, fit_key);
     // Global uniform blends cannot depend on a raster from a skipped stage.
-    let global = cache.is_some() && presence.is_none() && export.is_none()
+    let global = capture.is_none() && cache.is_some() && presence.is_none() && export.is_none()
         && !source.metadata.ldr && history.active_forms().is_empty()
         && history.active_rows().iter().all(|row| {
             let mode = word(&row.blend, 0);
@@ -376,7 +385,7 @@ fn render(
             let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                 .ok_or("invalid hazeremoval parameters")?;
             let key = super::cache_hash(history, fit, |op| super::through_camera(op)
-                || matches!(op, "crop" | "hazeremoval"))?;
+                || matches!(op, "crop" | "hazeremoval") || (!history.retouch.is_empty() && op == "cacorrectrgb"))?;
             haze = Some((id, params, key, exposure));
             break;
         }
@@ -479,6 +488,7 @@ fn render(
     };
     let window = cache.as_deref().and_then(|cache| cache.window)
         .or_else(|| presence.as_ref()?.key.as_ref()?.window);
+    let window = window.or_else(|| capture.filter(|r|r.scale==1.).map(|_|[0,0,1,1]));
     let output = if let Some([x, y, w, h]) = window {
         if w == 0 || h == 0 || x.saturating_add(w) > extent[0] || y.saturating_add(h) > extent[1] {
             return Err("detail window outside the photo".into());
@@ -513,6 +523,7 @@ fn render(
     let effect_extent=if window.is_some(){extent}else{[output.width as u32,output.height as u32]};
     let vignette=lx_gc_effects::vignette::Plan::new(history.effects,effect_extent,effect_origin);
     let (mut geometry, mut camera_roi) = geometry.plan(output);
+    if let Some(roi)=capture { camera_roi=roi; }
     let mut outside=None;
     if glow_subframe {
         let key=glow_key(history,fit,glow_full[0] as usize,glow_full[1] as usize,glow_long)?;
@@ -640,11 +651,15 @@ fn render(
             let raw = input.expect("uncached camera input");
             let requested = lens.as_ref()
                 .map_or(demosaic_roi(camera_roi), |lens| demosaic_roi(lens.input));
+            let scaled_read = if capture.is_some() && requested.scale < 1. {
+                Some(super::retouch::Sampling::new(requested,dimensions.prepared)?)
+            } else { None };
+            let requested = scaled_read.as_ref().map_or(requested,|s|s.sensor);
             let key = super::cache_hash(history, None, |op| super::through_camera(op) && op != "ashift")?;
             let reusable = cache.as_deref().and_then(|c| {
                 // A crop is demosaiced on its own tiles, not cut from the sensor.
                 if geometry.crop.is_some() && geometry.warp.is_none() { None }
-                else if window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
+                else if capture.is_some() || window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
                     && [requested.width as u32, requested.height as u32] == dimensions.prepared)
                 {
                     c.sensor_window(key, requested, dimensions.prepared)
@@ -667,7 +682,7 @@ fn render(
                 let camera = camera_rgb_roi(
                     source, history,
                     Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
-                    requested, window.is_some(), reference_workers, &mut opposed,
+                    requested, window.is_some() || capture.is_some(), reference_workers, &mut opposed,
                     lx_op_finalscale::Interpolator::FRESH_CONFIG,
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
@@ -689,6 +704,7 @@ fn render(
                 }
                 camera
             };
+            if let Some(sampling)=scaled_read { sampling.resize(&mut camera); }
             // Keep the corrected picture, so that a drag does not repeat the lens.
             if cache.is_some() && let Some(lens) = lens.as_mut() && lens_follows_demosaic(history)? {
                 lens.process(&mut camera)?;
@@ -808,6 +824,10 @@ fn render(
             cache.noise_work = Default::default();
         }
     }
+    if repairing && later_hit.is_none() && kept.is_none() && color.is_none()
+        && let Some(stage)=lens.as_mut() {
+        stage.process(&mut camera)?;
+    }
     let mut fringed = false;
     if let Some(params) = &fringe && later_hit.is_none() && kept.is_none() && color.is_none()
         && let Some(cache) = cache.as_deref_mut()
@@ -828,7 +848,7 @@ fn render(
     }
     // With only Exposure left, resume the fused strip walk from the corrected
     // frame. Leave the ordered walk intact for geometry, masks and observers.
-    if !fringed && global && later_hit.is_none() && kept.is_none() && color.is_none()
+    if !fringed && (global || repairing) && later_hit.is_none() && kept.is_none() && color.is_none()
         && history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "cacorrectrgb")
         && let Some(cache) = cache.as_deref_mut()
     {
@@ -837,12 +857,28 @@ fn render(
         let state = remaining.effective(&id).map_err(|e| e.to_string())?;
         if state.enabled && state.params.len() == 20 {
             remaining.set_enabled("cacorrectrgb", false).map_err(|e| e.to_string())?;
-            if strips::single_exposure(source, &remaining, false, camera.lens_done)?.is_some() {
+            if repairing || strips::single_exposure(source, &remaining, false, camera.lens_done)?.is_some() {
                 super::require_unblended(&state, &id)?;
                 camera.pixels = cache.fringes.cached(&camera, &state.params, dimensions.prepared, None)?;
                 consumed = Some(remaining);
             }
         }
+    }
+    if capture.is_some() {
+        return Ok(Arc::new(ImageF32 {
+            w: camera.roi.width as u32, h: camera.roi.height as u32, channels:4,
+            data: Arc::unwrap_or_clone(camera.pixels),
+        }));
+    }
+    if later_hit.is_none() && kept.is_none() && color.is_none() && let Some(c)=cache.as_deref_mut() {
+        if !history.retouch.is_empty() {
+            let mut store=c.repairs.take().unwrap_or_default();
+            if store.apply(source,history,dimensions.prepared,&mut camera,c)? {
+                c.ambient=None;
+            }
+            c.repairs=Some(store);
+            observe("retouch",&camera.pixels);
+        } else if c.repairs.take().is_some() { c.ambient=None; }
     }
     // A planned crop is already an offset in the warp destination. For the
     // ordinary RAW drag keep both sides of the sampler and let the strip
@@ -858,7 +894,7 @@ fn render(
             }
         }
         if strips::single_exposure(source,&remaining,false,camera.lens_done)?.is_some() {
-            let key=super::cache_hash(history,fit,|op| super::through_camera(op) || op=="crop")?;
+            let key=super::cache_hash(history,fit,|op| super::through_camera(op) || op=="crop" || (!history.retouch.is_empty() && op=="cacorrectrgb"))?;
             if let Some((_,frame))=cache.warped.as_ref().filter(|(k,_)| *k==key) {
                 camera=frame.clone();
             } else {

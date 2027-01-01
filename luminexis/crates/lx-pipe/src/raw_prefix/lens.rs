@@ -29,6 +29,12 @@ impl LensGeometry {
         Ok(LensStage::commit(source, history, size, whole)?.map(Self))
     }
 
+    pub fn corrected(&self, point: [f32; 2]) -> [f32; 2] {
+        let mut points = [point];
+        self.0.data.distort_transform(self.0.pipe, &mut points);
+        points[0]
+    }
+
     /// Where a pixel of the corrected picture lies in the uncorrected one.
     pub fn uncorrected(&self, point: [f32; 2]) -> [f32; 2] {
         let mut points = [point];

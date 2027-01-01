@@ -1713,6 +1713,7 @@ impl GpuPipe {
     }
 
     fn camera_haze(&mut self, native: &NativeInput, rgba: wgpu::Buffer, extent: [u32; 2], scale: f32) -> wgpu::Buffer {
+        self.overlay_repairs(&rgba, extent);
         let Some(params) = native.haze else { return rgba; };
         self.haze_runs += 1;
         self.native_haze(rgba, extent, params, scale)
@@ -1782,7 +1783,7 @@ impl GpuPipe {
         // Ashift reads its source without modifying it. A replay with no
         // intervening operation can bind the retained plane directly.
         let retained=self.grouped_camera.as_ref().filter(|c| {
-            native.ashift.is_some() && native.denoiseprofile.is_none() && native.haze.is_none() && native.fringes.is_none()
+            self.repairs.is_none() && native.ashift.is_some() && native.denoiseprofile.is_none() && native.haze.is_none() && native.fringes.is_none()
                 && native.rotatepixels.is_none() && !native.lens.as_ref().is_some_and(|l|l.enabled)
                 && !c.after_haze && self.native_camera_key!=0 && c.key==self.native_camera_key
                 && c.mosaic==native.mosaic && c.roi==demosaic_roi

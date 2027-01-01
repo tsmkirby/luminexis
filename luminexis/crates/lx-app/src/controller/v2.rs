@@ -280,6 +280,25 @@ pub(super) fn edit_label(before: &SemanticState, after: &SemanticState) -> Strin
     {
         return format!("{} {}", id.band.label(), id.channel.short());
     }
+    if before.retouch() != after.retouch() {
+        let a = &before.retouch().patches;
+        let b = &after.retouch().patches;
+        return if b.is_empty() { "Reset repairs" }
+        else if b.len() < a.len() { "Delete repair" }
+        else if b.len() > a.len() {
+            match b.last().unwrap().method {
+                lx_semantic::retouch::Method::Clone => "Clone",
+                _ => "Heal",
+            }
+        } else if let Some((p,q)) = a.iter().zip(b).find(|(p,q)| p != q) {
+            if p.method != q.method { "Repair method" }
+            else if p.radius != q.radius { "Repair size" }
+            else if p.feather != q.feather { "Repair feather" }
+            else if p.opacity != q.opacity { "Repair opacity" }
+            else if p.source != q.source { "Move source" }
+            else { "Move repair" }
+        } else { "Heal and clone" }.into();
+    }
     if before.effects()!=after.effects() {return "Effects".into();}
     if before.calibration() != after.calibration() { return "Colour Calibration".into(); }
     if before.noise() != after.noise() { return "Noise".into(); }
