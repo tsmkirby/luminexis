@@ -72,6 +72,7 @@ pub struct StockCache {
     /// given to another one, without keeping its pixels.
     mixer: (Weak<Vec<f32>>, Option<lx_op_colorequal::Kept>),
     mixer_work: lx_op_colorequal::Work,
+    pub(super) near_mixer: crate::near_mixer::Kept,
     dimensions: Option<FrameDimensions>,
     // A picture the window has finished with, for the next one to overwrite.
     recycled: Vec<f32>,
@@ -189,6 +190,7 @@ impl StockCache {
         self.clarity_spare.clear();
         self.texture = Default::default();
         self.mixer_work = Default::default();
+        self.near_mixer = Default::default();
         self.drop_mixer();
     }
 

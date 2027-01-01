@@ -320,6 +320,8 @@ pub(super) struct Twins {
     base_table: Vec<f32>,
     agx_gpu: AgxGpu,
     ce_gpu: CeGpu,
+    /// What the Mixer was committed from, with its scale.
+    ce_data: Option<(lx_op_colorequal::Data, CeProfile, f32)>,
     ce_table: Vec<f32>,
     ce_weight: Vec<f32>,
     ce_coef: [f32; 40],
@@ -507,6 +509,7 @@ impl Twins {
             base_table,
             agx_gpu: AgxGpu::zeroed(),
             ce_gpu: CeGpu::zeroed(),
+            ce_data: None,
             ce_table,
             ce_weight,
             ce_coef: [0.0; 40],
@@ -692,6 +695,17 @@ impl Twins {
         self.store_ce_reference(params, profile, roi, false);
     }
 
+    /// Set the filter sizes for a picture at this fraction of the committed scale.
+    pub(super) fn scale_ce(&mut self, fraction: f32) {
+        let Some((data, profile, roi)) = &self.ce_data else { return };
+        let roi = roi * fraction;
+        self.ce_gpu = run::pack_ce(data, profile, roi);
+        self.ce_coef = run::pack_ce_coefs(data, roi);
+        self.ce_sigma = run::ce_sigmas(data, roi);
+        self.hue_sigma = data.chroma_size * (0.5 * roi);
+        self.par_sigma = data.param_size * (0.5 * roi);
+    }
+
     fn store_ce_reference(&mut self, params: &CeParamsIn, profile: &CeProfile, roi: f32, single_thread: bool) {
         let data = if single_thread {
             lx_op_colorequal::commit_single_thread_reference(params, Some(profile))
@@ -705,13 +719,10 @@ impl Twins {
         table.extend_from_slice(&data.gamut_lut);
         self.ce_table = table;
         self.ce_weight = native_lut::satweights(data.contrast);
-        self.ce_gpu = run::pack_ce(&data, profile, roi);
-        self.ce_coef = run::pack_ce_coefs(&data, roi);
-        self.ce_sigma = run::ce_sigmas(&data, roi);
         self.eps_pre = data.chroma_feathering;
         self.eps_guide = data.param_feathering;
-        self.hue_sigma = data.chroma_size * (0.5 * roi);
-        self.par_sigma = data.param_size * (0.5 * roi);
+        self.ce_data = Some((data, *profile, roi));
+        self.scale_ce(1.);
         let mut parts = vec![
             params.threshold.to_bits(),
             params.smoothing_hue.to_bits(),

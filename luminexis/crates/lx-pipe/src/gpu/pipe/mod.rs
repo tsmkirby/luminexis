@@ -44,6 +44,7 @@ mod native_lens;
 mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
+mod near_mixer;
 mod presence;
 mod soft_proof;
 pub(super) mod filmic;
@@ -396,6 +397,7 @@ pub struct GpuPipe {
     lens: lens::Pipelines,
     bilateral_grid: bilateral_grid::Pipelines,
     presence: presence::Kernels,
+    near_mixer: near_mixer::NearMixer,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
     soft_proof: soft_proof::State,
@@ -621,6 +623,7 @@ impl GpuPipe {
             lens: Default::default(),
             bilateral_grid: Default::default(),
             presence: Default::default(),
+            near_mixer: Default::default(),
             native_lab: Default::default(),
             local_laplacian: Default::default(),
             soft_proof: Default::default(),
@@ -905,24 +908,14 @@ impl GpuPipe {
             // working image that already includes that module.
             if self.twins.live[stages::LIVE_CE] {
                 if !self.native_running && self.sharpening.is_none() { self.park_source(); }
-                self.alloc_ce()?;
-                crate::cancel::check_gpu()?;
-                let (part, gpu) = self.submit(&[Stage::ColorEqual], &stages)?;
+                let (part, gpu) = self.run_mixer(&stages)?;
                 wall += part;
                 stage_gpu.extend(gpu);
                 let output = &self.images.as_ref().expect("native frame").exposure;
                 self.trace_native_stage("colorequal", output, [self.width, self.height, self.stride, 4])?;
                 if self.native_running && self.native_prefix_key == 0 && self.native_camera_key != 0 {
                     // The pyramid and tail can borrow the Mixer planes.
-                    if let Some(ce) = self.images.as_mut().and_then(|images| images.ce.take()) {
-                        for buf in [Some(ce.uv), Some(ce.corr), Some(ce.pack), Some(ce.cov),
-                            Some(ce.coeff), Some(ce.temp), Some(ce.hold), ce.ds_uv, ce.ds_corr]
-                            .into_iter().flatten()
-                        {
-                            let bytes = buf.size();
-                            self.pool.recycle(buf, bytes, IMAGE);
-                        }
-                    }
+                    self.recycle_ce();
                 }
             }
             // Native colour passes alternate exposure -> ping -> exposure.

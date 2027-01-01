@@ -6,6 +6,7 @@ pub mod cancel;
 pub mod defringe;
 pub mod gpu;
 pub mod masks;
+pub mod near_mixer;
 pub mod sharpening;
 pub mod raw_input;
 pub mod raw_prefix;

@@ -260,6 +260,8 @@ pub struct DetailView {
     /// Zooming, not editing: render below 100 % larger than shown, so the next
     /// wheel steps shrink real pixels instead of rendering again.
     pub zooming: bool,
+    /// A control is being dragged. The picture after it is asked for again.
+    pub live: bool,
 }
 
 /// The region a [`DetailView`] render covered, in normalized oriented
@@ -271,6 +273,9 @@ pub struct DetailRegion {
     pub extent: [u32; 2],
     /// Whole photo rendered with these physical Fit bounds. None for a 1:1 crop.
     pub scaled: Option<[u32; 2]>,
+    /// Clarity read an estimate of the Mixer far outside this region.
+    /// Good enough for a moving slider, not for the picture that stays.
+    pub estimated: bool,
 }
 
 impl DetailRegion {

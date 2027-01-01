@@ -225,6 +225,7 @@ pub struct NativeGpuSourceCache {
 struct FitKey {
     retouch: lx_gc_retouch::Retouch,
     geometry_drag: bool,
+    near_mixer: Option<[u32; 4]>,
     effects: lx_gc_effects::Values,
     structure: f32,
     structure_gain: [f32; 2],
@@ -255,6 +256,7 @@ impl FitKey {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
+            near_mixer: history.near_mixer,
             effects:history.effects,
             structure: history.structure,
             structure_gain: [history.structure_gain, history.structure_input],
@@ -808,6 +810,7 @@ impl NativeGpuSourceCache {
             lens_profile: history.lens_profile.as_ref().map(|p| (p.0,history.lens_flags)),
             look: history.look.as_ref().map(|l|(l.0,l.2.to_bits())),
             geometry_drag: history.geometry_drag,
+            near_mixer: history.near_mixer,
             effects:history.effects,
             structure: history.structure,
             structure_gain: [history.structure_gain, history.structure_input],
@@ -1799,6 +1802,7 @@ fn prepare_gpu_with_mosaic(
         pipe.retain_grouped_camera([preparation, temperature, highlight, effective("demosaic")?]);
     }
     pipe.set_native_linear_output(fitting);
+    pipe.set_near_mixer(history.near_mixer);
     pipe.prepare_presence_checkpoints(clarity_key, haze);
     Ok((output.width as u32, output.height as u32))
 }
@@ -2090,6 +2094,55 @@ fn superseded_renders_return_every_plane() {
         eprintln!("{name}: {points} points");
         assert!(points >= 5, "{name}: only {points} points");
     }
+    superseded_near_mixer_returns_every_plane();
+}
+
+/// The split Mixer of a zoomed drag returns its planes wherever it ends, and
+/// the picture after it does not depend on it.
+/// Runs after the other cancellations: two at once overload a shared card.
+#[cfg(test)]
+fn superseded_near_mixer_returns_every_plane() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let mut exact = source.history(Default::default()).expect("D750 history");
+    for (op, field, value) in [("colorequal", "sat_blue", 1.4), ("bilat", "detail", 0.5)] {
+        let _ = exact.add_module(op);
+        exact.set_enabled(op, true).unwrap();
+        exact.set_param(op, field, value).unwrap();
+    }
+    let [l, t, r, b] = source.input.crop;
+    let full = [(source.input.width - l - r) as u32, (source.input.height - t - b) as u32];
+    let inner = [2200, 1400, 900, 640];
+    let mut near = exact.clone();
+    near.near_mixer = crate::near_mixer::plan(inner, full);
+    assert!(near.near_mixer.is_some());
+    let mut pipe = GpuPipe::with_core(core).unwrap();
+    let mut cache = NativeGpuSourceCache::default();
+    let mut render = |pipe: &mut GpuPipe, history: &History, check| {
+        crate::cancel::cancel_at_check(check);
+        let result = cache.resident_detail(pipe, &source, history, [0, 0, full[0], full[1]], inner, NativeGpuDisplay::default());
+        crate::cancel::cancel_at_check(None);
+        result.map(|(_, read)| read())
+    };
+    let bits = |image: ImageF32| image.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let before = bits(render(&mut pipe, &exact, None).unwrap().unwrap());
+    for history in [&near, &exact, &near, &exact] { render(&mut pipe, history, None).unwrap().unwrap(); }
+    let drag = bits(render(&mut pipe, &near, None).unwrap().unwrap());
+    assert_ne!(before, drag, "the split never ran");
+    assert!(before == bits(render(&mut pipe, &exact, None).unwrap().unwrap()));
+    let expected = pipe.memory().steady_bytes;
+    let mut points = 0;
+    while let Err(error) = render(&mut pipe, &near, Some(points)) {
+        assert!(error.contains("superseded"), "{error}");
+        assert!(before == bits(render(&mut pipe, &exact, None).unwrap().unwrap()), "after check {points}");
+        assert_eq!(pipe.memory().steady_bytes, expected, "ended at check {points}");
+        points += 1;
+        assert!(points < 100);
+    }
+    eprintln!("near mixer: {points} points");
+    assert!(points >= 3, "only {points} points");
 }
 
 /// A photo whose camera RGB does not fit one buffer is demosaiced in bands for

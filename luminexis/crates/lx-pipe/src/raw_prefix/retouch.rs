@@ -121,6 +121,7 @@ fn read(
     input.retouch = Retouch::default();
     input.effects = Default::default();
     input.geometry_drag = false;
+    input.near_mixer = None;
     for name in ["crop", "flip", "ashift"] {
         if input
             .active_rows()

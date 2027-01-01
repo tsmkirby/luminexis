@@ -52,7 +52,7 @@ fn repair_source_window() {
     assert!(crate::controller::same_edit(&moved,&reversed));
     let mut hybrid=Hybrid::new();
     let whole=doc.full(&moved).unwrap().linear();
-    let view=DetailView{scale:1.,stage:[900.,640.],center:[0.5;2],loupe:None,zooming:false};
+    let view=DetailView{scale:1.,stage:[900.,640.],center:[0.5;2],loupe:None,zooming:false,live:false};
     let (part,roi,_)=doc.develop_view(&mut hybrid,None,&reversed,view,&lut).unwrap();
     let part=part.linear();
     let r=roi.unwrap();
@@ -218,7 +218,7 @@ fn drag_cases(additions: bool) {
                         stage: [2880., 1620.],
                         center: [0.5; 2],
                         loupe: None,
-                        zooming: false,
+                        zooming: false, live: false,
                     };
                     let (_, _, tex) = doc
                         .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)
@@ -490,7 +490,7 @@ fn camera_routes(addition: Option<&str>) {
             // The corners matter most to a crop, whose tiles start and end there.
             let views = [(None, [0.5; 2]), (None, [0.12, 0.2]), (Some([0.4, 0.6]), [0.5; 2]), (None, [0.; 2]), (None, [1.; 2])];
             for (loupe, center) in views.into_iter().take(if is("crop") || is("turn") { 5 } else { 3 }) {
-                let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
+                let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false, live: false };
                 for device in [false, true] {
                     let (photo, region, texture) = doc
                         .develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
@@ -543,7 +543,7 @@ fn noise_export_after_views_and_device_change() {
     noise.mode = lx_semantic::NoiseMode::Profiled;
     s.set_noise(noise);
     let lut = EncodeLut::new();
-    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.12, 0.2], loupe: None, zooming: false };
+    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.12, 0.2], loupe: None, zooming: false, live: false };
     let mean = |im: &ImageF32| im.data.iter().map(|v| f64::from(*v)).sum::<f64>() / im.data.len() as f64;
     let mut worst = 0f64;
     let mut first = None;
@@ -742,7 +742,7 @@ fn check_turned_detail(case: &str, spatial: bool) {
         }
     }
     if spatial {
-        let view = DetailView { scale: 1., stage: [901.,641.], center: [0.5;2], loupe: None, zooming: false };
+        let view = DetailView { scale: 1., stage: [901.,641.], center: [0.5;2], loupe: None, zooming: false, live: false };
         doc.develop_view(&mut hybrid, Some(&mut gpu), &base, view, &lut).unwrap();
     }
     for n in (0..8).chain([0]) {
@@ -759,7 +759,7 @@ fn check_turned_detail(case: &str, spatial: bool) {
             &[[0.,0.], [1.,0.], [0.,1.], [1.,1.], [0.51,0.47]]
         } else { &[[0.51,0.47],[0.51,0.47],[0.02,0.99]] };
         for &center in centers {
-            let view = DetailView { scale: 1., stage: [901.,641.], center, loupe: None, zooming: false };
+            let view = DetailView { scale: 1., stage: [901.,641.], center, loupe: None, zooming: false, live: false };
             for device in [false,true] {
                 let (frame, region, texture) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
                 let region = region.expect("detail fell back to whole");
@@ -823,7 +823,7 @@ fn structure_starts_from_zero() {
             }
         }
     }
-    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false };
+    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false, live: false };
     let mut times = [Vec::new(), Vec::new()];
     for step in 0..12 {
         let mut s = doc.baseline.clone();
@@ -851,7 +851,7 @@ fn repair_moves_under_every_edit() {
     let lut = EncodeLut::new();
     let req = RenderReq { rev: 1, full: false };
     let only = std::env::var("LX_CA_CASE").ok();
-    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false };
+    let view = DetailView { scale: 1., stage: [900., 640.], center: [0.5; 2], loupe: None, zooming: false, live: false };
     let mut doc = Document::open(&path).unwrap();
     let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
     let mut hybrid = Hybrid::new();
@@ -932,6 +932,102 @@ fn repair_moves_under_every_edit() {
                 additions_close(&image, &ImageF32 { w: image.w, h: image.h, channels: 4, data }, &label);
             }
             last = Some(fit);
+        }
+    }
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+/// While a slider moves, Clarity may read an estimate of the Mixer far outside
+/// the view. Nobody may see that, and the picture after the drag is exact.
+#[test]
+#[ignore = "offscreen camera matrix with LX_CA_PHOTO, LX_CA_CASE names one case"]
+fn near_mixer_drags() {
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let only = std::env::var("LX_CA_CASE").ok();
+    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut hybrid = Hybrid::new();
+    let lut = EncodeLut::new();
+    let cases = ["clarity mixer", "clarity limits", "clarity dehaze limits", "clarity texture dehaze noise limits",
+        "crop clarity limits", "turn clarity mixer", "clarity limits radial", "agx clarity limits"];
+    let extra = only.as_deref().filter(|c| !cases.contains(c));
+    for case in cases.into_iter().chain(extra) {
+        if only.as_deref().is_some_and(|c| c != case) { continue; }
+        let is = |name: &str| case.split(' ').any(|c| c == name);
+        for device in [true, false] {
+            let mut doc = Document::open(&path).unwrap();
+            let mut base = doc.baseline.clone();
+            set_case(&mut base, case);
+            if is("limits") {
+                base.set(ControlId::Clarity, 100.);
+                for (n, band) in Band::ALL.into_iter().enumerate() {
+                    for channel in [MixerChannel::Hue, MixerChannel::Sat, MixerChannel::Lum] {
+                        base.set_mixer(MixerId::new(band, channel), if n % 2 == 0 { 100. } else { -100. });
+                    }
+                }
+            }
+            let mut geometry = base.geometry();
+            if is("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
+            if is("turn") { geometry.quarter_turns = 1; }
+            base.set_geometry(geometry);
+            let at = |exposure: f64, blue: f64, clarity: f64| {
+                let mut s = base.clone();
+                s.set(ControlId::Exposure, exposure);
+                s.set_mixer(MixerId::new(Band::Blue, MixerChannel::Sat), blue);
+                s.set(ControlId::Clarity, clarity);
+                s
+            };
+            let c = base.get(ControlId::Clarity);
+            let (corner, middle) = ([0.98, 0.97], [0.52, 0.46]);
+            // State, centre, moving, and whether an exact Mixer result is at hand.
+            let steps = [
+                (at(0.3, -60., c), middle, false, false),
+                (at(0.5, -60., c), middle, true, false),
+                (at(0.7, -60., c), middle, true, false),
+                (at(0.7, -60., c), corner, true, false),
+                (at(0.7, 80., c), corner, true, false),
+                (at(0.7, 80., c * 0.5), corner, true, false),
+                (at(0.3, -60., c), middle, true, false),
+                (at(0.3, -60., c), middle, false, false),
+                (at(0.3, -60., c * 0.5), middle, true, true),
+                (at(0.3, -60., c * 0.5), corner, true, true),
+                (at(0.5, -60., c * 0.5), corner, true, false),
+                (at(0.5, -60., c * 0.5), corner, false, false),
+            ];
+            let mut first: Option<Arc<ImageF32>> = None;
+            let mut whole: Option<(SemanticState, Arc<ImageF32>)> = None;
+            let mut estimates = 0;
+            for (n, (s, center, live, kept)) in steps.iter().enumerate() {
+                let view = DetailView { scale: 1., stage: [900., 640.], center: *center, loupe: None, zooming: false, live: *live };
+                let (image, region, _) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), s, view, &lut).unwrap();
+                let image = image.linear();
+                let label = format!("{case} {n}: gpu={device} live={live}");
+                let region = region.expect("a visible region");
+                estimates += usize::from(region.estimated);
+                assert!(!region.estimated || (*live && !kept), "{label}");
+                if case == "clarity mixer" && *live && !kept
+                    && (!device || region.extent[0] as u64 * region.extent[1] as u64 > 16_777_216) {
+                    assert!(region.estimated, "{label}");
+                }
+                if whole.as_ref().is_none_or(|(old, _)| !crate::controller::same_edit(old, s)) {
+                    whole = Some((s.clone(), Document::open(&path).unwrap().full(s).unwrap().linear()));
+                }
+                let whole = &whole.as_ref().unwrap().1;
+                let x = (region.norm[0] * whole.w as f32).round() as usize;
+                let y = (region.norm[1] * whole.h as f32).round() as usize;
+                let data = (0..image.h as usize).flat_map(|row| {
+                    let start = ((row + y) * whole.w as usize + x) * 4;
+                    whole.data[start..start + image.w as usize * 4].iter().copied()
+                }).collect();
+                additions_close(&image, &ImageF32 { w: image.w, h: image.h, channels: 4, data }, &label);
+                // Released on the edit it started from: the same bits as before the drag.
+                if n == 0 { first = Some(image); }
+                else if n == 7 {
+                    let first = first.take().unwrap();
+                    assert!(first.data.iter().zip(&image.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{label}");
+                }
+            }
+            eprintln!("{case} gpu={device}: {estimates} estimated frames");
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
@@ -1022,7 +1118,7 @@ fn crop_moves_under_every_edit() {
                 additions_close(&image, &fit, &format!("{case} {n}: Fit gpu={device}"));
                 // The second corner view reuses what the first one left behind.
                 for (center, loupe) in [([0.02, 0.97], None), ([0.52, 0.46], None), ([0.5; 2], Some([0.4, 0.6]))] {
-                    let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false };
+                    let view = DetailView { scale: 1., stage: [900., 640.], center, loupe, zooming: false, live: false };
                     let (image, region, _) = doc.develop_view(&mut hybrid, device.then_some(&mut gpu), &s, view, &lut).unwrap();
                     let image = image.linear();
                     let label = format!("{case} {n}: 100 % gpu={device} {center:?} loupe={}", loupe.is_some());

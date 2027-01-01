@@ -85,7 +85,7 @@ fn ashift_drag_benchmark() {
                             stage: [2880., 1620.],
                             center: [0.5; 2],
                             loupe: None,
-                            zooming: false,
+                            zooming: false, live: false,
                         };
                         if let Some(gpu) = &mut gpu {
                             gpu.pipe.swap_detail_camera();
@@ -300,7 +300,7 @@ fn ashift_photo() {
             stage: [456., 330.],
             loupe: loupe.then_some([0.51, 0.43]),
             center: [0.5; 2],
-            zooming: false,
+            zooming: false, live: false,
         };
         let (photo, region, texture) = doc
             .develop_view(

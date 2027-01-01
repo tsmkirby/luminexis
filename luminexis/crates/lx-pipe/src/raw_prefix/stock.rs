@@ -1450,6 +1450,32 @@ fn render(
             }
             in_lab = needs_lab;
         }
+        // A zoomed drag with Clarity: exact around the visible part, estimated beyond.
+        if operation == "colorequal" && global && fit.is_none() && presence.is_none() && word(&state.blend, 0) == 0
+            && let Some(keep) = history.near_mixer
+            && let Some(cache) = cache.as_deref_mut()
+            && cache.after_clarity.is_some_and(|inner|
+                crate::near_mixer::covers(keep, inner, [width as u32, height as u32]))
+        {
+            if Arc::get_mut(&mut src).is_none() {
+                let mut copy = super::overwrite_buffer(&mut spare, src.len());
+                lx_par::par_bands_mut(&mut copy, 4, 16_384, |first, band|
+                    band.copy_from_slice(&src[first * 4..][..band.len()]));
+                src = Arc::new(copy);
+            }
+            let data = lx_op_colorequal::commit_single_thread_reference(
+                &edit_params::color_equalizer(&state.params)?, Some(&lx_op_colorequal::WORK_REC2020));
+            if !crate::near_mixer::run(&data, &lx_op_colorequal::WORK_REC2020, Arc::get_mut(&mut src).unwrap(),
+                [width as u32, height as u32], keep, roi.scale, &mut cache.near_mixer)
+            {
+                return Err("colorequal could not process the frame".into());
+            }
+            if std::env::var_os("LX_PIPE_STAGE_MS").is_some() {
+                eprintln!("lx-pipe stage near-mixer {width}x{height} {:.2} ms",
+                    stage_started.elapsed().as_secs_f64() * 1e3);
+            }
+            continue;
+        }
         let tone_stage=instance.priority==0 && matches!(operation,"sigmoid"|"agx"|"filmicrgb"|"basecurve");
         if tone_stage && glow {apply_glow(&mut src,width,height,glow_long,history,cache.as_deref_mut(),fit_key,outside.as_ref())?;}
         if tone_stage && let Some(plan)=vignette.filter(|v|v.scene()) {

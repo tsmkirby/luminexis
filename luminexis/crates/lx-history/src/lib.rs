@@ -165,6 +165,9 @@ pub struct History {
     pub effects: lx_gc_effects::Values,
     /// Transient Develop request. Never persisted or used by export.
     pub geometry_drag: bool,
+    /// Transient too: the part of the photo a zoomed drag mixes at full size,
+    /// with Clarity reading an estimate beyond it. See `lx_pipe::near_mixer`.
+    pub near_mixer: Option<[u32; 4]>,
     pub profiled_noise: Option<[u8; 2]>,
     pub lens_flags: [bool;4], // distortion, fringing, vignetting, manual
     pub look: Option<([u8;32], std::sync::Arc<lx_profiles::PreparedLook>, f32)>,
@@ -259,6 +262,7 @@ impl History {
             retouch: Default::default(),
             effects: Default::default(),
             geometry_drag: false,
+            near_mixer: None,
             profiled_noise: None,
             lens_flags: [true,true,true,false], look: None,
             lens_profile: None,

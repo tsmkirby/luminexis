@@ -45,6 +45,9 @@ pub(super) struct Document {
     detail_recycler: recycle::Recycler,
     grain_fields:[lx_semantic::effects::grain::Field;2],
     detail_sharp: Vec<f32>,
+    /// The edit without Clarity whose exact Mixer result the last zoomed
+    /// render of the whole photo left behind.
+    detail_mixed: Option<SemanticState>,
     // A valid key means detail_sharp still holds the input to the user curve.
     detail_curve_input: Option<([u32; 4], profiles::Chosen, SemanticState)>,
     detail_input: Vec<f32>,
@@ -77,7 +80,7 @@ impl Document {
             grain_fields:Default::default(),
             applied_fills:Vec::new(),answers:None, notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
-            detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_input: Vec::new(),
+            detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_mixed: None, detail_input: Vec::new(),
             detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
@@ -1201,7 +1204,7 @@ impl Document {
             self.detail_cache.finish_detail();
             let frame = result?;
             let texture = frame.texture.or_else(|| upload_display_pixels(&frame.pixels));
-            let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]) };
+            let region = DetailRegion { norm: [0., 0., 1., 1.], visible, extent, scaled: Some([w, h]), estimated: false };
             return Ok((frame.photo, Some(region), texture));
         }
         let cpu_clarity = gpu.is_none()
@@ -1232,7 +1235,7 @@ impl Document {
             let [x,y,w,h] = inner;
             let photo = self.fringe_preview(state, None, Some(inner))?;
             let norm = [x as f32/fw as f32, y as f32/fh as f32, w as f32/fw as f32, h as f32/fh as f32];
-            let region = DetailRegion { norm, visible, extent, scaled: None };
+            let region = DetailRegion { norm, visible, extent, scaled: None, estimated: false };
             let photo = if state.effects().grain_amount > 0. {
                 let mut image = Arc::unwrap_or_clone(photo.linear());
                 lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),extent,[x,y])
@@ -1254,6 +1257,19 @@ impl Document {
                 window[axis + 2] = end - origin;
             }
         }
+        // Clarity reads the whole photo and the Mixer before it. While another
+        // control moves, mix only around the visible part at full size. A
+        // Clarity drag keeps the exact Mixer result it already has.
+        let mixed = history.effective(&lx_history::Instance::base("colorequal")).is_ok_and(|s| s.enabled);
+        let mut upstream = state.clone();
+        upstream.set(ControlId::Clarity, 0.);
+        let near = (view.live && whole_presence && mixed && state.get(ControlId::Clarity) != 0.
+            && state.live_grade().is_identity() && !self.detail_mixed.as_ref().is_some_and(|old| crate::controller::same_edit(old, &upstream))
+            && (gpu.is_none() || u64::from(fw) * u64::from(fh) > 16_777_216))
+            .then(|| lx_pipe::near_mixer::plan(if cpu_clarity { window } else { mask_rect }, [fw, fh])).flatten();
+        let estimated = near.is_some();
+        if estimated { history.to_mut().near_mixer = near; }
+        self.detail_mixed = (whole_presence && mixed && !estimated).then_some(upstream);
         lx_pipe::cancel::check()?;
         let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::preview_presence(state))).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
@@ -1265,7 +1281,7 @@ impl Document {
         let [x, y, w, h] = inner;
         let norm = [x as f32 / fw as f32, y as f32 / fh as f32,
                     w as f32 / fw as f32, h as f32 / fh as f32];
-        let region = Some(DetailRegion { norm, visible, extent: [fw, fh], scaled: None });
+        let region = Some(DetailRegion { norm, visible, extent: [fw, fh], scaled: None, estimated });
         if let Some((texture, read)) = device {
             let source = self.source.clone();
             let state = state.clone();
@@ -2362,7 +2378,7 @@ mod zoom_tests {
         let mut hybrid = Hybrid::new();
         let lut = EncodeLut::new();
         for pos in [0., 0.5, 1.] {
-            let view = DetailView { scale: 1., stage: [640., 480.], center: [pos; 2], loupe: None, zooming: false };
+            let view = DetailView { scale: 1., stage: [640., 480.], center: [pos; 2], loupe: None, zooming: false, live: false };
             let extent = [full.w, full.h];
             let (window, inner) = aligned_detail(view.visible(extent.map(|n| n as f32)), extent, 736, 112, false);
             let [x, y, w, h] = inner;
@@ -2431,7 +2447,7 @@ mod zoom_tests {
             let mut hybrid = Hybrid::new();
             let lut = EncodeLut::new();
             for pos in [0., 0.5, 1.] {
-                let view = DetailView { scale: 1., stage: [720., 640.], center: [pos; 2], loupe: None, zooming: false };
+                let view = DetailView { scale: 1., stage: [720., 640.], center: [pos; 2], loupe: None, zooming: false, live: false };
                 let (photo, region, _) = doc.develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut).unwrap();
                 let region = region.expect("expected a detail window");
                 assert_eq!(region.scaled, None);
@@ -2474,7 +2490,7 @@ mod zoom_tests {
                 state.set(lx_semantic::ControlId::Exposure, 0.25);
                 let full = doc.develop_full(gpu.as_mut(), &state).unwrap().linear();
                 for center in [[0., 0.], [1., 0.], [0.5; 2], [0., 1.], [1., 1.], [0.2, 0.5], [0.5, 0.2], [0.8, 0.7]] {
-                    let view = DetailView { scale: 1., stage: [720., 640.], center, loupe: None, zooming: false };
+                    let view = DetailView { scale: 1., stage: [720., 640.], center, loupe: None, zooming: false, live: false };
                     let mut prior = state.clone();
                     prior.set(lx_semantic::ControlId::Exposure, -0.25);
                     doc.develop_view(&mut hybrid, gpu.as_mut(), &prior, view, &lut).unwrap();
@@ -2691,7 +2707,7 @@ mod zoom_tests {
             hybrid.abandon_gpu("CPU Presence test");
             let lut = EncodeLut::new();
             for center in [[0.,0.], [1.,0.], [0.5,0.5], [0.,1.], [1.,1.]] {
-                let view = DetailView { scale: 1., stage: [640., 480.], center, loupe: None, zooming: false };
+                let view = DetailView { scale: 1., stage: [640., 480.], center, loupe: None, zooming: false, live: false };
                 let (photo, region, _) = doc.develop_view(&mut hybrid, None, &state, view, &lut).unwrap();
                 if controls.contains(&lx_semantic::ControlId::Clarity) {
                     // Pixel equality alone also passes a whole render followed by a crop.
@@ -2893,7 +2909,7 @@ mod zoom_tests {
         let mut state = doc.baseline.clone();
         state.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), -20.);
         let mut pipe = lx_pipe::gpu::GpuPipe::with_core(lx_pipe::gpu::Core::headless_vulkan().unwrap()).unwrap();
-        let view = DetailView { scale: 1., stage: [640., 480.], center: [0.5; 2], loupe: None, zooming: false };
+        let view = DetailView { scale: 1., stage: [640., 480.], center: [0.5; 2], loupe: None, zooming: false, live: false };
         let mut hybrid = Hybrid::new();
         let lut = EncodeLut::new();
         let mut previous = None;
@@ -2927,7 +2943,7 @@ mod zoom_tests {
         let mut hybrid = Hybrid::new();
         hybrid.abandon_gpu("CPU parity test");
         let lut = EncodeLut::new();
-        let view = DetailView { scale: 0.25, stage: [1280., 800.], center: [0.5; 2], loupe: None, zooming: false };
+        let view = DetailView { scale: 0.25, stage: [1280., 800.], center: [0.5; 2], loupe: None, zooming: false, live: false };
         let mut reference = Document::from_source(doc.source.clone()).unwrap();
         for ev in [0.1, 0.4] {
             state.set(lx_semantic::ControlId::Exposure, ev);

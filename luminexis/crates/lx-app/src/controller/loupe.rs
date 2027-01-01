@@ -46,7 +46,7 @@ fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
             loupe: Some([ui.get_loupe_photo_x().clamp(0.0, 1.0), ui.get_loupe_photo_y().clamp(0.0, 1.0)]),
             center: [0.5, 0.5],
             scale: 1.0,
-            stage: [ui.get_loupe_size().max(1) as f32; 2], zooming: false,
+            stage: [ui.get_loupe_size().max(1) as f32; 2], zooming: false, live: false,
         });
     }
     let scale = ui.get_device_scale().max(0.1);
@@ -54,7 +54,7 @@ fn detail_view(ui: &MainWindow) -> Option<crate::worker::DetailView> {
         loupe: None,
         center: [ui.get_zoom_center_x().clamp(0.0, 1.0), ui.get_zoom_center_y().clamp(0.0, 1.0)],
         scale: ui.get_actual_zoom(),
-        stage: [ui.get_loupe_stage_w() * scale, ui.get_loupe_stage_h() * scale], zooming: false,
+        stage: [ui.get_loupe_stage_w() * scale, ui.get_loupe_stage_h() * scale], zooming: false, live: false,
     })
 }
 
@@ -85,16 +85,16 @@ fn resident_detail_serves_wheel_steps_and_scaled_frames_shrink_but_never_stretch
     let extent = [6000, 4000];
     let visible = Some([0.4, 0.4, 0.2, 0.2]);
     let scaled = crate::worker::DetailRegion {
-        norm: [0., 0., 1., 1.], visible: visible.unwrap(), extent, scaled: Some([3000, 2000]),
+        norm: [0., 0., 1., 1.], visible: visible.unwrap(), extent, scaled: Some([3000, 2000]), estimated: false,
     };
     for scale in [0.4, 0.5, 0.6, 1., 1.2] {
-        let view = Some(crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming: false });
+        let view = Some(crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming: false, live: false });
         assert!(serves_view(None, view, visible, false));
         assert!(serves_view(Some(crate::worker::DetailRegion { scaled: None, ..scaled }), view, visible, false));
         assert_eq!(serves_view(Some(scaled), view, visible, false), scale <= 0.5);
     }
     // Zooming renders with headroom, slider drags at the exact size.
-    let view = |scale, zooming| crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming };
+    let view = |scale, zooming| crate::worker::DetailView { loupe: None, center: [0.5; 2], scale, stage: [800.; 2], zooming, live: false };
     assert_eq!(view(0.4, false).render_bounds(extent), Some([2400, 1600]));
     assert_eq!(view(0.4, true).render_bounds(extent), Some([3600, 2400]));
     assert_eq!(view(0.6, true).render_bounds(extent), Some([3600, 2400]));
@@ -103,10 +103,50 @@ fn resident_detail_serves_wheel_steps_and_scaled_frames_shrink_but_never_stretch
 }
 
 #[test]
+#[ignore = "offscreen app with LX_CA_PHOTO, above 16.8 megapixels"]
+fn zoomed_mixer_drag_ends_on_the_exact_picture() {
+    use std::time::Duration;
+    const WAIT: Duration = Duration::from_secs(120);
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let h = crate::headless::GpuHeadless::new().unwrap();
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(&path, WAIT).unwrap();
+    let index = crate::controller::control_index;
+    let blue = lx_semantic::mixer::index(lx_semantic::mixer::MixerId::new(
+        lx_semantic::mixer::Band::Blue, lx_semantic::mixer::MixerChannel::Sat));
+    h.ctrl.mixer_commit(blue, 60.);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ctrl.control_commit(index(lx_semantic::ControlId::Clarity), 60.);
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_zoom_to(1., h.ui.get_loupe_stage_w() / 2., h.ui.get_loupe_stage_h() / 2.);
+    h.repaint().unwrap();
+    let ready = |h: &crate::headless::GpuHeadless| h.ctrl.settled() && h.ui.get_zoom_ready();
+    h.wait(WAIT, ready).unwrap();
+    let shown = || {
+        let l = h.ctrl.loupe.borrow();
+        let token = l.zoom_draw.unwrap().0;
+        let frame = [&l.source, &l.baseline].into_iter().flatten().find(|f| f.token == token).unwrap();
+        (frame.region.unwrap().estimated, frame.photo.linear())
+    };
+    let exposure = index(lx_semantic::ControlId::Exposure);
+    let (estimated, before) = shown();
+    assert!(!estimated);
+    for value in [0.2, 0.4, 0.] {
+        h.ctrl.control_live(exposure, value);
+        h.wait(WAIT, ready).unwrap();
+        h.repaint().unwrap();
+        assert!(shown().0, "a moving slider at {value}");
+    }
+    h.ctrl.control_commit(exposure, 0.);
+    h.wait(WAIT, |h| ready(h) && !shown().0).unwrap();
+    assert!(before.data == shown().1.data, "the picture after the drag");
+}
+
+#[test]
 fn before_and_picker_reject_both_kinds_of_preview() {
     let mut region = crate::worker::DetailRegion {
         norm: [0., 0., 1., 1.], visible: [0., 0., 1., 1.],
-        extent: [6000, 4000], scaled: Some([3000, 2000]),
+        extent: [6000, 4000], scaled: Some([3000, 2000]), estimated: false,
     };
     assert!(!full_resolution(Some(region)));
     region.scaled = None;
@@ -401,6 +441,7 @@ impl Controller {
             inner.deferred_fit.as_ref().map(|live| live.rendering.clone())
                 .or_else(|| inner.shown_state.clone())
         };
+        let live = inner.deferred_fit.is_some() && !ui.get_before_view();
         let editing = inner.deferred_fit.is_some() || !inner.gate.settled() || !inner.last_full;
         drop(inner);
         let Some(state) = state else { return };
@@ -439,7 +480,7 @@ impl Controller {
         {
             ui.invoke_detail_arrived(w as i32, h as i32);
         }
-        let wanted_view = detail_view(&ui).map(|view| crate::worker::DetailView { zooming: !editing, ..view });
+        let wanted_view = detail_view(&ui).map(|view| crate::worker::DetailView { zooming: !editing, live, ..view });
         // The full photo extent in pixels, once any full-resolution frame has
         // reported it. Until then only a full frame can serve a view.
         let known_extent = (ui.get_detail_width() > 0 && ui.get_detail_height() > 0)
@@ -448,7 +489,7 @@ impl Controller {
         // A full-resolution frame serves every zoom; a visible-region frame
         // serves its own region and any view it already contains.
         let serves = |frame: &FullFrame| {
-            same_frame(&frame.state, &state)
+            same_frame(&frame.state, &state) && (live || !frame.region.is_some_and(|r| r.estimated))
                 && serves_view(frame.region, wanted_view, wanted_visible, ui.get_zoomed() && ui.get_loupe_active())
         };
         // A prefetched full-resolution frame already contains every visible

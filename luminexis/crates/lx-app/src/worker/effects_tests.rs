@@ -145,7 +145,7 @@ fn effects_drag_benchmark() {
                             stage: [2880., 1620.],
                             center: [0.5; 2],
                             loupe: None,
-                            zooming: false,
+                            zooming: false, live: false,
                         };
                         let (_, _, texture) = doc
                             .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)
@@ -509,7 +509,7 @@ fn effects_camera_routes() {
                 stage: [720., 640.],
                 center: [0.5; 2],
                 loupe,
-                zooming: false,
+                zooming: false, live: false,
             };
             let (host, hr, _) = doc.develop_view(&mut hybrid, None, &s, view, &lut).unwrap();
             let (device, dr, texture) = doc

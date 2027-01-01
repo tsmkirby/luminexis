@@ -71,7 +71,7 @@ fn calibration_drag_benchmark() {
                             stage: [2880., 1620.],
                             center: [0.5; 2],
                             loupe: None,
-                            zooming: false,
+                            zooming: false, live: false,
                         };
                         let (_, _, texture) = doc
                             .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)

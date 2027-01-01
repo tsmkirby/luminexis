@@ -86,7 +86,7 @@ fn oom_at_allocation_replays_offscreen_jobs() {
         center: [0.5; 2],
         scale: 1.,
         stage: [400., 300.],
-        zooming: false,
+        zooming: false, live: false,
     };
     let (photo, _, texture) = job!(
         Picture::Detail(Some((view.stage, 1., false))),

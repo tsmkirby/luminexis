@@ -201,7 +201,7 @@ fn noise_drag_benchmark() {
                             stage: [2880., 1620.],
                             center: [0.5; 2],
                             loupe: None,
-                            zooming: false,
+                            zooming: false, live: false,
                         };
                         let (_, _, texture) = doc
                             .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)
@@ -248,7 +248,7 @@ fn noise_drag_benchmark() {
             }
         }
         // A whole drag at 100 %. The steps above are first steps, which also allocate.
-        let view = DetailView { scale: 1., stage: [2880., 1620.], center: [0.5; 2], loupe: None, zooming: false };
+        let view = DetailView { scale: 1., stage: [2880., 1620.], center: [0.5; 2], loupe: None, zooming: false, live: false };
         for axis in ["Luminance", "Color", "Exposure"] {
             let mut ms: Vec<f64> = (0..12u8)
                 .map(|i| {
@@ -386,7 +386,7 @@ fn compare_noise_detail(ai: bool) {
             stage: [641., 481.],
             center: [0.5; 2],
             loupe,
-            zooming: false,
+            zooming: false, live: false,
         };
         let (photo, region, _) = doc
             .develop_view(&mut hybrid, None, &on, view, &lut)
@@ -547,7 +547,7 @@ fn ai_noise_drag_benchmark() {
                         stage: [2880., 1620.],
                         center: [0.5; 2],
                         loupe: None,
-                        zooming: false,
+                        zooming: false, live: false,
                     };
                     let (_, _, texture) = doc
                         .develop_view(&mut hybrid, gpu.as_mut(), &state, view, &lut)

@@ -51,6 +51,10 @@ pub fn piece_hash(history: &History, instance: &Instance, state: &ModuleDefaults
     if history.geometry_drag && instance.operation == "ashift" && state.enabled {
         hash = mix_bytes(hash, b"geometry preview");
     }
+    if let Some(rect) = history.near_mixer && instance.operation == "colorequal" && state.enabled {
+        hash = mix_bytes(hash, b"near mixer");
+        for n in rect { hash = mix_u64(hash, n.into()); }
+    }
     if instance.operation == "demosaic" && let Some(ai) = &history.ai_camera {
         hash = mix_bytes(hash, &ai.pair.key);
         for amount in ai.amounts { hash = mix_bytes(hash, &amount.to_le_bytes()); }

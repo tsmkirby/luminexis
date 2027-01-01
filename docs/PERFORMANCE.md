@@ -289,6 +289,11 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **Count the samples a reverse scan really needs.** The blur's workgroup held its warm-up samples as well. Streaming those and writing the result
   straight from the reverse scan cut workgroup memory from 32 to 16 KiB and the Mixer on 45 MP from 181 to 121 ms of GPU time. [P8-99]
 - **Let a point pass write the products the next pass would compute.** It saves reading the picture again, 1.1 GB per frame in the Mixer. [P8-99]
+- **A filter that reads the whole photo rarely needs all of it exactly.** Far from the view, Clarity only reads coarse averages. Running the Mixer
+  at full size near the view and at a quarter of the size beyond it took a 45 MP step from 211 to 88 ms. Add the *change* of the small picture to the
+  full one. Scaling by the ratio instead gave visible errors. Use such a picture only during a drag, mark it, and render the exact one afterwards. [P8-100]
+- **`par_bands_mut` leaves out an incomplete last group.** Use the row or the pixel as the group, never a fixed block such as 4,096. [P8-100]
+- **A new GPU test adds load to the tests that run beside it.** The 100 ms batch limit then fails in the others. Run heavy GPU checks one after another. [P8-100]
 
 ## 9. Checklist for each new module
 
