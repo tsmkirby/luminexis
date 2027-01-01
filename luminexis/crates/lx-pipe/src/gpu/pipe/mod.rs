@@ -758,6 +758,8 @@ impl GpuPipe {
 
     /// Dispatch dirty stages. Does not read the image back.
     pub fn run(&mut self) -> Result<RunReport, GpuError> {
+        self.pool.mixer_clarity = self.resident_display && self.native_lab.clarity_key.is_some()
+            && self.twins.live[stages::LIVE_CE];
         self.pool.next_frame();
         if self.native.is_some() { return self.run_native(); }
         self.run_graph(false, false, None)

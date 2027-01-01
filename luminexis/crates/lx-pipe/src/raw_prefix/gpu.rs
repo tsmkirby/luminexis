@@ -106,7 +106,7 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
     let mut clarity = false;
     let mut texture = false;
     let mut warped = false;
-    let mut mapped = false;
+    let mut mixer = false;
     for id in history.order().entries() {
         let state = history.render_effective(id).ok()?;
         if !state.enabled { continue; }
@@ -120,8 +120,10 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
                 }
                 clarity = true;
             }
-            "crop" => mapped = true,
-            "flip" => mapped |= geometry::flip_orientation(source, &state).ok()?.unwrap_or(0) != 0,
+            "crop" | "flip" | "agx" if id.priority == 0 => {}
+            "filmicrgb" if edit_params::filmic(&state.params).ok()?.enable_highlight_reconstruction == 0 => {}
+            "basecurve" if edit_params::basecurve(&state.params).ok()?.exposure_fusion == 0 => {}
+            "colorequal" => mixer = true,
             "ashift" => warped = true,
             "rawprepare" | "temperature" | "highlights" | "hotpixels" | "cacorrect" | "demosaic" | "denoiseprofile"
             | "lens" | "cacorrectrgb" | "exposure" | "colorin" | "channelmixerrgb" | "colorbalancergb"
@@ -134,10 +136,15 @@ fn presence_tail_window(pipe: &GpuPipe, source: &RawSource, history: &History, f
     // is in final coordinates without needing another resampling plan.
     if !clarity && (!haze || warped) { return None; }
     let mut margin = 48;
+    // Mixer and Texture feed Clarity. Only a cut at Dehaze puts their
+    // neighbourhoods downstream of the cut.
+    if mixer && !clarity {
+        margin += super::mixer_halo(history)?;
+    }
     if texture && !clarity {
         // Texture follows the camera cut. Preserve all eight bands even
         // when publishing a narrow Loupe at the edge.
-        if !mapped || full[2].min(full[3]) < 1024 { return None; }
+        if full[2].min(full[3]) < 1024 { return None; }
         margin += 510;
     }
     if history.structure != 0. && !clarity {
@@ -2038,6 +2045,43 @@ fn one_shot_sharpened_bands_hold_less_and_keep_every_bit() {
             .render_export_linear(&mut pipe, &source, &history, false, display, None).unwrap();
         assert_eq!((export.w, export.h), (full.w, full.h));
         assert!(export.data.iter().zip(&full.data).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} full size");
+    }
+}
+
+/// End a render at every point where a newer edit can end it. The pool may not
+/// lose count of a single plane, whichever plane the render held.
+#[test]
+fn superseded_renders_return_every_plane() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let plain = source.history(Default::default()).expect("D750 history");
+    let mut noise = plain.clone();
+    noise.profiled_noise = Some(Default::default());
+    for (name, history, rows) in [("plain", &plain, None), ("noise", &noise, None), ("bands", &plain, Some(1111))] {
+        let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
+        if let Some(rows) = rows { pipe.limit_demosaic_plane(6032 * rows * 16); }
+        let mut cache = NativeGpuSourceCache::default();
+        let mut render = |pipe: &mut GpuPipe, fit, check| {
+            crate::cancel::cancel_at_check(check);
+            let result = cache.render_resident_display(pipe, &source, history, Some(fit), false, NativeGpuDisplay::default());
+            crate::cancel::cancel_at_check(None);
+            result
+        };
+        let held = |pipe: &GpuPipe| pipe.memory().steady_bytes;
+        for fit in [[600, 400], [900, 600], [600, 400], [900, 600]] { render(&mut pipe, fit, None).unwrap(); }
+        let expected = held(&pipe);
+        let mut points = 0;
+        while let Err(error) = render(&mut pipe, [600, 400], Some(points)) {
+            assert!(error.contains("superseded"), "{error}");
+            render(&mut pipe, [900, 600], None).unwrap();
+            assert_eq!(held(&pipe), expected, "{name}: ended at check {points}");
+            points += 1;
+            assert!(points < 100);
+        }
+        eprintln!("{name}: {points} points");
+        assert!(points >= 5, "{name}: only {points} points");
     }
 }
 

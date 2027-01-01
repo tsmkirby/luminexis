@@ -51,6 +51,7 @@ struct HazeInput {
     image: ResidentInput,
     radius: usize,
     compatibility: bool,
+    exact: bool,
     model: lx_op_hazeremoval::Ambient,
 }
 
@@ -723,10 +724,13 @@ impl GpuPipe {
             .is_some_and(|cache| {
                 cache.radius == radius
                     && cache.compatibility == params.compatibility_mode
+                    && cache.exact == cpu
                     && cache.image.matches(input, extent)
             })
         {
-            let model = lx_op_hazeremoval::ambient_light(
+            // Develop uses the exact percentiles, like its CPU route.
+            let estimate = if cpu { lx_op_hazeremoval::ambient_light_exact } else { lx_op_hazeremoval::ambient_light };
+            let model = estimate(
                 input,
                 width as usize,
                 height as usize,
@@ -740,6 +744,7 @@ impl GpuPipe {
                 image: self.resident_presence_input(input.to_vec().into(), extent, bytes),
                 radius,
                 compatibility: params.compatibility_mode,
+                exact: cpu,
                 model,
             });
         }

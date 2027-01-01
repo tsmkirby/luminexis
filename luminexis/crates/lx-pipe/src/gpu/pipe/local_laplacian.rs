@@ -526,9 +526,17 @@ impl GpuPipe {
         }
         let kernels = self.laplacian_kernels();
         let planar = self.laplacian_planar_kernels();
+        // The native Mixer has retired its RGBA workspace by now. Borrow
+        // those capacities for the two finest scalar planes and scratch.
+        // All indices use the pyramid shape, never the binding length.
+        let borrow = self.clarity_window.is_some() && self.twins.live[super::stages::LIVE_CE];
         let mut planes = |label: &str, layers: u32, count: usize| -> Vec<wgpu::Buffer> {
             dimensions[..count].iter()
-                .map(|&(w, h)| self.pooled(label, plane_bytes(w, h, layers)))
+                .enumerate().map(|(level, &(w, h))| {
+                    let size = plane_bytes(w, h, layers);
+                    if borrow && level == 0 { self.pooled_at_least(label, size) }
+                    else { self.pooled(label, size) }
+                })
                 .collect()
         };
         let mut original = planes("Local Laplacian original", 1, levels);
@@ -554,7 +562,11 @@ impl GpuPipe {
         }
         let mut terms: Vec<_> = rects[..levels - 1].iter().map(|&[_, _, w, h]|
             self.pooled("Local Laplacian remap terms", plane_bytes(w, h, 2))).collect();
-        let scratch = self.pooled("Local Laplacian vertical scratch", scratch_bytes);
+        let scratch = if borrow {
+            self.pooled_at_least("Local Laplacian vertical scratch", scratch_bytes)
+        } else {
+            self.pooled("Local Laplacian vertical scratch", scratch_bytes)
+        };
         let param_buf = param_buffer(&self.core.device, "Local Laplacian parameters", size_of::<GpuParams>() as u64);
         let mut gpu = GpuParams::new(image, params);
         self.laplacian_plane_pyramid(

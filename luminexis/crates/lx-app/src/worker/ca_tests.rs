@@ -845,7 +845,7 @@ fn structure_starts_from_zero() {
 #[test]
 #[ignore = "camera files"]
 fn repair_moves_under_every_edit() {
-    use lx_semantic::{masks::{Component, Layer, Source}, retouch::{Method, Patch, Retouch}};
+    use lx_semantic::{retouch::{Method, Patch, Retouch}};
     let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
     let digest = lx_library::hash_file(&path).unwrap();
     let lut = EncodeLut::new();
@@ -937,6 +937,24 @@ fn repair_moves_under_every_edit() {
 fn set_case(base: &mut SemanticState, case: &str) {
     use lx_semantic::masks::{Component, Layer, Source};
     let is = |name: &str| case.split(' ').any(|c| c == name);
+    if is("lens") {
+        let bytes = std::fs::read(std::env::var_os("LX_PICK_LENS").unwrap()).unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("LX_LIBRARY_STORE").unwrap());
+        lx_profiles::ProfileStore::open(root.join("profiles")).unwrap()
+            .put(lx_profiles::ProfileKind::LensLcp, &bytes).unwrap();
+        base.set_lens_options(lx_semantic::LensOptions { manual: true, ..base.lens_options });
+        base.set_lens_profile(Some(lx_profiles::hash_bytes(&bytes)));
+    }
+    if is("mixer") { base.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), 25.); }
+    if is("agx") { base.set_character(lx_semantic::RenderingCharacter::AgX); }
+    if is("mask") || is("radial") {
+        let mut layer = Layer::new(1);
+        layer.adjustments.exposure = 0.45;
+        layer.components.push(Component::new(Source::Geometry {
+            shape: lx_mask::Shape::Radial { center: [0.5; 2], radius: [0.4, 0.3], angle: 0.2, feather: 0.7 },
+        }));
+        base.mask_layers.push(layer);
+    }
     if is("dehaze") { base.set(ControlId::Dehaze, 40.); }
     if is("clarity") { base.set(ControlId::Clarity, 40.); }
     if is("texture") { base.set(ControlId::Texture, 40.); }
@@ -1018,4 +1036,26 @@ fn crop_moves_under_every_edit() {
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+/// Develop takes Dehaze's light from the exact percentiles, the reference
+/// render from the shipped selection, which can miss them. Nobody may see that
+/// over the slider's range.
+#[test]
+fn exact_dehaze_light_is_not_visible() {
+    for name in ["d750.nef", "z62.nef"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus").join(name);
+        let mut doc = Document::open(&path).unwrap();
+        for amount in [-100., -40., 40., 100.] {
+            let mut s = doc.baseline.clone();
+            s.set(ControlId::Dehaze, amount);
+            doc.apply_edit(&s).unwrap();
+            let history = Document::render_history(&doc.source, &doc.history, &s, false).unwrap().into_owned();
+            for fit in [[1024, 684], [1280, 800]] {
+                let shipped = lx_pipe::raw_prefix::render_stock(&doc.source, &history, Some(fit)).unwrap();
+                let develop = lx_pipe::raw_prefix::render_develop(&doc.source, &history, Some(fit)).unwrap();
+                additions_close(&develop, &shipped, &format!("{name} Dehaze {amount}"));
+            }
+        }
+    }
 }

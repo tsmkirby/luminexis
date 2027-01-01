@@ -653,7 +653,7 @@ mod tests {
             work.prepare(pixels, w, 1., Params { guide: 1, radius: 1., mode: Mode::Standard, refine: false });
             work.render(pixels, out.as_chunks_mut::<4>().0, 0.6);
             let (radius, _) = lx_op_hazeremoval::Params::default().radii(w as f32 / 8288., 1.);
-            lx_op_hazeremoval::ambient_light(&out, w, h, radius, false)
+            lx_op_hazeremoval::ambient_light_exact(&out, w, h, radius, false)
         };
         eprintln!("Dehaze light {:?}", light(&fitted));
         for pattern in 2..14 {

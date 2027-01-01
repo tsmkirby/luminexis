@@ -9,7 +9,7 @@
 use lx_core::ImageF32;
 use lx_history::{DefaultOverrides, History, Instance, LoadOptions, ModuleDefaults, modules};
 use lx_pipe::raw_input::{self, RawSource};
-use lx_pipe::raw_prefix::{render_stock, render_stock_cached, StockCache};
+use lx_pipe::raw_prefix::{render_develop, render_stock, render_stock_cached, StockCache};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -193,8 +193,17 @@ fn check(
     second: &History,
     fit: Option<[u32; 2]>,
 ) {
-    let a = render_stock(source, first, fit).unwrap_or_else(|error| panic!("{operation} A: {error}"));
-    let b = render_stock(source, second, fit).unwrap_or_else(|error| panic!("{operation} B: {error}"));
+    let a = render_develop(source, first, fit).unwrap_or_else(|error| panic!("{operation} A: {error}"));
+    let b = render_develop(source, second, fit).unwrap_or_else(|error| panic!("{operation} B: {error}"));
+    // Develop is the shipped picture bit for bit. Only Dehaze takes its light
+    // from the exact percentiles, which the shipped selection can miss. The
+    // app test `exact_dehaze_light_is_not_visible` bounds that difference.
+    if operation != "hazeremoval" {
+        for (develop, history) in [(&a, first), (&b, second)] {
+            let shipped = render_stock(source, history, fit).unwrap();
+            assert_eq!(digest(develop), digest(&shipped), "{operation}: Develop differs from the shipped render");
+        }
+    }
     assert!(
         digest(&a) != digest(&b),
         "{operation}: the two edits render the same picture, so the case proves nothing"

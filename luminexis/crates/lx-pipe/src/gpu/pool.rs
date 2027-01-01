@@ -42,6 +42,7 @@ pub struct Pool {
     pub(super) trace: bool,
     returns: Arc<Returns>,
     pub(super) detail: bool,
+    pub(super) mixer_clarity: bool,
     // The two views advance independently. A fast zoomed drag can do
     // dozens of frames between two instrument refreshes.
     recent: [[Vec<Key>; 3]; 2],
@@ -71,6 +72,7 @@ impl Pool {
             #[cfg(feature = "gpu-memory-test")]
             hard_limit: super::device::test_card().map(|card| card - (1 << 30)),
             returns: Arc::default(), recent: Default::default(), extent: [[0; 2]; 2], detail: false, last_detail: 0,
+            mixer_clarity: false,
             idle: Vec::new(), allocated: 0, peak: 0, budget: u64::MAX, needs_poll: false, frame: 0 }
     }
 
@@ -117,7 +119,12 @@ impl Pool {
                 // use, not every idle copy with that capacity. Back off if
                 // both views are actively using the whole working set.
                 let victim = victim.or_else(|| {
-                    if self.allocated.saturating_add(bytes) <= 4608 << 20 { return None; }
+                    // At 45 MP the live Mixer alone crosses 4608 MiB.
+                    // Evicting recent Fit and pyramid planes here makes the
+                    // two views rebuild each other every instrument refresh.
+                    // Cold sizes above and the device budget below still apply.
+                    let soft = if self.mixer_clarity { 6144 } else { 4608 };
+                    if self.allocated.saturating_add(bytes) <= soft << 20 { return None; }
                     self.idle.iter().enumerate()
                         .filter(|(_, slot)| slot.frame < self.frame || !self.recent.iter().any(|view|
                             view.iter().filter(|keys| keys.contains(&slot.key)).count() >= 2))

@@ -26,7 +26,17 @@ use super::{
 // The shipped bridge scopes Export's highlights reduction to an eight-worker team.
 pub(super) const EXPORT_REFERENCE_WORKERS: usize = 8;
 
-/// Render the supported Bayer route for the offscreen app probe.
+/// Which percentiles give Dehaze its light.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum HazeLight {
+    /// The shipped selection, bit for bit. It can miss the exact rank.
+    Shipped,
+    /// The exact rank, as on the graphics card.
+    Exact,
+}
+
+/// The reference render: every stage bit for bit as shipped. Develop and
+/// exports use the exact Dehaze light instead, see [`render_develop`].
 pub fn render_stock(
     source: &RawSource,
     history: &History,
@@ -35,7 +45,16 @@ pub fn render_stock(
     render_stages(source, history, fit, |_, _| {})
 }
 
-/// Same pixels as [`render_stock`], reusing RAW, demosaic and stock checkpoints
+/// An ordered render with the pixels of Develop, without any checkpoint.
+pub fn render_develop(
+    source: &RawSource,
+    history: &History,
+    fit: Option<[u32; 2]>,
+) -> Result<ImageF32, String> {
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
+}
+
+/// Same pixels as [`render_develop`], reusing RAW, demosaic and stock checkpoints
 /// whose upstream module parameters are unchanged.
 pub fn render_stock_cached(
     cache: &mut super::StockCache,
@@ -54,7 +73,7 @@ pub fn render_stock_cached_shared(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<Arc<ImageF32>, String> {
-    render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None)
+    render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None, HazeLight::Exact)
 }
 
 /// Render with an observer for the packed color stages in history order.
@@ -64,7 +83,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Shipped)?))
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -74,7 +93,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None, HazeLight::Exact)?))
 }
 
 /// Grade without capture sharpening acts on the Lab input of colorout.
@@ -85,7 +104,7 @@ pub fn render_window_adjusted(
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<Arc<ImageF32>, String> {
     cache.clear_stock();
-    let result = render(source, history, None, None, |_, _| {}, Some(adjust), Some(cache), None);
+    let result = render(source, history, None, None, |_, _| {}, Some(adjust), Some(cache), None, HazeLight::Exact);
     cache.clear_stock();
     result
 }
@@ -109,7 +128,7 @@ pub fn render_export_lab_with_resize_policy(
     serial_resized_highlights: bool,
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: false };
-    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
 }
 
 /// The part of the photo that Finalscale reads for an export of this size.
@@ -146,7 +165,7 @@ pub fn render_export_lab_stages_with_resize_policy(
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: true };
-    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
 }
 
 struct ExportPlan<'a> {
@@ -307,7 +326,7 @@ impl PresencePreview {
             pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color, all_twins,
         };
         replay.pipe.select_presence_resolution(fit.is_none());
-        let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay));
+        let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay), HazeLight::Exact);
         replay.pipe.select_presence_resolution(false);
         Ok((Arc::unwrap_or_clone(image?), replay.readback))
     }
@@ -353,6 +372,7 @@ fn render(
     mut adjust_colorout: Option<impl FnOnce(&mut Vec<f32>)>,
     cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
+    light: HazeLight,
 ) -> Result<Arc<ImageF32>, String> {
     let mut local;
     let mut cache = if cache.is_none() && !history.retouch.is_empty() {
@@ -373,10 +393,13 @@ fn render(
             !row.enabled || mode == 0 || (mode == BlendParams::UNIFORM
                 && matches!(row.instance.operation.as_str(), "bilat" | "atrous" | "hazeremoval"))
         });
-    // In detail only, consume the turn explicitly after cutting the
-    // corrected camera. The exposure strip must not skip a pending flip.
+    // Dehaze sees the corrected camera before orientation. At Fit the
+    // planned camera already covers the crop, just as it does in detail.
     let mut unturned = None;
-    if cache.as_deref().is_some_and(|c| c.after_haze.is_some()) {
+    if cache.as_deref().is_some_and(|c| c.after_haze.is_some())
+        || (global && fit.is_some() && history.active_rows().iter()
+            .any(|r| r.enabled && r.instance.operation == "hazeremoval"))
+    {
         let mut plain = history.clone();
         for op in ["flip", "crop"] {
             if plain.effective(&Instance::base(op)).is_ok_and(|s| s.enabled) {
@@ -929,7 +952,6 @@ fn render(
             consumed=Some(remaining);
         }
     }
-    let pre_history = consumed.as_ref().unwrap_or(history);
     // Ambient light belongs to the entire camera, even during a windowed
     // drag. A promotion must also produce the entire filtered picture.
     // The camera is already the inverse footprint of the complete crop.
@@ -951,9 +973,13 @@ fn render(
         let roi = camera.roi;
         let radius = params.radii(roi.scale, 1.).0;
         let compat = params.compatibility_mode;
+        let estimate = match light {
+            HazeLight::Shipped => lx_op_hazeremoval::ambient_light,
+            HazeLight::Exact => lx_op_hazeremoval::ambient_light_exact,
+        };
         let light = match cache.ambient {
             Some((r, c, light)) if (r, c) == (radius, compat) => light,
-            _ => lx_op_hazeremoval::ambient_light(&camera.pixels, roi.width as usize,
+            _ => estimate(&camera.pixels, roi.width as usize,
                 roi.height as usize, radius, compat),
         };
         cache.ambient = Some((radius, compat, light));
@@ -1053,6 +1079,38 @@ fn render(
             }
         }
     }
+    // Geometry::plan has already translated the sensor request. A same-size
+    // crop only rebases its origin. Perform a real flip once before Exposure
+    // and keep it across changes to later controls, including Clarity.
+    if global && later_hit.is_none() && haze_rect.is_none()
+        && (fit.is_some() || cache.as_deref().is_some_and(|c| c.after_clarity.is_some()))
+        && geometry.warp.is_none() && geometry.rotate.is_none()
+        && (geometry.crop.is_some() || geometry.flip.is_some())
+        && (lens.is_none() || camera.lens_done)
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        let mut remaining = consumed.as_ref().unwrap_or(history).clone();
+        for op in ["flip", "crop"] {
+            if remaining.effective(&Instance::base(op)).is_ok_and(|s| s.enabled) {
+                remaining.set_enabled(op, false).map_err(|e| e.to_string())?;
+            }
+        }
+        if strips::leading_exposure(source, &remaining, false, haze.is_some(), camera.lens_done)?.is_some() {
+            if geometry.flip.is_some_and(|o| o != 0) {
+                let key = super::cache_hash(history, fit, |op| super::through_camera(op)
+                    || matches!(op, "crop" | "hazeremoval" | "cacorrectrgb"))?;
+                if let Some((_, frame)) = cache.warped.as_ref().filter(|(k, _)| *k == key) {
+                    camera = frame.clone();
+                } else {
+                    geometry.process(&Instance::base("flip"), &mut camera)?;
+                    cache.warped = Some((key, camera.clone()));
+                }
+            }
+            camera.roi = demosaic_roi(geometry.after_crop);
+            consumed = Some(remaining);
+        }
+    }
+    let pre_history = consumed.as_ref().unwrap_or(history);
     // Nobody sees the pictures between the stages of an unobserved export, so
     // its leading point stages run together in the camera buffer.
     let mut points = None;
@@ -1144,6 +1202,7 @@ fn render(
                 if raster { Some(&working_profile) } else { camera_profile.as_ref() },
                 presence.as_deref_mut(),
                 cache.as_deref_mut().map(|cache| &mut cache.fringes),
+                light,
                 &mut spare,
                 |_, _, _| {},
                 |name, frame| {
@@ -1724,7 +1783,11 @@ fn render(
                 ) {
                     output = gpu;
                 } else {
-                    lx_op_hazeremoval::process(src.as_slice(), &mut output, width, height, params, roi.scale, 1.0);
+                    let process = match light {
+                        HazeLight::Shipped => lx_op_hazeremoval::process,
+                        HazeLight::Exact => lx_op_hazeremoval::process_exact,
+                    };
+                    process(src.as_slice(), &mut output, width, height, params, roi.scale, 1.0);
                 }
             }
             "bilat" => {

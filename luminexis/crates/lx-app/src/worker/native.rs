@@ -817,7 +817,9 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
-        if lx_semantic::presence::active(state) {
+        if lx_semantic::presence::active(state)
+            || (state.get(ControlId::Structure) != 0. && crate::masks::active(&state.mask_layers))
+        {
             if ((!q.full && crate::library_viewport::has_shared_device()) || state.effects().grain_amount>0.) && Self::preview_presence(state)
                 && let Some(gpu) = gpu.as_deref_mut()
             {
@@ -1204,10 +1206,10 @@ impl Document {
         }
         let cpu_clarity = gpu.is_none()
             && state.get(lx_semantic::ControlId::Clarity) != 0. && state.live_grade().is_identity();
-        let mapped_overlay = mapped && masked && detail_region_eligible(state);
-        let cpu_haze = gpu.is_none() && !cpu_clarity && !warped && (!texture || mapped)
+        let overlay = masked && detail_region_eligible(state);
+        let cpu_haze = gpu.is_none() && !cpu_clarity && !warped && (!texture || mapped || overlay)
             && state.get(lx_semantic::ControlId::Dehaze) != 0. && state.live_grade().is_identity()
-            && (Self::preview_presence(state) || mapped_overlay)
+            && (Self::preview_presence(state) || overlay)
             && raw_prefix::detail_halo(&self.source, &self.history) == Some((0, false));
         if cpu_haze && texture {
             for axis in 0..2 {
@@ -1219,7 +1221,7 @@ impl Document {
             }
         }
         let whole_presence = !can_window && (!warped || state.get(ControlId::Clarity) != 0.)
-            && (Self::preview_presence(state) || (mapped_overlay && lx_semantic::presence::active(state)))
+            && (Self::preview_presence(state) || (overlay && lx_semantic::presence::active(state)))
             && (gpu.is_some() || cpu_clarity || cpu_haze);
         if state.defringe().active() && state.mask_layers.is_empty()
             && !lx_semantic::presence::active(state) && extent == [fw,fh]
@@ -1284,7 +1286,7 @@ impl Document {
         }
         let [x, y, w, h] = mask_rect;
         self.detail_recycler.reclaim();
-        let readback = gpu.as_mut().filter(|_| masked && (!texture || mapped_overlay)).and_then(|gpu| {
+        let readback = gpu.as_mut().filter(|_| overlay).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
             self.gpu_cache.render_detail_into(&mut gpu.pipe, &self.source, &history, work, mask_rect,
                 display, self.detail_recycler.plane())
@@ -1558,6 +1560,7 @@ impl Document {
         let mut frame = Self::encode(self.grain_photo(state,photo), q, lut, start);
         frame.info.gpu = readback != 0;
         frame.info.readback_bytes = readback;
+        if frame.photo.mask_coverage.is_some() { self.recycler.keep_window(frame.photo.clone()); }
         Ok(Some(frame))
     }
 
@@ -1584,6 +1587,38 @@ impl Document {
         &mut self, mut pipe: Option<&mut lx_pipe::gpu::GpuPipe>, state: &SemanticState,
         fit: Option<FitBounds>,
     ) -> Result<Option<(Arc<PhotoFrame>, u64)>, String> {
+        // Keep the same camera checkpoints and sharpening as the unmasked
+        // canvas. The overlay needs one scaled linear guide, before grain.
+        if let Some((w, h)) = fit
+            && (lx_semantic::presence::active(state) || state.get(ControlId::Structure) != 0.)
+            && crate::masks::active(&state.mask_layers)
+            && !crate::masks::native::needed(&state.mask_layers)
+            && !crate::masks::has_defringe(state)
+            && let Some(pipe) = pipe.as_deref_mut()
+        {
+            self.apply_edit(state)?;
+            let history = Self::render_history(&self.source, &self.history, state, false)?;
+            self.recycler.reclaim();
+            let result = self.gpu_cache.render_resident_display(
+                pipe, &self.source, &history, Some([w, h]), false, Self::display_controls(state),
+            ).and_then(|(width, height)| {
+                let mut data = self.recycler.plane();
+                data.resize(width as usize * height as usize * 4, 0.);
+                pipe.read_native_rows([0, 0, width, height], &mut data).map_err(|e| e.to_string())?;
+                Ok(ImageF32 { w: width, h: height, channels: 4, data })
+            });
+            match result {
+                Ok(image) => {
+                    let bytes = image.data.len() as u64 * 4;
+                    return Ok(Some((Arc::new(self.fit_overlay(Arc::new(image), state)?), bytes)));
+                }
+                Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
+                Err(error) => {
+                    log_cpu_fallback("Presence overlay", &error);
+                    return Ok(None);
+                }
+            }
+        }
         // Dehaze alone can cross the fringe threshold on the GPU input.
         // Keep Clarity and Texture drags on their existing resident prefix.
         if fit.is_some() && pipe.is_some() && state.defringe().active() && state.mask_layers.is_empty()
@@ -1703,7 +1738,7 @@ impl Document {
         // Defringe's threshold is discontinuous, so this walk stays on the CPU
         // stock picture and only the fringe correction uses the GPU twin.
         let (mut image, readback) = if crate::masks::has_defringe(state) {
-            let stock = raw_prefix::render_stock(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
+            let stock = raw_prefix::render_develop(&self.source, &history, fit.map(|(w, h)| [w, h]))?;
             (stock, 0)
         } else {
             self.presence_preview.render_gpu_twins(

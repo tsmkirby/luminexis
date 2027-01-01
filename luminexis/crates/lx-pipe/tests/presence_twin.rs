@@ -116,7 +116,7 @@ fn develop_presence_twins_match_cpu_across_strength_changes() {
                 if edit != 0 {
                     params.strength *= -0.5;
                 }
-                lx_op_hazeremoval::process(&input, &mut expected, w, h, params, scale, 1.0);
+                lx_op_hazeremoval::process_exact(&input, &mut expected, w, h, params, scale, 1.0);
                 pipe.develop_hazeremoval(&input, [w as u32, h as u32], params, scale)
                     .unwrap()
             };
@@ -203,7 +203,7 @@ fn develop_presence_matches_the_cpu_on_long_sides() {
             adaptive: true,
         };
         let mut cpu = vec![0.0; rgb.len()];
-        lx_op_hazeremoval::process(&rgb, &mut cpu, w, h, params, 1.0, 1.0);
+        lx_op_hazeremoval::process_exact(&rgb, &mut cpu, w, h, params, 1.0, 1.0);
         let gpu = pipe.develop_hazeremoval(&rgb, [w as u32, h as u32], params, 1.0).unwrap();
         compare("Dehaze", gpu, cpu);
 

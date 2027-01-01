@@ -280,6 +280,12 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   use the turned-back rectangle, Structure, grain and vignette the displayed one. [P8-97]
 - **Correct the lens before you cut a window.** A cut taken first has lost the pixels that the correction reads. Test every window route with a lens
   profile, without a crop too. [P8-97]
+- **A cancelled render must return its buffers too.** A plane that is dropped instead of recycled stays in the pool's count. After ten edits the pool
+  evicted everything it could have reused. `superseded_renders_return_every_plane` cancels at every check point and compares the count. [P8-98]
+- **Time a long series of edits and a fresh process.** If they differ, look for a leak before you blame the edit. [P8-98]
+- **Print the size of the picture a window test compared.** A test passes just as well when the route quietly rendered the whole photo. [P8-98]
+- **A selection has to be exact on both sides.** Dehaze took its light from a quick-select that can miss the rank, the GPU from the exact one. A turned
+  photo showed it. Use `select_nth_unstable_by`, and keep the shipped selection for the reference render only. [P8-98]
 
 ## 9. Checklist for each new module
 

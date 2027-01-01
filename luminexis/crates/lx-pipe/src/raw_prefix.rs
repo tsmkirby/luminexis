@@ -49,7 +49,7 @@ pub use gpu::{
 };
 pub use stock::{
     PresencePreview, render_export_lab, render_export_lab_with_resize_policy, render_export_lab_stages, render_export_lab_stages_with_resize_policy,
-    render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
+    render_develop, render_stages, render_stock, render_stock_cached, render_stock_cached_shared,
     render_with_colorout_input, render_window_adjusted,
     stock_output,
 };
@@ -426,7 +426,7 @@ pub fn expose(
             require_unblended(&state, instance)?;
         }
     }
-    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, None, &mut Vec::new(), observe, |_, _| {})
+    pre_color_suffix(source, history, frame, ("demosaic", "colorin"), None, None, None, false, None, None, None, None, stock::HazeLight::Shipped, &mut Vec::new(), observe, |_, _| {})
 }
 
 #[derive(Clone, Copy)]
@@ -458,6 +458,7 @@ fn pre_color_suffix(
     camera_profile: Option<&lx_blend::mask_profile::MaskProfile>,
     mut presence: Option<&mut stock::PresenceReplay<'_>>,
     mut fringes: Option<&mut cacorrect::Fringes>,
+    light: stock::HazeLight,
     spare: &mut Vec<Vec<f32>>,
     mut observe_exposure: impl FnMut(&Instance, &exposure::Data, &CameraRgb),
     mut observe: impl FnMut(&str, &CameraRgb),
@@ -534,7 +535,11 @@ fn pre_color_suffix(
                 output = gpu;
             } else {
                 output.resize(frame.pixels.len(), 0.0);
-                lx_op_hazeremoval::process(
+                let process = match light {
+                    stock::HazeLight::Shipped => lx_op_hazeremoval::process,
+                    stock::HazeLight::Exact => lx_op_hazeremoval::process_exact,
+                };
+                process(
                     &frame.pixels, &mut output, frame.roi.width as usize, frame.roi.height as usize,
                     params, frame.roi.scale, 1.0,
                 );
@@ -893,6 +898,11 @@ fn window_halo(source: &RawSource, history: &History, interactive: bool) -> Opti
     for id in history.order().entries().iter().filter(|id| id.operation == "atrous") {
         if history.effective(id).ok()?.enabled { halo += 2 * ((1 << 8) - 1); }
     }
+    Some(halo + mixer_halo(history)?)
+}
+
+fn mixer_halo(history: &History) -> Option<u32> {
+    let mut halo = 0;
     for id in history.order().entries().iter().filter(|id| id.operation == "colorequal") {
         let state = history.effective(id).ok()?;
         if !state.enabled { continue; }

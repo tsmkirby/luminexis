@@ -867,7 +867,7 @@ impl GpuPipe {
 
     /// Read only published rows, trimming any horizontal halo while the
     /// staging view is mapped. Do not allocate an intermediate host image.
-    pub(crate) fn read_native_rows(&mut self, rect: [u32; 4], out: &mut [f32]) -> Result<(), GpuError> {
+    pub fn read_native_rows(&mut self, rect: [u32; 4], out: &mut [f32]) -> Result<(), GpuError> {
         self.read_native_band(rect, out, false)
     }
 
@@ -1584,6 +1584,20 @@ impl GpuPipe {
         Ok(self.native_report(stages, started, times))
     }
 
+    /// A newer edit can end a render here. The pool has to get the plane back:
+    /// a plane that is only dropped stays in its count, and after some of them
+    /// the pool believes the card is full and gives up every reusable plane.
+    fn unless_superseded(&mut self, plane: wgpu::Buffer) -> Result<wgpu::Buffer, GpuError> {
+        match crate::cancel::check_gpu() {
+            Ok(()) => Ok(plane),
+            Err(error) => {
+                let bytes = plane.size();
+                self.pool.recycle(plane, bytes, IMAGE);
+                Err(error)
+            }
+        }
+    }
+
     fn camera_before_exposure(
         &mut self,
         native: &NativeInput,
@@ -1631,7 +1645,7 @@ impl GpuPipe {
             (self.copy_grouped_camera(&pixels), w, h, scale)
         } else {
             let (rgba, w, h, scale) = self.native_camera_replay(native, demosaic_roi, times)?;
-            crate::cancel::check_gpu()?;
+            let rgba = self.unless_superseded(rgba)?;
             self.trace_native_stage("demosaic", &rgba, [w, h, w, 4])?;
             let planes = self.grouped_camera.as_mut().and_then(|slot| slot.fringes.take());
             self.drop_fringes(planes);
@@ -1664,7 +1678,7 @@ impl GpuPipe {
             }
             (pixels, w, h, scale)
         };
-        crate::cancel::check_gpu()?;
+        let rgba = self.unless_superseded(rgba)?;
         // The uncorrected detail path already consumed the camera ROI.
         // A lens replay would restore the larger demosaic dimensions here.
         if crop.is_some() {
@@ -1694,9 +1708,9 @@ impl GpuPipe {
         } else {
             native.bayer_export_fit.unwrap_or(input_roi)
         };
-        crate::cancel::check_gpu()?;
+        let rgba = self.unless_superseded(rgba)?;
         let rgba = self.run_native_lens(rgba, native, input_roi, output_roi, times)?;
-        crate::cancel::check_gpu()?;
+        let rgba = self.unless_superseded(rgba)?;
         let [w, h] = [output_roi.width as u32, output_roi.height as u32];
         let (rgba, w, h) = if let Some(settings) = native.fringes {
             let keep = self.native_camera_key != 0 && self.grouped_camera.is_some();
@@ -2433,11 +2447,11 @@ impl GpuPipe {
         // Tall bands: each seam renders its halo twice.
         let height = (self.demosaic_plane_limit.min(1 << 30) / (u64::from(w) * 16)).min(u64::from(h)) as u32;
         let bytes = u64::from(ow) * oh as u64 * 16;
-        let out = self.pooled("native banded Fit", bytes);
+        let mut out = self.pooled("native banded Fit", bytes);
         let mut elapsed = Duration::ZERO;
         let mut next = 0;
         while next < oh {
-            crate::cancel::check_gpu()?;
+            out = self.unless_superseded(out)?;
             let begin = next;
             let mut source = taps(next);
             let top = source.start.saturating_sub(HALO) / super::rcd::VALID * super::rcd::VALID;

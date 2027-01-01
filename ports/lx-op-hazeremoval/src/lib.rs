@@ -176,12 +176,43 @@ fn quick_select(data: &mut [f32], nth: usize, compatibility: bool) {
     }
 }
 
+/// The shipped estimate, bit for bit. Its partition can move the pivot off
+/// the end of the range, so the two percentiles can miss their exact rank.
 pub fn ambient_light(
     input: &[f32],
     width: usize,
     height: usize,
     radius: usize,
     compatibility: bool,
+) -> Ambient {
+    estimate(input, width, height, radius, compatibility, quick_select)
+}
+
+/// The same estimate from the exact percentiles. It does not depend on the
+/// order of the pixels, and equals the radix selection on the graphics card.
+/// Edits in compatibility mode keep the shipped selection.
+pub fn ambient_light_exact(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    compatibility: bool,
+) -> Ambient {
+    if compatibility {
+        return ambient_light(input, width, height, radius, true);
+    }
+    estimate(input, width, height, radius, false, |data, nth, _| {
+        data.select_nth_unstable_by(nth, f32::total_cmp);
+    })
+}
+
+fn estimate(
+    input: &[f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    compatibility: bool,
+    select: impl Fn(&mut [f32], usize, bool),
 ) -> Ambient {
     assert!(width > 0 && height > 0);
     assert_eq!(input.len(), width * height * 4);
@@ -192,7 +223,7 @@ pub fn ambient_light(
     let dark = box_extreme::<false>(&minimum, width, height, radius);
     let mut candidates = dark.clone();
     let index = (candidates.len() as f32 * 0.95) as usize;
-    quick_select(&mut candidates, index, compatibility);
+    select(&mut candidates, index, compatibility);
     let haze = candidates[index];
     let brightness = |p: &[f32]| p[0] + p[1] + p[2];
     candidates.clear();
@@ -216,7 +247,7 @@ pub fn ambient_light(
     let index = (candidates.len() as f32 * 0.95) as usize;
     let mut light = [0.0; 3];
     if !candidates.is_empty() {
-        quick_select(&mut candidates, index, compatibility);
+        select(&mut candidates, index, compatibility);
         let cutoff = candidates[index];
         let mut count = 0;
         // Keep the shipped single-worker reduction order at every worker count.
@@ -264,6 +295,21 @@ pub fn process(
         input_scale,
         ambient,
     );
+}
+
+/// `process` with the light of `ambient_light_exact`.
+pub fn process_exact(
+    input: &[f32],
+    output: &mut [f32],
+    width: usize,
+    height: usize,
+    params: Params,
+    scale: f32,
+    input_scale: f32,
+) {
+    let (radius, _) = params.radii(scale, input_scale);
+    let ambient = ambient_light_exact(input, width, height, radius, params.compatibility_mode);
+    process_with_ambient(input, output, width, height, params, scale, input_scale, ambient);
 }
 
 /// Keep the original guided tile phase and enough source for every retained
@@ -322,4 +368,58 @@ pub fn process_with_ambient(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Textbook percentiles by a full sort, and the same pixels in another order.
+    #[test]
+    fn exact_light_is_the_sorted_percentile() {
+        let (w, h) = (211usize, 97usize);
+        let mut seed = 1u32;
+        let mut shipped_misses = 0;
+        for levels in [7u32, 300, 1 << 20] {
+            let mut input = Vec::new();
+            for _ in 0..w * h {
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    input.push(((seed >> 8) % levels) as f32 / levels as f32);
+                }
+                input.push(0.);
+            }
+            // Radius 0 keeps the dark channel of every pixel its own.
+            let dark = |p: &[f32]| p[0].min(p[1]).min(p[2]);
+            let bright = |p: &[f32]| p[0] + p[1] + p[2];
+            let at = |mut v: Vec<f32>| {
+                v.sort_by(f32::total_cmp);
+                v[(v.len() as f32 * 0.95) as usize]
+            };
+            let haze = at(input.chunks_exact(4).map(dark).collect());
+            let cutoff = at(input.chunks_exact(4).filter(|p| dark(p) >= haze).map(bright).collect());
+            let (mut light, mut count) = ([0f32; 3], 0);
+            for p in input.chunks_exact(4).filter(|p| dark(p) >= haze && bright(p) >= cutoff) {
+                for c in 0..3 {
+                    light[c] += p[c];
+                }
+                count += 1;
+            }
+            let light = light.map(|v| v * (1. / count as f32));
+            let found = ambient_light_exact(&input, w, h, 0, false);
+            assert_eq!(found.light, light);
+            assert_eq!(found.max_depth, -1.125 * haze.ln());
+            shipped_misses += usize::from(ambient_light(&input, w, h, 0, false).max_depth != found.max_depth);
+
+            let reversed: Vec<f32> = input.chunks_exact(4).rev().flatten().copied().collect();
+            let other = ambient_light_exact(&reversed, w, h, 0, false);
+            assert_eq!(other.max_depth, found.max_depth);
+            for c in 0..3 {
+                assert!((other.light[c] - light[c]).abs() <= 1e-5);
+            }
+            let (a, b) = (ambient_light(&input, w, h, 0, true), ambient_light_exact(&input, w, h, 0, true));
+            assert_eq!((a.light, a.max_depth), (b.light, b.max_depth));
+        }
+        eprintln!("shipped selection missed the rank in {shipped_misses} of 3 pictures");
+    }
 }

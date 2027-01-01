@@ -14,6 +14,15 @@ thread_local! {
     static ACTIVE: RefCell<Option<(Generation, u64)>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Checks that still pass before a test render counts as superseded.
+    static CHECKS_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn cancel_at_check(n: Option<u32>) { CHECKS_LEFT.set(n); }
+
 /// A cancellation scope belongs to the calling worker and ends on every exit.
 #[must_use]
 pub struct Walk(Option<(Generation, u64)>, std::marker::PhantomData<std::rc::Rc<()>>);
@@ -45,6 +54,11 @@ pub(crate) fn strip_cancelled() -> impl Fn() -> bool + Sync {
 }
 
 pub fn superseded_here() -> bool {
+    #[cfg(test)]
+    if let Some(left) = CHECKS_LEFT.get() {
+        CHECKS_LEFT.set(Some(left.saturating_sub(1)));
+        return left == 0;
+    }
     ACTIVE.with_borrow(|active| active.as_ref().is_some_and(|(generation, start)| {
         generation.0.load(Ordering::Relaxed) != *start
     }))
