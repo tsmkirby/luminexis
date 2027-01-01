@@ -136,7 +136,7 @@ Same D850 and harness. Vulkan uses 101 steps and CPU eight. Values run from Fit 
 
 - **Fault found and fixed.** With a lens profile, Dehaze at 100 % on the CPU failed with a buffer size error, with and without a crop. The window was cut before the lens correction ran. The lens now comes first. "Lens + Dehaze" and its crop and turn variants pass on the D850 and the EOS R5.
 - New test `crop_moves_under_every_edit`: twelve changes of crop, turn and exposure on open views, each compared with a freshly opened photo in Fit, at the corner, in the middle and in the Loupe, on GPU and CPU. Passes with 15 combinations on the D850, 6 on the X100T, 5 on the upright OnePlus One and 4 on the Leica M10, and with reused buffers filled with NaN for 7 and 2 of them.
-- `additions_camera_routes` accepts any combination. 52 more runs with crop, turn, straightening, perspective, lens, masks, mixer, effects, tone mappers and Defringe pass, exports included (GPU against CPU).
+- `additions_camera_routes` accepts any combination. 50 more runs with crop, turn, straightening, perspective, lens, masks, mixer, effects, tone mappers and Defringe pass, exports included (GPU against CPU).
 - **One existing check was replaced.** `dehaze_display_checkpoint_matches_cold` required the GPU to refuse a cropped photo with Dehaze. That route now works. The test compares the cropped picture with the CPU's instead, on a warm and on a cold graph: colour difference at most 0.014. No tolerance was changed.
 - Suites: engine 239, smaller parts 196, app 299 plus the one deliberate crash test, both timing gates. 24 of 24 uncropped exports identical to the version before. Uncropped drags level in three to seven alternating pairs.
 
