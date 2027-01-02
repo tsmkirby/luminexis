@@ -371,6 +371,7 @@ pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
         "path" => Source::Path {
             points: vec![[0.1, 0.2], [0.8, 0.1], [0.9, 0.8], [0.3, 0.9]], feather: 0.04,
         },
+        "range" => Source::Parametric { channel: 0, points: [0.1, 0.3, 0.6, 0.8] },
         "refine" | "local-sharpen" | "radial" => {
             if edit == "refine" { layer.refine = 1.; }
             else if edit == "local-sharpen" { layer.adjustments.sharpening = 50.; }

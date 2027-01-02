@@ -395,13 +395,16 @@ fn render(
         });
     // Dehaze sees the corrected camera before orientation. At Fit the
     // planned camera already covers the crop, just as it does in detail.
+    let global_warp = cache.as_deref().is_some_and(|c| c.window.is_some())
+        && super::global_warp_input(history);
     let mut unturned = None;
     if cache.as_deref().is_some_and(|c| c.after_haze.is_some())
-        || (global && fit.is_some() && history.active_rows().iter()
+        || (global && (fit.is_some() || global_warp) && history.active_rows().iter()
             .any(|r| r.enabled && r.instance.operation == "hazeremoval"))
     {
         let mut plain = history.clone();
-        for op in ["flip", "crop"] {
+        for op in ["flip", "crop", "ashift"] {
+            if op == "ashift" && !global_warp { continue; }
             if plain.effective(&Instance::base(op)).is_ok_and(|s| s.enabled) {
                 plain.set_enabled(op, false).map_err(|e| e.to_string())?;
             }
@@ -558,7 +561,7 @@ fn render(
     let effect_origin=window.or(cut).map_or([0,0],|[x,y,_,_]| [x,y]);
     let effect_extent=if window.is_some(){extent}else{[output.width as u32,output.height as u32]};
     let vignette=lx_gc_effects::vignette::Plan::new(history.effects,effect_extent,effect_origin);
-    let (mut geometry, mut camera_roi) = geometry.plan(output);
+    let (mut geometry, mut camera_roi, local_noise) = geometry.plan_window(output, global_warp, history);
     if let Some(roi)=capture { camera_roi=roi; }
     let mut outside=None;
     if glow_subframe {
@@ -588,7 +591,7 @@ fn render(
     }
     // Request support only at the demosaic. Keep all downstream stages on
     // the original 32-aligned window, including the sharpening checkpoint.
-    let noise_crop = window.is_some()
+    let noise_crop = window.is_some() && !global_warp
         && history.profiled_noise.is_some()
         && cache.as_ref().is_some_and(|c| c.retain_detail)
         && history.lens_profile.is_none();
@@ -694,9 +697,13 @@ fn render(
             } else { None };
             let requested = scaled_read.as_ref().map_or(requested,|s|s.sensor);
             let key = super::cache_hash(history, None, |op| super::through_camera(op) && op != "ashift")?;
+            let complete_input = |roi: lx_op_demosaic_rcd::Roi| global_warp && !local_noise
+                && (roi.x != 0 || roi.y != 0 || [roi.width as u32, roi.height as u32] != dimensions.prepared);
             let reusable = cache.as_deref().and_then(|c| {
                 // A crop is demosaiced on its own tiles, not cut from the sensor.
-                if geometry.crop.is_some() && geometry.warp.is_none() { None }
+                // Noise carries a differing border far into the picture, so the
+                // complete input of a turned window needs those tiles as well.
+                if (geometry.crop.is_some() && geometry.warp.is_none()) || complete_input(requested) { None }
                 else if capture.is_some() || window.is_some() || (fit.is_none() && requested.x == 0 && requested.y == 0
                     && [requested.width as u32, requested.height as u32] == dimensions.prepared)
                 {
@@ -720,7 +727,8 @@ fn render(
                 let camera = camera_rgb_roi(
                     source, history,
                     Arc::try_unwrap(raw).unwrap_or_else(|shared| shared.as_ref().clone()),
-                    requested, window.is_some() || capture.is_some(), reference_workers, &mut opposed,
+                    requested, (window.is_some() && !complete_input(requested)) || capture.is_some(),
+                    reference_workers, &mut opposed,
                     lx_op_finalscale::Interpolator::FRESH_CONFIG,
                     |frame| observe("highlights", &frame.pixels),
                     |roi, pixels| {
@@ -802,7 +810,7 @@ fn render(
                         && camera.roi.x == 0
                         && camera.roi.y == 0
                         && [g.width as u32, g.height as u32] == dimensions.prepared;
-                    let known = if window.is_some() {
+                    let known = if local_noise || (window.is_some() && !global_warp) {
                         Some(super::noise_statistics(source, history)?)
                     } else if whole {
                         let key = super::noise_key(source, history)?;
@@ -922,7 +930,7 @@ fn render(
     // A planned crop is already an offset in the warp destination. For the
     // ordinary RAW drag keep both sides of the sampler and let the strip
     // walk consume Exposure directly from the transformed plane.
-    if global && !needs_masks && later_hit.is_none() && geometry.warp.is_some()
+    if global && !needs_masks && later_hit.is_none() && geometry.warp.is_some() && haze.is_none()
         && geometry.rotate.is_none() && (lens.is_none() || camera.lens_done)
         && let Some(cache) = cache.as_deref_mut()
     {
@@ -1065,6 +1073,18 @@ fn render(
             camera.replace_pixels(output);
             if cache.haze_candidate.replace(*key) == Some(*key) {
                 cache.promote_haze(*key, camera.clone());
+            }
+        }
+        if global_warp && later_hit.is_none() {
+            if let Some((_, frame)) = cache.warped.as_ref().filter(|(k, _)| k == key) {
+                camera = frame.clone();
+            } else {
+                let pixels = cache.warped.take().and_then(|(_, f)| Arc::into_inner(f.pixels))
+                    .unwrap_or_else(|| std::mem::take(&mut cache.warp_spare));
+                geometry.warp_into(&mut camera, pixels)?;
+                geometry.process(&Instance::base("flip"), &mut camera)?;
+                camera.roi = demosaic_roi(geometry.after_crop);
+                cache.warped = Some((*key, camera.clone()));
             }
         }
         if let Some(rect) = haze_rect {

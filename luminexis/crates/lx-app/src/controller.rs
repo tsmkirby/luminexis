@@ -325,8 +325,8 @@ fn round3(v: f64) -> f64 {
 }
 
 /// Parts of a benchmark edit that `set_bench_memory_edit` sets.
-pub(crate) const BENCH_EDITS: [&str; 9] =
-    ["glow", "noise", "fringes", "crop", "turn", "agx", "filmic", "recon", "fusion"];
+pub(crate) const BENCH_EDITS: [&str; 11] =
+    ["glow", "noise", "fringes", "crop", "turn", "agx", "filmic", "recon", "fusion", "straight", "defringe"];
 
 impl Controller {
     pub fn new(ui: &MainWindow, paths: Paths, log_path: Option<PathBuf>) -> Rc<Self> {
@@ -1062,6 +1062,7 @@ impl Controller {
             let mut geometry = lx_semantic::geometry::Edit::default();
             if has("crop") { geometry.crop = [0.07, 0.11, 0.93, 0.88]; }
             if has("turn") { geometry.quarter_turns = 1; }
+            if has("straight") { geometry.angle = 2.; }
             state.set_geometry(geometry);
             let filmic = has("filmic") || has("recon");
             state.set_character(if has("agx") { Character::AgX } else if filmic { Character::Filmic }
@@ -1082,6 +1083,7 @@ impl Controller {
             let mut ca = state.chromatic_aberration();
             ca.amount = if has("fringes") { 60 } else { 0 };
             state.set_chromatic_aberration(ca);
+            state.enable_defringe(has("defringe"));
         });
     }
 

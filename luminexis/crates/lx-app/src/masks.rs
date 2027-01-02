@@ -394,7 +394,7 @@ pub(crate) fn window_supported(layers: &[Layer]) -> bool {
             && layer.components.iter().all(|c| matches!(c.source, Source::Geometry {
                 shape: Shape::Radial { .. } | Shape::Linear { .. } | Shape::Brush { .. }
                     | Shape::Color { .. } | Shape::Luminance { .. }
-            } | Source::Ai { .. } | Source::Path { .. }))
+            } | Source::Ai { .. } | Source::Path { .. } | Source::Parametric { .. }))
     })
 }
 
@@ -417,6 +417,20 @@ pub(crate) fn apply_mapped_window(
     image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
     edit: lx_semantic::geometry::Edit, saved: &mut WindowCoverage,
 ) -> Result<(), String> {
+    apply_region(image, layers, origin, extent, edit, saved, None)
+}
+
+pub(crate) fn apply_warped_window(
+    image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
+    edit: lx_semantic::geometry::Edit, saved: &mut WindowCoverage, warp: &lx_pipe::raw_prefix::MaskWarp,
+) -> Result<(), String> {
+    apply_region(image, layers, origin, extent, edit, saved, Some(warp))
+}
+
+fn apply_region(
+    image: &mut ImageF32, layers: &[Layer], origin: [u32; 2], extent: [u32; 2],
+    edit: lx_semantic::geometry::Edit, saved: &mut WindowCoverage, warp: Option<&lx_pipe::raw_prefix::MaskWarp>,
+) -> Result<(), String> {
     debug_assert!(window_supported(layers));
     let mut coverage = Coverage::new(image);
     coverage.origin = origin.map(|n| n as usize);
@@ -430,7 +444,11 @@ pub(crate) fn apply_mapped_window(
     let layers = if edit.changes_pixels() {
         if !saved.projected.as_ref().is_some_and(|(old, input, _)| *old == edit && input == layers) {
             let mut output = layers.to_vec();
-            reframe_region(image, &mut output, edit, origin, extent);
+            if let Some(plan) = warp {
+                project_layers(image, &mut output, plan)?;
+            } else {
+                reframe_region(image, &mut output, edit, origin, extent);
+            }
             saved.projected = Some((edit, layers.to_vec(), output));
             saved.cache = Default::default();
         }
@@ -616,6 +634,15 @@ fn exposure_windows_match_full_masks() {
         check(std::slice::from_ref(&layer));
         layer.parent = Some(1);
         layers.push(layer);
+    }
+    for channel in 0..4 {
+        let mut range = Layer::new(100 + channel as u64);
+        range.adjustments.exposure = 0.5;
+        range.components.push(Component::new(Source::Parametric {
+            channel, points: [0.1, 0.3, 0.6, 0.8],
+        }));
+        check(std::slice::from_ref(&range));
+        layers.push(range);
     }
     check(&layers);
     layers[1].refine = 0.5;

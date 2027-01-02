@@ -78,7 +78,9 @@ fn read_budget_is_kept_and_large_files_still_pass() {
     let done = map(&sizes, None, |&bytes| {
         let claim = budget.claim(bytes);
         let total = held.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        assert!(total <= 100 || total == bytes, "{total} bytes held together");
+        // A large file may start while an empty one holds its claim of nothing.
+        // Files that broke the limit together are seen by the last one to add.
+        assert!(total <= 100 || total == bytes || bytes == 0, "{total} bytes held together");
         std::thread::yield_now();
         held.fetch_sub(bytes, Ordering::SeqCst);
         drop(claim);

@@ -181,10 +181,9 @@ fn native_adjustments(state: &SemanticState) -> bool {
 /// A view can be published as a rectangle even when a global filter needs
 /// the whole image. The RAW planner separately checks the processing halo.
 pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
-    (!state.geometry().warped() || !crate::masks::active(&state.mask_layers))
-        // A supported overlay consumes the published rectangle even when
-        // Clarity or Dehaze needs a global input. Geometry is independent.
-        && !crate::masks::native::needed(&state.mask_layers)
+    // Supported overlays consume the published rectangle even when
+    // Clarity or Dehaze needs a global input.
+    !crate::masks::native::needed(&state.mask_layers)
         && (!crate::masks::active(&state.mask_layers) || crate::masks::window_supported(&state.mask_layers))
         && (!crate::masks::has_defringe(state) || (state.mask_layers.is_empty()
             && !lx_semantic::presence::active(state)))

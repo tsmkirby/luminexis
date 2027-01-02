@@ -229,8 +229,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   and three kinds of glow: Diffusion, Bloom and Halation. They work on every photo and copy to others separately.
 - **Rendering controls:** AgX, Sigmoid, Filmic and Base curve each have their own sliders, the important ones first and the rest under Advanced.
 - **Hot pixels** (Off, Normal, Aggressive) in the Detail panel for RAW photos, and a **Defringe** switch with Radius and Threshold in Optics.
-- **Faster at 100 %:** the tone mappers, Defringe, and upright or cropped photos now redraw only what is on screen while you drag most sliders.
-  This includes Clarity, Texture, Dehaze, Noise and most masks, also combined and on cropped and upright photos. A fault that slowed down long editing sessions is fixed.
+- **Faster at 100 %:** the tone mappers and upright or cropped photos now redraw only what is on screen while you drag most sliders.
+  This includes Clarity, Texture, Dehaze, Noise and masks, also combined and on cropped, upright and straightened photos. A fault that slowed down long editing sessions is fixed.
   Clarity together with the colour mixer takes about 0.09 seconds per step at 100 % on a 45 MP photo, and about 0.5 seconds without a graphics card. While the slider moves, colours far outside the view are estimated for Clarity; the picture after the drag is exact.
 - Fujifilm photos taken with automatic dynamic range (DR200, DR400) open at the right brightness.
 - **Remove chromatic aberration** in the Optics panel, for RAW photos from ordinary (Bayer) sensors: one switch removes the coloured edges a lens leaves

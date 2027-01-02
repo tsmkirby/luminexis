@@ -294,6 +294,11 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   full one. Scaling by the ratio instead gave visible errors. Use such a picture only during a drag, mark it, and render the exact one afterwards. [P8-100]
 - **`par_bands_mut` leaves out an incomplete last group.** Use the row or the pixel as the group, never a fixed block such as 4,096. [P8-100]
 - **A new GPU test adds load to the tests that run beside it.** The 100 ms batch limit then fails in the others. Run heavy GPU checks one after another. [P8-100]
+- **Filters before the perspective step need the input of the complete crop, the warp only the visible part.** Keep the filtered camera picture and
+  sample just the window from it. That took a straightened 45 MP photo with Dehaze from 1,231 to 7 ms. [P8-101]
+- **A wide filter carries a different border far inwards.** Noise reaches 254 pixels. An area cut from a larger demosaic does not equal the same area
+  demosaiced on its own, so start from the input the whole render uses. Test corners right after an uncropped view. [P8-101]
+- **Compare the same cache state in cancellation checks.** Two identical Dehaze requests keep less than two different ones. [P8-101]
 
 ## 9. Checklist for each new module
 

@@ -456,6 +456,9 @@ fn camera_routes(addition: Option<&str>) {
                 }));
                 s.mask_layers.push(layer);
             }
+            for word in ["range", "radial", "defringe"] {
+                if case.split(' ').any(|token| token == word) { set_case(&mut s, word); }
+            }
             if is("tones") { s.set(ControlId::Blacks, -40.); s.set(ControlId::Whites, 30.); }
             if is("clarity") { s.set(ControlId::Clarity, 24.); }
             if is("dehaze") { s.set(ControlId::Dehaze, 20.); }
@@ -738,6 +741,7 @@ fn check_turned_detail(case: &str, spatial: bool) {
                 noise.mode = lx_semantic::NoiseMode::Profiled;
                 base.set_noise(noise);
             }
+            "straight" | "perspective" | "lens" | "range" => set_case(&mut base, edit),
             name => base.mask_layers.push(crate::headless::zoom_mask(name).expect("unknown edit")),
         }
     }
@@ -748,6 +752,10 @@ fn check_turned_detail(case: &str, spatial: bool) {
     for n in (0..8).chain([0]) {
         let mut s = base.clone();
         let mut geom = s.geometry();
+        if case.split('+').any(|word| word == "straight") {
+            geom.angle = [-10., 2., 45.][n as usize % 3];
+            geom.keep_inside = n % 2 == 0;
+        }
         (geom.quarter_turns, geom.mirror) = (n % 4, n >= 4);
         geom.crop = if spatial && n % 2 != 0 { [0.093, 0.081, 0.887, 0.931] }
             else { [0.071, 0.119, 0.931, 0.887] };
@@ -1004,6 +1012,9 @@ fn near_mixer_drags() {
                 let label = format!("{case} {n}: gpu={device} live={live}");
                 let region = region.expect("a visible region");
                 estimates += usize::from(region.estimated);
+                if is("range") || (s.geometry().warped() && crate::masks::active(&s.mask_layers)) {
+                    assert!(!region.estimated, "{label}: overlay needs an exact guide");
+                }
                 assert!(!region.estimated || (*live && !kept), "{label}");
                 if case == "clarity mixer" && *live && !kept
                     && (!device || region.extent[0] as u64 * region.extent[1] as u64 > 16_777_216) {
@@ -1044,6 +1055,13 @@ fn set_case(base: &mut SemanticState, case: &str) {
         base.set_lens_options(lx_semantic::LensOptions { manual: true, ..base.lens_options });
         base.set_lens_profile(Some(lx_profiles::hash_bytes(&bytes)));
     }
+    if is("straight") || is("perspective") {
+        let mut edit = base.geometry();
+        if is("straight") { edit.angle = 2.; }
+        if is("perspective") { edit.vertical = 14.; edit.horizontal = -6.; }
+        base.set_geometry(edit);
+    }
+    if is("defringe") { base.enable_defringe(true); }
     if is("mixer") { base.set_mixer(MixerId::new(Band::Blue, MixerChannel::Lum), 25.); }
     if is("agx") { base.set_character(lx_semantic::RenderingCharacter::AgX); }
     if is("mask") || is("radial") {
@@ -1071,7 +1089,7 @@ fn set_case(base: &mut SemanticState, case: &str) {
         base.set_effects(e);
     }
     if is("range") {
-        let mut layer = Layer::new(1);
+        let mut layer = Layer::new(base.mask_layers.len() as u64 + 1);
         layer.adjustments.exposure = 0.8;
         layer.components.push(Component::new(Source::Parametric { channel: 0, points: [0.1, 0.3, 0.6, 0.8] }));
         base.mask_layers.push(layer);
@@ -1104,7 +1122,28 @@ fn crop_moves_under_every_edit() {
         for (n, &(crop, turns, exposure)) in steps.iter().enumerate() {
             let mut s = base.clone();
             s.set(ControlId::Exposure, exposure);
+            if case.split(' ').any(|word| word == "changes") {
+                use lx_semantic::{masks::Source, defringe::Control};
+                if s.defringe().active() {
+                    s.set_defringe(Control::Threshold, 5. + n as f32);
+                    s.set_defringe(Control::Radius, 2. + (n % 3) as f32);
+                }
+                if s.get(ControlId::Dehaze) != 0. { s.set(ControlId::Dehaze, 15. + n as f64); }
+                for component in s.mask_layers.iter_mut().flat_map(|l| &mut l.components) {
+                    match &mut component.source {
+                        Source::Parametric { points, .. } => points[1] = 0.2 + n as f32 * 0.01,
+                        Source::Geometry { shape: lx_mask::Shape::Radial { center, .. } } =>
+                            center[0] = 0.25 + n as f32 * 0.025,
+                        _ => {}
+                    }
+                }
+                if n == 6 { s.mask_layers.clear(); }
+            }
             let mut geometry = s.geometry();
+            if geometry.warped() && case.split(' ').any(|word| word == "changes") {
+                geometry.angle = [-10., 2., 45.][n % 3];
+                geometry.keep_inside = n % 2 == 0;
+            }
             (geometry.crop, geometry.quarter_turns) = (crop, turns);
             s.set_geometry(geometry);
             let fit = Document::open(&path).unwrap().frame(&s, req, &lut, (1280, 800)).unwrap().photo.linear();
@@ -1135,6 +1174,43 @@ fn crop_moves_under_every_edit() {
         }
     }
     assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
+/// Noise spreads the border of its input far into the picture. A corner of a
+/// turned crop at 100 % must start from the same demosaic as the whole render,
+/// also when Fit has left a larger sensor picture behind.
+#[test]
+fn turned_noise_corners_match_the_whole_picture() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../bench/work/corpus/d750.nef");
+    let (lut, mut hybrid) = (EncodeLut::new(), Hybrid::new());
+    let mut doc = Document::open(&path).unwrap();
+    for (crop, turns, angle) in [([0.07, 0.11, 0.93, 0.88], 0, 2.), ([0., 0., 1., 1.], 1, 45.)] {
+        let mut s = doc.baseline.clone();
+        set_case(&mut s, "straight noise");
+        // The uncropped Fit keeps the whole sensor picture.
+        doc.frame(&s, RenderReq { rev: 1, full: false }, &lut, (1280, 800)).unwrap();
+        let mut geometry = s.geometry();
+        (geometry.crop, geometry.quarter_turns, geometry.angle, geometry.keep_inside) = (crop, turns, angle, true);
+        s.set_geometry(geometry);
+        let whole = Document::open(&path).unwrap().full(&s).unwrap().linear();
+        doc.frame(&s, RenderReq { rev: 1, full: false }, &lut, (1280, 800)).unwrap();
+        for center in [[0.02, 0.97], [0.97, 0.02], [0.02, 0.02], [0.97, 0.97]] {
+            let view = DetailView { scale: 1., stage: [900., 640.], center, loupe: None, zooming: false, live: false };
+            let (image, region, _) = doc.develop_view(&mut hybrid, None, &s, view, &lut).unwrap();
+            let (image, region) = (image.linear(), region.unwrap());
+            let x = (region.norm[0] * whole.w as f32).round() as usize;
+            let y = (region.norm[1] * whole.h as f32).round() as usize;
+            let mut max = 0f32;
+            for (row, line) in image.data.chunks_exact(image.w as usize * 4).enumerate() {
+                let at = ((row + y) * whole.w as usize + x) * 4;
+                for (p, q) in line.chunks_exact(4).zip(whole.data[at..].chunks_exact(4)) {
+                    for c in 0..3 { max = max.max((p[c] - q[c]).abs()); }
+                }
+            }
+            eprintln!("turned noise {angle} {center:?} max {max:e}");
+            assert!(max <= 1e-5, "{angle} {center:?} max {max:e}");
+        }
+    }
 }
 
 /// Develop takes Dehaze's light from the exact percentiles, the reference

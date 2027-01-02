@@ -489,7 +489,7 @@ impl NativeGpuSourceCache {
             self.render_resident(pipe, source, history, None, false, display, part)?;
             part.unwrap_or(window)
         } else {
-            if history.profiled_noise.is_some()
+            if history.profiled_noise.is_some() && !super::global_warp_input(history)
                 && super::zoom_halo(source, history).is_some()
                 && history.lens_profile.is_none()
             {
@@ -541,6 +541,14 @@ impl NativeGpuSourceCache {
         &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History,
         rect: [u32; 4], display: NativeGpuDisplay,
     ) -> Result<(), String> {
+        if super::global_warp_input(history) {
+            pipe.with_resident_display(None, |pipe| {
+                self.prepare_window(pipe, source, history, rect, display, false)?;
+                pipe.run().map_err(|e| e.to_string())
+            })?;
+            self.camera_renders = pipe.native_camera_renders();
+            return Ok(());
+        }
         self.prepare_window(pipe, source, history, rect, display, false)?;
         if history.profiled_noise.is_some() && super::zoom_halo(source, history).is_none() {
             // The 224-pixel post-wavelet trim above assumes sensor axes.
@@ -1286,11 +1294,13 @@ fn prepare_gpu_with_mosaic(
         }
         glow_window_key=Some(key);
     }
+    let mut local_noise = false;
     let planned_camera = if planned_crop || window.is_some() || rotate_on || warped || turned {
         let output_roi = lx_op_finalscale::Roi::new(
             output.x as i32, output.y as i32, output.width as i32, output.height as i32, output.scale,
         );
-        let (planned, camera) = geometry.plan(output_roi);
+        let (planned, camera, local) = geometry.plan_window(output_roi, window.is_some(), history);
+        local_noise = local;
         geometry = planned;
         Some(if history.geometry_drag {
             geometry.preview_input(camera,pipe.prior_camera_roi())
@@ -1592,7 +1602,9 @@ fn prepare_gpu_with_mosaic(
                 if op == "hazeremoval" {
                     let params = lx_op_hazeremoval::Params::from_history(3, &state.params)
                         .ok_or("invalid Dehaze parameters")?;
-                    if params.compatibility_mode || window.is_some() || (planned_crop && !pipe.is_resident_preview()) {
+                    if params.compatibility_mode || (window.is_some() && !warped)
+                        || (planned_crop && !pipe.is_resident_preview())
+                    {
                         return Err("Dehaze requires the full camera picture".into());
                     }
                     pipe.set_native_haze(params);
@@ -1645,7 +1657,7 @@ fn prepare_gpu_with_mosaic(
                 )?))
                 .map_err(map_error)?;
                 if history.profiled_noise.is_some()
-                    && (window.is_some()
+                    && (local_noise || (window.is_some() && !warped)
                         || (fit.is_none() && !planned_crop && !rotate_on && history.lens_profile.is_none()))
                 {
                     pipe.set_noise_statistics(super::noise_statistics(source, history)?);
@@ -2095,6 +2107,47 @@ fn superseded_renders_return_every_plane() {
         assert!(points >= 5, "{name}: only {points} points");
     }
     superseded_near_mixer_returns_every_plane();
+    for filter in ["noise", "hazeremoval"] {
+        let mut edit = plain.clone();
+        edit.add_module("ashift").unwrap();
+        edit.set_param("ashift", "rotation", 2.).unwrap();
+        edit.set_enabled("ashift", true).unwrap();
+        if filter == "noise" {
+            edit.profiled_noise = Some(Default::default());
+        } else {
+            let defaults = edit.defaults(&Instance::base(filter)).unwrap();
+            let mut blend = lx_history::BlendParams::from_bytes(&defaults.blend).unwrap();
+            blend.mask_mode = lx_history::BlendParams::UNIFORM;
+            blend.opacity = 100.;
+            let params = [0.32f32.to_le_bytes(), 0.5f32.to_le_bytes(),
+                0i32.to_le_bytes(), 1i32.to_le_bytes()].concat();
+            edit.add_masked_instance(filter, String::new(), Some(&params), &blend, &[]).unwrap();
+        }
+        let mut pipe = GpuPipe::with_core(core.clone()).unwrap();
+        let mut cache = NativeGpuSourceCache::default();
+        let render = |pipe: &mut GpuPipe, cache: &mut NativeGpuSourceCache, x, check| {
+            crate::cancel::cancel_at_check(check);
+            let result = cache.render_detail(pipe, &source, &edit, [x, 640, 960, 704],
+                [x+64, 704, 800, 560], NativeGpuDisplay::default());
+            crate::cancel::cancel_at_check(None);
+            result
+        };
+        // Two identical requests promote Dehaze and return the 1072-byte
+        // ambient model. Compare the same promoted state after every cancel.
+        for x in [640, 960, 640, 960, 960] { render(&mut pipe, &mut cache, x, None).unwrap(); }
+        let expected = pipe.memory().steady_bytes;
+        let mut points = 0;
+        while let Err(error) = render(&mut pipe, &mut cache, 640, Some(points)) {
+            assert!(error.contains("superseded"), "{error}");
+            render(&mut pipe, &mut cache, 960, None).unwrap();
+            render(&mut pipe, &mut cache, 960, None).unwrap();
+            assert_eq!(pipe.memory().steady_bytes, expected, "warp {filter} at {points}");
+            points += 1;
+            assert!(points < 100);
+        }
+        eprintln!("warp {filter}: {points} points");
+        assert!(points > 0);
+    }
 }
 
 /// The split Mixer of a zoomed drag returns its planes wherever it ends, and

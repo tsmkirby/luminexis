@@ -1182,8 +1182,7 @@ impl Document {
             eprintln!("detail visible={visible:?} work={window:?} published={inner:?}");
         }
         let texture = state.get(lx_semantic::ControlId::Texture) != 0.;
-        let warp_window = warped && !masked && !crate::masks::has_defringe(state)
-            && history.profiled_noise.is_none();
+        let warp_window = warped && detail_region_eligible(state) && !crate::masks::has_defringe(state);
         let can_window = !(mapped && matches!(plan, Some((_, true)))) && !crate::masks::has_defringe(state)
             && (!texture || window[2].min(window[3]) >= 1024)
             && (warp_window || (!warped && detail_region_eligible(state))) && overlap.is_some()
@@ -1263,7 +1262,11 @@ impl Document {
         let mixed = history.effective(&lx_history::Instance::base("colorequal")).is_ok_and(|s| s.enabled);
         let mut upstream = state.clone();
         upstream.set(ControlId::Clarity, 0.);
-        let near = (view.live && whole_presence && mixed && state.get(ControlId::Clarity) != 0.
+        // A range can turn a small change of its guide into a different
+        // selection. Newly windowed overlays must see the exact Mixer.
+        let exact_overlay = masked && (warped || state.mask_layers.iter().any(|layer|
+            layer.components.iter().any(|c| matches!(c.source, lx_semantic::masks::Source::Parametric { .. }))));
+        let near = (view.live && whole_presence && mixed && !exact_overlay && state.get(ControlId::Clarity) != 0.
             && state.live_grade().is_identity() && !self.detail_mixed.as_ref().is_some_and(|old| crate::controller::same_edit(old, &upstream))
             && (gpu.is_none() || u64::from(fw) * u64::from(fh) > 16_777_216))
             .then(|| lx_pipe::near_mixer::plan(if cpu_clarity { window } else { mask_rect }, [fw, fh])).flatten();
@@ -1399,7 +1402,12 @@ impl Document {
         };
         if masked {
             let start = Instant::now();
-            if mapped {
+            if warped {
+                let plan = raw_prefix::MaskWarp::window(&self.source, &history, extent, mask_rect)?
+                    .ok_or("missing perspective mask transform")?;
+                crate::masks::apply_warped_window(&mut image, &state.mask_layers, [x, y], extent,
+                    state.geometry(), &mut self.detail_masks, &plan)?;
+            } else if mapped {
                 crate::masks::apply_mapped_window(&mut image, &state.mask_layers, [x, y], [fw, fh],
                     state.geometry(), &mut self.detail_masks)?;
             } else {

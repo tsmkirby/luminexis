@@ -25,6 +25,7 @@ pub(super) fn flip_orientation(source: &RawSource, state: &ModuleDefaults) -> Re
     Ok((state.enabled && enabled).then_some(data.orientation))
 }
 
+#[derive(Clone)]
 pub(super) struct Geometry {
     pub rotate: Option<rotate::Committed>,
     pub flip: Option<i32>,
@@ -105,6 +106,40 @@ impl Geometry {
             Roi::new(0, 0, out.width, out.height, out.scale)
         });
         Ok(Self { rotate, flip, prepared, xtrans: source.input.filters == 9, warp, before_warp, before_flip, after_flip, after_crop, flip_dimensions, crop })
+    }
+
+    // Global camera filters precede perspective. Keep the exact input of
+    // the complete crop, but ask the sampler only for the visible output.
+    pub(super) fn plan_window(self, output: Roi, window: bool, history: &History) -> (Self, Roi, bool) {
+        if !window || self.warp.is_none() || !super::global_warp_input(history) {
+            let (plan, camera) = self.plan(output);
+            return (plan, camera, false);
+        }
+        let full = self.after_crop;
+        let (whole, camera) = self.clone().plan(full);
+        let before = whole.before_warp;
+        let (mut part, mut local) = self.plan(output);
+        // Wavelet thresholds describe the complete demosaic. When that
+        // demosaic is the normal sensor, expand in sensor pixels, never
+        // destination pixels (the warp's magnification is not constant).
+        if history.profiled_noise.is_some() && history.lens_profile.is_none()
+            && part.rotate.is_none() && camera == part.prepared
+            && !history.active_rows().iter().any(|r| r.enabled && r.instance.operation == "hazeremoval")
+        {
+            let tile = if part.xtrans { 96 } else { 92 };
+            let reach = 2 * ((1 << lx_op_denoiseprofile::BANDS) - 1);
+            let pad = ((reach + tile - 1) / tile) * tile;
+            let right = (local.x + local.width + pad).min(camera.width);
+            let bottom = (local.y + local.height + pad).min(camera.height);
+            local.x = (local.x - pad).max(0);
+            local.y = (local.y - pad).max(0);
+            local.width = right - local.x;
+            local.height = bottom - local.y;
+            part.before_warp = local;
+            return (part, local, true);
+        }
+        part.before_warp = before;
+        (part, camera, false)
     }
 
     pub fn plan(mut self, output: Roi) -> (Self, Roi) {
@@ -320,6 +355,11 @@ pub struct MaskWarp {
 
 impl MaskWarp {
     pub fn new(source:&RawSource, history:&History, [w,h]:[u32;2]) -> Result<Option<Self>,String> {
+        Self::window(source, history, [w,h], [0,0,w,h])
+    }
+
+    pub fn window(source: &RawSource, history: &History, [w,h]: [u32;2],
+                  [x,y,width,height]: [u32;4]) -> Result<Option<Self>,String> {
         let [l,t,r,b]=source.input.crop;
         let dims=[source.input.width-l-r,source.input.height-t-b];
         let geo=Geometry::commit(source,history,dims,false)?;
@@ -327,7 +367,7 @@ impl MaskWarp {
         let scale=(w as f32/geo.after_crop.width as f32).max(h as f32/geo.after_crop.height as f32).min(1.);
         let input=Roi::new(0,0,(geo.before_warp.width as f32*scale).max(1.) as i32,
             (geo.before_warp.height as f32*scale).max(1.) as i32,scale);
-        let (plan,_)=geo.plan(Roi::new(0,0,w as i32,h as i32,scale));
+        let (plan,_)=geo.plan(Roi::new(x as i32,y as i32,width as i32,height as i32,scale));
         Ok(Some(Self {original:flip::image_orientation(source.metadata.orientation), input,
             output:plan.before_flip,warp,orientation:plan.flip.unwrap_or(0)}))
     }

@@ -865,6 +865,14 @@ pub fn supports_detail_window(source: &RawSource, history: &History) -> bool {
 /// expansions with five taps each, plus the initial Laplacian weight.
 /// Keep its sampling phase in the caller. Export has a separate band plan.
 pub fn detail_halo(source: &RawSource, history: &History) -> Option<(u32, bool)> {
+    if global_warp_input(history) {
+        let mut tail = history.clone();
+        tail.profiled_noise = None;
+        if tail.active_rows().iter().any(|row| row.enabled && row.instance.operation == "hazeremoval") {
+            tail.set_enabled("hazeremoval", false).ok()?;
+        }
+        return window_halo(source, &tail, true).map(|halo| (halo, false));
+    }
     let fusion = history.render_effective(&Instance::base("basecurve")).ok()
         .filter(|s| s.enabled).and_then(|s| edit_params::basecurve(&s.params).ok())
         .is_some_and(|p| p.exposure_fusion > 0);
@@ -874,6 +882,12 @@ pub fn detail_halo(source: &RawSource, history: &History) -> Option<(u32, bool)>
         return window_halo(source, &plain, true).map(|halo| (halo + 4 * 127 + 4, true));
     }
     window_halo(source, history, true).map(|halo| (halo, false))
+}
+
+fn global_warp_input(history: &History) -> bool {
+    (history.profiled_noise.is_some()
+        || history.active_rows().iter().any(|row| row.enabled && row.instance.operation == "hazeremoval"))
+        && history.effective(&Instance::base("ashift")).is_ok_and(|s| s.enabled)
 }
 
 /// Interactive windows supply additional Mixer overlap. Export bands and
