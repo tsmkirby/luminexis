@@ -227,7 +227,7 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   Exposure mask.
 
 **In progress:**
-- **Defringe at 100% zoom without a graphics card:** dragging a slider still redraws the whole photo, 0.6 to 1.6 seconds per step on 45 MP. With a graphics card it takes about 0.06.
+- **Defringe at 100% zoom without a graphics card:** a slider step still takes 0.3 to 0.8 seconds on 45 MP, and longer with some other edits. With a graphics card it takes about 0.06.
 - **Smaller speed and memory gaps,** mostly with several heavy edits combined or without a graphics card. Each is listed with numbers in
   [`docs/STATUS.md`](docs/STATUS.md).
 

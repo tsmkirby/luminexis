@@ -1,6 +1,7 @@
 //! The common camera-matrix chain has no spatial dependencies. Keep all
 //! resumable checkpoints, but consume each strip before leaving the cache.
 use super::*;
+pub(super) mod fringe;
 use lx_op_channelmixerrgb as mixer;
 
 const LANES: usize = 1024 * 4;
@@ -81,6 +82,7 @@ pub(super) fn run_points(
     exposure: &lx_op_exposure::Data,
     own_size: bool,
     spare: Option<&mut Vec<Vec<f32>>>,
+    live: Option<([u32; 2], &mut LiveFringe, &mut Option<ImageF32>)>,
 ) -> Result<Option<Points>, String> {
     use lx_op_colorbalancergb as balance;
     let (colorin, correction) = super::super::color::commit_colorin(source, history)?;
@@ -114,6 +116,9 @@ pub(super) fn run_points(
         }
     }
     if spare.is_some() && (!spatial || enabled.is_empty()) { return Ok(None); }
+    if live.is_some() && !enabled.last().is_some_and(|(id, _)| id.operation == "colorout") {
+        return Ok(None);
+    }
     let grades = enabled.iter().filter(|(id, _)| id.operation == "colorbalancergb")
         .map(|(_, state)| {
             let (params, controls) = edit_params::color_balance(&state.params)?;
@@ -186,6 +191,14 @@ pub(super) fn run_points(
         points.in_lab = true;
     }
 
+    if let Some((extent, request, output)) = live {
+        let piece = colorout::commit(colorout::ProfileType::LinRec2020, colorout::Intent::RelativeColorimetric)
+            .map_err(|e| e.to_string())?;
+        stages.push(Box::new(move |src, dst| colorout::process(&piece, src, dst, 4, src.len()/4)
+            .map(|_| ()).map_err(|e| e.to_string())));
+        *output = Some(fringe::walk(camera, extent, &stages, request)?);
+        return Ok(Some(points));
+    }
     let error = std::sync::OnceLock::new();
     let cancelled = crate::cancel::strip_cancelled();
     // A detail drag keeps its camera pixels. Read directly from that

@@ -51,7 +51,7 @@ pub fn render_develop(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<ImageF32, String> {
-    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact, None)?))
 }
 
 /// Same pixels as [`render_develop`], reusing RAW, demosaic and stock checkpoints
@@ -73,7 +73,7 @@ pub fn render_stock_cached_shared(
     history: &History,
     fit: Option<[u32; 2]>,
 ) -> Result<Arc<ImageF32>, String> {
-    render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None, HazeLight::Exact)
+    render(source, history, fit, None, |_, _| {}, None::<fn(&mut Vec<f32>)>, Some(cache), None, HazeLight::Exact, None)
 }
 
 /// Render with an observer for the packed color stages in history order.
@@ -83,7 +83,7 @@ pub fn render_stages(
     fit: Option<[u32; 2]>,
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
-    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Shipped)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Shipped, None)?))
 }
 
 /// Develop replay with an adjustment at the Lab input of Color Output.
@@ -93,7 +93,7 @@ pub fn render_with_colorout_input(
     fit: Option<[u32; 2]>,
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<ImageF32, String> {
-    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None, HazeLight::Exact)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, fit, None, |_, _| {}, Some(adjust), None, None, HazeLight::Exact, None)?))
 }
 
 /// Grade without capture sharpening acts on the Lab input of colorout.
@@ -104,7 +104,7 @@ pub fn render_window_adjusted(
     adjust: impl FnOnce(&mut Vec<f32>),
 ) -> Result<Arc<ImageF32>, String> {
     cache.clear_stock();
-    let result = render(source, history, None, None, |_, _| {}, Some(adjust), Some(cache), None, HazeLight::Exact);
+    let result = render(source, history, None, None, |_, _| {}, Some(adjust), Some(cache), None, HazeLight::Exact, None);
     cache.clear_stock();
     result
 }
@@ -128,7 +128,7 @@ pub fn render_export_lab_with_resize_policy(
     serial_resized_highlights: bool,
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: false };
-    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), |_, _| {}, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact, None)?))
 }
 
 /// The part of the photo that Finalscale reads for an export of this size.
@@ -165,7 +165,7 @@ pub fn render_export_lab_stages_with_resize_policy(
     observe: impl FnMut(&str, &[f32]),
 ) -> Result<ImageF32, String> {
     let export = ExportPlan { output_roi: &output_roi, serial_resized_highlights, observed: true };
-    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact)?))
+    Ok(Arc::unwrap_or_clone(render(source, history, None, Some(export), observe, None::<fn(&mut Vec<f32>)>, None, None, HazeLight::Exact, None)?))
 }
 
 struct ExportPlan<'a> {
@@ -326,7 +326,7 @@ impl PresencePreview {
             pipe, checkpoint, key: Some(key), readback: 0, instances, cache_color, all_twins,
         };
         replay.pipe.select_presence_resolution(fit.is_none());
-        let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay), HazeLight::Exact);
+        let image = render(source, history, fit, None, |_, _| {}, Some(adjust_colorout), None, Some(&mut replay), HazeLight::Exact, None);
         replay.pipe.select_presence_resolution(false);
         Ok((Arc::unwrap_or_clone(image?), replay.readback))
     }
@@ -363,6 +363,35 @@ pub(super) fn structure_key(source:&RawSource, history:&History, fit:Option<[u32
     Ok(super::hash::mix_u64(hash,source.cache_id))
 }
 
+struct LiveFringe {
+    part: [u32; 4],
+    sharp: crate::sharpening::Sharpening,
+    scale: f32,
+    sigma: f32,
+    mean: Option<f32>,
+}
+
+/// Live CPU only. Bypass stock output checkpoints and return just the requested
+/// rectangle (including detection support) and the statistic of the whole.
+pub fn render_fringe_strips(
+    cache: &mut super::StockCache, source: &RawSource, history: &History,
+    part: [u32; 4], sharp: crate::sharpening::Sharpening, scale: f32, sigma: f32,
+) -> Result<Option<(ImageF32, f32)>, String> {
+    let mut live = LiveFringe { part, sharp, scale, sigma, mean: None };
+    // Mixer and Shadows/Highlights need neighbourhoods before the point
+    // tail. Their stock render remains whole. Consume it in the same bands
+    // so the sharpened picture never needs a full output plane.
+    if history.active_rows().iter().any(|row| row.enabled &&
+        matches!(row.instance.operation.as_str(), "colorequal" | "shadhi")) {
+        let stock = render_stock_cached_shared(cache, source, history, None)?;
+        let image = strips::fringe::walk(&stock.data, [stock.w, stock.h], &[], &mut live)?;
+        return Ok(live.mean.map(|mean| (image, mean)));
+    }
+    let image = render(source, history, None, None, |_, _| {}, None::<fn(&mut Vec<f32>)>,
+        Some(cache), None, HazeLight::Exact, Some(&mut live))?;
+    Ok(live.mean.map(|m| (Arc::unwrap_or_clone(image), m)))
+}
+
 fn render(
     source: &RawSource,
     history: &History,
@@ -373,6 +402,7 @@ fn render(
     cache: Option<&mut super::StockCache>,
     mut presence: Option<&mut PresenceReplay<'_>>,
     light: HazeLight,
+    live: Option<&mut LiveFringe>,
 ) -> Result<Arc<ImageF32>, String> {
     let mut local;
     let mut cache = if cache.is_none() && !history.retouch.is_empty() {
@@ -399,7 +429,7 @@ fn render(
         && super::global_warp_input(history);
     let mut unturned = None;
     if cache.as_deref().is_some_and(|c| c.after_haze.is_some())
-        || (global && (fit.is_some() || global_warp) && history.active_rows().iter()
+        || (global && (fit.is_some() || global_warp || live.is_some()) && history.active_rows().iter()
             .any(|r| r.enabled && r.instance.operation == "hazeremoval"))
     {
         let mut plain = history.clone();
@@ -432,7 +462,7 @@ fn render(
     let kept = haze.as_ref().and_then(|(_, _, key, _)| {
         cache.as_deref()?.haze.as_ref().filter(|(k, _)| k == key).map(|(_, frame)| frame.clone())
     });
-    if presence.is_none() {
+    if live.is_none() && presence.is_none() {
         if let Some(cache) = cache.as_deref() {
             if let Some(image) = cache.cached_stock_shared(history, fit_key)? {
                 return Ok(image);
@@ -456,7 +486,7 @@ fn render(
     });
     // Later-stage and camera hits do not need the mosaic. Fetching it here used
     // to clone the full RAW prefix on every Fit drag.
-    let later_hit_ready = presence.is_none() && !needs_masks && cache.as_deref().is_some_and(|cache| {
+    let later_hit_ready = live.is_none() && presence.is_none() && !needs_masks && cache.as_deref().is_some_and(|cache| {
         cache.cached_dimensions().is_some()
             && (cache.cached_colorin(history, fit_key).ok().flatten().is_some()
                 || history.order().entries().iter().any(|instance| {
@@ -623,7 +653,7 @@ fn render(
     };
     // A later-stage edit keeps colour-in and every matching suffix checkpoint.
     // Resume from that picture instead of cloning camera RGB and replaying exposure.
-    let later_hit = if presence.is_none() && !needs_masks {
+    let later_hit = if live.is_none() && presence.is_none() && !needs_masks {
         cache.as_deref().and_then(|cache| {
             let mut hit = cache.cached_colorin(history, fit_key).ok().flatten();
             for instance in history.order().entries() {
@@ -1075,7 +1105,7 @@ fn render(
                 *params, roi.scale, 1., ambient);
             super::blend_camera_stage(&mut masks.as_mut(), id, &camera.pixels, &mut output, camera_profile.as_ref())?;
             camera.replace_pixels(output);
-            if cache.haze_candidate.replace(*key) == Some(*key) {
+            if cache.haze_candidate.replace(*key) == Some(*key) || live.is_some() {
                 cache.promote_haze(*key, camera.clone());
             }
         }
@@ -1107,7 +1137,7 @@ fn render(
     // crop only rebases its origin. Perform a real flip once before Exposure
     // and keep it across changes to later controls, including Clarity.
     if global && later_hit.is_none() && haze_rect.is_none()
-        && (fit.is_some() || cache.as_deref().is_some_and(|c| c.after_clarity.is_some()))
+        && (live.is_some() || fit.is_some() || cache.as_deref().is_some_and(|c| c.after_clarity.is_some()))
         && geometry.warp.is_none() && geometry.rotate.is_none()
         && (geometry.crop.is_some() || geometry.flip.is_some())
         && (lens.is_none() || camera.lens_done)
@@ -1135,6 +1165,20 @@ fn render(
         }
     }
     let pre_history = consumed.as_ref().unwrap_or(history);
+    if let Some(request) = live {
+        if global && !raster && !glow && vignette.is_none() && history.structure == 0.
+            && geometry.warp.is_none() && geometry.rotate.is_none()
+            && [camera.roi.width as u32, camera.roi.height as u32] == extent
+            && let Some(exposure) = strips::leading_exposure(source, pre_history, false, haze.is_some(), camera.lens_done)?
+        {
+            let mut output = None;
+            strips::run_points(source, history, &mut camera.pixels, &exposure, true, None,
+                Some((extent, request, &mut output)))?;
+            if let Some(image) = output { return Ok(Arc::new(image)); }
+        }
+        // Unsupported history. No partial result may enter the stock cache.
+        return Ok(Arc::new(ImageF32 { w: 0, h: 0, channels: 4, data: Vec::new() }));
+    }
     // Nobody sees the pictures between the stages of an unobserved export, so
     // its leading point stages run together in the camera buffer.
     let mut points = None;
@@ -1144,7 +1188,7 @@ fn render(
     {
         let own_size = export_destination
             == Some(Roi::new(0, 0, camera.roi.width as i32, camera.roi.height as i32, 1.0));
-        points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size, None)?;
+        points = strips::run_points(source, history, &mut camera.pixels, &exposure, own_size, None, None)?;
     } else if history.structure == 0. && export.is_none() && !raster && presence.is_none()
         && later_hit.is_none() && color.is_none() && adjust_colorout.is_none()
         && (haze.is_some() || ((fit.is_some() || cache.as_deref().is_some_and(|c| c.retain_detail))
@@ -1152,7 +1196,7 @@ fn render(
         && (!needs_masks || global)
         && let Some(exposure) = strips::leading_exposure(source, unturned.as_ref().filter(|_| haze.is_some()).unwrap_or(pre_history), false, haze.is_some(), camera.lens_done)?
     {
-        points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare))?;
+        points = strips::run_points(source, history, &mut camera.pixels, &exposure, false, Some(&mut spare), None)?;
         if !needs_masks && let (Some(points), Some(cache)) = (&points, cache.as_deref_mut()) {
             let roi = camera.roi;
             cache.retire_colorin(&mut spare);

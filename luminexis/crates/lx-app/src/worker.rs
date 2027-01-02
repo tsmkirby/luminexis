@@ -529,6 +529,7 @@ pub struct Worker {
     pub(crate) commits: lx_pipe::cancel::Generation,
     pub(crate) detail: lx_pipe::cancel::Generation,
     native: bool,
+    pub(crate) cpu_only: bool,
     fit: Arc<AtomicU64>,
     join: Option<JoinHandle<()>>,
 }
@@ -571,7 +572,7 @@ impl Worker {
                 move || run(paths, vulkan, wrx, wtx, edit, commit, loupe, worker_rev, range, advice, worker_fit)
             })
             .expect("spawn worker");
-        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, commits, detail, native: true, fit, join: Some(join) }
+        Self { tx, rx, strip_rev, range_rev, harmony_rev, edits, commits, detail, native: true, cpu_only: !vulkan, fit, join: Some(join) }
     }
 
     pub(crate) fn is_native(&self) -> bool {

@@ -21,9 +21,9 @@ impl Default for Sharpening {
 /// has hundreds of tiles and fresh zeroed planes for each cost more memory
 /// traffic and page faults than the picture itself.
 #[derive(Default)]
-struct Scratch {
+pub(crate) struct Scratch {
     lab: Vec<f32>,
-    usm: Vec<f32>,
+    pub(crate) usm: Vec<f32>,
     gradient: Vec<f32>,
     luma: Vec<f32>,
 }
@@ -147,7 +147,7 @@ impl Sharpening {
         self.render_strided(src, w, w, h, scale, output, [0, 0, w, h], true, &mut Scratch::default())
     }
 
-    fn render_strided(self, src: &[f32], stride: usize, w: usize, h: usize, scale: f32,
+    pub(crate) fn render_strided(self, src: &[f32], stride: usize, w: usize, h: usize, scale: f32,
                       output: Output, core: [usize; 4], trace: bool, scratch: &mut Scratch) -> Vec<f32> {
         use lx_op_filmicrgb::color::LIN_REC2020;
         const WHITE: [f32; 3] = [0.9642, 1.0, 0.8249];

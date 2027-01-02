@@ -1,5 +1,5 @@
 //! Defringe while another slider moves at 100 %. The frame corrects the
-//! visible part with a mean deviation measured on the device.
+//! visible part with a mean deviation measured on the CPU or device.
 use super::*;
 use lx_chroma::colour::{D65, linear_rec2020_to_xyz, xyz_to_cielab};
 use lx_semantic::defringe::Control;
@@ -61,6 +61,53 @@ fn visible(a: &[f32], b: &[f32]) -> [usize; 2] {
     counts
 }
 
+/// Measure whether a starting-frame ratio can substitute for capture sharpening.
+#[test]
+#[ignore = "offscreen sharpening accuracy experiment with LX_CA_PHOTO"]
+fn fringe_sharpening_accuracy() {
+    use lx_pipe::defringe::{Detection, mean_deviation};
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let base = Document::open(&path).unwrap().baseline.clone();
+    let mut ratio = None;
+    for ev in [0., -1., 1.] {
+        let mut state = base.clone();
+        state.enable_defringe(true);
+        state.set(ControlId::Exposure, base.get(ControlId::Exposure) + ev);
+        let exact = Exact::new(&path, &state);
+        let (w, h) = (exact.plain.w as usize, exact.plain.h as usize);
+        let reference = exact.detection.as_ref().unwrap().mean();
+        let measure = |im: &ImageF32| mean_deviation::<4>(&im.data, w, h, exact.options.sigma());
+        let full = measure(&exact.plain);
+        let mut plain = crate::masks::without_defringe(&state);
+        plain.set_sharpening(lx_semantic::sharpening::Control::Amount, 0.);
+        let raw = measure(&Document::open(&path).unwrap().full(&plain).unwrap().linear());
+        let adjusted = raw * *ratio.get_or_insert(reference / raw);
+        let (cw, ch) = (1920.min(w), 1080.min(h));
+        let (x, y) = ((w - cw) / 2, (h - ch) / 2);
+        let expected = exact.part([x, y, cw, ch]);
+        let margin = Detection::halo(&exact.options).min(x).min(y);
+        let cut = |m: usize| -> Vec<f32> {
+            (y-m..y+ch+m).flat_map(|row| {
+                let start = (row*w+x-m)*4;
+                exact.plain.data[start..start+(cw+2*m)*4].iter().copied()
+            }).collect()
+        };
+        let input = cut(margin);
+        for (name, mean) in [("full", full), ("raw", raw), ("adjusted", adjusted)] {
+            let mut d = Detection::default();
+            assert!(d.detect_window::<4>(&input, cw+2*margin, ch+2*margin, &exact.options, mean));
+            let mut out = cut(0);
+            d.correct(&mut out, [margin, margin, cw, ch], &exact.options);
+            let counts = visible(&expected, &out);
+            let error = 100. * (mean as f64 / reference as f64 - 1.).abs();
+            eprintln!("probe {ev} {name} M={mean:e} error={error:.6}% {counts:?}");
+            if name == "full" { assert!(error <= 0.1 && counts[0] <= 200); }
+        }
+    }
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+}
+
 /// Each step is an edit far from the start, so the whole range is measured.
 /// LX_CA_CASE adds other edits, as in `near_mixer_drags`.
 #[test]
@@ -71,7 +118,8 @@ fn defringe_drags() {
     let digest = lx_library::hash_file(&path).unwrap();
     let case = std::env::var("LX_CA_CASE").unwrap_or_default();
     let is = |name: &str| case.split(' ').any(|c| c == name);
-    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut gpu = (std::env::var("LX_TEST_RENDER_ENGINE").as_deref() != Ok("native-cpu"))
+        .then(|| native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap());
     let mut hybrid = Hybrid::new();
     let lut = EncodeLut::new();
     let mut doc = Document::open(&path).unwrap();
@@ -97,7 +145,7 @@ fn defringe_drags() {
         if id == Exposure { state.set(id, base.get(id) + step); } else { state.set(id, step); }
         let exact = Exact::new(&path, &state);
         for center in [middle, corner] {
-            let (photo, region, _) = doc.develop_view(&mut hybrid, Some(&mut gpu), &state, view(true, center), &lut).unwrap();
+            let (photo, region, _) = doc.develop_view(&mut hybrid, gpu.as_mut(), &state, view(true, center), &lut).unwrap();
             let image = photo.linear();
             let region = region.expect("a visible region");
             frames += 1;
@@ -118,8 +166,8 @@ fn defringe_drags() {
         }
         // Released: the bits of a photo that was opened with this edit.
         if n % 6 == 2 {
-            let released = |doc: &mut Document, hybrid: &mut Hybrid, gpu: &mut native_gpu::PreparedGpu| {
-                let (photo, region, _) = doc.develop_view(hybrid, Some(gpu), &state, view(false, middle), &lut).unwrap();
+            let released = |doc: &mut Document, hybrid: &mut Hybrid, gpu: &mut Option<native_gpu::PreparedGpu>| {
+                let (photo, region, _) = doc.develop_view(hybrid, gpu.as_mut(), &state, view(false, middle), &lut).unwrap();
                 assert!(region.is_none_or(|r| !r.estimated));
                 photo.linear()
             };
@@ -142,14 +190,18 @@ fn defringe_drags() {
 #[test]
 #[ignore = "offscreen camera matrix with LX_CA_PHOTO"]
 fn defringe_drags_follow_changed_views() {
-    let mut gpu = native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap();
+    let mut gpu = (std::env::var("LX_TEST_RENDER_ENGINE").as_deref() != Ok("native-cpu"))
+        .then(|| native_gpu::PreparedGpu::open(Default::default(), false, false).unwrap());
     let mut hybrid = Hybrid::new();
     for photo in ["LX_CA_PHOTO", "LX_CA_NEXT"].into_iter().filter_map(std::env::var_os) {
-        follow_changed_views(photo.as_ref(), &mut gpu, &mut hybrid);
+        let path = std::path::Path::new(&photo);
+        let digest = lx_library::hash_file(path).unwrap();
+        follow_changed_views(path, &mut gpu, &mut hybrid);
+        assert_eq!(digest, lx_library::hash_file(path).unwrap());
     }
 }
 
-fn follow_changed_views(path: &std::path::Path, gpu: &mut native_gpu::PreparedGpu, hybrid: &mut Hybrid) {
+fn follow_changed_views(path: &std::path::Path, gpu: &mut Option<native_gpu::PreparedGpu>, hybrid: &mut Hybrid) {
     use lx_semantic::retouch::{Method, Patch, Retouch};
     fn repair(s: &mut SemanticState, x: f32, method: Method) {
         let patch = Patch {
@@ -189,17 +241,24 @@ fn follow_changed_views(path: &std::path::Path, gpu: &mut native_gpu::PreparedGp
             s.set_camera_profile(Some(lx_profiles::hash_bytes(&bytes)));
         }));
     }
-    let (mut estimates, expected) = (0, changes.len() * 2);
+    let mut estimates = 0;
+    // Changes accumulate. From Noise onward the CPU must stay exact.
+    let expected = if gpu.is_some() { changes.len() * 2 } else {
+        2 * changes.iter().position(|(name, _)| *name == "noise").unwrap()
+    };
+    let mut expect_live = true;
     for (name, change) in changes {
+        if gpu.is_none() && name == "noise" { expect_live = false; }
         change(&mut state);
         let exact = Exact::new(path, &state);
         // A release between two drags leaves its exact picture behind.
         for live in [true, false, true] {
             let mut next = state.clone();
             if !live { next.set(ControlId::Exposure, 0.3); }
-            let (photo, region, _) = doc.develop_view(hybrid, Some(&mut *gpu), &next, view(live), &lut).unwrap();
+            let (photo, region, _) = doc.develop_view(hybrid, gpu.as_mut(), &next, view(live), &lut).unwrap();
             if !live { assert!(region.is_none_or(|r| !r.estimated), "{name}"); continue; }
             let region = region.unwrap_or_else(|| panic!("{name}: a visible region"));
+            assert_eq!(region.estimated, expect_live, "{name}");
             estimates += usize::from(region.estimated);
             let image = photo.linear();
             let size = [exact.plain.w, exact.plain.h];

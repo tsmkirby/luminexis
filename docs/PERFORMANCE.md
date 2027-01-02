@@ -321,6 +321,10 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **Flat areas are the hard case for a restarted recursion.** Over equal values it can settle on either of two neighbouring floats. Detect them
   and use the older route there. [P8-105]
 - **One logarithm serves x^y and x^-y**, and it is half the work of a power. [P8-105]
+- **A whole-photo statistic does not need a whole photo in memory.** Run the finished stages in strips, keep the sum and the visible part. Defringe
+  on a cropped 45 MP photo went from 1,034 to 279 ms per step, with the bits of the full render. [P8-106]
+- **Work prepared in advance can push out what the next step needs.** A full picture rendered for a possible Loupe cost one later step a second.
+  [P8-106]
 
 ## 9. Checklist for each new module
 

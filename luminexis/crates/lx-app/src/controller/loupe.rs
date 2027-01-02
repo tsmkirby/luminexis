@@ -219,7 +219,18 @@ fn zoomed_mixer_drag_ends_on_the_exact_picture() {
 #[test]
 #[ignore = "offscreen app with LX_CA_PHOTO and LX_TEST_RENDER_ENGINE=native-vulkan"]
 fn zoomed_defringe_drag_ends_on_the_exact_picture() {
-    assert!(std::env::var("LX_TEST_RENDER_ENGINE").is_ok_and(|e| e == "native-vulkan"), "the CPU engine has no estimated Defringe frames");
+    assert!(std::env::var("LX_TEST_RENDER_ENGINE").is_ok_and(|e| e == "native-vulkan"), "requires the GPU engine");
+    check_zoomed_defringe_drag();
+}
+
+#[test]
+#[ignore = "offscreen app with LX_CA_PHOTO and LX_TEST_RENDER_ENGINE=native-cpu"]
+fn zoomed_defringe_drag_cpu_ends_on_the_exact_picture() {
+    assert!(std::env::var("LX_TEST_RENDER_ENGINE").is_ok_and(|e| e == "native-cpu"));
+    check_zoomed_defringe_drag();
+}
+
+fn check_zoomed_defringe_drag() {
     use std::time::Duration;
     use lx_semantic::ControlId;
     const WAIT: Duration = Duration::from_secs(120);
@@ -534,6 +545,13 @@ impl Controller {
             return;
         }
         if !ui.get_loupe_active() && !ui.get_zoomed() {
+            // A requested zoom can resolve back to Fit after learning the
+            // cropped extent. Do not queue a speculative full CPU Defringe
+            // behind it: that would displace Fit's Dehaze checkpoint.
+            if self.worker.cpu_only && inner.shown_state.as_ref().is_some_and(|s|
+                s.defringe().active() && s.geometry().changes_pixels()) {
+                return;
+            }
             // Let the first pointer gesture request its actual window
             // before committing a speculative full-resolution graph.
             if !inner.gate.settled() || !inner.last_full {

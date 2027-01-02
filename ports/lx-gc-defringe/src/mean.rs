@@ -114,10 +114,94 @@ fn pieces<const CHANNELS: usize>(data: &[f32], width: usize, height: usize, kern
     sums
 }
 
+/// Rolling chroma and blur rows for one vertical RGBA strip. Supply real
+/// neighbours on internal edges and count only the requested interior.
+pub struct MeanStrip {
+    kernel: Vec<f32>,
+    rows: Vec<f32>,
+    width: usize,
+    next: usize,
+}
+
+impl MeanStrip {
+    pub fn new(width: usize, sigma: f32) -> Self {
+        let kernel = blur_kernel(sigma);
+        let ring = 2 * kernel.len() - 1;
+        Self { kernel, rows: vec![0.; (4 * ring + 2) * width], width, next: 0 }
+    }
+
+    pub fn push(&mut self, rgba: &[f32]) {
+        let width = self.width;
+        assert_eq!(rgba.len(), width * 4);
+        let ring = 2 * self.kernel.len() - 1;
+        let at = self.next % ring * 4 * width;
+        let (own, blurred) = self.rows[at..at + 4 * width].split_at_mut(2 * width);
+        let (a, b) = own.split_at_mut(width);
+        let (ma, mb) = blurred.split_at_mut(width);
+        chroma_row::<4>(rgba, a, b);
+        blur_row(a, ma, &self.kernel);
+        blur_row(b, mb, &self.kernel);
+        self.next += 1;
+    }
+
+    /// Call once the last contributing row has arrived, before pushing another.
+    pub fn sum(&mut self, y: usize, height: usize, x: std::ops::Range<usize>) -> f64 {
+        let w = self.width;
+        let ring = 2 * self.kernel.len() - 1;
+        assert!(y < height && self.next == (y + self.kernel.len()).min(height));
+        let (rows, mean) = self.rows.split_at_mut(4 * ring * w);
+        let plane = |row: usize, p: usize| &rows[(row % ring * 4 + p) * w..][..w];
+        let (ma, mb) = mean.split_at_mut(w);
+        for (dst, p) in [(&mut *ma, 2), (&mut *mb, 3)] {
+            scale_row(dst, plane(y, p), self.kernel[0]);
+            for (k, &weight) in self.kernel.iter().enumerate().skip(1) {
+                add_taps(dst, plane(y.saturating_sub(k), p), plane((y+k).min(height-1), p), weight);
+            }
+        }
+        let (a, b) = (plane(y, 0), plane(y, 1));
+        let mut total = 0.;
+        for i in x {
+            let (da, db) = (a[i] - ma[i], b[i] - mb[i]);
+            total += f64::from(da*da + db*db);
+        }
+        total
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{DefringeOptions, detect};
+
+    #[test]
+    fn strips_include_partial_rows_and_real_edges() {
+        for (w,h) in [(1,1), (3,7), (527,259), (1025,513)] {
+            let mut data = picture(w*h*4);
+            for bad in [None, Some(f32::NAN), Some(f32::INFINITY)] {
+                if let Some(v) = bad { data[(w*h-1)*4] = v; }
+                for sigma in [0.5f32, 2., 5.] {
+                    let r = blur_kernel(sigma).len()-1;
+                    let mut total = 0.;
+                    for x in (0..w).step_by(256) {
+                        let left = x.saturating_sub(r);
+                        let right = (x+256+r).min(w);
+                        let mut strip = MeanStrip::new(right-left, sigma);
+                        let mut next = 0;
+                        for y in 0..h {
+                            while next < (y+r+1).min(h) {
+                                strip.push(&data[(next*w+left)*4..(next*w+right)*4]);
+                                next += 1;
+                            }
+                            total += strip.sum(y,h,x-left..(x+256).min(w)-left);
+                        }
+                    }
+                    let got = (total/(w*h) as f64) as f32;
+                    let want = mean_deviation::<4>(&data,w,h,sigma);
+                    assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan());
+                }
+            }
+        }
+    }
 
     fn picture(n: usize) -> Vec<f32> {
         (0..n).map(|i| {

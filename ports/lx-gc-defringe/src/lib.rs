@@ -11,4 +11,4 @@ mod sum;
 
 pub use color::{LMS_TO_LAB, Oklab};
 pub use defringe::*;
-pub use mean::mean_deviation;
+pub use mean::{MeanStrip, mean_deviation};

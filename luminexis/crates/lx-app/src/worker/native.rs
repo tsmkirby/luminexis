@@ -560,41 +560,58 @@ impl Document {
     }
 
     /// One step of a zoomed drag. Only the mean deviation needs the whole
-    /// photo, so the device renders and measures it, and the host corrects
+    /// photo. CPU strips or the device measure it and the host corrects
     /// the visible part. The device's picture differs by up to 1e-5, which can
     /// move a pixel across the threshold. The frame after the drag is exact.
     /// None leaves the frame to the exact route.
     fn fringe_live(
-        &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, full: [u32; 2], [x, y, w, h]: [u32; 4],
+        &mut self, gpu: Option<&mut native_gpu::PreparedGpu>, state: &SemanticState, full: [u32; 2], [x, y, w, h]: [u32; 4],
     ) -> Result<Option<ImageF32>, String> {
         use lx_pipe::defringe::Detection;
         use lx_semantic::defringe::Control;
         let plain = crate::masks::without_defringe(state);
-        if self.fringe_window.refused || state.sharpening_preview().is_some() { return Ok(None); }
+        if (gpu.is_some() && self.fringe_window.refused) || state.sharpening_preview().is_some() { return Ok(None); }
         // Defringe's own sliders keep the exact picture they start from.
         if !lx_semantic::presence::active(state)
             && self.fringe[1].as_ref().is_some_and(|f| f.matches(&plain, None)) { return Ok(None); }
         self.apply_edit(&plain)?;
         self.detail_recycler.reclaim();
         let history = Self::render_history(&self.source, &self.history, &plain, false)?;
-        if !raw_prefix::gpu_history_eligibility(&history).eligible { return Ok(None); }
+        if gpu.is_some() && !raw_prefix::gpu_history_eligibility(&history).eligible { return Ok(None); }
         let mut options = crate::masks::fringe_options(state, self.scale_of((full[0], full[1]), state));
         options.radius = state.defringe().get(Control::Radius);
         options.threshold = state.defringe().get(Control::Threshold);
         let halo = Detection::halo(&options) as u32;
         let (left, top) = (x.saturating_sub(halo), y.saturating_sub(halo));
         let part = [left, top, (x + w + halo).min(full[0]) - left, (y + h + halo).min(full[1]) - top];
-        let rendered = self.gpu_cache.render_fringe_input(&mut gpu.pipe, &self.source, &history, full, part,
-            Self::display_controls(&plain), &options);
-        let (input, mean) = match rendered {
-            Ok(result) => result,
-            Err(error) => {
-                lx_pipe::cancel::check()?;
-                crate::library_viewport::check_shared_device()?;
-                log_cpu_fallback("Live Defringe", &error);
-                self.fringe_window.refused = true;
-                return Ok(None);
+        let (input, mean) = if let Some(gpu) = gpu {
+            let rendered = self.gpu_cache.render_fringe_input(&mut gpu.pipe, &self.source, &history, full, part,
+                Self::display_controls(&plain), &options);
+            match rendered {
+                Ok(result) => result,
+                Err(error) => {
+                    lx_pipe::cancel::check()?;
+                    crate::library_viewport::check_shared_device()?;
+                    log_cpu_fallback("Live Defringe", &error);
+                    self.fringe_window.refused = true;
+                    return Ok(None);
+                }
             }
+        } else {
+            let edit = sharpen::Edit::new(&plain);
+            if !edit.grade(&plain).is_identity() || history.profiled_noise.is_some()
+                || !history.retouch.is_empty() || state.geometry().warped()
+                || state.get(ControlId::Clarity) != 0. || state.get(ControlId::Texture) != 0.
+                || self.source.metadata.ldr { return Ok(None); }
+            let scale = self.scale_of((full[0], full[1]), state);
+            self.detail_cache.prepare_detail(&self.stock_cache, None);
+            self.detail_cache.set_haze_window(None);
+            self.detail_cache.set_clarity_window(None);
+            let result = raw_prefix::render_fringe_strips(&mut self.detail_cache, &self.source, &history,
+                part, edit.controls, scale, options.sigma());
+            self.detail_cache.finish_detail();
+            let Some(input) = result? else { return Ok(None); };
+            input
         };
         let (dx, dy, stride) = ((x - left) as usize, (y - top) as usize, w as usize * 4);
         let mut data = self.detail_recycler.plane();
@@ -1341,10 +1358,10 @@ impl Document {
             && (gpu.is_some() || cpu_clarity || cpu_haze);
         if view.live && view.loupe.is_none() && state.defringe().active() && state.mask_layers.is_empty()
             && inner != [0,0,fw,fh] && u64::from(fw)*u64::from(fh) <= 50_000_000
-            && let Some(gpu) = gpu.as_deref_mut()
+            && (gpu.is_some() || view.scale >= 1.)
         {
-            let Some(mut image) = self.fringe_live(gpu, state, extent, inner)? else {
-                return self.develop_view(hybrid, Some(gpu), state, crate::worker::DetailView { live: false, ..view }, lut);
+            let Some(mut image) = self.fringe_live(gpu.as_deref_mut(), state, extent, inner)? else {
+                return self.develop_view(hybrid, gpu, state, crate::worker::DetailView { live: false, ..view }, lut);
             };
             let [x,y,w,h] = inner;
             if state.effects().grain_amount > 0. {
