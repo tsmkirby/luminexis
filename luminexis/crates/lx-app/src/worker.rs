@@ -189,6 +189,14 @@ pub(crate) fn detail_region_eligible(state: &SemanticState) -> bool {
             && !lx_semantic::presence::active(state)))
 }
 
+/// What a view at or above 100 % may ask for. While a slider moves, Defringe
+/// publishes its visible part after Dehaze and the other Presence sliders too.
+/// The exact picture of those edits is the whole photo.
+pub(crate) fn detail_view_eligible(state: &SemanticState, live: bool) -> bool {
+    detail_region_eligible(state)
+        || (live && state.defringe().active() && state.mask_layers.is_empty())
+}
+
 /// Long edge of the full frame. `LX_FIT_PX` overrides it (small renders in tests).
 pub fn fit_px() -> u32 {
     std::env::var("LX_FIT_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(FIT)
@@ -1881,7 +1889,7 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         let profile = std::env::var_os("LX_ADVICE_PROFILE").is_some();
                         let started = Instant::now();
                         let view = view.filter(|v| {
-                            v.scale < 1. || detail_region_eligible(&state)
+                            v.scale < 1. || detail_view_eligible(&state, v.live)
                         });
                         let (photo, region, resident) = if let Some(view) = view {
                             if let Some(gpu) = &mut gpu { gpu.pipe.swap_detail_camera(); }

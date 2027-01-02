@@ -143,7 +143,7 @@ pub(super) struct NativeDisplay {
     pub(super) buf: wgpu::Buffer,
     pub(super) width: u32,
     pub(super) height: u32,
-    lab: bool,
+    pub(super) lab: bool,
 }
 impl GpuPipe {
     pub(super) fn native_colorout_pipeline(&mut self) -> &super::StagePipe {
@@ -981,7 +981,7 @@ impl GpuPipe {
         ImageF32::new(w, h, 4, pixels?).map_err(|error| GpuError::Message(error.to_string()))
     }
 
-    fn read_packed(&mut self, src: &wgpu::Buffer, w: u32, h: u32) -> Result<Vec<f32>, GpuError> {
+    pub(super) fn read_packed(&mut self, src: &wgpu::Buffer, w: u32, h: u32) -> Result<Vec<f32>, GpuError> {
         let pitch = w as usize * 4;
         let mut out = vec![0.0; pitch * h as usize];
         super::read_rows(&self.core, &mut self.linear_readback, src, 0, pitch as u64 * 4, h.into(), |at, view| {

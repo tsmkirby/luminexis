@@ -4,6 +4,9 @@ use lx_semantic::{
     mixer::{Band, MixerChannel, MixerId},
 };
 
+#[path = "fringe_drags.rs"]
+mod fringe_drags;
+
 #[test]
 #[ignore = "Offscreen. Set LX_CA_PHOTO, optionally LX_CA_GPU=1 outside sandbox."]
 fn ca_drag_benchmark() {

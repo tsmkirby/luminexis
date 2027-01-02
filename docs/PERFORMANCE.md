@@ -299,6 +299,11 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
 - **A wide filter carries a different border far inwards.** Noise reaches 254 pixels. An area cut from a larger demosaic does not equal the same area
   demosaiced on its own, so start from the input the whole render uses. Test corners right after an uncropped view. [P8-101]
 - **Compare the same cache state in cancellation checks.** Two identical Dehaze requests keep less than two different ones. [P8-101]
+- **When a local filter needs one number from the whole photo, measure it on the card.** Render everything there, read back the sums of small
+  tiles and the visible part, and correct that on the CPU. Defringe with Dehaze at 100 % went from 1,342 to 60 ms. Sampling 10 of 46 MP was
+  still off by up to 2 %. Fringes are rare and sit together, so samples miss them. [P8-102]
+- **Name the engine in an offscreen test.** Without `LX_TEST_RENDER_ENGINE=native-vulkan` the headless app renders on the CPU, and a test of a GPU
+  route then checks something else. [P8-102]
 
 ## 9. Checklist for each new module
 

@@ -6,7 +6,9 @@
 mod color;
 mod defringe;
 mod gaussian;
+mod mean;
 mod sum;
 
-pub use color::Oklab;
+pub use color::{LMS_TO_LAB, Oklab};
 pub use defringe::*;
+pub use mean::mean_deviation;

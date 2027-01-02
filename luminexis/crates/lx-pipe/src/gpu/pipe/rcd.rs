@@ -71,6 +71,7 @@ impl GpuPipe {
             stages.push(self.ai_blend.pipeline.clone());
             stages.extend(self.clarity_pipelines());
             stages.extend(self.near_mixer_pipelines().map(|stage| stage.pipeline));
+            stages.push(self.chroma_mean_pipeline().pipeline);
             stages.extend(self.texture_pipelines().map(|stage| stage.pipeline));
             stages.push(self.export_lab_pipeline().pipeline);
             stages.extend(self.ambient_pipelines().map(|stage| stage.pipeline));

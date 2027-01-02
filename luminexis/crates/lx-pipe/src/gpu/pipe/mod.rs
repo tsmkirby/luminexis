@@ -45,6 +45,7 @@ mod bilateral_grid;
 mod native_lab;
 mod local_laplacian;
 mod near_mixer;
+mod chroma_mean;
 mod presence;
 mod soft_proof;
 pub(super) mod filmic;
@@ -398,6 +399,7 @@ pub struct GpuPipe {
     bilateral_grid: bilateral_grid::Pipelines,
     presence: presence::Kernels,
     near_mixer: near_mixer::NearMixer,
+    chroma_mean: Option<StagePipe>,
     native_lab: native_lab::Pipelines,
     local_laplacian: local_laplacian::Pipelines,
     soft_proof: soft_proof::State,
@@ -624,6 +626,7 @@ impl GpuPipe {
             bilateral_grid: Default::default(),
             presence: Default::default(),
             near_mixer: Default::default(),
+            chroma_mean: None,
             native_lab: Default::default(),
             local_laplacian: Default::default(),
             soft_proof: Default::default(),

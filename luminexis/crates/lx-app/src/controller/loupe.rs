@@ -142,6 +142,48 @@ fn zoomed_mixer_drag_ends_on_the_exact_picture() {
     assert!(before.data == shown().1.data, "the picture after the drag");
 }
 
+/// Alone and with Dehaze, whose exact picture is the whole photo.
+#[test]
+#[ignore = "offscreen app with LX_CA_PHOTO and LX_TEST_RENDER_ENGINE=native-vulkan"]
+fn zoomed_defringe_drag_ends_on_the_exact_picture() {
+    assert!(std::env::var("LX_TEST_RENDER_ENGINE").is_ok_and(|e| e == "native-vulkan"), "the CPU engine has no estimated Defringe frames");
+    use std::time::Duration;
+    use lx_semantic::ControlId;
+    const WAIT: Duration = Duration::from_secs(120);
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let h = crate::headless::GpuHeadless::new().unwrap();
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(&path, WAIT).unwrap();
+    h.ctrl.edit(|state| state.enable_defringe(true));
+    h.wait(WAIT, |h| h.ctrl.settled()).unwrap();
+    h.ui.invoke_zoom_to(1., h.ui.get_loupe_stage_w() / 2., h.ui.get_loupe_stage_h() / 2.);
+    h.repaint().unwrap();
+    let ready = |h: &crate::headless::GpuHeadless| h.ctrl.settled() && h.ui.get_zoom_ready();
+    let shown = || {
+        let l = h.ctrl.loupe.borrow();
+        let token = l.zoom_draw.unwrap().0;
+        let frame = [&l.source, &l.baseline].into_iter().flatten().find(|f| f.token == token).unwrap();
+        (frame.region.is_some_and(|r| r.estimated), frame.photo.linear())
+    };
+    let exposure = crate::controller::control_index(ControlId::Exposure);
+    for dehaze in [0., 40.] {
+        h.ctrl.control_commit(crate::controller::control_index(ControlId::Dehaze), dehaze);
+        h.ctrl.control_commit(exposure, 0.);
+        h.wait(WAIT, |h| ready(h) && !shown().0).unwrap();
+        let before = shown().1;
+        for value in [0.2, 0.4, 0.] {
+            h.ctrl.control_live(exposure, value);
+            h.wait(WAIT, ready).unwrap();
+            h.repaint().unwrap();
+            // The start of the drag is still the exact picture of that edit.
+            assert!(value == 0. || shown().0, "Dehaze {dehaze}, a moving slider at {value}");
+        }
+        h.ctrl.control_commit(exposure, 0.);
+        h.wait(WAIT, |h| ready(h) && !shown().0).unwrap();
+        assert!(before.data == shown().1.data, "Dehaze {dehaze}, the picture after the drag");
+    }
+}
+
 #[test]
 fn before_and_picker_reject_both_kinds_of_preview() {
     let mut region = crate::worker::DetailRegion {
@@ -513,7 +555,7 @@ impl Controller {
                 ui.set_loupe_status("Detail unavailable".into());
             } else {
                 ui.set_loupe_status("Loading detail…".into());
-                let region = wanted_view.filter(|v| (v.scale < 1. || crate::worker::detail_region_eligible(&state))
+                let region = wanted_view.filter(|v| (v.scale < 1. || crate::worker::detail_view_eligible(&state, v.live))
                     && !(ui.get_zoomed() && ui.get_loupe_active()));
                 if region.is_some()
                     && l.pending.as_ref().is_some_and(|(_, _, view)| view.is_none())

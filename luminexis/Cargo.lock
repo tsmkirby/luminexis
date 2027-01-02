@@ -3185,6 +3185,7 @@ version = "0.1.0"
 name = "lx-gc-defringe"
 version = "0.1.0"
 dependencies = [
+ "lx-vmath",
  "rayon",
 ]
 

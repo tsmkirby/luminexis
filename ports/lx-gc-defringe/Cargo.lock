@@ -37,8 +37,13 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "lx-gc-defringe"
 version = "0.1.0"
 dependencies = [
+ "lx-vmath",
  "rayon",
 ]
+
+[[package]]
+name = "lx-vmath"
+version = "0.1.0"
 
 [[package]]
 name = "rayon"

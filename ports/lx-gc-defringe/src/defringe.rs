@@ -347,6 +347,9 @@ impl DefringeOptions {
         (2.0 * self.sigma()).ceil() as usize + 1
     }
 
+    /// The taps of the blur, from the centre out.
+    pub fn kernel(&self) -> Vec<f32> { crate::gaussian::blur_kernel(self.sigma()) }
+
     /// Whether a picture this size holds the window whole, which the
     /// pass needs to run at all.
     pub fn fits(&self, width: usize, height: usize) -> bool {
@@ -527,6 +530,7 @@ impl Prepared {
 
 /// Whole-frame statistics and signed deviations before the user threshold.
 /// The radius affects both the blur and mean. Hue windows do not.
+#[derive(Default)]
 pub struct Detection {
     width: usize,
     height: usize,
@@ -542,44 +546,71 @@ pub struct Detection {
 pub fn detect<const CHANNELS: usize>(
     data: &[f32], width: usize, height: usize, options: &DefringeOptions,
 ) -> Option<Detection> {
-    let sigma = options.sigma();
-    assert!(CHANNELS == 3 || CHANNELS == 4);
-    assert_eq!(data.len(), width * height * CHANNELS);
-    let n = width * height;
-    if n == 0 || !options.fits(width, height) || !options.acts() {
-        return None;
-    }
-
-    let ok = Oklab::for_working_space();
-    // The chroma planes. Lightness is not kept: only a pixel that is
-    // replaced needs it back, and there are few of those.
-    let mut chroma_a = vec![0.0f32; n];
-    let mut chroma_b = vec![0.0f32; n];
-    chroma_a
-        .par_chunks_mut(width)
-        .zip(chroma_b.par_chunks_mut(width))
-        .zip(data.par_chunks(width * CHANNELS))
-        .for_each(|((da, db), src)| {
-            for x in 0..da.len() {
-                let i = x * CHANNELS;
-                let lab = ok.of([src[i], src[i + 1], src[i + 2]]);
-                da[x] = lab[1];
-                db[x] = lab[2];
-            }
-        });
-
-    let mut detection = Detection {
-        width, height, sigma, chroma_a, chroma_b, da: vec![0.; n], db: vec![0.; n],
-        deviation: vec![0.; n], mean: 0.,
-    };
+    if !options.fits(width, height) { return None; }
+    let mut detection = Detection::default();
+    detection.load::<CHANNELS>(data, width, height, options).then_some(())?;
     detection.update_radius(options).then_some(detection)
 }
 
 impl Detection {
+    /// Pixels to include on each side of the correction rectangle, clipped
+    /// only at the actual picture edges.
+    pub fn halo(options: &DefringeOptions) -> usize {
+        (3. * options.sigma()).ceil() as usize + options.window() - 1
+    }
+
+    /// Reuse all five planes for a padded input. Correct only its inner
+    /// rectangle. The frame statistic also enters every neighbour weight.
+    /// The caller checks that the whole picture [`DefringeOptions::fits`].
+    pub fn detect_window<const CHANNELS: usize>(&mut self, data: &[f32], width: usize,
+        height: usize, options: &DefringeOptions, mean: f32) -> bool {
+        if !mean.is_finite() || mean <= 0. || !self.load::<CHANNELS>(data, width, height, options) {
+            return false;
+        }
+        self.blur_deviation(options);
+        self.mean = mean;
+        true
+    }
+
+    fn load<const CHANNELS: usize>(&mut self, data: &[f32], width: usize, height: usize,
+        options: &DefringeOptions) -> bool {
+        assert!(CHANNELS == 3 || CHANNELS == 4);
+        assert_eq!(data.len(), width * height * CHANNELS);
+        let n = width * height;
+        if n == 0 || !options.acts() {
+            return false;
+        }
+
+        // The chroma planes. Lightness is not kept: only a pixel that is
+        // replaced needs it back, and there are few of those.
+        self.width = width;
+        self.height = height;
+        for plane in [&mut self.chroma_a, &mut self.chroma_b, &mut self.da, &mut self.db, &mut self.deviation] {
+            plane.resize(n, 0.);
+        }
+        self.chroma_a
+            .par_chunks_mut(width)
+            .zip(self.chroma_b.par_chunks_mut(width))
+            .zip(data.par_chunks(width * CHANNELS))
+            .for_each(|((da, db), src)| crate::mean::chroma_row::<CHANNELS>(src, da, db));
+
+        true
+    }
+
+    /// The mean the decisions use.
+    pub fn mean(&self) -> f32 { self.mean }
+
     pub fn sigma(&self) -> f32 { self.sigma }
 
     /// Both blurs borrow the deviation plane before its final write.
     pub fn update_radius(&mut self, options: &DefringeOptions) -> bool {
+        self.blur_deviation(options);
+        self.mean = (super::sum::sum_f64(&self.deviation, |&v| v as f64)
+            / (self.width * self.height) as f64) as f32;
+        self.mean > 0. && self.mean.is_finite()
+    }
+
+    fn blur_deviation(&mut self, options: &DefringeOptions) {
         self.sigma = options.sigma();
         let (w,h) = (self.width,self.height);
         gaussian_blur(&self.chroma_a, &mut self.da, &mut self.deviation, w,h,self.sigma);
@@ -591,8 +622,6 @@ impl Detection {
                 *y = b - *y;
                 *d = sq(*x) + sq(*y);
             });
-        self.mean = (super::sum::sum_f64(&self.deviation, |&v| v as f64) / (w*h) as f64) as f32;
-        self.mean > 0. && self.mean.is_finite()
     }
 
     /// The input is the requested rectangle. Neighbours and the decision
@@ -700,6 +729,37 @@ fn sq(v: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_mean_matches_all_edges() {
+        let (w, h) = (183usize, 131usize);
+        let data: Vec<_> = (0..4*w*h).map(|i| ((i as u32).wrapping_mul(2654435761) >> 16) as f32 / 65536.).collect();
+        let cut = |x, y, width, height| {
+            (y..y+height).flat_map(|row| {
+                let i = 4*(row*w+x);
+                data[i..i+4*width].iter().copied()
+            }).collect::<Vec<_>>()
+        };
+        let mut local = Detection::default();
+        for radius in [0.5, 2., 5., 1.7] {
+            let options = DefringeOptions { radius, threshold: 7., ..Default::default() };
+            let full = detect::<4>(&data, w, h, &options).unwrap();
+            let pad = Detection::halo(&options);
+            for y in [0usize, 37, h-43] {
+                for x in [0usize, 53, w-51] {
+                    let (l,t) = (x.saturating_sub(pad), y.saturating_sub(pad));
+                    let (a,b) = ((x+51+pad).min(w)-l, (y+43+pad).min(h)-t);
+                    assert_eq!(crate::mean_deviation::<4>(&data, w, h, options.sigma()).to_bits(), full.mean.to_bits());
+                    assert!(local.detect_window::<4>(&cut(l,t,a,b), a, b, &options, full.mean));
+                    let mut expected = cut(x,y,51,43);
+                    let mut actual = expected.clone();
+                    full.correct(&mut expected, [x,y,51,43], &options);
+                    local.correct(&mut actual, [x-l,y-t,51,43], &options);
+                    assert!(actual.iter().zip(expected).all(|(a,b)| a.to_bits()==b.to_bits()));
+                }
+            }
+        }
+    }
 
     struct WorkingImage {
         width: usize,

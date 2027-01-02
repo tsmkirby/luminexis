@@ -12,7 +12,8 @@ struct FringeInput {
     plain: SemanticState,
     profile: profiles::Chosen,
     image: Arc<ImageF32>,
-    detection: Option<lx_pipe::defringe::Detection>,
+    /// The blur and the mean deviation of the whole picture at that blur.
+    mean: Option<(f32, f32)>,
 }
 
 impl FringeInput {
@@ -23,8 +24,17 @@ impl FringeInput {
     }
 }
 
+/// Defringe around the visible part, for exact and for live frames.
+#[derive(Default)]
+pub(super) struct FringeWindow {
+    pub(super) detection: lx_pipe::defringe::Detection,
+    /// The card could not hold the whole photo. Do not try at every step.
+    refused: bool,
+}
+
 pub(super) struct Document {
     fringe: [Option<FringeInput>; 2],
+    pub(super) fringe_window: FringeWindow,
     pub source: Arc<RawSource>,
     history: History,
     answers:Option<(u64,crate::ai_repair::Answers)>,
@@ -76,7 +86,7 @@ impl Document {
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;
         baseline.lens_name.clone_from(&source.metadata.lens);
         Ok(Self {
-            fringe: Default::default(),
+            fringe: Default::default(), fringe_window: Default::default(),
             grain_fields:Default::default(),
             applied_fills:Vec::new(),answers:None, notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
@@ -367,13 +377,17 @@ impl Document {
     }
 
     fn scale(&self, image: &ImageF32, state: &SemanticState) -> f32 {
+        self.scale_of((image.w, image.h), state)
+    }
+
+    fn scale_of(&self, size: (u32, u32), state: &SemanticState) -> f32 {
         let mut extent = self.extent();
         if state.geometry().warped()
             && let Ok(history) = Self::render_history(&self.source, &self.history, state, false)
             && let Ok([w,h]) = raw_prefix::detail_extent(&self.source,&history,[extent.0,extent.1]) {
             extent = (w,h);
         }
-        raw_prefix::NativeGpuDisplay::photo_scale((image.w, image.h), extent)
+        raw_prefix::NativeGpuDisplay::photo_scale(size, extent)
     }
 
     fn render(&mut self,state:&SemanticState,fit:Option<FitBounds>,export:bool)->Result<PhotoFrame,String> {
@@ -488,25 +502,28 @@ impl Document {
             self.fringe[slot] = None;
             let image = self.render_base(&plain, fit, false)?.linear();
             self.fringe[slot] = Some(FringeInput {
-                fit, profile: profiles::Chosen::new(&plain), plain, image, detection: None,
+                fit, profile: profiles::Chosen::new(&plain), plain, image, mean: None,
             });
         }
         let source = self.fringe[slot].as_ref().unwrap().image.clone();
         let mut options = crate::masks::fringe_options(state, self.scale(&source, state));
         options.radius = state.defringe().get(Control::Radius);
         options.threshold = state.defringe().get(Control::Threshold);
+        let (sw, sh) = (source.w as usize, source.h as usize);
         let cache = self.fringe[slot].as_mut().unwrap();
-        if let Some(d) = &mut cache.detection {
-            if d.sigma() != options.sigma() && !d.update_radius(&options) {
-                cache.detection = None;
+        let sigma = options.sigma();
+        // Only this number needs the whole picture. The rest is local.
+        let mean = match cache.mean {
+            Some((kept, mean)) if kept == sigma => mean,
+            _ => {
+                let mean = lx_pipe::defringe::mean_deviation::<4>(&source.data, sw, sh, sigma);
+                cache.mean = Some((sigma, mean));
+                mean
             }
-        } else {
-            cache.detection = lx_pipe::defringe::detect::<4>(&source.data, source.w as usize,
-                source.h as usize, &options);
-        }
+        };
         let [x,y,w,h] = rect.unwrap_or([0,0,source.w,source.h]);
         if x+w > source.w || y+h > source.h { return Err("invalid Defringe region".into()); }
-        let copy = |src: &ImageF32, x: u32, y: u32| {
+        let copy = |src: &ImageF32, [x, y, w, h]: [u32; 4]| {
             let stride = w as usize * 4;
             let mut data = vec![0.; stride * h as usize];
             lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
@@ -517,12 +534,73 @@ impl Document {
             });
             ImageF32 { w, h, channels: 4, data }
         };
-        let guide = if rect.is_some() { Arc::new(copy(&source,x,y)) } else { source };
-        let mut image = copy(&guide,0,0);
-        if let Some(d) = &cache.detection {
-            d.correct(&mut image.data, [x,y,w,h].map(|v| v as usize), &options);
+        let halo = if rect.is_some() { lx_pipe::defringe::Detection::halo(&options) as u32 } else { 0 };
+        let (left, top) = (x.saturating_sub(halo), y.saturating_sub(halo));
+        let part = [left, top, (x + w + halo).min(source.w) - left, (y + h + halo).min(source.h) - top];
+        let input = if part == [0, 0, source.w, source.h] { source.clone() } else { Arc::new(copy(&source, part)) };
+        let guide = if rect.is_some() { Arc::new(copy(&source, [x, y, w, h])) } else { source };
+        let mut image = copy(&guide, [0, 0, w, h]);
+        let local = &mut self.fringe_window.detection;
+        if options.fits(sw, sh)
+            && local.detect_window::<4>(&input.data, part[2] as usize, part[3] as usize, &options, mean) {
+            local.correct(&mut image.data, [x - left, y - top, w, h].map(|v| v as usize), &options);
         }
         Ok(PhotoFrame::native(image, Some(guide)))
+    }
+
+    /// One step of a zoomed drag. Only the mean deviation needs the whole
+    /// photo, so the device renders and measures it, and the host corrects
+    /// the visible part. The device's picture differs by up to 1e-5, which can
+    /// move a pixel across the threshold. The frame after the drag is exact.
+    /// None leaves the frame to the exact route.
+    fn fringe_live(
+        &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState, full: [u32; 2], [x, y, w, h]: [u32; 4],
+    ) -> Result<Option<ImageF32>, String> {
+        use lx_pipe::defringe::Detection;
+        use lx_semantic::defringe::Control;
+        let plain = crate::masks::without_defringe(state);
+        if self.fringe_window.refused || state.sharpening_preview().is_some() { return Ok(None); }
+        // Defringe's own sliders keep the exact picture they start from.
+        if !lx_semantic::presence::active(state)
+            && self.fringe[1].as_ref().is_some_and(|f| f.matches(&plain, None)) { return Ok(None); }
+        self.apply_edit(&plain)?;
+        self.detail_recycler.reclaim();
+        let history = Self::render_history(&self.source, &self.history, &plain, false)?;
+        if !raw_prefix::gpu_history_eligibility(&history).eligible { return Ok(None); }
+        let mut options = crate::masks::fringe_options(state, self.scale_of((full[0], full[1]), state));
+        options.radius = state.defringe().get(Control::Radius);
+        options.threshold = state.defringe().get(Control::Threshold);
+        let halo = Detection::halo(&options) as u32;
+        let (left, top) = (x.saturating_sub(halo), y.saturating_sub(halo));
+        let part = [left, top, (x + w + halo).min(full[0]) - left, (y + h + halo).min(full[1]) - top];
+        let rendered = self.gpu_cache.render_fringe_input(&mut gpu.pipe, &self.source, &history, full, part,
+            Self::display_controls(&plain), &options);
+        let (input, mean) = match rendered {
+            Ok(result) => result,
+            Err(error) => {
+                lx_pipe::cancel::check()?;
+                crate::library_viewport::check_shared_device()?;
+                log_cpu_fallback("Live Defringe", &error);
+                self.fringe_window.refused = true;
+                return Ok(None);
+            }
+        };
+        let (dx, dy, stride) = ((x - left) as usize, (y - top) as usize, w as usize * 4);
+        let mut data = self.detail_recycler.plane();
+        data.resize(stride * h as usize, 0.);
+        lx_par::par_bands_mut(&mut data, stride, 4, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(stride).enumerate() {
+                let at = ((first + row + dy) * part[2] as usize + dx) * 4;
+                out.copy_from_slice(&input.data[at..at + stride]);
+            }
+        });
+        // A picture without any colour contrast has nothing to correct.
+        let local = &mut self.fringe_window.detection;
+        if options.fits(full[0] as usize, full[1] as usize)
+            && local.detect_window::<4>(&input.data, part[2] as usize, part[3] as usize, &options, mean) {
+            local.correct(&mut data, [dx, dy, w as usize, h as usize], &options);
+        }
+        Ok(Some(ImageF32 { w, h, channels: 4, data }))
     }
 
     /// CPU stock checkpoint immediately before defringe. The GPU graph is
@@ -1227,8 +1305,27 @@ impl Document {
         let whole_presence = !can_window && (!warped || state.get(ControlId::Clarity) != 0.)
             && (Self::preview_presence(state) || (overlay && lx_semantic::presence::active(state)))
             && (gpu.is_some() || cpu_clarity || cpu_haze);
+        if view.live && view.loupe.is_none() && state.defringe().active() && state.mask_layers.is_empty()
+            && inner != [0,0,fw,fh] && u64::from(fw)*u64::from(fh) <= 50_000_000
+            && let Some(gpu) = gpu.as_deref_mut()
+        {
+            let Some(mut image) = self.fringe_live(gpu, state, extent, inner)? else {
+                return self.develop_view(hybrid, Some(gpu), state, crate::worker::DetailView { live: false, ..view }, lut);
+            };
+            let [x,y,w,h] = inner;
+            if state.effects().grain_amount > 0. {
+                lx_semantic::effects::grain::Plan::new(state.effects(),self.source.grain_seed(),extent,[x,y])
+                    .preview(&mut image.data,w as usize,&mut self.grain_fields[1]);
+            }
+            let norm = [x as f32/fw as f32, y as f32/fh as f32, w as f32/fw as f32, h as f32/fh as f32];
+            let region = DetailRegion { norm, visible, extent, scaled: None, estimated: true };
+            let photo = Arc::new(PhotoFrame::native(image, None));
+            self.detail_recycler.keep_window(photo.clone());
+            return Ok((photo, Some(region), None));
+        }
+        // Without a device the whole-photo route corrects the same CPU picture.
         if state.defringe().active() && state.mask_layers.is_empty()
-            && !lx_semantic::presence::active(state) && extent == [fw,fh]
+            && (!lx_semantic::presence::active(state) || gpu.is_none()) && extent == [fw,fh]
             && inner != [0,0,fw,fh] && u64::from(fw)*u64::from(fh) <= 50_000_000
         {
             let [x,y,w,h] = inner;

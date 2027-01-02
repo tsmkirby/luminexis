@@ -475,6 +475,21 @@ impl NativeGpuSourceCache {
             .map_err(|e| e.to_string())
     }
 
+    /// For a zoomed drag with Defringe: the complete picture on the device, its
+    /// mean chroma deviation, and only the part around the view on the host.
+    pub fn render_fringe_input(
+        &mut self, pipe: &mut GpuPipe, source: &RawSource, history: &History, full: [u32; 2],
+        part: [u32; 4], display: NativeGpuDisplay, options: &crate::defringe::DefringeOptions,
+    ) -> Result<(ImageF32, f32), String> {
+        // No presence window: the mean reads every pixel.
+        let size = self.render_resident(pipe, source, history, None, false, display, None)?;
+        if size != (full[0], full[1]) { return Err("unexpected Defringe extent".into()); }
+        crate::cancel::check()?;
+        let mean = pipe.mean_chroma_deviation(&options.kernel()).map_err(|e| e.to_string())?;
+        crate::cancel::check()?;
+        Ok((pipe.read_linear_part(part).map_err(|e| e.to_string())?, mean))
+    }
+
     // A masked readback and a displayed texture must select the same
     // reconstruction area, including any support needed by the mask.
     fn run_detail(
@@ -2107,6 +2122,7 @@ fn superseded_renders_return_every_plane() {
         assert!(points >= 5, "{name}: only {points} points");
     }
     superseded_near_mixer_returns_every_plane();
+    fringe_input_measures_the_whole_picture();
     for filter in ["noise", "hazeremoval"] {
         let mut edit = plain.clone();
         edit.add_module("ashift").unwrap();
@@ -2196,6 +2212,66 @@ fn superseded_near_mixer_returns_every_plane() {
     }
     eprintln!("near mixer: {points} points");
     assert!(points >= 3, "only {points} points");
+}
+
+/// The mean deviation of the device is the one Defringe computes from the same
+/// pixels, for every blur, and a cancelled step returns its planes.
+/// Runs after the other cancellations, like the near Mixer.
+#[cfg(test)]
+fn fringe_input_measures_the_whole_picture() {
+    use crate::defringe::{detect, DefringeOptions};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../bench/work/corpus/d750.nef");
+    let source = crate::raw_input::open(&path, lx_par::threads()).expect("open D750 fixture");
+    let core = crate::gpu::Core::headless().expect("headless GPU device");
+    let plain = source.history(Default::default()).expect("D750 history");
+    let mut cropped = plain.clone();
+    cropped.add_module("crop").unwrap();
+    cropped.set_enabled("crop", true).unwrap();
+    for (field, value) in [("cx", 0.413), ("cy", 0.521)] { cropped.set_param("crop", field, value).unwrap(); }
+    let sharpening = crate::sharpening::Sharpening { amount: 40., radius: 1., detail: 25., masking: 0. };
+    let sharp = NativeGpuDisplay {
+        sharpening: Some((sharpening, crate::sharpening::Output::Image)), ..Default::default()
+    };
+    let [l, t, r, b] = source.input.crop;
+    let extent = [source.input.width - l - r, source.input.height - t - b];
+    let mut pipe = GpuPipe::with_core(core).unwrap();
+    let mut cache = NativeGpuSourceCache::default();
+    for (history, display) in [(&plain, sharp), (&cropped, sharp), (&cropped, NativeGpuDisplay::default())] {
+        let full = super::detail_extent(&source, history, extent).unwrap();
+        for radius in [0.5, 1.7, 2., 3.4, 5.] {
+            let options = DefringeOptions { radius, ..Default::default() };
+            let (image, mean) = cache.render_fringe_input(&mut pipe, &source, history, full,
+                [0, 0, full[0], full[1]], display, &options).unwrap();
+            let exact = detect::<4>(&image.data, full[0] as usize, full[1] as usize, &options).unwrap().mean();
+            eprintln!("chroma mean {full:?} radius {radius}: {mean:e} {exact:e}");
+            assert!((mean / exact - 1.).abs() < 2e-5, "{full:?} radius {radius}: {mean:e} and {exact:e}");
+        }
+    }
+    let options = DefringeOptions::default();
+    let full = super::detail_extent(&source, &cropped, extent).unwrap();
+    let part = [300, 200, 900, 640];
+    let mut render = |pipe: &mut GpuPipe, check| {
+        crate::cancel::cancel_at_check(check);
+        let result = cache.render_fringe_input(pipe, &source, &cropped, full, part, sharp, &options);
+        crate::cancel::cancel_at_check(None);
+        result
+    };
+    let bits = |image: &ImageF32| image.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (before, mean) = render(&mut pipe, None).unwrap();
+    for _ in 0..3 { render(&mut pipe, None).unwrap(); }
+    let expected = pipe.memory().steady_bytes;
+    let mut points = 0;
+    while let Err(error) = render(&mut pipe, Some(points)) {
+        assert!(error.contains("superseded"), "{error}");
+        let (after, again) = render(&mut pipe, None).unwrap();
+        assert!(mean == again && bits(&before) == bits(&after), "after check {points}");
+        assert_eq!(pipe.memory().steady_bytes, expected, "ended at check {points}");
+        points += 1;
+        assert!(points < 100);
+    }
+    eprintln!("fringe input: {points} points");
+    assert!(points >= 4, "only {points} points");
 }
 
 /// A photo whose camera RGB does not fit one buffer is demosaiced in bands for
