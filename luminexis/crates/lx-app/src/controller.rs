@@ -1350,7 +1350,8 @@ impl Controller {
             live.fit_at = Instant::now();
             let reply = live.replies.0.clone();
             if i.analysis_fit.is_none() {
-                i.analysis_fit = self.auto_wb.sensor.borrow().upgrade().map(crate::worker::Overview::start);
+                i.analysis_fit = self.auto_wb.sensor.borrow().upgrade()
+                    .map(|source| crate::worker::Overview::start(source, &self.worker));
             }
             if let Some(overview) = &mut i.analysis_fit { overview.submit(shown, reply); }
         }

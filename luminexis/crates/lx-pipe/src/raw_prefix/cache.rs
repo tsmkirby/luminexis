@@ -60,6 +60,7 @@ pub struct StockCache {
     pub(super) after_haze: Option<[u32; 4]>,
     // One unscaled Bayer checkpoint, shared with the Fit resampler.
     pub(super) sensor: Option<(u64, CameraRgb)>,
+    pub(super) instrument_fit: bool,
     // Whole-sensor highlight colour, which every detail window needs.
     opposed: Option<(u64, usize, OpposedCache)>,
     pub(super) window: Option<[u32; 4]>,
@@ -87,6 +88,15 @@ impl StockCache {
         if self.source_id != source_id {
             *self = Self { source_id, window: self.window, after_haze: self.after_haze, after_clarity: self.after_clarity, retain_detail: self.retain_detail, ..Default::default() };
         }
+    }
+
+    /// Independent instrument render. Only this cache can resample the
+    /// main Fit's sensor even if the two Fit sizes round the border differently.
+    pub fn instrument_cache(&self) -> Box<Self> {
+        let mut cache = Box::<Self>::default();
+        cache.prepare_detail(self, None);
+        cache.instrument_fit = true;
+        cache
     }
 
     /// Detail and Fit share the immutable sensor prefix. Stage hashes for

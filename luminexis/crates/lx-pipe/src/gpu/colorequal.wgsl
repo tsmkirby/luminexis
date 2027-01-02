@@ -249,7 +249,10 @@ fn hsb(@builtin(global_invocation_id) gid: vec3<u32>,
         let g = ucs_hypot(gx, gy);
         grad = pmul(params.gradient_amp, sq(gmax(0.0, psub(g, 0.02))));
     }
-    corr[i] = vec4<f32>(ch, cs, bc, grad);
+    // Products below use the original sample. Only the narrow blur's
+    // destination gets the CPU input clamp.
+    let brightness = select(bc, clampf(bc, -1e9, 1e9), (params.use_filter & 8u) != 0u);
+    corr[i] = vec4<f32>(ch, cs, brightness, grad);
     if ((params.use_filter & 4u) != 0u) {
         cov[i] = moments(u.x, u.y);
         coeff[i] = products(u.x, u.y, cs, bc);

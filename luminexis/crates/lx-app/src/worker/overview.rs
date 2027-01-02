@@ -25,22 +25,28 @@ pub(crate) struct Overview {
 }
 
 impl Overview {
-    pub fn start(source: Arc<RawSource>) -> Self {
+    pub fn start(source: Arc<RawSource>, worker: &super::Worker) -> Self {
+        // Ask once, before the next detail request. Only the analysis
+        // thread waits, and only immutable sensor stages cross this channel.
+        let (reply, seed) = std::sync::mpsc::channel();
+        let _ = worker.tx.send(super::Req::OverviewSeed(Arc::downgrade(&source), reply));
         let (tx, requests) = sync_channel::<(SemanticState, SyncSender<OverviewFrame>)>(1);
         let cancel = Generation::default();
         let token = cancel.clone();
         std::thread::spawn(move || {
+            let _walk = token.begin();
             let lut = EncodeLut::new();
             let Ok(mut doc) = Document::from_source(source) else {
                 return;
             };
-            let _walk = token.begin();
+            if let Ok(cache) = seed.recv() {
+                doc.seed_overview(*cache);
+            }
             while let Ok((state, results)) = requests.recv() {
                 if lx_pipe::cancel::superseded_here() {
                     break;
                 }
-                // Share the normal CPU pool. No GPU queue, display slot,
-                // guide cache or camera checkpoint belongs to both views.
+                // Render the current edit in the overview's own stage cache.
                 let q = RenderReq {
                     rev: 0,
                     full: false,

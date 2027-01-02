@@ -17,11 +17,13 @@ mod filter;
 mod gauss;
 mod lut;
 mod parbuf;
+mod tiles;
 mod ucs;
 #[cfg(target_arch = "x86_64")]
 mod wide;
 
 pub use ucs::build_gamut_lut;
+pub use tiles::process_preview;
 
 use crt::{LUT_ELEM, NODES};
 use std::sync::Mutex;
@@ -195,7 +197,7 @@ pub fn process(
 
 /// Working memory that several calls can share. It never carries results.
 #[derive(Default)]
-pub struct Work(parbuf::Scratch, bool);
+pub struct Work(parbuf::Scratch, bool, Vec<tiles::Tile>);
 
 impl Work {
     /// A Clarity detail view needs the whole Mixer input even at unity.
@@ -216,7 +218,7 @@ pub fn process_in(
     height: i32,
     roi_scale: f32,
     run_fast: bool,
-    Work(scratch, whole_preview): &mut Work,
+    Work(scratch, whole_preview, tiles): &mut Work,
 ) -> bool {
     let Some(profile) = profile else { return false };
     if width <= 0 || height <= 0 {
@@ -227,6 +229,20 @@ pub fn process_in(
         return false;
     }
 
+    tiles.clear();
+    scratch.resize(npixels);
+    walk(data, profile, input, &mut output[..4 * npixels], width, height, roi_scale, run_fast, scratch, &lut::satweights(data.contrast), None);
+    let limit = if *whole_preview { 46_000_000 } else { 25_000_000 };
+    if npixels > limit {
+        *scratch = Default::default();
+    }
+    true
+}
+
+fn walk(data: &Data, profile: &Profile, input: &[f32], output: &mut [f32], width: i32,
+    height: i32, roi_scale: f32, run_fast: bool, scratch: &mut parbuf::Scratch, weights: &[f32],
+    core: Option<[usize; 4]>) {
+    let npixels = width as usize * height as usize;
     let input_m = ucs::mat_mul(&CAT_D50_TO_D65, &profile.matrix_in);
     let output_m = ucs::mat_mul(&profile.matrix_out, &CAT_D65_TO_D50);
 
@@ -240,9 +256,6 @@ pub fn process_in(
     let par_sigma = data.param_size * (0.5 * roi_scale);
     let sat_sigma = crt::gmax(0.5, roi_scale);
     let scharr_sigma = crt::gmax(0.5, roi_scale);
-    let weights = lut::satweights(data.contrast);
-
-    scratch.resize(npixels);
     let mut uv = scratch.take(npixels * 2);
     let mut corrections = scratch.take(npixels * 2);
     let mut b_corrections = scratch.take(npixels);
@@ -254,7 +267,7 @@ pub fn process_in(
     gauss::mean_blur(&mut saturation, scratch, width, height, 1, sat_sigma);
 
     if filtering {
-        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, &weights, scratch);
+        filter::prefilter(&mut uv, &saturation, width, height, hue_sigma, data.chroma_feathering, sat_shift, weights, scratch);
     }
 
     let scharr_ok = width >= 3 && height >= 3;
@@ -311,31 +324,29 @@ pub fn process_in(
             data.param_feathering,
             bright_shift,
             sat_shift,
-            &weights,
+            weights,
             scratch,
         );
     }
 
     for done in [uv, lscharr, saturation] { scratch.give(done); }
 
-    // The finish stage is pixel independent. Keep its band coordinates global
-    // so each output lane indexes the matching full-frame scratch pixel. The
-    // guided filter and Gaussian passes above remain full-frame operations:
-    // their neighborhoods must be evaluated with the complete image (or with
-    // the corresponding halo if the filter is tiled in the future).
-    lx_par::par_bands_mut(output, 4, 1_024, |start, band| {
+    // Coordinates are local to this walk, including any halo.
+    let finish = |start: usize, band: &mut [f32]| {
         let pixels = band.len() / 4;
         let corrections = &corrections[2 * start..][..2 * pixels];
         leave(band, corrections, &b_corrections[start..][..pixels], &data.gamut_lut, white, &output_m, lx_vmath::available());
-    });
-    for done in [corrections, b_corrections] { scratch.give(done); }
-    // Ordinary detail windows keep up to 2.4 GB. Only the whole input
-    // before Clarity can keep up to 4.42 GB, released at drag end.
-    let limit = if *whole_preview { 46_000_000 } else { 25_000_000 };
-    if npixels > limit {
-        *scratch = Default::default();
+    };
+    if let Some([x, y, w, h]) = core {
+        // Gamut mapping and conversion back to RGB need no neighbours.
+        for row in y..y + h {
+            let start = row * wu + x;
+            finish(start, &mut output[4 * start..][..4 * w]);
+        }
+    } else {
+        lx_par::par_bands_mut(output, 4, 1_024, finish);
     }
-    true
+    for done in [corrections, b_corrections] { scratch.give(done); }
 }
 
 /// What [`process`] computes the same way whatever the band sliders say: the
@@ -398,8 +409,9 @@ pub fn process_kept(
         && input.len() >= npixels * 4 && output.len() >= npixels * 4;
     let Some(used) = profile.filter(|_| fits) else {
         *kept = None;
-        return process_in(data, profile, input, output, width, height, roi_scale, run_fast, work);
+        return process_preview(data, profile, input, output, width, height, roi_scale, run_fast, work);
     };
+    work.2.clear();
     let scratch = &mut work.0;
     scratch.resize(npixels);
     let key = KeptKey::new(data, used, width, height, roi_scale, run_fast);

@@ -1,6 +1,6 @@
 //! Which part of the photo a zoomed drag mixes at full size when Clarity
 //! follows, and the CPU walk. See `gpu/pipe/near_mixer.rs`.
-use lx_op_colorequal::{process_in, Data, Profile, Work};
+use lx_op_colorequal::{process_preview, Data, Profile, Work};
 
 /// Around the visible part. Beyond it only Clarity's coarse levels read.
 pub const REACH: u32 = 256;
@@ -75,8 +75,8 @@ pub(crate) fn run(
             out.copy_from_slice(&source[((cy + first + dy) * w + cx) * 4..][..cw * 4]);
         }
     });
-    if !process_in(data, Some(profile), small, change, sw as i32, sh as i32, scale / k as f32, false, far_work)
-        || !process_in(data, Some(profile), cut, near, cw as i32, ch as i32, scale, false, near_work)
+    if !process_preview(data, Some(profile), small, change, sw as i32, sh as i32, scale / k as f32, false, far_work)
+        || !process_preview(data, Some(profile), cut, near, cw as i32, ch as i32, scale, false, near_work)
     {
         return false;
     }

@@ -31,13 +31,14 @@ impl<'a> SyncBuf<'a> {
 #[derive(Default)]
 pub struct Scratch {
     pixels: usize,
+    capacity: usize,
     /// Buffers of one, two and four values per pixel.
     free: [Vec<Vec<f32>>; 3],
 }
 
 impl Scratch {
     pub fn new(pixels: usize) -> Self {
-        Self { pixels, free: Default::default() }
+        Self { pixels, capacity: pixels, free: Default::default() }
     }
 
     /// Make this fit pictures of another size.
@@ -47,12 +48,20 @@ impl Scratch {
         }
     }
 
+    /// Edge tiles still use the same three allocation sizes as interior tiles.
+    pub fn tile(&mut self, pixels: usize, capacity: usize) {
+        if self.capacity < capacity {
+            *self = Self::new(capacity);
+        }
+        self.pixels = pixels;
+    }
+
     /// `len` values left over from earlier use. The caller overwrites them all.
     pub fn take(&mut self, len: usize) -> Vec<f32> {
         let Some(class) = (0..3).find(|class| len <= self.pixels << class) else {
             return vec![0.0; len];
         };
-        let mut buf = self.free[class].pop().unwrap_or_else(|| vec![0.0; self.pixels << class]);
+        let mut buf = self.free[class].pop().unwrap_or_else(|| vec![0.0; self.capacity << class]);
         // SAFETY: `give` only keeps buffers made above, with all of their
         // capacity initialised. Filling the grown part again would be serial
         // work over most of a picture.
@@ -62,7 +71,7 @@ impl Scratch {
 
     /// Return a buffer that [`Self::take`] made. Others are dropped.
     pub fn give(&mut self, buf: Vec<f32>) {
-        if let Some(class) = (0..3).find(|class| buf.capacity() == self.pixels << class) {
+        if let Some(class) = (0..3).find(|class| buf.capacity() == self.capacity << class) {
             self.free[class].push(buf);
         }
     }

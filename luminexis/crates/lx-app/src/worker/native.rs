@@ -82,6 +82,14 @@ impl Document {
         Self::from_source(source)
     }
 
+    pub(super) fn overview_seed(&self) -> Box<raw_prefix::StockCache> {
+        self.stock_cache.instrument_cache()
+    }
+
+    pub(super) fn seed_overview(&mut self, seed: raw_prefix::StockCache) {
+        self.stock_cache = seed;
+    }
+
     pub(super) fn from_source(source: Arc<RawSource>) -> Result<Self, String> {
         let mut history = source.history(Default::default()).map_err(|e| e.to_string())?;
         let (applier, mut baseline) = Applier::prepare_history(&mut history)?;

@@ -146,6 +146,7 @@ pub(super) fn pack_ce(data: &CeData, profile: &CeProfile, roi: f32) -> CeGpu {
         use_filter: if data.use_filter {
             1 | (u32::from(get_scaling(data.chroma_size * (0.5 * roi)) == 1.) << 1)
               | (u32::from(get_scaling(data.param_size * (0.5 * roi)) == 1.) << 2)
+              | (u32::from(ce_sigmas(data, roi)[4] <= 0.05) << 3)
         } else { 0 },
         white, sat_shift, bright_shift, gradient_amp,
         input_m: flatten(&input),
@@ -623,7 +624,11 @@ impl GpuPipe {
         self.blur(jobs, &ce.cov, 0xf, coef, w, h, stride, gi);
         if guide {
             self.blur(jobs, corr, 0x3, coef, w, h, stride, gi);
-            self.blur(jobs, corr, 0x4, 4, w, h, stride, gi);
+            // Match the CPU narrow_blur cutoff. HSB writes the clamped
+            // brightness directly, avoiding two more scans of RGBA.
+            if self.twins.ce_gpu.use_filter & 8 == 0 {
+                self.blur(jobs, corr, 0x4, 4, w, h, stride, gi);
+            }
             self.blur(jobs, &ce.coeff, 0xf, coef, w, h, stride, gi);
         }
         let solve = bind_at(device, &self.twins.ce.solve.layout, &bindings);

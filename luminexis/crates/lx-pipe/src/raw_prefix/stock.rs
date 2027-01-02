@@ -710,9 +710,13 @@ fn render(
                     c.sensor_window(key, requested, dimensions.prepared)
                 } else { None }
             });
+            let instruments = cache.as_deref().is_some_and(|c| c.instrument_fit)
+                && fit.is_some() && geometry.crop.is_none() && geometry.warp.is_none()
+                && lens.is_none() && history.ai_camera.is_none() && requested.x == 0 && requested.y == 0;
             let unscaled = cache.as_deref().and_then(|c| c.sensor.as_ref())
-                .filter(|(k,frame)| geometry.warp.is_some() && *k == key
-                    && requested.scale < 1. && frame.roi == super::fit_sensor_roi(requested, dimensions.prepared, true));
+                .filter(|(k,frame)| *k == key && requested.scale < 1.
+                    && (instruments || (geometry.warp.is_some()
+                        && frame.roi == super::fit_sensor_roi(requested, dimensions.prepared, true))));
             let mut camera = if let Some((_, frame)) = unscaled {
                 super::bayer::resize_camera_rgb(frame.pixels.clone(),frame.roi,requested,
                     Interpolator::FRESH_CONFIG,frame.processed_maximum)?
@@ -1718,7 +1722,7 @@ fn render(
                         let whole = cache.after_clarity.is_some();
                         let work = cache.mixer_work();
                         work.set_whole_preview(whole);
-                        lx_op_colorequal::process_in(&data, profile, &src, &mut output, w, h, roi.scale, false, work)
+                        lx_op_colorequal::process_preview(&data, profile, &src, &mut output, w, h, roi.scale, false, work)
                     } else {
                         lx_op_colorequal::process(&data, profile, &src, &mut output, w, h, roi.scale, false)
                     };

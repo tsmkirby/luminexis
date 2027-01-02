@@ -360,6 +360,7 @@ impl CurveInput {
 }
 
 pub enum Req {
+    OverviewSeed(std::sync::Weak<lx_pipe::raw_input::RawSource>, Sender<Box<lx_pipe::raw_prefix::StockCache>>),
     ReleaseAiSpare(Sender<()>),
     CurveInput(Box<LightAutoReq>),
     PrepareGrade(PreparedGrade),
@@ -1941,6 +1942,13 @@ fn run(paths: Paths, vulkan: bool, rx: Receiver<Req>, tx: Sender<Msg>,
                         if request.is_current() {
                             let _ = tx.send(Msg::AutoWb { rev: request.rev, photo: request.photo, result });
                         }
+                    }
+                }
+                Req::OverviewSeed(source, reply) => {
+                    if let Some(doc) = document.as_ref()
+                        && source.ptr_eq(&Arc::downgrade(&doc.source))
+                    {
+                        let _ = reply.send(doc.overview_seed());
                     }
                 }
                 Req::CurveInput(request) => {

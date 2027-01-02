@@ -310,6 +310,11 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   long. A small real render in its own document fixed that, and it must stay alive between drags, or each one starts cold. [P8-103]
 - **Never repeat slider values in a refresh test.** Thirty values in a cycle lined up with the refresh interval, and half the updates drew the
   same histogram. Give each run an empty data folder as well: a saved edit made one photo twelve times slower. [P8-103]
+- **A recursive blur forgets where it started.** With a sigma of 1 pixel, starting 16 samples early leaves an error of 4e-12. A chain of such blurs
+  can run in tiles with the same bits as scans over the whole picture. The Mixer went from 947 to 705 ms per step in a 5760x3240 window and no
+  longer needs gigabytes of planes. Measure the overlap: at small tile sizes it is the next limit. [P8-104]
+- **Hand a second render the camera data that already exists, and check that its size can use it.** Sharing the data alone saved nothing, because
+  the resampler only accepted it for warped photos. [P8-104]
 
 ## 9. Checklist for each new module
 

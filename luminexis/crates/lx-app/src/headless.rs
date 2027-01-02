@@ -385,7 +385,7 @@ pub(crate) fn zoom_mask(edit: &str) -> Option<lx_semantic::masks::Layer> {
     Some(layer)
 }
 
-/// Exposure, Dehaze, Clarity, Structure, Vibrance or Saturation drags while zoomed, from input to painted frame.
+/// Global slider or blue Mixer luminance drags, from input to painted frame.
 pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
     use crate::controller::control_index;
     use lx_semantic::ControlId;
@@ -418,15 +418,16 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
         h.wait(timeout, |h| h.ctrl.settled())?;
     }
     let drag = std::env::var("LX_ZOOM_DRAG").unwrap_or_else(|_| "exposure".into());
-    let control = control_index(match drag.as_str() {
-        "exposure" => ControlId::Exposure,
-        "dehaze" => ControlId::Dehaze,
-        "clarity" => ControlId::Clarity,
-        "structure" => ControlId::Structure,
-        "vibrance" => ControlId::Vibrance,
-        "saturation" => ControlId::Saturation,
+    let control = match drag.as_str() {
+        "mixer" => None,
+        "exposure" => Some(ControlId::Exposure),
+        "dehaze" => Some(ControlId::Dehaze),
+        "clarity" => Some(ControlId::Clarity),
+        "structure" => Some(ControlId::Structure),
+        "vibrance" => Some(ControlId::Vibrance),
+        "saturation" => Some(ControlId::Saturation),
         _ => return Err(format!("unknown LX_ZOOM_DRAG {drag}")),
-    });
+    }.map(control_index);
     let centre = [h.ui.get_loupe_stage_w() * 0.5, h.ui.get_loupe_stage_h() * 0.5];
     let fit = h.ui.get_fit_scale();
     let mut out = String::new();
@@ -484,7 +485,11 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
                 if trace { eprintln!("lx-step {edit} {label} {i}"); }
                 let start = Instant::now();
                 let value = if drag == "exposure" { 0.1 + 0.05 * f64::from(i % 9) } else { 31. + f64::from(i % 9) };
-                h.ctrl.control_live(control, value);
+                if let Some(control) = control {
+                    h.ctrl.control_live(control, value);
+                } else {
+                    h.ctrl.mixer_live(blue, -value);
+                }
                 h.wait(timeout, ready)?;
                 h.repaint()?;
                 if i > 0 { steps.push(start.elapsed().as_secs_f64() * 1e3); }
@@ -492,7 +497,11 @@ pub fn run_zoom_drag_bench(raw: &Path) -> Result<String, String> {
             if trace { eprintln!("lx-step end"); }
             let restore = if drag != "exposure" && (has(&drag) || has("presence")
                 || (has("trio") && matches!(drag.as_str(), "texture" | "clarity" | "dehaze"))) { 30. } else { 0. };
-            h.ctrl.control_commit(control, restore);
+            if let Some(control) = control {
+                h.ctrl.control_commit(control, restore);
+            } else {
+                h.ctrl.mixer_commit(blue, if has("mixer") { -20.0 } else { 0.0 });
+            }
             h.wait(timeout, ready)?;
             out.push_str(&format!("zoom-drag {edit} {label} zoomed={} {} drag={drag}\n", h.ui.get_zoomed(), stats(&steps)));
         }
