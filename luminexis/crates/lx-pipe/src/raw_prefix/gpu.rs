@@ -460,6 +460,25 @@ impl NativeGpuSourceCache {
         ),
         String,
     > {
+        self.resident_detail_overlay(pipe, source, history, window, inner, display, &[])
+    }
+
+    pub fn resident_detail_overlay(
+        &mut self,
+        pipe: &mut GpuPipe,
+        source: &RawSource,
+        history: &History,
+        window: [u32; 4],
+        inner: [u32; 4],
+        display: NativeGpuDisplay,
+        layers: &[(&crate::gpu::OverlayPlane, f32)],
+    ) -> Result<
+        (
+            wgpu::Texture,
+            impl FnOnce() -> Result<ImageF32, crate::gpu::GpuError> + Send + Sync + use<>,
+        ),
+        String,
+    > {
         let [l, t, r, b] = source.input.crop;
         let work = self.run_detail(pipe, source, history, window, inner, display)?;
         let [left, top, width, height] = work;
@@ -471,7 +490,7 @@ impl NativeGpuSourceCache {
             let full=super::detail_extent(source,history,[source.input.width-l-r,source.input.height-t-b])?;
             Some(lx_gc_effects::grain::Plan::new(history.effects,source.grain_seed(),full,[x,y]))
         }else{None};
-        pipe.detail_snapshot([x - left, y - top, w, h],grain)
+        pipe.detail_snapshot([x - left, y - top, w, h],grain, layers)
             .map_err(|e| e.to_string())
     }
 

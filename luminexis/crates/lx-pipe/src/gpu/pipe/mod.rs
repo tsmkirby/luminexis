@@ -29,7 +29,7 @@ mod native;
 mod retouch;
 mod native_masks;
 pub use native_masks::{MaskedExposure, NativeExposureLayer, NativeExposureMask};
-pub use native::{BayerPreview, NativeOptions};
+pub use native::{OverlayPlane, BayerPreview, NativeOptions};
 
 pub use rawside::RawBench;
 mod stages;
@@ -293,6 +293,7 @@ pub struct GpuPipe {
     structure_work: Option<structure::Work>,
     fringe_pipes: [StagePipe; 2],
     glow:Option<glow::Glow>,
+    overlay_pipe: StagePipe,
     grain_pipe: StagePipe,
     grain_field: Option<([[f32;4];7], wgpu::Buffer, wgpu::Buffer)>,
     vignette_pipe: StagePipe,
@@ -446,6 +447,8 @@ impl GpuPipe {
             include_str!("../fringes.wgsl"), entry,
             &[(0, true), (1, false), (2, false), (3, false), (4, false)], false, core.pipeline_cache.clone()));
         let glow_pipe=build_stage_cached(device,"glow",include_str!("../glow.wgsl"),"cs",&[(0,false),(1,true),(2,false),(3,false),(4,true)],false,core.pipeline_cache.clone());
+        let overlay_pipe = build_stage_cached(device, "overlay exposure", include_str!("../overlay.wgsl"),
+            "cs", &[(0,false),(1,true),(2,true)], true, core.pipeline_cache.clone());
         let grain_pipe=build_stage_cached(device,"grain",include_str!("../grain.wgsl"),"cs",&[(0,false),(1,true),(2,false)],true,core.pipeline_cache.clone());
         let vignette_pipe=build_stage_cached(device,"vignette",include_str!("../vignette.wgsl"),"cs",&[(0,false),(1,true),(2,true)],false,core.pipeline_cache.clone());
         let creative_pipe = build_stage_cached(device,"creative-look",
@@ -538,7 +541,7 @@ impl GpuPipe {
             sigmoid_pipe,
             repair_pipe, repairs: None,
             hot_pixels: None, hot_pipe, structure_pipe, structure: 0., structure_gain: 1., structure_input: 1., structure_work: None, guidance: Vec::new(), structure_frame: Default::default(),
-            glow_pipe,fringe_pipes,glow:None,grain_field:None,grain_pipe,vignette_pipe,vignette:None,
+            glow_pipe,fringe_pipes,glow:None,grain_field:None,overlay_pipe,grain_pipe,vignette_pipe,vignette:None,
             creative_pipe,creative:None,
             curve_pipe, curve: None,
             display_pipe,

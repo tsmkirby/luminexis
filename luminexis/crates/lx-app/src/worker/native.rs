@@ -61,6 +61,7 @@ pub(super) struct Document {
     // A valid key means detail_sharp still holds the input to the user curve.
     detail_curve_input: Option<([u32; 4], profiles::Chosen, SemanticState)>,
     detail_input: Vec<f32>,
+    device_masks: [crate::masks::DeviceCoverage; 2],
     detail_masks: crate::masks::WindowCoverage,
     fit_masks: Option<((u32, u32), crate::masks::CoverageCache)>,
     presence_preview: raw_prefix::PresencePreview,
@@ -91,7 +92,7 @@ impl Document {
             applied_fills:Vec::new(),answers:None, notify_ai: None, ai: Default::default(), source, history, applier, baseline, profile: Default::default(), mask_base: None, auto_result: None, structure: None,
             gpu_cache: Default::default(), stock_cache: Default::default(),
             detail_cache: Default::default(), curve_cache: Default::default(), detail_recycler: Default::default(), detail_sharp: Vec::new(), detail_curve_input: None, detail_mixed: None, detail_input: Vec::new(),
-            detail_masks: Default::default(), fit_masks: None,
+            device_masks: Default::default(), detail_masks: Default::default(), fit_masks: None,
             presence_preview: Default::default(), detail_presence: Default::default(), recycler: Default::default(),
         })
     }
@@ -264,6 +265,7 @@ impl Document {
     /// replayed job can finish without touching the dead mosaic buffer.
     pub(super) fn abandon_gpu(&mut self) {
         self.gpu_cache = Default::default();
+        self.device_masks = Default::default();
         self.presence_preview = Default::default();
         self.detail_presence = Default::default();
         self.mask_base = None;
@@ -286,6 +288,7 @@ impl Document {
         self.detail_curve_input = None;
         self.detail_sharp = Vec::new();
         self.detail_input = Vec::new();
+        self.device_masks = Default::default();
         self.detail_masks = Default::default();
         self.fit_masks = None;
         self.detail_recycler = Default::default();
@@ -898,6 +901,26 @@ impl Document {
         &mut self, hybrid: &mut Hybrid, mut gpu: Option<&mut native_gpu::PreparedGpu>,
         state: &SemanticState, q: RenderReq, lut: &EncodeLut, fit: FitBounds,
     ) -> Result<Frame, String> {
+        // Keep the incremental brush compositor when the global edit is
+        // unchanged. A global slider invalidates its uploaded guide.
+        if !q.full && !self.source.metadata.ldr && crate::library_viewport::has_shared_device()
+            && crate::masks::DeviceCoverage::supports(state)
+            && !self.mask_base.as_ref().is_some_and(|(bounds, old, chosen, _)| {
+                if *bounds != fit || *chosen != profiles::Chosen::new(state) { return false; }
+                let mut global = state.clone();
+                global.mask_layers.clear();
+                crate::controller::same_edit(old, &global)
+                    && old.sharpening_preview() == global.sharpening_preview()
+            })
+            && let Some(gpu) = gpu.as_deref_mut()
+        {
+            let start = Instant::now();
+            match self.resident_overlay(gpu, state, fit, q, start) {
+                Ok(frame) => return Ok(self.stamp_cache(frame)),
+                Err(error) if lx_pipe::cancel::superseded_here() => return Err(error),
+                Err(error) => log_cpu_fallback("Fit overlay", &error),
+            }
+        }
         if lx_semantic::presence::active(state)
             || (state.get(ControlId::Structure) != 0. && crate::masks::active(&state.mask_layers))
         {
@@ -1274,7 +1297,10 @@ impl Document {
             std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
             std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
             std::mem::swap(&mut self.presence_preview, &mut self.detail_presence);
-            let result = self.canvas(hybrid, gpu, state, RenderReq { rev: 0, full: false }, lut, (w, h));
+            self.device_masks.swap(0, 1);
+            let full = !view.live && crate::masks::DeviceCoverage::supports(state);
+            let result = self.canvas(hybrid, gpu, state, RenderReq { rev: 0, full }, lut, (w, h));
+            self.device_masks.swap(0, 1);
             std::mem::swap(&mut self.presence_preview, &mut self.detail_presence);
             std::mem::swap(&mut self.recycler, &mut self.detail_recycler);
             std::mem::swap(&mut self.stock_cache, &mut self.detail_cache);
@@ -1371,10 +1397,15 @@ impl Document {
         if estimated { history.to_mut().near_mixer = near; }
         self.detail_mixed = (whole_presence && mixed && !estimated).then_some(upstream);
         lx_pipe::cancel::check()?;
-        let device = gpu.as_mut().filter(|_| !masked && (!texture || Self::preview_presence(state))).and_then(|gpu| {
+        let fixed = view.live && overlay && margin == 0 && crate::masks::DeviceCoverage::supports(state);
+        let device = gpu.as_mut().filter(|_| fixed || (!masked && (!texture || Self::preview_presence(state)))).and_then(|gpu| {
             let work = if whole_presence { [0, 0, fw, fh] } else { window };
-            self.gpu_cache.resident_detail(&mut gpu.pipe, &self.source, &history, work, inner,
-                display).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
+            let layers = if fixed {
+                self.device_masks[1].prepare(&mut gpu.pipe, &self.source, &history, state, inner, extent)
+                    .map_err(|e| log_cpu_fallback("Detail coverage", &e)).ok()?
+            } else { Vec::new() };
+            self.gpu_cache.resident_detail_overlay(&mut gpu.pipe, &self.source, &history, work, inner,
+                display, &layers).map_err(|e| log_cpu_fallback("Detail", &e)).ok()
         });
         lx_pipe::cancel::check()?;
         if gpu.is_some() { crate::library_viewport::check_shared_device()?; }
@@ -1931,6 +1962,36 @@ impl Document {
             grade: sharpen.grade(state),
             scale: raw_prefix::NativeGpuDisplay::PHOTO_SCALE,
         }
+    }
+
+    fn resident_overlay(
+        &mut self, gpu: &mut native_gpu::PreparedGpu, state: &SemanticState,
+        fit: FitBounds, q: RenderReq, start: Instant,
+    ) -> Result<Frame, String> {
+        self.apply_edit(state)?;
+        let history = Self::render_history(&self.source, &self.history, state, false)?;
+        let (w,h) = self.gpu_cache.render_resident_display(
+            &mut gpu.pipe, &self.source, &history, Some([fit.0,fit.1]), false, Self::display_controls(state),
+        )?;
+        let layers = self.device_masks[0].prepare(&mut gpu.pipe, &self.source, &history,
+            state, [0,0,w,h], [w,h])?;
+        let grain = (state.effects().grain_amount > 0.).then(||
+            lx_semantic::effects::grain::Plan::new(state.effects(), self.source.grain_seed(), [w,h], [0,0]));
+        let read = gpu.pipe.snapshot_overlay(&layers, grain).map_err(|e| e.to_string())?;
+        let source = self.source.clone();
+        let state = state.clone();
+        let photo = PhotoFrame::native_resident(w,h, move || {
+            if crate::library_viewport::check_shared_device().is_ok()
+                && let Ok(Ok(image)) = crate::library_viewport::catch_shared_gpu(read) {
+                return Arc::new(image);
+            }
+            let _guard = lx_pipe::cancel::Generation::default().begin();
+            Self::from_source(source).and_then(|mut doc| doc.render(&state, Some(fit), false))
+                .expect("CPU overlay recovery").linear()
+        });
+        let mut frame = Self::present_native_resident(gpu, Arc::new(photo), q, start)?;
+        frame.info.mask_layers_rendered = layers.len() as u64;
+        Ok(frame)
     }
 
     fn vulkan_resident(

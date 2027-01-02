@@ -59,10 +59,13 @@ struct DeferredFit {
     ready_since: Option<Instant>,
     // Last Fit of this drag. The instruments follow a long drag at this pace.
     fit_at: Instant,
+    overview: Option<crate::worker::OverviewFrame>,
+    replies: (std::sync::mpsc::SyncSender<crate::worker::OverviewFrame>,
+              std::sync::mpsc::Receiver<crate::worker::OverviewFrame>),
 }
 
-const LIVE_FIT: std::time::Duration = std::time::Duration::from_millis(250);
-const LIVE_FIT_CPU: std::time::Duration = std::time::Duration::from_secs(1);
+// The next sample can be one whole detail render past this deadline.
+const LIVE_FIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 struct Inner {
     /// Canonical edit state (semantic values, WB preset, captured baseline). Native values never live here.
@@ -73,6 +76,7 @@ struct Inner {
     // A live zoom edit has its own detail request. Fit stays keyed to
     // the last real Fit render until release, zoom-out or a pause.
     deferred_fit: Option<DeferredFit>,
+    analysis_fit: Option<crate::worker::Overview>,
     last_hash: u64,
     loaded_hash: u64,
     last_float: Option<Arc<PhotoFrame>>,
@@ -409,6 +413,7 @@ impl Controller {
                 gate: RevisionGate::new(),
                 last_sent: None,
                 deferred_fit: None,
+                analysis_fit: None,
                 last_hash: 0,
                 loaded_hash: 0,
                 last_float: None,
@@ -637,6 +642,8 @@ impl Controller {
         self.close_variation(false);
         if !self.begin_photo_load(raw) { return; }
         self.inner.borrow_mut().deferred_fit = None;
+        self.inner.borrow_mut().analysis_fit = None;
+        self.clear_overview();
         self.stale_mixer_auto("Loading photo…");
         self.cancel_light_auto();
         self.reset_masks();
@@ -724,7 +731,11 @@ impl Controller {
     /// Materialize the last linear render for offscreen analysis. The UI
     /// inspector samples individual pixels and masks materialize on the worker.
     pub fn last_float(&self) -> Option<Arc<ImageF32>> {
-        self.inner.borrow().last_float.as_ref().map(|frame| frame.linear())
+        let i = self.inner.borrow();
+        // This accessor follows the most recent Fit used for analysis. The
+        // main canvas and pixel inspector retain their native-size sources.
+        i.deferred_fit.as_ref().and_then(|d| d.overview.as_ref())
+            .map(|o| &o.frame.photo).or(i.last_float.as_ref()).map(|frame| frame.linear())
     }
     pub fn settled(&self) -> bool {
         let i = self.inner.borrow();
@@ -1270,18 +1281,23 @@ impl Controller {
             if self.next_zoom_edit() { self.update_loupe(); }
             return;
         }
-        if i.deferred_fit.take().is_some() || defer {
+        let ended = i.deferred_fit.take().is_some();
+        if ended { self.clear_overview(); }
+        if ended || defer {
             if let Some(ui) = self.ui.upgrade() { ui.set_zoom_ready(false); }
         }
         // An older Fit may still be in flight. The zoomed view then waits for it,
         // and not for every later pointer sample.
         if defer && (!unchanged || !settled) {
-            i.deferred_fit = Some(DeferredFit { rendering: st, queued: None, ready_since: None, fit_at: Instant::now() });
+            i.deferred_fit = Some(DeferredFit { rendering: st, queued: None, ready_since: None, fit_at: Instant::now(), overview: Default::default(), replies: std::sync::mpsc::sync_channel(1) });
             drop(i);
             self.update_loupe();
             return;
         }
-        if unchanged && i.gate.reuse_matching_frame(full) {
+        // A live overlay has no editable guide. Commit via the original Fit
+        // route, even when the slider was released at the last painted value.
+        let commit_overlay = full && (!settled || !i.last_full) && crate::masks::DeviceCoverage::supports(&st);
+        if !commit_overlay && unchanged && i.gate.reuse_matching_frame(full) {
             let promote = full && !i.last_full;
             i.last_full |= full;
             i.inputs.clear();
@@ -1291,12 +1307,12 @@ impl Controller {
                 ui.set_render_state("Ready".into());
             }
             if full { self.recompute_mixer_auto(); }
-            if promote || (full && self.mask_scope_active()) {
+            if ended || promote || (full && self.mask_scope_active()) {
                 self.refresh_instruments();
             }
             return;
         }
-        if i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
+        if !commit_overlay && i.last_sent.as_ref().is_some_and(|sent| same_frame(sent, &st)) {
             // A matching in-flight request can still be lost if its inputs were
             // cleared or the worker cancelled it. Re-issue rather than leaving
             // the gate unsettled while the UI reports Ready.
@@ -1323,19 +1339,21 @@ impl Controller {
         let Some(ui) = self.ui.upgrade() else { return false };
         if !ui.get_zoom_ready() { return false; }
         let mut i = self.inner.borrow_mut();
-        // On the CPU a Fit render delays the next zoomed picture, so it runs
-        // less often. It must still run: the instruments never stand still.
-        let every = if i.last_frame_info.gpu { LIVE_FIT } else { LIVE_FIT_CPU };
+        let every = if i.last_frame_info.gpu { std::time::Duration::from_millis(225) } else { LIVE_FIT };
         let Some(live) = &mut i.deferred_fit else { return false };
         let Some(next) = live.queued.take() else { return false };
         if same_frame(&next, &live.rendering) { return false; }
         let shown = std::mem::replace(&mut live.rendering, next);
         live.ready_since = None;
         ui.set_zoom_ready(false);
-        let fit = live.fit_at.elapsed() >= every;
-        if fit { live.fit_at = Instant::now(); }
-        drop(i);
-        if fit { self.send_render(shown, false, Instant::now()); }
+        if live.fit_at.elapsed() >= every {
+            live.fit_at = Instant::now();
+            let reply = live.replies.0.clone();
+            if i.analysis_fit.is_none() {
+                i.analysis_fit = self.auto_wb.sensor.borrow().upgrade().map(crate::worker::Overview::start);
+            }
+            if let Some(overview) = &mut i.analysis_fit { overview.submit(shown, reply); }
+        }
         true
     }
 
@@ -1502,6 +1520,17 @@ impl Controller {
         self.pump_ai_noise();
         self.pump_repairs();
         let mut any = self.pump_edit_storage();
+        let overview = {
+            let mut i = self.inner.borrow_mut();
+            if i.deferred_fit.is_none() && i.analysis_fit.as_ref().is_some_and(|a| a.idle()) {
+                i.analysis_fit = None;
+            }
+            i.deferred_fit.as_ref().and_then(|d| d.replies.1.try_recv().ok())
+        };
+        if let Some(frame) = overview {
+            self.show_overview(frame);
+            any = true;
+        }
         any |= self.pump_library();
         any |= self.pump_import();
         self.pump_catalogue_list();
@@ -1568,6 +1597,7 @@ impl Controller {
                         state.wb_menu = *menu;
                         i.state = state;
                         i.photo = PhotoControls::default();
+                        i.analysis_fit = None;
                         self.set_pick_sensor(sensor);
                         i.before_held = false;
                         i.last_sent = Some(i.state.clone());

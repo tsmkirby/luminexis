@@ -375,6 +375,8 @@ export component MainWindow inherits Window {
     public function native-scroll(dx: float, dy: float) { root.pan-by(dx, dy); }
     public function native-pinch(factor: float) { root.zoom-step(factor, root.loupe-pointer-x, root.loupe-pointer-y); }
     in property <image> canvas-image;
+    in property <image> drag-overview;
+    in property <bool> showing-drag-overview;
     in property <image> before-image;
     property <bool> split;
     property <float> split-point: 0.5;
@@ -1743,7 +1745,7 @@ export component MainWindow inherits Window {
                                 height: self.width / self.aspect;
                                 property <length> height-limit: max(1px, min(parent.width * 0.70, root.stage-content-height - 70px));
                                 property <float> aspect: max(0.01, photo.aspect);
-                                overview: root.canvas-image;
+                                overview: root.showing-drag-overview ? root.drag-overview : root.canvas-image;
                                 view-u: clamp(-photo.x / photo.width, 0, 1);
                                 view-v: clamp(((root.wide ? 0px : 36px) - photo.y) / photo.height, 0, 1);
                                 view-w: min(1, canvas.width / photo.width);

@@ -223,6 +223,8 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
     again, and keeps using the card for every picture that fits.
 - **Speed in Develop:** faster than darktable 5.6.2 in all 110 matched tests, on three cameras, with and without a graphics card. From RAW file to
   finished JPEG (sharpening off) takes less than half the time. At 100% zoom most edits redraw only what is on screen while you drag.
+  Large windows stay quick too: at 5760×3240 on a 45 MP photo, an Exposure step takes about 17 to 29 ms on an RTX 4090, with or without a drawn
+  Exposure mask.
 
 **In progress:**
 - **Defringe at 100% zoom without a graphics card:** dragging a slider still redraws the whole photo, 0.6 to 1.6 seconds per step on 45 MP. With a graphics card it takes about 0.06.

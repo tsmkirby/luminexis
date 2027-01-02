@@ -40,6 +40,7 @@ struct Draft {
 }
 
 struct Overlay {
+    geometry: lx_semantic::geometry::Edit,
     id: u64,
     guide: Arc<lx_core::ImageF32>,
     layers: Vec<Layer>,
@@ -315,6 +316,10 @@ impl Controller {
         }
         let Some(frame) = &inner.last_float else { return };
         let layers = &inner.state.mask_layers;
+        // Do not force a full linear readback for the thumbnail strip during
+        // a global drag. The commit supplies its editable guide as usual.
+        if !inner.last_full && inner.last_frame_info.linear_snapshot_bytes != 0
+            && masks::DeviceCoverage::supports(&inner.state) { return; }
         let mut panel = self.masks.borrow_mut();
         if panel.thumbnail_frame.as_ref().is_some_and(|old| Arc::ptr_eq(old, frame))
             && panel.thumbnail_layers.len() == layers.len()
@@ -398,12 +403,13 @@ impl Controller {
             return;
         }
         let start = Instant::now();
-        let image = frame.mask_guide();
         let relevant = if layers[index].group { layers.as_slice() } else { &layers[..=index] };
         let mut panel = self.masks.borrow_mut();
         if panel.overlay_cache.as_ref().is_some_and(|cached| {
-            Arc::ptr_eq(&image, &cached.guide)
-                && cached.id == id
+            cached.id == id
+                && cached.geometry == inner.state.geometry()
+                && (cached.guide.w, cached.guide.h) == (frame.w, frame.h)
+                && (masks::fixed_coverage(layers) || Arc::ptr_eq(&frame.mask_guide(), &cached.guide))
                 && cached.component == component
                 && cached.layers.len() == relevant.len()
                 && cached
@@ -415,6 +421,7 @@ impl Controller {
             ui.set_mask_overlay_visible(true);
             return;
         }
+        let image = frame.mask_guide();
         let cached = panel.thumbnail_frame.as_ref().filter(|previous| Arc::ptr_eq(previous, frame))
             .filter(|_| panel.thumbnail_layers.len() == layers.len()
                 && panel.thumbnail_layers.iter().zip(layers).all(|(a, b)| masks::same_mask(a, b)))
@@ -442,6 +449,7 @@ impl Controller {
             ui.set_mask_overlay(Image::from_rgba8(pixels));
             ui.set_mask_overlay_visible(true);
             panel.overlay_cache = Some(Overlay {
+                geometry: inner.state.geometry(),
                 id,
                 guide: image,
                 layers: relevant.to_vec(),

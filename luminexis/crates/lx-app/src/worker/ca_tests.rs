@@ -4,6 +4,9 @@ use lx_semantic::{
     mixer::{Band, MixerChannel, MixerId},
 };
 
+#[path = "overlay_drags.rs"]
+mod overlay_drags;
+
 #[path = "fringe_drags.rs"]
 mod fringe_drags;
 

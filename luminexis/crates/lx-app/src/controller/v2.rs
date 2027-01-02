@@ -595,6 +595,7 @@ impl Controller {
         self.geometry_preview(&mut state);
         let rev = i.gate.next();
         i.deferred_fit = None;
+        self.clear_overview();
         i.inputs.insert(rev, (Instant::now(), state.clone()));
         i.last_sent = Some(state.clone());
         i.shown_state = None;
@@ -617,6 +618,32 @@ impl Controller {
         ]
     }
 
+    pub(super) fn clear_overview(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_showing_drag_overview(false);
+            ui.set_drag_overview(Image::default());
+        }
+    }
+
+    pub(super) fn show_overview(&self, overview: crate::worker::OverviewFrame) {
+        let Some(ui) = self.ui.upgrade() else { return };
+        let mut i = self.inner.borrow_mut();
+        let Some(live) = i.deferred_fit.as_mut() else { return };
+        if overview.chosen != crate::worker::profiles::Chosen::new(&overview.state) { return; }
+        let hue_shift = overview.state.hue_shift();
+        let frame = &overview.frame;
+        let photo = frame.photo.clone();
+        let (image, pixels) = super::canvas_image(frame.texture.clone(), frame.pixels.clone());
+        live.overview = Some(overview);
+        ui.set_drag_overview(image);
+        ui.set_showing_drag_overview(true);
+        let sizes = Self::plot_sizes(&ui);
+        i.shell.plot_sizes = sizes;
+        i.shell.analysis.submit(Input {
+            frame: photo, pixels, hue_shift, clipping: false, sizes,
+        }, true);
+    }
+
     pub(super) fn refresh_instruments(&self) {
         let Some(ui) = self.ui.upgrade() else {
             return;
@@ -626,7 +653,7 @@ impl Controller {
             return;
         }
         // Live drag frames stay on the GPU. Instruments wait for the committed frame.
-        if !i.last_full {
+        if !i.last_full || i.deferred_fit.is_some() {
             return;
         }
         let (frame, pixels) = if i.before_held {
@@ -686,7 +713,11 @@ impl Controller {
                 .and_then(|p| p.frame.as_ref())
                 .or(i.last_float.as_ref())
         };
-        if !expected.is_some_and(|f| Arc::ptr_eq(f, &done.frame))
+        let current = i.deferred_fit.as_ref().map_or_else(
+            || expected.is_some_and(|f| Arc::ptr_eq(f, &done.frame)),
+            |live| live.overview.as_ref().is_some_and(|o| Arc::ptr_eq(&o.frame.photo, &done.frame)),
+        );
+        if !current
             || i.state.hue_shift() != done.hue_shift
             || i.shell.plot_sizes != done.sizes
         {

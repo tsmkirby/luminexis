@@ -304,6 +304,12 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   still off by up to 2 %. Fringes are rare and sit together, so samples miss them. [P8-102]
 - **Name the engine in an offscreen test.** Without `LX_TEST_RENDER_ENGINE=native-vulkan` the headless app renders on the CPU, and a test of a GPU
   route then checks something else. [P8-102]
+- **Count what goes into a GPU pass, too.** A mask step reported zero bytes read back and still uploaded 208 MB each time. Keeping only the mask's
+  coverage on the card took it from 134 to 17 ms in a 5760x3240 window. [P8-103]
+- **Do not let the instruments use the picture's worker.** A full Fit for the histogram beside a zoomed drag made single steps four times as
+  long. A small real render in its own document fixed that, and it must stay alive between drags, or each one starts cold. [P8-103]
+- **Never repeat slider values in a refresh test.** Thirty values in a cycle lined up with the refresh interval, and half the updates drew the
+  same histogram. Give each run an empty data folder as well: a saved edit made one photo twelve times slower. [P8-103]
 
 ## 9. Checklist for each new module
 

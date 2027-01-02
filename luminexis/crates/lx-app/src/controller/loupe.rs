@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 struct FullFrame {
     token: u64,
+    live_overlay: bool,
     state: SemanticState,
     texture: Texture,
     photo: Arc<PhotoFrame>,
@@ -100,6 +101,78 @@ fn resident_detail_serves_wheel_steps_and_scaled_frames_shrink_but_never_stretch
     assert_eq!(view(0.6, true).render_bounds(extent), Some([3600, 2400]));
     assert_eq!(view(1.0, true).render_bounds(extent), None);
     assert!(!serves_view(Some(scaled), None, None, false));
+}
+
+#[test]
+#[ignore = "long offscreen zoom drag with LX_CA_PHOTO"]
+fn zoom_drag_refreshes_and_restores_instruments() {
+    use std::time::{Duration, Instant};
+    const WAIT: Duration = Duration::from_secs(120);
+    let path = std::path::PathBuf::from(std::env::var_os("LX_CA_PHOTO").unwrap());
+    let digest = lx_library::hash_file(&path).unwrap();
+    let h = crate::headless::GpuHeadless::new().unwrap();
+    h.ui.set_reduce_motion(true);
+    h.load_and_wait(&path, WAIT).unwrap();
+    let exposure = crate::controller::control_index(lx_semantic::ControlId::Exposure);
+    let ready = |h: &crate::headless::GpuHeadless| h.ctrl.settled() && h.ui.get_zoom_ready();
+    let settled = |h: &crate::headless::GpuHeadless| ready(h) && h.ctrl.live_instruments_current();
+    let plots = || [h.ui.get_tone_density(), h.ui.get_hue_density(), h.ui.get_wheel_image()]
+        .map(|img| img.to_rgba8().unwrap().as_bytes().to_vec());
+    let snapshot = || {
+        assert!(!h.ui.get_showing_drag_overview());
+        let l = h.ctrl.loupe.borrow();
+        let token = l.zoom_draw.unwrap().0;
+        let frame = [&l.source, &l.baseline].into_iter().flatten().find(|f| f.token == token).unwrap();
+        let detail = frame.photo.linear();
+        let i = h.ctrl.inner.borrow();
+        let nav = i.shell.live_pixels.as_ref().unwrap();
+        assert!(i.live_img.as_ref() == Some(&h.ui.get_canvas_image()));
+        (plots(), nav.as_bytes().to_vec(), detail)
+    };
+    h.ctrl.control_commit(exposure, 0.35);
+    h.wait(WAIT, |h| h.ctrl.settled() && h.ctrl.live_instruments_current()).unwrap();
+    h.ui.invoke_zoom_to(1., h.ui.get_loupe_stage_w()/2., h.ui.get_loupe_stage_h()/2.);
+    h.repaint().unwrap();
+    h.wait(WAIT, settled).unwrap();
+    let reference = snapshot();
+    h.ctrl.control_commit(exposure, 0.);
+    h.wait(WAIT, settled).unwrap();
+    let mut previous = h.ui.get_tone_density();
+    let mut nav = h.ui.get_drag_overview();
+    let mut changes = 0;
+    let mut maps = 0;
+    let start = Instant::now();
+    let mut n = 0;
+    while start.elapsed() < Duration::from_secs(4) {
+        // Never repeat a value. A short cycle can line up with the refresh
+        // interval, and equal pictures then look like missing updates.
+        h.ctrl.control_live(exposure, (n as f64 * 0.381_966).fract() * 1.5 - 0.6);
+        h.wait(WAIT, ready).unwrap();
+        h.repaint().unwrap();
+        let current = h.ui.get_tone_density();
+        if current != previous && current.to_rgba8().unwrap().as_bytes() != previous.to_rgba8().unwrap().as_bytes() {
+            changes += 1;
+            previous = current;
+        }
+        if h.ui.get_showing_drag_overview() && h.ui.get_drag_overview() != nav {
+            maps += 1;
+            nav = h.ui.get_drag_overview();
+            assert!(nav.size().width <= 768 && nav.size().height <= 768);
+            assert!(nav != h.ui.get_canvas_image());
+        }
+        n += 1;
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    eprintln!("{n} steps in {seconds:.2}s, {changes} histogram changes, {maps} Navigator updates");
+    h.ctrl.control_commit(exposure, 0.35);
+    h.wait(WAIT, settled).unwrap();
+    let after = snapshot();
+    assert!(reference.0 == after.0, "instrument pixels");
+    assert!(reference.1 == after.1, "Navigator pixels");
+    assert_eq!((reference.2.w,reference.2.h), (after.2.w,after.2.h));
+    assert!(reference.2.data.iter().zip(&after.2.data).all(|(a,b)| a.to_bits() == b.to_bits()), "detail pixels");
+    assert_eq!(digest, lx_library::hash_file(&path).unwrap());
+    assert!(changes.min(maps) as f64 >= (seconds * 3.).floor(), "live refresh cadence");
 }
 
 #[test]
@@ -351,6 +424,7 @@ impl Controller {
                 }
                 let frame = FullFrame {
                     token,
+                    live_overlay: _view.is_some_and(|v| v.live) && crate::masks::DeviceCoverage::supports(&state),
                     state: state.clone(),
                     texture: source,
                     photo,
@@ -531,7 +605,7 @@ impl Controller {
         // A full-resolution frame serves every zoom; a visible-region frame
         // serves its own region and any view it already contains.
         let serves = |frame: &FullFrame| {
-            same_frame(&frame.state, &state) && (live || !frame.region.is_some_and(|r| r.estimated))
+            same_frame(&frame.state, &state) && (live || (!frame.live_overlay && !frame.region.is_some_and(|r| r.estimated)))
                 && serves_view(frame.region, wanted_view, wanted_visible, ui.get_zoomed() && ui.get_loupe_active())
         };
         // A prefetched full-resolution frame already contains every visible

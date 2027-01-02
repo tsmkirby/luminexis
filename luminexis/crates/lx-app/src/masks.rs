@@ -665,6 +665,68 @@ fn blend(input: &[f32], processed: &mut [f32], mask: MaskPlane<'_>) -> Result<()
     .map_err(error)
 }
 
+/// Only coverage is retained. It cannot depend on RGB, the profile or the
+/// global edit. Use a separate slot for each view on this document.
+#[derive(Default)]
+pub(crate) struct DeviceCoverage {
+    region: [u32; 6],
+    edit: lx_semantic::geometry::Edit,
+    layers: Vec<Layer>,
+    planes: Vec<(usize, lx_pipe::gpu::OverlayPlane)>,
+}
+
+impl DeviceCoverage {
+    pub(crate) fn supports(state: &lx_semantic::SemanticState) -> bool {
+        let layers = &state.mask_layers;
+        active(layers) && !native::needed(layers) && !has_defringe(state)
+            && fixed_coverage(layers)
+            && layers.iter().all(|l| l.adjustments.sharpening == 0. && l.adjustments.local.is_empty())
+    }
+
+    pub(crate) fn prepare(
+        &mut self, pipe: &mut lx_pipe::gpu::GpuPipe, source: &lx_pipe::raw_input::RawSource,
+        history: &lx_history::History, state: &lx_semantic::SemanticState,
+        [x, y, w, h]: [u32; 4], extent: [u32; 2],
+    ) -> Result<Vec<(&lx_pipe::gpu::OverlayPlane, f32)>, String> {
+        let layers = &state.mask_layers;
+        let edit = state.geometry();
+        let region = [x, y, w, h, extent[0], extent[1]];
+        if self.region != region || self.edit != edit || self.layers.len() != layers.len()
+            || !self.layers.iter().zip(layers).all(|(a,b)| same_mask(a,b)
+                && (a.adjustments.exposure == 0.) == (b.adjustments.exposure == 0.))
+            || !self.planes.iter().all(|(_,p)| p.matches(pipe, [w,h]))
+        {
+            // Fixed shapes use the ROI only. Never allocate a dummy RGB guide.
+            if !Self::supports(state) { return Err("mask requires a guide".into()); }
+            let size = ImageF32 { w, h, channels: 4, data: Vec::new() };
+            let mut projected = layers.clone();
+            if edit.warped() {
+                let plan = lx_pipe::raw_prefix::MaskWarp::window(source, history, extent, [x,y,w,h])?;
+                project_layers(&size, &mut projected, &plan.ok_or("missing mask transform")?)?;
+            } else if edit.changes_pixels() {
+                reframe_region(&size, &mut projected, edit, [x,y], extent);
+            }
+            let mut coverage = Coverage::new(&size);
+            coverage.origin = [x as usize, y as usize];
+            coverage.extent = extent.map(|v| v as usize);
+            coverage.local_rasters = edit.changes_pixels();
+            let mut planes = Vec::new();
+            for (i, _, enabled) in tree_order(&projected) {
+                let layer = &projected[i];
+                if enabled && layer.has_coverage() && layer.adjustments.exposure != 0. {
+                    let weights = coverage.layer(&projected, layer.id)?;
+                    planes.push((i, pipe.upload_overlay([w,h], &weights).map_err(|e| e.to_string())?));
+                }
+            }
+            *self = Self { region, edit, layers: layers.clone(), planes };
+        }
+        Ok(self.planes.iter().map(|(i, plane)| {
+            let data = lx_op_exposure::Data::from_committed(0., layers[*i].adjustments.exposure, 0., 0., false);
+            (plane, lx_op_exposure::black_scale(&data).1)
+        }).collect())
+    }
+}
+
 pub(crate) struct Coverage<'a> {
     image: &'a ImageF32,
     origin: [usize; 2],
@@ -709,7 +771,7 @@ impl<'a> Coverage<'a> {
             .position(|layer| layer.id == id)
             .ok_or("Missing mask layer")?;
         let layer = &layers[index];
-        let mut combined = vec![0.0; self.image.data.len() / 4];
+        let mut combined = vec![0.0; self.roi.width * self.roi.height];
         if layer.group {
             let mut planes = Vec::new();
             for child in layers.iter().filter(|child| child.parent == Some(id) && child.enabled) {

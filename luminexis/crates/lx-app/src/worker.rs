@@ -55,6 +55,8 @@ pub fn light_auto_pair(
 }
 
 mod native_gpu;
+mod overview;
+pub(crate) use overview::{Overview, OverviewFrame};
 mod recycle;
 pub use mixer::Request as MixerAutoReq;
 pub use crate::auto_wb::AutoWbResult;

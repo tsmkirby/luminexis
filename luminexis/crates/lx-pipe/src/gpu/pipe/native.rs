@@ -9,6 +9,50 @@ use lx_op_finalscale::{Interpolator, Roi};
 use lx_core::ImageF32;
 use std::time::{Duration, Instant};
 
+/// Guide-independent coverage in publication coordinates.
+pub struct OverlayPlane {
+    weights: crate::gpu::pool::Snapshot,
+    size: [u32; 2],
+    device: std::sync::Arc<wgpu::Device>,
+}
+
+impl OverlayPlane {
+    pub fn matches(&self, pipe: &GpuPipe, size: [u32; 2]) -> bool {
+        self.size == size && std::sync::Arc::ptr_eq(&self.device, &pipe.core.device)
+    }
+}
+
+impl GpuPipe {
+    pub fn upload_overlay(&mut self, size: [u32; 2], weights: &[f32]) -> Result<OverlayPlane, GpuError> {
+        let bytes = std::mem::size_of_val(weights) as u64;
+        if bytes == 0 || bytes > self.core.device.limits().max_storage_buffer_binding_size as u64
+            || weights.len() as u64 != u64::from(size[0]) * u64::from(size[1])
+        {
+            return Err(GpuError::Message("invalid overlay size".into()));
+        }
+        let buffer = self.pooled("overlay coverage", bytes);
+        let weights_gpu = self.pool.snapshot(buffer);
+        self.core.queue.write_buffer(&weights_gpu.buffer, 0, bytemuck::cast_slice(weights));
+        Ok(OverlayPlane { weights: weights_gpu, size, device: self.core.device.clone() })
+    }
+
+    fn expose_overlay(&self, rgb: &wgpu::Buffer, [w,h]: [u32;2], layers: &[(&OverlayPlane, f32)]) -> Result<(), GpuError> {
+        for &(plane, scale) in layers {
+            if !plane.matches(self, [w,h]) {
+                return Err(GpuError::Message("overlay belongs to a different view".into()));
+            }
+            let device = &self.core.device;
+            let params = param_buffer(device, "overlay parameters", 12);
+            self.core.queue.write_buffer(&params, 0, bytemuck::cast_slice(&[w,h,scale.to_bits()]));
+            let group = bind_n(device, &self.overlay_pipe.layout, &[rgb, &plane.weights.buffer, &params]);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.record(&mut encoder, &self.overlay_pipe.pipeline, &group, w.div_ceil(16), h.div_ceil(16), None, None);
+            self.core.queue.submit([encoder.finish()]);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeOptions {
     pub orientation: i32,
@@ -736,7 +780,7 @@ impl GpuPipe {
     pub fn snapshot_native_linear(&mut self)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
-        self.snapshot_linear(false,None)
+        self.snapshot_linear(false,None, &[])
     }
 
     /// Encode the very same immutable linear pixels used for later sampling.
@@ -745,12 +789,12 @@ impl GpuPipe {
     pub fn snapshot_native_for_display(&mut self)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
-        self.snapshot_linear(true,None)
+        self.snapshot_linear(true,None, &[])
     }
 
     pub fn snapshot_grained(&mut self, plan:lx_gc_effects::grain::Plan)
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
-    { self.snapshot_linear(true,Some(plan)) }
+    { self.snapshot_linear(true,Some(plan), &[]) }
 
     /// The hybrid sharpener rebuilds ping on every call. Its mapped source
     /// remains untouched for the next drag.
@@ -794,15 +838,22 @@ impl GpuPipe {
         self.grain_field.as_mut().unwrap().0=key;
     }
 
-    fn snapshot_linear(&mut self, display: bool,grain:Option<lx_gc_effects::grain::Plan>)
+    pub fn snapshot_overlay(&mut self, layers: &[(&OverlayPlane, f32)], grain: Option<lx_gc_effects::grain::Plan>)
+        -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
+    {
+        self.snapshot_linear(true, grain, layers)
+    }
+
+    fn snapshot_linear(&mut self, display: bool,grain:Option<lx_gc_effects::grain::Plan>, layers: &[(&OverlayPlane, f32)])
         -> Result<impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>, GpuError>
     {
         let (rgb, w, h) = self.native_linear_buffer(true)?;
         let lease = self.pool.snapshot(rgb);
         let rgb = &lease.buffer;
+        self.expose_overlay(rgb, [w,h], layers)?;
         if let Some(plan)=grain {self.grain_snapshot(&rgb,plan,w,h);}
         if display {
-            if grain.is_some() || self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
+            if !layers.is_empty() || grain.is_some() || self.native_scaled.as_ref().is_some_and(|frame| frame.lab) {
                 let gamma = self.native.as_ref().map(|native| native.options.gamma).unwrap_or_default();
                 let linear = NativeDisplay { buf: rgb.clone(), width: w, height: h, lab: false };
                 self.finish_native_display(&linear, &gamma, &mut Vec::new())?;
@@ -819,7 +870,7 @@ impl GpuPipe {
 
     /// Only the cropped linear result escapes the graph. The texture
     /// belongs to the UI and has no dependency on a mutable Fit slot.
-    pub(crate) fn detail_snapshot(&mut self, [x, y, w, h]: [u32; 4],grain:Option<lx_gc_effects::grain::Plan>)
+    pub(crate) fn detail_snapshot(&mut self, [x, y, w, h]: [u32; 4],grain:Option<lx_gc_effects::grain::Plan>, layers: &[(&OverlayPlane, f32)])
         -> Result<(wgpu::Texture, impl FnOnce() -> Result<ImageF32, GpuError> + Send + Sync + use<>), GpuError>
     {
         let (width, height) = self.native_frame_size()?;
@@ -845,6 +896,9 @@ impl GpuPipe {
         let cropped = self.pooled("detail linear", bytes);
         self.native_lab_convert(&lab, &cropped, [w, h, w], true, true);
         self.pool.recycle(lab, bytes, IMAGE);
+        let lease = self.pool.snapshot(cropped);
+        let cropped = &lease.buffer;
+        self.expose_overlay(cropped, [w,h], layers)?;
         if let Some(plan)=grain {self.grain_snapshot(&cropped,plan,w,h);}
         let packed = self.pooled("detail display", bytes / 4);
         let params = pack_display(w, h, w);
@@ -858,7 +912,6 @@ impl GpuPipe {
         let texture = self.texture_from_display(&packed, w, h);
         self.pool.recycle(packed, bytes / 4, IMAGE);
         let core = self.core.clone();
-        let lease = self.pool.snapshot(cropped);
         Ok((texture?, move || {
             let pixels = read_packed_once(&core, &lease.buffer, w, h)?;
             ImageF32::new(w, h, 4, pixels).map_err(|e| GpuError::Message(e.to_string()))

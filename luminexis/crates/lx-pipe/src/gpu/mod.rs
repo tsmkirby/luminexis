@@ -42,7 +42,7 @@ pub use pipe::{AnalysisGpu, AnalysisImage, AnalysisMeasurement, AnalysisMixerEdi
 pub use pipe::DefringeGpu;
 pub(crate) use pipe::{FringeWindow, Fringes};
 pub use metrics::{compare_display, compare_linear, ErrorStats};
-pub use pipe::{BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, MaskedExposure, NativeExposureLayer, NativeExposureMask, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
+pub use pipe::{OverlayPlane, BayerDualOptions, BayerMode, BayerPreview, GpuMemory, GpuPipe, MaskedExposure, NativeExposureLayer, NativeExposureMask, NativeOptions, RawBench, RunReport, XTrans, XTransMode};
 pub use plan::Stage;
 pub use raw_blend::{RawBlendKernels, RawBlendLayout, RawBlendRegion};
 
