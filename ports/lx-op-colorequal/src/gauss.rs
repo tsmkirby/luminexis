@@ -10,7 +10,7 @@
 use crate::crt::{self, clampf};
 use crate::parbuf::{Scratch, SyncBuf};
 
-fn params(sigma: f32) -> [f32; 8] {
+pub(crate) fn params(sigma: f32) -> [f32; 8] {
     // `_compute_gauss_params`, `DT_IOP_GAUSSIAN_ZERO` (`gaussian.c:29-87`).
     let alpha = 1.695 / sigma;
     let ema = crt::exp(-alpha);

@@ -38,10 +38,11 @@ fn outside(p: __m256d) -> i32 {
     _mm256_movemask_pd(_mm256_or_pd(low, high))
 }
 
-/// Four lanes of `powf` for positive normal bases, and the lanes left out.
+/// The logarithm of four positive normal bases as `powf` takes it, and the
+/// lanes close to one if there are any.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn pow4(x: __m128, y: __m256d) -> (__m128, i32) {
+fn ln4(x: __m128) -> (__m256d, Option<__m256d>) {
     let set = |v: f64| _mm256_set1_pd(v);
     let (half, one) = (set(0.5), set(1.0));
     let bits = _mm_castps_si128(x);
@@ -78,20 +79,27 @@ fn pow4(x: __m128, y: __m256d) -> (__m128, i32) {
         let series = _mm256_add_pd(d, _mm256_sub_pd(_mm256_add_pd(a, b), _mm256_mul_pd(d, t)));
         ln = _mm256_blendv_pd(ln, series, near);
     }
+    (ln, any_near.then_some(near))
+}
+
+/// Four lanes of `powf` from the logarithm, and the lanes left out.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+fn pow4((ln, near): (__m256d, Option<__m256d>), y: __m256d) -> (__m128, i32) {
     let p = _mm256_mul_pd(y, ln);
-    (exp_core(p, any_near.then_some(near)), outside(p))
+    (exp_core(p, near), outside(p))
 }
 
 #[inline]
 #[target_feature(enable = "avx2,fma")]
-fn halves(x: __m256) -> (__m128, __m128) {
+pub(crate) fn halves(x: __m256) -> (__m128, __m128) {
     (_mm256_castps256_ps128(x), _mm256_extractf128_ps::<1>(x))
 }
 
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
-fn runtime_lanes(x: __m256, done: __m256, lanes: i32, mut f: impl FnMut(f32) -> f32) -> __m256 {
+pub(crate) fn runtime_lanes(x: __m256, done: __m256, lanes: i32, mut f: impl FnMut(f32) -> f32) -> __m256 {
     let (mut from, mut to) = ([0.0_f32; 8], [0.0_f32; 8]);
     // SAFETY: both arrays hold eight floats.
     unsafe {
@@ -122,7 +130,7 @@ pub fn powf(x: __m256, y: f32) -> __m256 {
     }
     let exponent = _mm256_set1_pd(f64::from(y));
     let (low, high) = halves(x);
-    let ((low, out_low), (high, out_high)) = (pow4(low, exponent), pow4(high, exponent));
+    let ((low, out_low), (high, out_high)) = (pow4(ln4(low), exponent), pow4(ln4(high), exponent));
     let mut done = _mm256_set_m128(high, low);
     left |= out_low | out_high << 4;
     if left != 0 {
@@ -137,6 +145,26 @@ pub fn powf(x: __m256, y: f32) -> __m256 {
         }
     }
     done
+}
+
+/// [`powf`] with a positive exponent and with the same one below zero. The
+/// logarithm is half of the work and serves both.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+pub fn powf_both(x: __m256, y: f32) -> (__m256, __m256) {
+    let bits = _mm256_castps_si256(x);
+    let below = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x0080_0000), bits);
+    let above = _mm256_cmpgt_epi32(bits, _mm256_set1_epi32(0x7f7f_ffff));
+    let special = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_or_si256(below, above)));
+    let (low, high) = halves(x);
+    let (low, high) = (ln4(low), ln4(high));
+    let (up, down) = (_mm256_set1_pd(f64::from(y)), _mm256_set1_pd(-f64::from(y)));
+    let ((up_low, out0), (up_high, out1)) = (pow4(low, up), pow4(high, up));
+    let ((down_low, out2), (down_high, out3)) = (pow4(low, down), pow4(high, down));
+    if special | out0 | out1 | out2 | out3 != 0 || !(y > 0.0 && y.is_finite() && y != 1.0) {
+        return (powf(x, y), powf(x, -y));
+    }
+    (_mm256_set_m128(up_high, up_low), _mm256_set_m128(down_high, down_low))
 }
 
 /// `f32::exp` on each lane.

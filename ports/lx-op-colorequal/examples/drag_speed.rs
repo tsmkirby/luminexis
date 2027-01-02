@@ -1,5 +1,5 @@
 //! Time of one Mixer drag step at Fit size: plain, and with the kept work.
-use lx_op_colorequal::{commit_single_thread_reference, process_in, process_kept, Params, Work, WORK_REC2020};
+use lx_op_colorequal::{commit_single_thread_reference, process_preview, process_in, process_kept, Params, Work, WORK_REC2020};
 use std::time::Instant;
 
 fn median(mut times: Vec<f64>) -> f64 {
@@ -24,7 +24,7 @@ fn main() {
     let profile = Some(&WORK_REC2020);
     let scale = w as f32 / 6032.0;
     let mut output = vec![0.0f32; input.len()];
-    for (name, keep) in [("whole step", false), ("drag step", true)] {
+    for (name, keep) in [("whole step", 0), ("strips step", 2), ("drag step", 1)] {
         let (mut kept, mut work) = (None, Work::default());
         let (mut commits, mut runs) = (Vec::new(), Vec::new());
         for step in 0..steps {
@@ -33,8 +33,10 @@ fn main() {
             let data = commit_single_thread_reference(&params, profile);
             commits.push(start.elapsed().as_secs_f64() * 1e3);
             let start = Instant::now();
-            if keep {
+            if keep == 1 {
                 process_kept(&data, profile, &input, &mut output, w as i32, h as i32, scale, false, &mut kept, &mut work);
+            } else if keep == 2 {
+                process_preview(&data, profile, &input, &mut output, w as i32, h as i32, scale, false, &mut work);
             } else {
                 process_in(&data, profile, &input, &mut output, w as i32, h as i32, scale, false, &mut work);
             }

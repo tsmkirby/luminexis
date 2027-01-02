@@ -16,6 +16,8 @@ mod tables;
 #[cfg(target_arch = "x86_64")]
 pub mod avx2;
 #[cfg(target_arch = "x86_64")]
+pub mod angles;
+#[cfg(target_arch = "x86_64")]
 pub mod lanes;
 #[doc(hidden)]
 pub mod testing;
@@ -55,6 +57,21 @@ pub fn available() -> bool {
                 // SAFETY: both features were detected above.
                 && unsafe { avx2::matches_runtime() }
         })
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// Whether [`mod@angles`] may be used too and reproduces this machine's C runtime.
+#[inline]
+pub fn angles() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: `available` detected both features.
+        *OK.get_or_init(|| available() && unsafe { angles::match_runtime() })
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {

@@ -1,7 +1,7 @@
 //! The vectors against this machine's C runtime.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
-use lx_vmath::avx2;
+use lx_vmath::{angles, avx2};
 use std::arch::x86_64::*;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -64,6 +64,12 @@ fn check(groups: u64, base: impl Fn(u64, u64) -> u32 + Sync) {
             let x = input(i);
             agree(lanes(x, |x| unsafe { avx2::powf(x, y) }), x.map(|x| x.powf(y)))
         }), "powf {y}");
+        assert_eq!(0, failures(groups, |i| {
+            let x = input(i);
+            let up = lanes(x, |x| unsafe { avx2::powf_both(x, y).0 });
+            let down = lanes(x, |x| unsafe { avx2::powf_both(x, y).1 });
+            (0..8).all(|l| same(up[l], x[l].powf(y)) && same(down[l], x[l].powf(-y)))
+        }), "powf_both {y}");
     }
 }
 
@@ -88,4 +94,43 @@ fn sampled_inputs_match() {
 #[ignore = "exhaustive"]
 fn all_inputs_match() {
     check(1 << 29, |i, lane| (i * 8 + lane) as u32);
+}
+
+fn angles_match(groups: u64, x: impl Fn(u64, u64) -> f32 + Sync, y: impl Fn(u64, u64) -> f32 + Sync) {
+    if !lx_vmath::angles() { return; }
+    assert_eq!(0, failures(groups, |i| {
+        let x: [f32; 8] = std::array::from_fn(|lane| x(i, lane as u64));
+        let y: [f32; 8] = std::array::from_fn(|lane| y(i, lane as u64));
+        let sine = lanes(x, |x| unsafe { angles::sin_cos(x).0 });
+        let cosine = lanes(x, |x| unsafe { angles::sin_cos(x).1 });
+        let angle = lanes(x, |x| unsafe { angles::atan2(_mm256_loadu_ps(y.as_ptr()), x) });
+        (0..8).all(|l| same(sine[l], x[l].sin()) && same(cosine[l], x[l].cos()) && same(angle[l], y[l].atan2(x[l])))
+    }));
+}
+
+#[test]
+fn sampled_angles_match() {
+    // This machine is the one the series were read from, so the fast path must be on.
+    if lx_vmath::available() { assert!(lx_vmath::angles(), "the runtime has other angle functions"); }
+    let bits = |i: u64, k: u64| mix(i * 16 + k);
+    let unit = |v: u64| v as u32 as f32 / u32::MAX as f32 - 0.5;
+    angles_match(1 << 20, |i, l| f32::from_bits(bits(i, l) as u32), |i, l| f32::from_bits(bits(i, 8 + l) as u32));
+    angles_match(1 << 22, |i, l| unit(bits(i, l)) * 7.0, |i, l| unit(bits(i, 8 + l)) * 3.0);
+    // Equal and nearly equal sizes, exact steps, exponents at the limits of each branch.
+    angles_match(1 << 20, |i, l| unit(bits(i, l)), |i, l| {
+        let x = unit(bits(i, l));
+        let r = bits(i, 8 + l);
+        let near = f32::from_bits(x.to_bits().wrapping_add((r % 5) as u32).wrapping_sub(2));
+        match r >> 8 & 7 { 0 => near, 1 => -near, 2 => x * ((r >> 16) % 257) as f32 / 256.0, 3 => 0.0, 4 => -0.0,
+            5 => x * 2f32.powi((r >> 16) as i32 % 30), 6 => x * 2f32.powi(-((r >> 16) as i32 % 30)), _ => x * 1e-4 }
+    });
+}
+
+/// Every f32 for `sin` and `cos`, and eight billion pairs for `atan2`.
+#[test]
+#[ignore = "exhaustive"]
+fn all_angles_match() {
+    angles_match(1 << 29, |i, l| f32::from_bits((i * 8 + l) as u32), |i, l| f32::from_bits(mix(i * 8 + l) as u32));
+    let near = |v: u64| f32::from_bits((v as u32 & 0x87ff_ffff) | 0x3800_0000);
+    angles_match(1 << 29, |i, l| near(mix(i * 16 + l)), |i, l| near(mix(i * 16 + 8 + l)));
 }

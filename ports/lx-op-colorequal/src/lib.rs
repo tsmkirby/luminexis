@@ -17,6 +17,8 @@ mod filter;
 mod gauss;
 mod lut;
 mod parbuf;
+#[cfg(target_arch = "x86_64")]
+mod stream;
 mod tiles;
 mod ucs;
 #[cfg(target_arch = "x86_64")]
@@ -387,8 +389,9 @@ impl KeptKey {
 /// Limit on input-dependent results, independent of reusable scratch.
 const KEPT_PIXELS: usize = 8_000_000;
 
-/// [`process`], bit for bit, for several settings of one picture. `kept` carries
-/// the work that did not change from call to call.
+/// [`process`] for several settings of one picture. `kept` carries the work
+/// that did not change from call to call, and the result has the same bits.
+/// Above about a megapixel [`process_preview`] is faster without keeping anything.
 ///
 /// The caller must empty `kept` when `input` changes. Changed settings and sizes
 /// are noticed here.
@@ -407,7 +410,8 @@ pub fn process_kept(
     let npixels = width.max(0) as usize * height.max(0) as usize;
     let fits = width >= 3 && height >= 3 && npixels <= KEPT_PIXELS
         && input.len() >= npixels * 4 && output.len() >= npixels * 4;
-    let Some(used) = profile.filter(|_| fits) else {
+    let strips = fits && tiles::beats_kept(data, [width as usize, height as usize], roi_scale, run_fast);
+    let Some(used) = profile.filter(|_| fits && !strips) else {
         *kept = None;
         return process_preview(data, profile, input, output, width, height, roi_scale, run_fast, work);
     };

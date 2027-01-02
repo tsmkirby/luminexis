@@ -315,6 +315,12 @@ grep -cE 'call.*__mm256_' <D:/…/kernel.s>     # must print 0
   longer needs gigabytes of planes. Measure the overlap: at small tile sizes it is the next limit. [P8-104]
 - **Hand a second render the camera data that already exists, and check that its size can use it.** Sharing the data alone saved nothing, because
   the resampler only accepted it for warped photos. [P8-104]
+- **Stream rows through a chain of filters instead of overlapping tiles.** Column strips 192 pixels wide, every plane a ring of 8-row bands,
+  downward recursions running on and upward ones restarting 20 sigma ahead: the Mixer alone at 25 MP went from 544 (tiles) to 170 ms. Keep the
+  planes of one worker near half its second-level cache. 256 pixels instead of 192 took 220 ms. [P8-105]
+- **Flat areas are the hard case for a restarted recursion.** Over equal values it can settle on either of two neighbouring floats. Detect them
+  and use the older route there. [P8-105]
+- **One logarithm serves x^y and x^-y**, and it is half the work of a power. [P8-105]
 
 ## 9. Checklist for each new module
 
