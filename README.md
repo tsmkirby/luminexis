@@ -178,11 +178,22 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - the tone equalizer, local contrast, and shadows and highlights;
   - lens correction, including the correction data cameras store in their RAW files;
   - crop, 90-degree rotation, flip, and output scaling.
-- **Detail:**
-  - profiled denoise;
-  - AI denoise for Bayer and X-Trans;
+- **Develop:**
+  - one **Auto** button for the Light sliders. It leaves white balance alone. Shift + double-click sets a single slider;
+  - white balance in one row: As Shot, Auto, camera presets and an eyedropper (not yet for JPEG and reduced-size RAW photos);
+  - a **Tone Curve** with region sliders, point curves and adjusting directly on the photo;
+  - **Colour Calibration** with a channel mixer, and separate controls for AgX, Sigmoid, Filmic and Base curve;
+  - **Effects:** vignette, film grain, and the glows Diffusion, Bloom and Halation.
+- **Crop and perspective:** straighten by angle or by drawing a line, correct perspective with sliders or guide lines, or let
+  Auto level and Auto perspective find the lines. Masks stay on their subject.
+- **Heal and Clone:** click a spot or paint over a flaw, and the app finds a clean source. Show spots makes sensor dust visible. **AI Heal**
+  (209 MB download) and **AI Remove** (about 5.5 GB, needs a graphics card with at least 7 GB of memory) rebuild what you paint over.
+  They run on your own computer.
+- **Detail and optics:**
+  - profiled denoise that knows your camera's noise at each ISO, with Luminance and Color;
+  - AI denoise for Bayer and X-Trans, run on your own computer and in the background;
   - Lightroom-style sharpening (Amount 40 by default);
-  - GreyCard defringe.
+  - hot pixel removal, GreyCard defringe, and removal of chromatic aberration.
 - **Presence:** Texture, Clarity and Dehaze, exact on darktable's wavelet and haze-removal modules, and GreyCard's Structure
   for the larger shapes in a photo.
 - **Profiles and looks:** import the camera profiles (DCP), looks (XMP), lens profiles (LCP) of your own Lightroom installation, or
@@ -210,55 +221,13 @@ LUMINEXIS is in **early development**. There are no packaged builds yet. The fir
   - catalogue backups before upgrades;
   - a fallback to the CPU if the graphics card fails while you are editing. If only its memory runs out, the app frees some and tries
     again, and keeps using the card for every picture that fits.
+- **Speed in Develop:** faster than darktable 5.6.2 in all 110 matched tests, on three cameras, with and without a graphics card. From RAW file to
+  finished JPEG (sharpening off) takes less than half the time. At 100% zoom most edits redraw only what is on screen while you drag.
 
 **In progress:**
-- **Speed in Develop.** Measured with matched work and proven-equal pictures, LUMINEXIS renders faster than darktable 5.6.2 in all
-  110 tests: Fit, edits (the colour mixer included), 100% zoom, pan and Loupe at 1080p and 4K, on three cameras (Nikon and Fujifilm), on the
-  graphics card and on the processor alone, and full-size export rendering. From RAW file to finished JPEG (sharpening off) takes less than half the time. First renders and full-size exports also need less graphics memory
-  than in darktable. A full-size export with a local exposure mask takes less than half the time on the processor and about 0.7 times as long on the graphics card.
-  Dragging a slider while zoomed in is now smooth on the graphics card, also with a colour mixer edit, Clarity or a mask (drawn, path, AI or with a refined edge). At 100% on a 45 MP photo, Clarity takes about 0.05 seconds per step there, and without a graphics card about 0.25 seconds.
-  Compressed TIFFs are written about 5 times faster than before and importing in place is about 6 times faster.
-  Every remaining gap is listed with numbers in [`docs/STATUS.md`](docs/STATUS.md) and is worked on: the largest before new features, the rest alongside them.
-- **One Auto button** in the Light panel sets Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Vibrance and Saturation for the cropped
-  photo in one undo step. Bright scenes stay bright, dark ones stay dark, and white balance is left alone. Shift + double-click a slider to set only that one.
-- **Noise** panel for RAW photos with darktable's profiled denoiser: it knows how your camera's noise looks at each ISO. Luminance smooths grain,
-  Color removes coloured speckles. Judge it at 100% zoom.
-- **Colour Calibration** panel: shift the hue and saturation of the red, green and blue primaries without changing greys. A folded
-  channel mixer sets how much of each input goes into red, green and blue, and can bring a mix back to neutral greys.
-- **Effects** panel: a vignette that follows the crop, film grain that belongs to the photo (the same at every zoom level and in the export),
-  and three kinds of glow: Diffusion, Bloom and Halation. They work on every photo and copy to others separately.
-- **Rendering controls:** AgX, Sigmoid, Filmic and Base curve each have their own sliders, the important ones first and the rest under Advanced.
-- **Hot pixels** (Off, Normal, Aggressive) in the Detail panel for RAW photos, and a **Defringe** switch with Radius and Threshold in Optics.
-- **Faster at 100 %:** the tone mappers and upright or cropped photos now redraw only what is on screen while you drag most sliders.
-  This includes Clarity, Texture, Dehaze, Noise and masks, also combined and on cropped, upright and straightened photos. A fault that slowed down long editing sessions is fixed.
-  Clarity together with the colour mixer takes about 0.09 seconds per step at 100 % on a 45 MP photo, and about 0.5 seconds without a graphics card. While the slider moves, colours far outside the view are estimated for Clarity; the picture after the drag is exact.
-- Fujifilm photos taken with automatic dynamic range (DR200, DR400) open at the right brightness.
-- **Remove chromatic aberration** in the Optics panel, for RAW photos from ordinary (Bayer) sensors: one switch removes the coloured edges a lens leaves
-  along branches and buildings. **Remaining fringes** cleans up what is left and also works on X-Trans RAW and JPEG photos. Both are off by default.
-- **Straighten and perspective** in the Crop tool: turn the photo with Angle, or draw a line along something that should be level or
-  upright. Vertical, Horizontal and Shear correct perspective, and Keep inside photo leaves no empty corners. Masks stay on their subject
-  when you crop, turn or straighten afterwards.
-- **Auto level and Auto perspective:** Auto level finds the straight lines in the photo and levels it. Auto (under Perspective) also makes
-  buildings upright. If there are no clear lines the photo stays as it is. Or draw the lines yourself: two or more uprights, two or more level
-  lines, or two of each, and drag their ends until it fits. The lines are saved with the photo.
-- **AI denoise** in the same panel, for Bayer and X-Trans RAWs: pick AI, then Fast, Balanced or Best. The first use of each needs a small download,
-  after a licence question. Your photos stay on your computer. It runs in the background, so you can keep editing, and the result is kept for the
-  next time you open the photo (up to 10 GB, changeable in Settings). Luminance starts stronger at high ISO.
-- **White balance in one row:** As Shot, Auto, a preset menu and an eyedropper. Press W and click something that should be grey. As Shot is a
-  switch: press it to see the camera's white balance, press it again to return to yours. The eyedropper does not work on JPEG and reduced-size RAW photos yet.
-- **Heal and Clone:** press Shift+Q or the Heal button, then click a spot or drag over a flaw. The app finds a clean source itself. Drag the
-  white pin to choose another, or press New source for the next suggestion. `[` and `]` change the size, with Shift the feather. Every repair
-  stays editable. **Show spots** turns the view black and white so sensor dust stands out; it never changes the photo or an export.
-- **AI Heal and AI Remove**, in the same tool, rebuild what you paint over instead of copying another spot. AI Heal is quick and suits small
-  flaws. AI Remove is slower and better for larger objects; Try again gives another version. Both run on your own computer. The app asks before
-  it downloads a model: 209 MB for AI Heal, about 5.5 GB for AI Remove, which also needs a graphics card with at least 7 GB of memory.
-  Finished repairs are stored, so sliders stay quick and a reopened photo does not run the AI again.
-- **Tone Curve** panel below Light. Adjust Shadows, Darks, Lights and Highlights, or edit points on the RGB, Red, Green, Blue, R/G and B/Y curves.
-  Click to add a point, double-click to remove it. With the panel open, pointing at the photo shows that tone on the graph. Hold Shift and drag up or down
-  on the photo to change the tone under the pointer.
-- **Develop fixes from the first trial:** faster touch editing and strip drags, live previews when hovering colour
-  relationships, and darktable's camera white balance presets (Daylight, Cloudy and so on). White balance **Auto** estimates
-  the light from the photo. Cropping later does not change it; choose Auto again to estimate from the new crop.
+- **Defringe at 100% zoom:** dragging a slider still redraws the whole photo, 0.6 to 2 seconds per step on 45 MP.
+- **Smaller speed and memory gaps,** mostly with several heavy edits combined or without a graphics card. Each is listed with numbers in
+  [`docs/STATUS.md`](docs/STATUS.md).
 
 **Next, for the first test build:**
 - a redesigned Print workspace;
